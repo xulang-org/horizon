@@ -5607,7 +5607,14 @@ pub fn js_fire_dom_ready(vm $&JsVm) {
         vm.eval_depth = 0
         vm.sig = JS_SIG_NONE
         _ := js_call_val(vm, jv_func(fns[i]), jv_dom(0), &[]JsVal{})
+        if vm.sig != JS_SIG_NONE {
+            if vm.last_err.len == 0 && vm.sig == JS_SIG_THROW { vm.last_err = js_to_str(vm, &vm.sig_val) }
+            vm.sig = JS_SIG_NONE
+            vm.sig_val = jv_undef()
+        }
     }
+    ev_dcl := js_make_ev_obj(vm, "DOMContentLoaded", true, false)
+    _ := js_dispatch_dom_ev_obj(vm, 0, ev_dcl, "DOMContentLoaded", false)
     vm.ready_state = 2
     $lfns := []int{}
     for i in 0:vm.load_fns.len { lfns.push(vm.load_fns[i]) }
@@ -5618,6 +5625,11 @@ pub fn js_fire_dom_ready(vm $&JsVm) {
         vm.eval_depth = 0
         vm.sig = JS_SIG_NONE
         _ := js_call_val(vm, jv_func(lfns[i]), jv_obj(vm.window_obj), &[]JsVal{})
+        if vm.sig != JS_SIG_NONE {
+            if vm.last_err.len == 0 && vm.sig == JS_SIG_THROW { vm.last_err = js_to_str(vm, &vm.sig_val) }
+            vm.sig = JS_SIG_NONE
+            vm.sig_val = jv_undef()
+        }
     }
     onload_fn := js_obj_get(vm, vm.window_obj, &"onload")
     if onload_fn.kind == JS_FUNC || onload_fn.kind == JS_NATIVE {
@@ -5626,6 +5638,11 @@ pub fn js_fire_dom_ready(vm $&JsVm) {
         vm.eval_depth = 0
         vm.sig = JS_SIG_NONE
         _ := js_call_val(vm, jv_clone(&onload_fn), jv_obj(vm.window_obj), &[]JsVal{})
+        if vm.sig != JS_SIG_NONE {
+            if vm.last_err.len == 0 && vm.sig == JS_SIG_THROW { vm.last_err = js_to_str(vm, &vm.sig_val) }
+            vm.sig = JS_SIG_NONE
+            vm.sig_val = jv_undef()
+        }
     }
     if vm.dom.body_id >= 0 && vm.dom.body_id < vm.dom.nodes.len {
         b_ol := hdom.js_dom_get_attr(&vm.dom, vm.dom.body_id, "onload")
@@ -5686,12 +5703,35 @@ fn js_dom_run_phase_node(
 ) {
     if cn < 0 || cn >= vm.dom.nodes.len { << }
     js_obj_set(vm, ev_oid, "currentTarget", jv_dom(cn))
-    if run_inline {
+    if run_inline && (run_all_phases || want_cap == 0) && !vm.ev_imm_stopped {
         inline_attr := "on" + *ev_type
         inline_code := hdom.js_dom_get_attr(&vm.dom, cn, inline_attr)
         if inline_code.len > 0 {
-            js_env_define(vm, vm.global_env, "event", jv_obj(ev_oid))
-            _ := js_eval_script(vm, &inline_code)
+            wrapped_ih := "(function(event){" + inline_code + "\n})"
+            vm.steps = 0
+            vm.depth = 0
+            vm.eval_depth = 0
+            vm.sig = JS_SIG_NONE
+            ih_fn := js_eval_script(vm, &wrapped_ih)
+            if vm.sig != JS_SIG_NONE {
+                if vm.last_err.len == 0 && vm.sig == JS_SIG_THROW { vm.last_err = js_to_str(vm, &vm.sig_val) }
+                vm.sig = JS_SIG_NONE
+                vm.sig_val = jv_undef()
+            } else if js_is_callable_vm(vm, &ih_fn) {
+                vm.steps = 0
+                vm.depth = 0
+                vm.eval_depth = 0
+                vm.sig = JS_SIG_NONE
+                ih_ret := js_invoke_ev_listener_ret(vm, jv_clone(&ih_fn), jv_dom(cn), jv_obj(ev_oid))
+                if vm.sig != JS_SIG_NONE {
+                    if vm.last_err.len == 0 && vm.sig == JS_SIG_THROW { vm.last_err = js_to_str(vm, &vm.sig_val) }
+                    vm.sig = JS_SIG_NONE
+                    vm.sig_val = jv_undef()
+                } else if ih_ret.kind == JS_BOOL && !ih_ret.b && js_obj_get(vm, ev_oid, &"cancelable").b && !vm.ev_cur_passive {
+                    vm.ev_prevented = true
+                    js_obj_set(vm, ev_oid, "defaultPrevented", jv_bool(true))
+                }
+            }
         }
     }
     if (run_all_phases || want_cap == 0) && !vm.ev_imm_stopped {
@@ -5705,7 +5745,11 @@ fn js_dom_run_phase_node(
                 vm.eval_depth = 0
                 vm.sig = JS_SIG_NONE
                 d0_ret := js_invoke_ev_listener_ret(vm, jv_clone(&dom0_fn), jv_dom(cn), jv_obj(ev_oid))
-                if d0_ret.kind == JS_BOOL && !d0_ret.b && js_obj_get(vm, ev_oid, &"cancelable").b && !vm.ev_cur_passive {
+                if vm.sig != JS_SIG_NONE {
+                    if vm.last_err.len == 0 && vm.sig == JS_SIG_THROW { vm.last_err = js_to_str(vm, &vm.sig_val) }
+                    vm.sig = JS_SIG_NONE
+                    vm.sig_val = jv_undef()
+                } else if d0_ret.kind == JS_BOOL && !d0_ret.b && js_obj_get(vm, ev_oid, &"cancelable").b && !vm.ev_cur_passive {
                     vm.ev_prevented = true
                     js_obj_set(vm, ev_oid, "defaultPrevented", jv_bool(true))
                 }
@@ -5743,6 +5787,11 @@ fn js_dom_run_phase_node(
         vm.ev_cur_passive = (ef & 4) != 0
         js_invoke_ev_listener(vm, cb_v, jv_dom(cn), jv_obj(ev_oid))
         vm.ev_cur_passive = prev_pas
+        if vm.sig != JS_SIG_NONE {
+            if vm.last_err.len == 0 && vm.sig == JS_SIG_THROW { vm.last_err = js_to_str(vm, &vm.sig_val) }
+            vm.sig = JS_SIG_NONE
+            vm.sig_val = jv_undef()
+        }
     }
 }
 
@@ -5762,7 +5811,7 @@ fn js_dispatch_dom_ev_obj(vm $&JsVm, target_nid int, ev_oid int, ev_type string,
 
     $path_up := []int{}
     $cur := target_nid
-    for g in 0:72 {
+    for g in 0:512 {
         if cur < 0 || cur >= vm.dom.nodes.len { <- }
         path_up.push(cur)
         if cur == 0 { <- }
@@ -5819,17 +5868,23 @@ fn js_dispatch_dom_ev_obj(vm $&JsVm, target_nid int, ev_oid int, ev_type string,
     << prevented
 }
 
+fn js_ev_default_bubbles(ev_type &string) bool {
+    << *ev_type != "focus" && *ev_type != "blur" && *ev_type != "load" && *ev_type != "unload" &&
+        *ev_type != "error" && *ev_type != "abort" && *ev_type != "scroll" && *ev_type != "invalid" &&
+        *ev_type != "toggle" && *ev_type != "mouseenter" && *ev_type != "mouseleave" &&
+        *ev_type != "pointerenter" && *ev_type != "pointerleave"
+}
+
+fn js_ev_default_cancelable(ev_type &string) bool {
+    << *ev_type != "focus" && *ev_type != "blur" && *ev_type != "focusin" && *ev_type != "focusout" &&
+        *ev_type != "load" && *ev_type != "unload" && *ev_type != "error" && *ev_type != "scroll" &&
+        *ev_type != "change" && *ev_type != "input" && *ev_type != "DOMContentLoaded" && *ev_type != "toggle"
+}
+
 pub fn js_dispatch_event(vm $&JsVm, nid int, ev_type string, key_name string) bool {
     if nid < 0 || nid >= vm.dom.nodes.len { << false }
-    ev_obj := js_new_obj(vm, -1)
-    js_obj_set(vm, ev_obj, "type", jv_str(ev_type + ""))
-    js_obj_set(vm, ev_obj, "bubbles", jv_bool(ev_type != "focus" && ev_type != "blur" && ev_type != "load" && ev_type != "error"))
-    js_obj_set(vm, ev_obj, "cancelable", jv_bool(true))
-    js_obj_set(vm, ev_obj, "defaultPrevented", jv_bool(false))
+    ev_obj := js_make_ev_obj(vm, ev_type + "", js_ev_default_bubbles(&ev_type), js_ev_default_cancelable(&ev_type))
     if key_name.len > 0 { js_obj_set(vm, ev_obj, "key", jv_str(key_name + "")) }
-    js_obj_set(vm, ev_obj, "preventDefault", jv_native("ev.preventDefault", ev_obj))
-    js_obj_set(vm, ev_obj, "stopPropagation", jv_native("ev.stopPropagation", 0))
-    js_obj_set(vm, ev_obj, "stopImmediatePropagation", jv_native("ev.stopImmediatePropagation", 0))
     << js_dispatch_dom_ev_obj(vm, nid, ev_obj, ev_type, true)
 }
 
@@ -5854,28 +5909,7 @@ pub fn js_dispatch_anim_event(vm $&JsVm, nid int, ev_type string, prop_or_anim s
 }
 
 fn js_radio_uncheck_others(vm $&JsVm, nid int) {
-    if nid < 0 || nid >= vm.dom.nodes.len { << }
-    rname := hdom.js_dom_get_attr(&vm.dom, nid, "name")
-    if rname.len == 0 { << }
-    $root_f := hdom.js_dom_owner_doc_root(&vm.dom, nid)
-    if root_f < 0 { root_f = 0 }
-    $p := vm.dom.nodes[nid].parent
-    for _ in 0:32 {
-        if p <= 0 || p >= vm.dom.nodes.len { <- }
-        if vm.dom.nodes[p].tag == "form" {
-            root_f = p
-            <-
-        }
-        p = vm.dom.nodes[p].parent
-    }
-    r_nodes := hdom.js_dom_query_all(&vm.dom, root_f, &"input")
-    for ri in 0:r_nodes.len {
-        rn := r_nodes[ri]
-        if rn != nid && hcore.br_to_lower_ascii(&hdom.js_dom_get_attr(&vm.dom, rn, "type")) == "radio" && hdom.js_dom_get_attr(&vm.dom, rn, "name") == rname {
-            vm.dom.nodes[rn].checked_dirty = true
-            vm.dom.nodes[rn].checked_state = false
-        }
-    }
+    hdom.js_dom_radio_uncheck_others($&vm.dom, nid)
 }
 
 fn js_make_ev_obj(vm $&JsVm, ev_type string, bubbles bool, cancelable bool) int {
@@ -5909,26 +5943,45 @@ pub fn js_dispatch_click_ex_page(
     buttons int
 ) bool {
     if nid < 0 || nid >= vm.dom.nodes.len { << false }
-    if hdom.js_dom_has_attr(&vm.dom, nid, "disabled") { << true }
+    if hdom.js_dom_is_control_disabled(&vm.dom, nid) { << true }
     tg := vm.dom.nodes[nid].tag + ""
     $ityp := ""
     if tg == "input" || tg == "button" {
         ityp = hcore.br_to_lower_ascii(&hdom.js_dom_get_attr(&vm.dom, nid, "type"))
     }
     $was_dirty := vm.dom.nodes[nid].checked_dirty
-    $was_chk := hdom.js_dom_has_attr(&vm.dom, nid, "checked")
-    if was_dirty { was_chk = vm.dom.nodes[nid].checked_state }
+    $was_chk := hdom.js_dom_is_checked(&vm.dom, nid)
     $did_chk := false
+    $did_state_change := false
+    $prev_r_nid := -1
+    $prev_r_dirty := false
+    $prev_r_state := false
     if tg == "input" && ityp == "checkbox" {
-        vm.dom.nodes[nid].checked_dirty = true
-        vm.dom.nodes[nid].checked_state = !was_chk
-        vm.dom.dirty = true
+        hdom.js_dom_set_checked($&vm.dom, nid, !was_chk)
         did_chk = true
+        did_state_change = true
     } else if tg == "input" && ityp == "radio" {
-        vm.dom.nodes[nid].checked_dirty = true
-        vm.dom.nodes[nid].checked_state = true
-        js_radio_uncheck_others(vm, nid)
-        vm.dom.dirty = true
+        if !was_chk {
+            rname := hdom.js_dom_get_attr(&vm.dom, nid, "name")
+            if rname.len > 0 {
+                owner := hdom.js_dom_find_form_owner(&vm.dom, nid)
+                for ri in 1:vm.dom.nodes.len {
+                    if ri != nid && !vm.dom.nodes[ri].is_text && vm.dom.nodes[ri].tag == "input" &&
+                       hcore.br_to_lower_ascii(&hdom.js_dom_get_attr(&vm.dom, ri, "type")) == "radio" &&
+                       hdom.js_dom_get_attr(&vm.dom, ri, "name") == rname &&
+                       hdom.js_dom_find_form_owner(&vm.dom, ri) == owner &&
+                       hdom.js_dom_is_checked(&vm.dom, ri) {
+                        prev_r_nid = ri
+                        prev_r_dirty = vm.dom.nodes[ri].checked_dirty
+                        prev_r_state = vm.dom.nodes[ri].checked_state
+                        <-
+                    }
+                }
+            }
+            did_state_change = true
+        }
+        hdom.js_dom_set_checked($&vm.dom, nid, true)
+        hdom.js_dom_radio_uncheck_others($&vm.dom, nid)
         did_chk = true
     }
     $prevented := false
@@ -5955,22 +6008,24 @@ pub fn js_dispatch_click_ex_page(
     if prevented && did_chk {
         vm.dom.nodes[nid].checked_dirty = was_dirty
         vm.dom.nodes[nid].checked_state = was_chk
+        if prev_r_nid >= 0 && prev_r_nid < vm.dom.nodes.len {
+            vm.dom.nodes[prev_r_nid].checked_dirty = prev_r_dirty
+            vm.dom.nodes[prev_r_nid].checked_state = prev_r_state
+        }
         vm.dom.dirty = true
         << true
     }
-    if !prevented && did_chk {
+    if !prevented && did_chk && did_state_change {
+        _ := js_dispatch_event(vm, nid, "input", "")
         _ := js_dispatch_event(vm, nid, "change", "")
     }
-    if !prevented && ((tg == "input" && ityp == "submit") || (tg == "button" && (ityp == "" || ityp == "submit"))) {
-        $fp := vm.dom.nodes[nid].parent
-        for _ in 0:32 {
-            if fp <= 0 || fp >= vm.dom.nodes.len { <- }
-            if vm.dom.nodes[fp].tag == "form" {
-                _ := js_dispatch_event(vm, fp, "submit", "")
-                <-
-            }
-            fp = vm.dom.nodes[fp].parent
-        }
+    if !prevented && ((tg == "input" && ityp == "reset") || (tg == "button" && ityp == "reset")) {
+        f_nid := hdom.js_dom_find_form_owner(&vm.dom, nid)
+        if f_nid >= 0 { js_form_reset(vm, f_nid) }
+    }
+    if !prevented && ((tg == "input" && (ityp == "submit" || ityp == "image")) || (tg == "button" && (ityp == "" || ityp == "submit"))) {
+        f_nid := hdom.js_dom_find_form_owner(&vm.dom, nid)
+        if f_nid >= 0 { _ := js_trigger_form_submit(vm, f_nid, nid, true) }
     }
     // Native <summary> toggles parent <details open> if not prevented
     if !prevented && tg == "summary" {
@@ -6049,6 +6104,43 @@ pub fn js_dispatch_pointer_event_ex(
     << js_dispatch_dom_ev_obj(vm, nid, ev_obj, ev_type, false)
 }
 
+pub fn js_dispatch_pointer_event_vp(
+    vm $&JsVm,
+    nid int,
+    ev_type string,
+    client_x f64,
+    client_y f64,
+    page_x f64,
+    page_y f64,
+    button int,
+    buttons int,
+    mods int,
+    detail int
+) bool {
+    if nid < 0 || nid >= vm.dom.nodes.len { << false }
+    $rx := 0
+    $ry := 0
+    $rw := 0
+    $rh := 0
+    _ := js_dom_rect_find(vm, nid, $&rx, $&ry, $&rw, $&rh)
+    bubbles := js_ev_default_bubbles(&ev_type)
+    ev_obj := js_make_ev_obj(vm, ev_type + "", bubbles, true)
+    js_obj_set(vm, ev_obj, "clientX", jv_num(client_x))
+    js_obj_set(vm, ev_obj, "clientY", jv_num(client_y))
+    js_obj_set(vm, ev_obj, "pageX", jv_num(page_x))
+    js_obj_set(vm, ev_obj, "pageY", jv_num(page_y))
+    js_obj_set(vm, ev_obj, "offsetX", jv_num(page_x - f64(rx)))
+    js_obj_set(vm, ev_obj, "offsetY", jv_num(page_y - f64(ry)))
+    js_obj_set(vm, ev_obj, "button", jv_num(f64(button)))
+    js_obj_set(vm, ev_obj, "buttons", jv_num(f64(buttons)))
+    js_obj_set(vm, ev_obj, "pointerId", jv_num(1.0))
+    js_obj_set(vm, ev_obj, "pointerType", jv_str("mouse"))
+    js_obj_set(vm, ev_obj, "isPrimary", jv_bool(true))
+    js_obj_set(vm, ev_obj, "detail", jv_num(f64(detail)))
+    js_ev_set_mods(vm, ev_obj, mods)
+    << js_dispatch_dom_ev_obj(vm, nid, ev_obj, ev_type, true)
+}
+
 pub fn js_dispatch_pointer_event(
     vm $&JsVm,
     nid int,
@@ -6059,6 +6151,38 @@ pub fn js_dispatch_pointer_event(
     buttons int
 ) bool {
     << js_dispatch_pointer_event_ex(vm, nid, ev_type, cx, cy, button, buttons, 0, 1)
+}
+
+pub fn js_dispatch_wheel_event_vp(
+    vm $&JsVm,
+    nid int,
+    client_x f64,
+    client_y f64,
+    page_x f64,
+    page_y f64,
+    dx f64,
+    dy f64,
+    mods int
+) bool {
+    if nid < 0 || nid >= vm.dom.nodes.len { << false }
+    $rx := 0
+    $ry := 0
+    $rw := 0
+    $rh := 0
+    _ := js_dom_rect_find(vm, nid, $&rx, $&ry, $&rw, $&rh)
+    ev_obj := js_make_ev_obj(vm, "wheel", true, true)
+    js_obj_set(vm, ev_obj, "clientX", jv_num(client_x))
+    js_obj_set(vm, ev_obj, "clientY", jv_num(client_y))
+    js_obj_set(vm, ev_obj, "pageX", jv_num(page_x))
+    js_obj_set(vm, ev_obj, "pageY", jv_num(page_y))
+    js_obj_set(vm, ev_obj, "offsetX", jv_num(page_x - f64(rx)))
+    js_obj_set(vm, ev_obj, "offsetY", jv_num(page_y - f64(ry)))
+    js_obj_set(vm, ev_obj, "deltaX", jv_num(dx))
+    js_obj_set(vm, ev_obj, "deltaY", jv_num(dy))
+    js_obj_set(vm, ev_obj, "deltaZ", jv_num(0.0))
+    js_obj_set(vm, ev_obj, "deltaMode", jv_num(0.0))
+    js_ev_set_mods(vm, ev_obj, mods)
+    << js_dispatch_dom_ev_obj(vm, nid, ev_obj, "wheel", true)
 }
 
 pub fn js_dispatch_wheel_event(
@@ -6110,7 +6234,7 @@ fn js_dispatch_key_ev(
     js_obj_set(vm, ev_obj, "shiftKey", jv_bool(shift))
     js_obj_set(vm, ev_obj, "altKey", jv_bool(alt))
     js_obj_set(vm, ev_obj, "metaKey", jv_bool(meta))
-    << js_dispatch_dom_ev_obj(vm, nid, ev_obj, ev_type, false)
+    << js_dispatch_dom_ev_obj(vm, nid, ev_obj, ev_type, true)
 }
 
 pub fn js_dispatch_keydown_ex(
@@ -6139,12 +6263,47 @@ pub fn js_dispatch_keyup_ex(
 
 pub fn js_dispatch_input(vm $&JsVm, nid int, new_val string) {
     if nid < 0 || nid >= vm.dom.nodes.len { << }
+    hdom.js_dom_set_ctrl_value($&vm.dom, nid, new_val + "")
     hdom.js_dom_set_attr($&vm.dom, nid, "value", new_val)
     _ := js_dispatch_event(vm, nid, "input", "")
 }
 
 pub fn js_dispatch_keydown(vm $&JsVm, nid int, key_name string) bool {
     << js_dispatch_event(vm, nid, "keydown", key_name)
+}
+
+pub fn js_vm_has_wheel_listener(vm &JsVm, nid int) bool {
+    if vm.window_obj >= 0 && vm.window_obj < vm.objs.len {
+        ts := js_obj_get(vm, vm.window_obj, &"__ev_types")
+        if ts.kind == JS_ARR && ts.id >= 0 && ts.id < vm.arrs.len {
+            for i in 0:vm.arrs[ts.id].items.len {
+                if vm.arrs[ts.id].items[i].s == "wheel" { << true }
+            }
+        }
+    }
+    $cur := nid
+    for _ in 0:512 {
+        if cur < 0 || cur >= vm.dom.nodes.len { << false }
+        for ei in 0:vm.dom.nodes[cur].ev_names.len {
+            if vm.dom.nodes[cur].ev_names[ei] == "wheel" { << true }
+        }
+        cur = vm.dom.nodes[cur].parent
+    }
+    << false
+}
+
+pub fn js_dispatch_scroll_event(vm $&JsVm) {
+    if vm.dom.nodes.len > 0 {
+        _ := js_dispatch_event(vm, 0, "scroll", "")
+    }
+    if vm.window_obj >= 0 && vm.window_obj < vm.objs.len {
+        ev_s := js_new_obj(vm, -1)
+        js_obj_set(vm, ev_s, "type", jv_str("scroll"))
+        js_obj_set(vm, ev_s, "bubbles", jv_bool(false))
+        js_obj_set(vm, ev_s, "cancelable", jv_bool(false))
+        js_obj_set(vm, ev_s, "defaultPrevented", jv_bool(false))
+        _ := js_et_dispatch(vm, vm.window_obj, jv_obj(ev_s))
+    }
 }
 
 // Built-in horizon://js Live JavaScript Engine Interactive Demo Page

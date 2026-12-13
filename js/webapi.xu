@@ -1274,8 +1274,335 @@ fn js_table_rows(doc &hdom.JsDomDoc, tbl_nid int) []int {
     << out
 }
 
+fn js_parse_html_fragment_ctx(vm $&JsVm, ctx_tag string, hs &string) []int {
+    $frag_doc := hdom.js_dom_new()
+    froot := hdom.js_dom_create_elem($&frag_doc, "#fragment")
+    $src_nid := froot
+    $wrapped := *hs + ""
+    if ctx_tag == "table" {
+        wrapped = "<table>" + *hs + "</table>"
+        hdom.js_dom_parse_fragment($&frag_doc, froot, &wrapped, false)
+        tbl := hdom.js_dom_query_one(&frag_doc, froot, &"table")
+        if tbl >= 0 { src_nid = tbl }
+    } else if ctx_tag == "tbody" || ctx_tag == "thead" || ctx_tag == "tfoot" {
+        wrapped = "<table><" + ctx_tag + ">" + *hs + "</" + ctx_tag + "></table>"
+        hdom.js_dom_parse_fragment($&frag_doc, froot, &wrapped, false)
+        sec := hdom.js_dom_query_one(&frag_doc, froot, &ctx_tag)
+        if sec >= 0 { src_nid = sec }
+    } else if ctx_tag == "tr" {
+        wrapped = "<table><tbody><tr>" + *hs + "</tr></tbody></table>"
+        hdom.js_dom_parse_fragment($&frag_doc, froot, &wrapped, false)
+        tr_n := hdom.js_dom_query_one(&frag_doc, froot, &"tr")
+        if tr_n >= 0 { src_nid = tr_n }
+    } else if ctx_tag == "colgroup" {
+        wrapped = "<table><colgroup>" + *hs + "</colgroup></table>"
+        hdom.js_dom_parse_fragment($&frag_doc, froot, &wrapped, false)
+        cg_n := hdom.js_dom_query_one(&frag_doc, froot, &"colgroup")
+        if cg_n >= 0 { src_nid = cg_n }
+    } else if ctx_tag == "select" {
+        wrapped = "<select>" + *hs + "</select>"
+        hdom.js_dom_parse_fragment($&frag_doc, froot, &wrapped, false)
+        sel_n := hdom.js_dom_query_one(&frag_doc, froot, &"select")
+        if sel_n >= 0 { src_nid = sel_n }
+    } else {
+        hdom.js_dom_parse_fragment($&frag_doc, froot, hs, false)
+    }
+    $imp_ids := []int{}
+    for fi in 0:frag_doc.nodes[src_nid].children.len {
+        fc := frag_doc.nodes[src_nid].children[fi]
+        nid_c := hdom.js_dom_import_subtree(&frag_doc, fc, $&vm.dom, true, 0)
+        if nid_c >= 0 { imp_ids.push(nid_c) }
+    }
+    << imp_ids
+}
+
+fn js_url_with_query(dest_url &string, query &string) string {
+    $frag := ""
+    $base := hcore.br_split_frag(dest_url, $&frag)
+    qi := hcore.br_index_of(&base, "?", 0)
+    if qi >= 0 { base = base[0:qi] }
+    if query.len > 0 { base = base + "?" + *query }
+    if frag.len > 0 { base = base + "#" + frag }
+    << base
+}
+
+fn js_multipart_escape_name(s &string) string {
+    $out := ""
+    for i in 0:s.len {
+        b := s[i]
+        if b == 34 { out = out + "%22" }
+        else if b == 13 { out = out + "%0D" }
+        else if b == 10 { out = out + "%0A" }
+        else { out.push_byte(b) }
+    }
+    << out
+}
+
+fn js_form_reset(vm $&JsVm, form_nid int) {
+    if form_nid < 0 || form_nid >= vm.dom.nodes.len || vm.dom.nodes[form_nid].tag != "form" { << }
+    ev_oid := js_make_ev_obj(vm, "reset", true, true)
+    prevented := js_dispatch_dom_ev_obj(vm, form_nid, ev_oid, "reset", true)
+    if prevented { << }
+    fctrls := hdom.js_dom_form_controls(&vm.dom, form_nid, false)
+    for fi in 0:fctrls.len {
+        cid := fctrls[fi]
+        if cid < 0 || cid >= vm.dom.nodes.len { -> }
+        ctg := vm.dom.nodes[cid].tag + ""
+        ce := js_dom_find_exp(vm, cid)
+        if ctg == "select" {
+            opts := js_dom_select_options(&vm.dom, cid)
+            for oi in 0:opts.len {
+                op := opts[oi]
+                $def_sel := hdom.js_dom_has_attr(&vm.dom, op, "selected")
+                oe := js_dom_find_exp(vm, op)
+                if oe >= 0 {
+                    ds := js_obj_get(vm, oe, &"__def_sel")
+                    if ds.kind == JS_BOOL { def_sel = ds.b }
+                    js_obj_set(vm, oe, "__sel_dirty", jv_bool(false))
+                }
+                if def_sel { hdom.js_dom_set_attr($&vm.dom, op, "selected", "selected") }
+                else { hdom.js_dom_remove_attr($&vm.dom, op, "selected") }
+            }
+            hdom.js_dom_remove_attr($&vm.dom, cid, "value")
+            if ce >= 0 {
+                js_obj_set(vm, ce, "__val_dirty", jv_bool(false))
+                js_obj_set(vm, ce, "__cur_val", jv_undef())
+            }
+        } else {
+            ty := hcore.br_to_lower_ascii(&hdom.js_dom_get_attr(&vm.dom, cid, "type"))
+            if ctg == "input" && (ty == "checkbox" || ty == "radio") {
+                $def_chk := hdom.js_dom_has_attr(&vm.dom, cid, "checked")
+                if vm.dom.nodes[cid].def_checked_saved {
+                    def_chk = vm.dom.nodes[cid].def_checked
+                } else if ce >= 0 {
+                    dc := js_obj_get(vm, ce, &"__def_chk")
+                    if dc.kind == JS_BOOL { def_chk = dc.b }
+                }
+                if ce >= 0 { js_obj_set(vm, ce, "__chk_dirty", jv_bool(false)) }
+                vm.dom.nodes[cid].checked_dirty = false
+                vm.dom.nodes[cid].checked_state = false
+                if def_chk { hdom.js_dom_set_attr($&vm.dom, cid, "checked", "checked") }
+                else { hdom.js_dom_remove_attr($&vm.dom, cid, "checked") }
+            }
+            $dv := ""
+            $has_dv := false
+            if vm.dom.nodes[cid].def_value_saved {
+                dv = vm.dom.nodes[cid].def_value + ""
+                has_dv = true
+            } else if ctg == "input" && hdom.js_dom_has_attr(&vm.dom, cid, "value") {
+                dv = hdom.js_dom_get_attr(&vm.dom, cid, "value")
+                has_dv = true
+            } else if ctg == "textarea" {
+                dv = hdom.js_dom_get_text(&vm.dom, cid)
+                has_dv = true
+            } else if hdom.js_dom_has_attr(&vm.dom, cid, "data-default-value") {
+                dv = hdom.js_dom_get_attr(&vm.dom, cid, "data-default-value")
+                has_dv = true
+            }
+            if ce >= 0 {
+                if !vm.dom.nodes[cid].def_value_saved {
+                    dv_v := js_obj_get(vm, ce, &"__def_val")
+                    if dv_v.kind == JS_STR {
+                        dv = dv_v.s + ""
+                        has_dv = true
+                    }
+                }
+                js_obj_set(vm, ce, "__val_dirty", jv_bool(false))
+                js_obj_set(vm, ce, "__cur_val", jv_undef())
+            }
+            vm.dom.nodes[cid].value_dirty = false
+            vm.dom.nodes[cid].cur_value = ""
+            if has_dv {
+                if ctg == "textarea" {
+                    hdom.js_dom_set_text($&vm.dom, cid, dv)
+                    hdom.js_dom_remove_attr($&vm.dom, cid, "value")
+                } else {
+                    hdom.js_dom_set_attr($&vm.dom, cid, "value", dv + "")
+                }
+            } else if ctg == "input" && ty != "hidden" && ty != "submit" && ty != "button" && ty != "reset" {
+                hdom.js_dom_remove_attr($&vm.dom, cid, "value")
+            }
+        }
+    }
+    vm.dom.dirty = true
+}
+
+fn js_collect_form_entries(
+    doc &hdom.JsDomDoc,
+    form_nid int,
+    submitter_nid int,
+    out_keys $&[]string,
+    out_vals $&[]string
+) {
+    fctrls := hdom.js_dom_form_controls(doc, form_nid, false)
+    for fi in 0:fctrls.len {
+        cn := fctrls[fi]
+        if cn < 0 || cn >= doc.nodes.len { -> }
+        if hdom.js_dom_is_control_disabled(doc, cn) { -> }
+        tg := &doc.nodes[cn].tag
+        if *tg == "fieldset" || *tg == "object" || *tg == "output" { -> }
+        nm_a := hdom.js_dom_get_attr(doc, cn, "name")
+        if nm_a.len == 0 { -> }
+        ty_a := hcore.br_to_lower_ascii(&hdom.js_dom_get_attr(doc, cn, "type"))
+        if *tg == "button" {
+            if cn != submitter_nid { -> }
+            out_keys.push(nm_a)
+            out_vals.push(hdom.js_dom_get_ctrl_value(doc, cn))
+            ->
+        }
+        if *tg == "input" && (ty_a == "submit" || ty_a == "button" || ty_a == "reset" || ty_a == "image") {
+            if cn != submitter_nid { -> }
+            out_keys.push(nm_a)
+            out_vals.push(hdom.js_dom_get_ctrl_value(doc, cn))
+            ->
+        }
+        if *tg == "input" && (ty_a == "checkbox" || ty_a == "radio") {
+            if !hdom.js_dom_is_checked(doc, cn) { -> }
+            $cv := hdom.js_dom_get_ctrl_value(doc, cn)
+            if cv.len == 0 && !hdom.js_dom_has_attr(doc, cn, "value") && !doc.nodes[cn].value_dirty {
+                cv = "on"
+            }
+            out_keys.push(nm_a)
+            out_vals.push(cv)
+            ->
+        }
+        if *tg == "select" {
+            if hdom.js_dom_has_attr(doc, cn, "multiple") {
+                opts := js_dom_select_options(doc, cn)
+                for oi in 0:opts.len {
+                    op := opts[oi]
+                    if hdom.js_dom_has_attr(doc, op, "selected") {
+                        $ov := hdom.js_dom_get_attr(doc, op, "value")
+                        if ov.len == 0 && !hdom.js_dom_has_attr(doc, op, "value") {
+                            raw_ot := hdom.js_dom_get_text(doc, op)
+                            ov = strings.trim_space(&raw_ot)
+                        }
+                        out_keys.push(nm_a)
+                        out_vals.push(ov)
+                    }
+                }
+            } else {
+                sv := js_dom_select_value(doc, cn)
+                out_keys.push(nm_a)
+                out_vals.push(sv)
+            }
+            ->
+        }
+        out_keys.push(nm_a)
+        out_vals.push(hdom.js_dom_get_ctrl_value(doc, cn))
+    }
+}
+
+pub fn js_build_form_submission(vm &JsVm, form_nid int, submitter_nid int, base_url &string) string {
+    if form_nid < 0 || form_nid >= vm.dom.nodes.len || vm.dom.nodes[form_nid].tag != "form" { << "" }
+    eff_base := hdom.js_dom_extract_base_href(&vm.dom, base_url)
+    $act := ""
+    if submitter_nid >= 0 && submitter_nid < vm.dom.nodes.len && hdom.js_dom_has_attr(&vm.dom, submitter_nid, "formaction") {
+        act = hdom.js_dom_get_attr(&vm.dom, submitter_nid, "formaction")
+    } else {
+        act = hdom.js_dom_get_attr(&vm.dom, form_nid, "action")
+    }
+    $dest_url := eff_base + ""
+    if act.len > 0 { dest_url = hcore.br_resolve_url(&eff_base, &act) }
+    $meth := "get"
+    if submitter_nid >= 0 && submitter_nid < vm.dom.nodes.len && hdom.js_dom_has_attr(&vm.dom, submitter_nid, "formmethod") {
+        fm := hcore.br_to_lower_ascii(&hdom.js_dom_get_attr(&vm.dom, submitter_nid, "formmethod"))
+        if fm == "post" || fm == "get" { meth = fm }
+    } else {
+        m_a := hcore.br_to_lower_ascii(&hdom.js_dom_get_attr(&vm.dom, form_nid, "method"))
+        if m_a == "post" { meth = "post" }
+    }
+    $enct := "application/x-www-form-urlencoded"
+    if submitter_nid >= 0 && submitter_nid < vm.dom.nodes.len && hdom.js_dom_has_attr(&vm.dom, submitter_nid, "formenctype") {
+        fe := hcore.br_to_lower_ascii(&strings.trim_space(&hdom.js_dom_get_attr(&vm.dom, submitter_nid, "formenctype")))
+        if fe == "multipart/form-data" || fe == "text/plain" { enct = fe }
+    } else {
+        ea := hcore.br_to_lower_ascii(&strings.trim_space(&hdom.js_dom_get_attr(&vm.dom, form_nid, "enctype")))
+        if ea == "multipart/form-data" || ea == "text/plain" { enct = ea }
+    }
+    $eks := []string{}
+    $evs := []string{}
+    js_collect_form_entries(&vm.dom, form_nid, submitter_nid, $&eks, $&evs)
+    if meth == "post" {
+        if enct == "multipart/form-data" {
+            bnd := "----HorizonFormBoundary7MA4YWxkTrZu0gW"
+            $mb := ""
+            for ei in 0:eks.len {
+                ek := js_multipart_escape_name(&eks[ei])
+                mb = mb + "--" + bnd + "\r\nContent-Disposition: form-data; name=\"" + ek + "\"\r\n\r\n" + evs[ei] + "\r\n"
+            }
+            mb = mb + "--" + bnd + "--\r\n"
+            ct := "multipart/form-data; boundary=" + bnd
+            << "__POST_CT__|" + dest_url + "\n" + ct + "\n" + mb
+        }
+        if enct == "text/plain" {
+            $tb := ""
+            for ei in 0:eks.len {
+                tb = tb + eks[ei] + "=" + evs[ei] + "\r\n"
+            }
+            << "__POST_CT__|" + dest_url + "\ntext/plain\n" + tb
+        }
+        $qs := ""
+        $u_ok := true
+        for ei in 0:eks.len {
+            if qs.len > 0 { qs = qs + "&" }
+            qs = qs + js_uri_encode(&eks[ei], true, $&u_ok) + "=" + js_uri_encode(&evs[ei], true, $&u_ok)
+        }
+        << "__POST__|" + dest_url + "|" + qs
+    }
+    $q_s := ""
+    $u_ok2 := true
+    for ei in 0:eks.len {
+        if q_s.len > 0 { q_s = q_s + "&" }
+        q_s = q_s + js_uri_encode(&eks[ei], true, $&u_ok2) + "=" + js_uri_encode(&evs[ei], true, $&u_ok2)
+    }
+    << js_url_with_query(&dest_url, &q_s)
+}
+
+pub fn js_trigger_form_submit(vm $&JsVm, form_nid int, submitter_nid int, interactive bool) bool {
+    if form_nid < 0 || form_nid >= vm.dom.nodes.len || vm.dom.nodes[form_nid].tag != "form" { << false }
+    if interactive {
+        no_val := hdom.js_dom_has_attr(&vm.dom, form_nid, "novalidate") ||
+            (submitter_nid >= 0 && submitter_nid < vm.dom.nodes.len && hdom.js_dom_has_attr(&vm.dom, submitter_nid, "formnovalidate"))
+        if !no_val {
+            fctrls := hdom.js_dom_form_controls(&vm.dom, form_nid, false)
+            $first_bad := ""
+            for fi in 0:fctrls.len {
+                cn := fctrls[fi]
+                $vf := []bool{}
+                $vmsg := ""
+                if !js_compute_validity(vm, cn, $&vf, $&vmsg) {
+                    ev_inv := js_make_ev_obj(vm, "invalid", false, true)
+                    _ := js_dispatch_dom_ev_obj(vm, cn, ev_inv, "invalid", true)
+                    if first_bad.len == 0 {
+                        nm_b := hdom.js_dom_get_attr(&vm.dom, cn, "name")
+                        if nm_b.len > 0 { first_bad = nm_b }
+                        else if vmsg.len > 0 { first_bad = vmsg }
+                        else { first_bad = "field" }
+                    }
+                }
+            }
+            if first_bad.len > 0 {
+                vm.pending_form_sub = "__REQ_MISSING__:" + first_bad
+                << false
+            }
+        }
+        ev_oid := js_make_ev_obj(vm, "submit", true, true)
+        if submitter_nid >= 0 && submitter_nid < vm.dom.nodes.len {
+            js_obj_set(vm, ev_oid, "submitter", jv_dom(submitter_nid))
+        } else {
+            js_obj_set(vm, ev_oid, "submitter", jv_null())
+        }
+        prevented := js_dispatch_dom_ev_obj(vm, form_nid, ev_oid, "submit", true)
+        if prevented { << false }
+    }
+    sub := js_build_form_submission(vm, form_nid, submitter_nid, &vm.url)
+    if sub.len > 0 { vm.pending_form_sub = sub }
+    << true
+}
+
 fn js_build_form_elements(vm $&JsVm, form_nid int) JsVal {
-    fctrls := hdom.js_dom_query_all(&vm.dom, form_nid, &"input, select, textarea, button, fieldset, object, output")
+    fctrls := hdom.js_dom_form_controls(&vm.dom, form_nid, true)
     $elems := []JsVal{}
     $names := []string{}
     $groups := [][]int{}
@@ -1362,15 +1689,11 @@ fn js_call_native_ev_fast(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&bool)
                 if sig_oid >= 0 && sig_oid < vm.objs.len && js_obj_get(vm, sig_oid, &"aborted").b {
                     << jv_undef()
                 }
-                if aux == 0 && ev == "DOMContentLoaded" && args[1].kind == JS_FUNC {
-                    vm.dom_ready_fns.push(args[1].id)
-                } else {
-                    cb_idx := js_dom_store_ev_cb(vm, &args[1])
-                    flags := hcore.aq_sel_i(cap, 1, 0) + hcore.aq_sel_i(once, 2, 0) + hcore.aq_sel_i(pas, 4, 0)
-                    hdom.js_dom_add_listener_ex($&vm.dom, aux, ev, cb_idx, flags)
-                    if sig_oid >= 0 {
-                        js_abort_attach_dom(vm, sig_oid, aux, ev, cb_idx, hcore.aq_sel_i(cap, 1, 0))
-                    }
+                cb_idx := js_dom_store_ev_cb(vm, &args[1])
+                flags := hcore.aq_sel_i(cap, 1, 0) + hcore.aq_sel_i(once, 2, 0) + hcore.aq_sel_i(pas, 4, 0)
+                hdom.js_dom_add_listener_ex($&vm.dom, aux, ev, cb_idx, flags)
+                if sig_oid >= 0 {
+                    js_abort_attach_dom(vm, sig_oid, aux, ev, cb_idx, hcore.aq_sel_i(cap, 1, 0))
                 }
             }
             << jv_undef()
@@ -1445,32 +1768,34 @@ fn js_call_native_cl_sty(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&bool) 
     *handled = true
     nm := &fn_v.s
     aux := fn_v.aux
-    if hcore.aq_starts_with(nm, "cl.") {
+    if hcore.aq_starts_with(nm, "cl.") || hcore.aq_starts_with(nm, "rl.") {
+        is_rel := hcore.aq_starts_with(nm, "rl.")
+        t_attr := hcore.aq_sel_s(is_rel, "rel", "class")
         meth := (*nm)[3:nm.len]
         cls := js_arg_str(vm, args, 0, "")
-        if meth == "contains" { << jv_bool(hdom.js_dom_class_contains(&vm.dom, aux, cls)) }
+        if meth == "contains" { << jv_bool(hdom.js_dom_token_contains(&vm.dom, aux, t_attr, cls)) }
         if meth == "add" {
             for i in 0:args.len {
                 cs := js_to_str(vm, &args[i])
-                hdom.js_dom_class_add($&vm.dom, aux, cs)
+                hdom.js_dom_token_add($&vm.dom, aux, t_attr, cs)
             }
             << jv_undef()
         }
         if meth == "remove" {
             for i in 0:args.len {
                 cs := js_to_str(vm, &args[i])
-                hdom.js_dom_class_remove($&vm.dom, aux, cs)
+                hdom.js_dom_token_remove($&vm.dom, aux, t_attr, cs)
             }
             << jv_undef()
         }
         if meth == "toggle" {
             has_f := args.len >= 2
             fv := js_arg_bool(args, 1, false)
-            << jv_bool(hdom.js_dom_class_toggle($&vm.dom, aux, cls, has_f, fv))
+            << jv_bool(hdom.js_dom_token_toggle($&vm.dom, aux, t_attr, cls, has_f, fv))
         }
         if meth == "item" {
             idx := js_arg_int(args, 0, -1)
-            raw_c := hdom.js_dom_get_attr(&vm.dom, aux, "class")
+            raw_c := hdom.js_dom_get_attr(&vm.dom, aux, t_attr)
             toks := js_split_ws_tokens(&raw_c)
             if idx >= 0 && idx < toks.len { << jv_str(toks[idx]) }
             << jv_null()
@@ -1480,8 +1805,8 @@ fn js_call_native_cl_sty(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&bool) 
             old_c := js_to_str(vm, &args[0])
             new_c := js_to_str(vm, &args[1])
             if old_c.len == 0 || new_c.len == 0 { << jv_bool(false) }
-            if !hdom.js_dom_class_contains(&vm.dom, aux, old_c + "") { << jv_bool(false) }
-            raw_c := hdom.js_dom_get_attr(&vm.dom, aux, "class")
+            if !hdom.js_dom_token_contains(&vm.dom, aux, t_attr, old_c + "") { << jv_bool(false) }
+            raw_c := hdom.js_dom_get_attr(&vm.dom, aux, t_attr)
             toks := js_split_ws_tokens(&raw_c)
             $out_s := ""
             $wrote_new := false
@@ -1495,14 +1820,14 @@ fn js_call_native_cl_sty(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&bool) 
                 if out_s.len > 0 { out_s = out_s + " " }
                 out_s = out_s + t
             }
-            hdom.js_dom_set_attr($&vm.dom, aux, "class", out_s)
+            hdom.js_dom_set_attr($&vm.dom, aux, t_attr, out_s)
             << jv_bool(true)
         }
         if meth == "toString" {
-            << jv_str(hdom.js_dom_get_attr(&vm.dom, aux, "class"))
+            << jv_str(hdom.js_dom_get_attr(&vm.dom, aux, t_attr))
         }
         if meth == "forEach" && args.len >= 1 {
-            raw_c := hdom.js_dom_get_attr(&vm.dom, aux, "class")
+            raw_c := hdom.js_dom_get_attr(&vm.dom, aux, t_attr)
             toks := js_split_ws_tokens(&raw_c)
             $targ := jv_undef()
             if args.len >= 2 { targ = jv_clone(&args[1]) }
@@ -1514,7 +1839,7 @@ fn js_call_native_cl_sty(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&bool) 
             << jv_undef()
         }
         if meth == "keys" || meth == "values" || meth == "entries" {
-            raw_c := hdom.js_dom_get_attr(&vm.dom, aux, "class")
+            raw_c := hdom.js_dom_get_attr(&vm.dom, aux, t_attr)
             toks := js_split_ws_tokens(&raw_c)
             $out := []JsVal{}
             for i in 0:toks.len {
@@ -1770,21 +2095,42 @@ fn js_call_native_dom_a(vm $&JsVm, meth string, aux int, args &[]JsVal, handled 
             << jv_bool(aux >= 0 && aux < vm.dom.nodes.len && vm.dom.nodes[aux].children.len > 0)
         }
         if meth == "replaceChild" && args.len >= 2 && args[0].kind == JS_DOM && args[1].kind == JS_DOM {
-            if !js_dom_check_hierarchy(vm, aux, args[0].id, args[1].id) { << jv_undef() }
-            old_r := hdom.js_dom_replace_child($&vm.dom, aux, args[0].id, args[1].id)
+            old_c := args[1].id
+            if old_c < 0 || old_c >= vm.dom.nodes.len || vm.dom.nodes[old_c].parent != aux {
+                << js_throw_dom_exc(vm, "NotFoundError", 8, "The node to be replaced is not a child of this node.")
+            }
+            if !js_dom_check_hierarchy(vm, aux, args[0].id, old_c) { << jv_undef() }
+            old_r := hdom.js_dom_replace_child($&vm.dom, aux, args[0].id, old_c)
             js_notify_mutation(vm, aux, "childList", "")
+            if vm.dom.nodes[aux].tag == "style" { js_sync_style_sheet(vm, aux) }
+            js_maybe_run_dynamic_script(vm, aux, args[0].id)
+            js_schedule_subdocs_in_subtree(vm, args[0].id)
             << jv_dom(old_r)
         }
-        if meth == "replaceChildren" {
-            if aux >= 0 && aux < vm.dom.nodes.len {
-                vm.dom.nodes[aux].children = []int{}
-                vm.dom.dirty = true
-            }
+        if meth == "replaceChildren" && aux >= 0 && aux < vm.dom.nodes.len {
+            $new_cids := []int{}
             for i in 0:args.len {
                 cid := js_dom_arg_nid(vm, &args[i])
+                if cid >= 0 && !js_dom_check_hierarchy(vm, aux, cid, -1) { << jv_undef() }
+                if cid >= 0 { new_cids.push(cid) }
+            }
+            for ci in 0:vm.dom.nodes[aux].children.len {
+                oc := vm.dom.nodes[aux].children[ci]
+                if oc >= 0 && oc < vm.dom.nodes.len && vm.dom.nodes[oc].parent == aux {
+                    vm.dom.nodes[oc].parent = -1
+                }
+            }
+            vm.dom.nodes[aux].children = []int{}
+            vm.dom.dirty = true
+            vm.dom.style_ver += 1
+            for i in 0:new_cids.len {
+                cid := new_cids[i]
                 _ := hdom.js_dom_append_child($&vm.dom, aux, cid)
+                js_maybe_run_dynamic_script(vm, aux, cid)
+                js_schedule_subdocs_in_subtree(vm, cid)
             }
             js_notify_mutation(vm, aux, "childList", "")
+            if vm.dom.nodes[aux].tag == "style" { js_sync_style_sheet(vm, aux) }
             << jv_undef()
         }
         if (meth == "before" || meth == "after" || meth == "replaceWith") && aux > 0 && aux < vm.dom.nodes.len {
@@ -1793,18 +2139,34 @@ fn js_call_native_dom_a(vm $&JsVm, meth string, aux int, args &[]JsVal, handled 
                 if meth == "before" {
                     for i in 0:args.len {
                         cid := js_dom_arg_nid(vm, &args[i])
+                        if cid >= 0 && !js_dom_check_hierarchy(vm, pid, cid, -1) { << jv_undef() }
                         _ := hdom.js_dom_insert_before($&vm.dom, pid, cid, aux)
+                        js_maybe_run_dynamic_script(vm, pid, cid)
+                        js_schedule_subdocs_in_subtree(vm, cid)
                     }
                 } else {
                     $ref := aux
                     for i in 0:args.len {
                         cid := js_dom_arg_nid(vm, &args[i])
+                        if cid >= 0 && !js_dom_check_hierarchy(vm, pid, cid, -1) { << jv_undef() }
+                        $next_ref := cid
+                        if cid >= 0 && cid < vm.dom.nodes.len && vm.dom.nodes[cid].tag == "#fragment" {
+                            fclen := vm.dom.nodes[cid].children.len
+                            if fclen > 0 {
+                                next_ref = vm.dom.nodes[cid].children[fclen - 1]
+                            } else {
+                                next_ref = ref
+                            }
+                        }
                         _ := hdom.js_dom_insert_after($&vm.dom, pid, cid, ref)
-                        ref = cid
+                        ref = next_ref
+                        js_maybe_run_dynamic_script(vm, pid, cid)
+                        js_schedule_subdocs_in_subtree(vm, cid)
                     }
                     if meth == "replaceWith" { _ := hdom.js_dom_remove_child($&vm.dom, pid, aux) }
                 }
                 js_notify_mutation(vm, pid, "childList", "")
+                if vm.dom.nodes[pid].tag == "style" { js_sync_style_sheet(vm, pid) }
             }
             << jv_undef()
         }
@@ -1813,7 +2175,10 @@ fn js_call_native_dom_a(vm $&JsVm, meth string, aux int, args &[]JsVal, handled 
             if vm.dom.nodes[aux].children.len > 0 { first_c = vm.dom.nodes[aux].children[0] }
             for i in 0:args.len {
                 cid := js_dom_arg_nid(vm, &args[i])
+                if cid >= 0 && !js_dom_check_hierarchy(vm, aux, cid, -1) { << jv_undef() }
                 _ := hdom.js_dom_insert_before($&vm.dom, aux, cid, first_c)
+                js_maybe_run_dynamic_script(vm, aux, cid)
+                js_schedule_subdocs_in_subtree(vm, cid)
             }
             js_notify_mutation(vm, aux, "childList", "")
             << jv_undef()
@@ -1821,7 +2186,10 @@ fn js_call_native_dom_a(vm $&JsVm, meth string, aux int, args &[]JsVal, handled 
         if meth == "append" && aux >= 0 && aux < vm.dom.nodes.len {
             for i in 0:args.len {
                 cid := js_dom_arg_nid(vm, &args[i])
+                if cid >= 0 && !js_dom_check_hierarchy(vm, aux, cid, -1) { << jv_undef() }
                 _ := hdom.js_dom_append_child($&vm.dom, aux, cid)
+                js_maybe_run_dynamic_script(vm, aux, cid)
+                js_schedule_subdocs_in_subtree(vm, cid)
             }
             js_notify_mutation(vm, aux, "childList", "")
             << jv_undef()
@@ -1884,21 +2252,23 @@ fn js_call_native_dom_a(vm $&JsVm, meth string, aux int, args &[]JsVal, handled 
             if hdom.js_dom_contains(&vm.dom, other, aux) { << jv_num(10.0) }
             $pa := []int{}
             $ca := aux
-            for _ in 0:72 {
+            for _ in 0:512 {
                 if ca < 0 || ca >= vm.dom.nodes.len { <- }
                 pa.push(ca)
                 ca = vm.dom.nodes[ca].parent
             }
             $pb := []int{}
             $cb := other
-            for _ in 0:72 {
+            for _ in 0:512 {
                 if cb < 0 || cb >= vm.dom.nodes.len { <- }
                 pb.push(cb)
                 cb = vm.dom.nodes[cb].parent
             }
             $ra := pa.len - 1
             $rb := pb.len - 1
-            if ra < 0 || rb < 0 || pa[ra] != pb[rb] { << jv_num(33.0) }
+            if ra < 0 || rb < 0 || pa[ra] != pb[rb] {
+                << jv_num(hcore.aq_sel_f(aux < other, 37.0, 35.0))
+            }
             while ra > 0 && rb > 0 && pa[ra - 1] == pb[rb - 1] {
                 ra -= 1
                 rb -= 1
@@ -1911,7 +2281,7 @@ fn js_call_native_dom_a(vm $&JsVm, meth string, aux int, args &[]JsVal, handled 
                 if c_id == child_a { << jv_num(4.0) }
                 if c_id == child_b { << jv_num(2.0) }
             }
-            << jv_num(33.0)
+            << jv_num(hcore.aq_sel_f(aux < other, 37.0, 35.0))
         }
         if meth == "remove" {
             if aux > 0 && aux < vm.dom.nodes.len {
@@ -1961,13 +2331,22 @@ fn js_call_native_dom_a(vm $&JsVm, meth string, aux int, args &[]JsVal, handled 
             << jv_num(f64(js_utf16_len(&txt) * 10))
         }
         if meth == "focus" {
-            vm.active_nid = aux
+            prev_act := vm.active_nid
+            if prev_act != aux {
+                if prev_act >= 0 && prev_act < vm.dom.nodes.len {
+                    _ := js_dispatch_event(vm, prev_act, "blur", "")
+                    _ := js_dispatch_event(vm, prev_act, "focusout", "")
+                }
+                vm.active_nid = aux
+            }
             _ := js_dispatch_event(vm, aux, "focus", "")
+            _ := js_dispatch_event(vm, aux, "focusin", "")
             << jv_undef()
         }
         if meth == "blur" {
             if vm.active_nid == aux { vm.active_nid = -1 }
             _ := js_dispatch_event(vm, aux, "blur", "")
+            _ := js_dispatch_event(vm, aux, "focusout", "")
             << jv_undef()
         }
         if meth == "setSelectionRange" && args.len >= 2 {
@@ -2073,6 +2452,30 @@ fn js_call_native_dom_a(vm $&JsVm, meth string, aux int, args &[]JsVal, handled 
             << jv_arr(js_new_arr(vm, items))
         }
         if meth == "getBoundingClientRect" {
+            $hidden_or_det := !hdom.js_dom_is_connected(&vm.dom, aux)
+            if !hidden_or_det {
+                $dcur := aux
+                for _ in 0:512 {
+                    if dcur <= 0 || dcur >= vm.dom.nodes.len { <- }
+                    if js_compute_style_prop(vm, dcur, &"display") == "none" {
+                        hidden_or_det = true
+                        <-
+                    }
+                    dcur = vm.dom.nodes[dcur].parent
+                }
+            }
+            if hidden_or_det {
+                rz := js_new_obj(vm, -1)
+                js_obj_set(vm, rz, "top", jv_num(0.0))
+                js_obj_set(vm, rz, "bottom", jv_num(0.0))
+                js_obj_set(vm, rz, "left", jv_num(0.0))
+                js_obj_set(vm, rz, "right", jv_num(0.0))
+                js_obj_set(vm, rz, "width", jv_num(0.0))
+                js_obj_set(vm, rz, "height", jv_num(0.0))
+                js_obj_set(vm, rz, "x", jv_num(0.0))
+                js_obj_set(vm, rz, "y", jv_num(0.0))
+                << jv_obj(rz)
+            }
             $rx := 0
             $ry := 0
             $rw := 100
@@ -2108,6 +2511,11 @@ fn js_call_native_dom_a(vm $&JsVm, meth string, aux int, args &[]JsVal, handled 
                     if ew > 0.0 { rw = int(ew) }
                     if eh > 0.0 { rh = int(eh) }
                 }
+            }
+            pos_v := js_compute_style_prop(vm, aux, &"position")
+            if pos_v != "fixed" {
+                rx = rx - vm.scroll_x
+                ry = ry - vm.scroll_y
             }
             r := js_new_obj(vm, -1)
             js_obj_set(vm, r, "top", jv_num(f64(ry)))
@@ -2177,68 +2585,22 @@ fn js_call_native_dom_a(vm $&JsVm, meth string, aux int, args &[]JsVal, handled 
             << jv_undef()
         }
         if meth == "reset" && aux >= 0 && aux < vm.dom.nodes.len && vm.dom.nodes[aux].tag == "form" {
-            fctrls := hdom.js_dom_query_all(&vm.dom, aux, &"input, textarea, select, option")
-            for fi in 0:fctrls.len {
-                cid := fctrls[fi]
-                ctg := vm.dom.nodes[cid].tag + ""
-                ce := js_dom_find_exp(vm, cid)
-                if ctg == "option" {
-                    $def_sel := hdom.js_dom_has_attr(&vm.dom, cid, "selected")
-                    if ce >= 0 {
-                        ds := js_obj_get(vm, ce, &"__def_sel")
-                        if ds.kind == JS_BOOL { def_sel = ds.b }
-                        js_obj_set(vm, ce, "__sel_dirty", jv_bool(false))
-                    }
-                    if def_sel { hdom.js_dom_set_attr($&vm.dom, cid, "selected", "selected") }
-                    else { hdom.js_dom_remove_attr($&vm.dom, cid, "selected") }
-                } else if ctg == "select" {
-                    hdom.js_dom_remove_attr($&vm.dom, cid, "value")
-                } else {
-                    ty := hcore.br_to_lower_ascii(&hdom.js_dom_get_attr(&vm.dom, cid, "type"))
-                    if ctg == "input" && (ty == "checkbox" || ty == "radio") {
-                        $def_chk := hdom.js_dom_has_attr(&vm.dom, cid, "checked")
-                        if ce >= 0 {
-                            dc := js_obj_get(vm, ce, &"__def_chk")
-                            if dc.kind == JS_BOOL { def_chk = dc.b }
-                            js_obj_set(vm, ce, "__chk_dirty", jv_bool(false))
-                        }
-                        vm.dom.nodes[cid].checked_dirty = false
-                        vm.dom.nodes[cid].checked_state = false
-                        if def_chk { hdom.js_dom_set_attr($&vm.dom, cid, "checked", "checked") }
-                        else { hdom.js_dom_remove_attr($&vm.dom, cid, "checked") }
-                    }
-                    $dv := hdom.js_dom_get_attr(&vm.dom, cid, "data-default-value")
-                    $has_dv := hdom.js_dom_has_attr(&vm.dom, cid, "data-default-value")
-                    if ce >= 0 {
-                        dv_v := js_obj_get(vm, ce, &"__def_val")
-                        if dv_v.kind == JS_STR {
-                            dv = dv_v.s + ""
-                            has_dv = true
-                        }
-                        js_obj_set(vm, ce, "__val_dirty", jv_bool(false))
-                        js_obj_set(vm, ce, "__cur_val", jv_undef())
-                    }
-                    if has_dv {
-                        hdom.js_dom_set_attr($&vm.dom, cid, "value", dv + "")
-                        if ctg == "textarea" { hdom.js_dom_set_text($&vm.dom, cid, dv) }
-                    }
-                }
-            }
+            js_form_reset(vm, aux)
             << jv_undef()
         }
         if meth == "insertAdjacentHTML" && args.len >= 2 && aux >= 0 && aux < vm.dom.nodes.len {
             pos_s := hcore.br_to_lower_ascii(&js_to_str(vm, &args[0]))
-            hs := js_to_str(vm, &args[1])
-            $frag_doc := hdom.js_dom_new()
-            froot := hdom.js_dom_create_elem($&frag_doc, "#fragment")
-            hdom.js_dom_parse_fragment($&frag_doc, froot, &hs, false)
-            $imp_ids := []int{}
-            for fi in 0:frag_doc.nodes[froot].children.len {
-                fc := frag_doc.nodes[froot].children[fi]
-                nid_c := hdom.js_dom_import_subtree(&frag_doc, fc, $&vm.dom, true, 0)
-                if nid_c >= 0 { imp_ids.push(nid_c) }
+            if pos_s != "beforebegin" && pos_s != "afterbegin" && pos_s != "beforeend" && pos_s != "afterend" {
+                << js_throw_dom_exc(vm, "SyntaxError", 12, "The value provided ('" + pos_s + "') is not one of 'beforeBegin', 'afterBegin', 'beforeEnd', or 'afterEnd'.")
             }
             pid := vm.dom.nodes[aux].parent
+            if (pos_s == "beforebegin" || pos_s == "afterend") && (pid < 0 || pid >= vm.dom.nodes.len) {
+                << js_throw_dom_exc(vm, "NoModificationAllowedError", 7, "The element has no parent.")
+            }
+            hs := js_to_str(vm, &args[1])
+            ctx_nid := hcore.aq_sel_i(pos_s == "beforebegin" || pos_s == "afterend", pid, aux)
+            ctx_tag := vm.dom.nodes[ctx_nid].tag + ""
+            imp_ids := js_parse_html_fragment_ctx(vm, ctx_tag, &hs)
             if pos_s == "beforebegin" && pid >= 0 {
                 for ii in 0:imp_ids.len { _ := hdom.js_dom_insert_before($&vm.dom, pid, imp_ids[ii], aux) }
                 js_notify_mutation(vm, pid, "childList", "")
@@ -2706,12 +3068,10 @@ fn js_call_native_dom_b(vm $&JsVm, meth string, aux int, args &[]JsVal, handled 
             cur_v := js_ctrl_value(vm, aux)
             nv := hcore.aq_sel_f(cur_v.len > 0, js_parse_f64_str(&cur_v), 0.0) + dir_s * st * f64(n_mul)
             nv_s := js_format_num(nv)
+            hdom.js_dom_set_ctrl_value($&vm.dom, aux, nv_s + "")
             seoid := js_dom_ensure_exp(vm, aux)
             js_obj_set(vm, seoid, "__cur_val", jv_str(nv_s + ""))
             js_obj_set(vm, seoid, "__val_dirty", jv_bool(true))
-            if aux >= 0 && aux < vm.dom.nodes.len && vm.dom.nodes[aux].tag != "input" {
-                hdom.js_dom_set_attr($&vm.dom, aux, "value", nv_s)
-            }
             << jv_undef()
         }
         if meth == "createDocumentType" && args.len >= 3 {
@@ -2775,16 +3135,31 @@ fn js_call_native_dom_b(vm $&JsVm, meth string, aux int, args &[]JsVal, handled 
             << jv_dom(d_nid)
         }
         if meth == "submit" && aux >= 0 && aux < vm.dom.nodes.len && vm.dom.nodes[aux].tag == "form" {
-            ev_oid := js_new_obj(vm, -1)
-            js_obj_set(vm, ev_oid, "__ctor", jv_str("Event"))
-            js_obj_set(vm, ev_oid, "type", jv_str("submit"))
-            js_obj_set(vm, ev_oid, "bubbles", jv_bool(true))
-            js_obj_set(vm, ev_oid, "cancelable", jv_bool(true))
-            js_obj_set(vm, ev_oid, "defaultPrevented", jv_bool(false))
-            js_obj_set(vm, ev_oid, "preventDefault", jv_native("ev.preventDefault", ev_oid))
-            js_obj_set(vm, ev_oid, "stopPropagation", jv_native("ev.stopPropagation", 0))
-            js_obj_set(vm, ev_oid, "stopImmediatePropagation", jv_native("ev.stopImmediatePropagation", 0))
-            _ := js_dispatch_dom_ev_obj(vm, aux, ev_oid, "submit", false)
+            _ := js_trigger_form_submit(vm, aux, -1, false)
+            << jv_undef()
+        }
+        if meth == "requestSubmit" && aux >= 0 && aux < vm.dom.nodes.len && vm.dom.nodes[aux].tag == "form" {
+            $sub_nid := -1
+            if args.len >= 1 && args[0].kind != JS_UNDEF && args[0].kind != JS_NULL {
+                if args[0].kind != JS_DOM {
+                    << js_throw_error(vm, "TypeError", "parameter 1 is not of type 'HTMLElement'.")
+                }
+                cand := args[0].id
+                $is_sub_btn := false
+                if cand >= 0 && cand < vm.dom.nodes.len {
+                    ctg := &vm.dom.nodes[cand].tag
+                    cty := hcore.br_to_lower_ascii(&hdom.js_dom_get_attr(&vm.dom, cand, "type"))
+                    is_sub_btn = (*ctg == "input" && (cty == "submit" || cty == "image")) || (*ctg == "button" && (cty == "" || cty == "submit"))
+                }
+                if !is_sub_btn {
+                    << js_throw_error(vm, "TypeError", "The specified element is not a submit button.")
+                }
+                if hdom.js_dom_find_form_owner(&vm.dom, cand) != aux {
+                    << js_throw_dom_exc(vm, "NotFoundError", 8, "The specified element is not owned by this form element.")
+                }
+                sub_nid = cand
+            }
+            _ := js_trigger_form_submit(vm, aux, sub_nid, true)
             << jv_undef()
         }
         if meth == "add" && args.len >= 1 && args[0].kind == JS_DOM && aux >= 0 && aux < vm.dom.nodes.len && vm.dom.nodes[aux].tag == "select" {
@@ -4208,25 +4583,38 @@ fn js_call_native_fetch_buf(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
                 sig_aborted = true
                 sig_reason = js_obj_get(vm, s_v.id, &"reason")
             }
+            $body_is_fd := false
             b_v := js_obj_get(vm, args[1].id, &"body")
             if b_v.kind != JS_UNDEF && b_v.kind != JS_NULL {
                 if b_v.kind == JS_OBJ && js_obj_get(vm, b_v.id, &"__ctor").s == "FormData" {
+                    body_is_fd = true
                     fks := js_obj_get(vm, b_v.id, &"__keys")
                     fvs := js_obj_get(vm, b_v.id, &"__vals")
-                    $fqs := ""
+                    bnd := "----HorizonFetchBoundary9K2Q"
+                    $mp := ""
                     if fks.kind == JS_ARR && fvs.kind == JS_ARR {
                         fka := fks.id
                         fva := fvs.id
-                        $u_ok := true
                         for fi in 0:hcore.aq_min_i(vm.arrs[fka].items.len, vm.arrs[fva].items.len) {
-                            if fqs.len > 0 { fqs = fqs + "&" }
-                            k_s := js_uri_encode(&vm.arrs[fka].items[fi].s, true, $&u_ok)
-                            v_raw := js_to_str(vm, &vm.arrs[fva].items[fi])
-                            v_s := js_uri_encode(&v_raw, true, $&u_ok)
-                            fqs = fqs + k_s + "=" + v_s
+                            fk_s := js_multipart_escape_name(&vm.arrs[fka].items[fi].s)
+                            vv := &vm.arrs[fva].items[fi]
+                            if vv.kind == JS_OBJ && js_obj_get(vm, vv.id, &"__bid").kind == JS_NUM {
+                                bid_fd := int(js_obj_get(vm, vv.id, &"__bid").n)
+                                fname_v := js_obj_get(vm, vv.id, &"name")
+                                fname_s := hcore.aq_sel_s(fname_v.kind == JS_STR && fname_v.s.len > 0, js_multipart_escape_name(&fname_v.s), "blob")
+                                ftype_v := js_obj_get(vm, vv.id, &"type")
+                                ftype_s := hcore.aq_sel_s(ftype_v.kind == JS_STR && ftype_v.s.len > 0, ftype_v.s + "", "application/octet-stream")
+                                $bbytes := ""
+                                if bid_fd >= 0 && bid_fd < vm.blobs.len { bbytes = vm.blobs[bid_fd] }
+                                mp = mp + "--" + bnd + "\r\nContent-Disposition: form-data; name=\"" + fk_s + "\"; filename=\"" + fname_s + "\"\r\nContent-Type: " + ftype_s + "\r\n\r\n" + bbytes + "\r\n"
+                            } else {
+                                v_raw := js_to_str(vm, vv)
+                                mp = mp + "--" + bnd + "\r\nContent-Disposition: form-data; name=\"" + fk_s + "\"\r\n\r\n" + v_raw + "\r\n"
+                            }
                         }
                     }
-                    f_req_body = fqs
+                    mp = mp + "--" + bnd + "--\r\n"
+                    f_req_body = mp
                 } else {
                     f_req_body = js_to_str(vm, &b_v)
                 }
@@ -4237,6 +4625,12 @@ fn js_call_native_fetch_buf(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
             } else if h_v.kind == JS_ARR {
                 ho_tmp := js_make_headers_obj(vm, &h_v, true)
                 f_req_hdrs = js_headers_serialize_req(vm, ho_tmp)
+            }
+            if body_is_fd {
+                hl := hcore.br_to_lower_ascii(&f_req_hdrs)
+                if hcore.br_index_of(&hl, "content-type:", 0) < 0 {
+                    f_req_hdrs = f_req_hdrs + "Content-Type: multipart/form-data; boundary=----HorizonFetchBoundary9K2Q\r\n"
+                }
             }
         }
         if sig_aborted {
@@ -4259,7 +4653,8 @@ fn js_call_native_fetch_buf(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
                 if hcore.aq_starts_with(&raw_tl, "data:") || hcore.aq_starts_with(&raw_tl, "blob:") {
                     res_u = raw_tr + ""
                 } else {
-                    res_u = hcore.br_resolve_url(&vm.url, &raw_u)
+                    eff_b := hdom.js_dom_extract_base_href(&vm.dom, &vm.url)
+                    res_u = hcore.br_resolve_url(&eff_b, &raw_u)
                 }
                 f_url = res_u + ""
                 low_ru := hcore.br_to_lower_ascii(&res_u)
@@ -5873,20 +6268,14 @@ fn js_call_native_web_ctors(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
             js_obj_set(vm, eo, "__keys", jv_arr(ks_a))
             js_obj_set(vm, eo, "__vals", jv_arr(vs_a))
             if args.len >= 1 && args[0].kind == JS_DOM {
-                fctrls := hdom.js_dom_query_all(&vm.dom, args[0].id, &"input, select, textarea")
-                for fi in 0:fctrls.len {
-                    cn := fctrls[fi]
-                    nm_a := hdom.js_dom_get_attr(&vm.dom, cn, "name")
-                    if nm_a.len > 0 && !hdom.js_dom_has_attr(&vm.dom, cn, "disabled") {
-                        ty_a := hcore.br_to_lower_ascii(&hdom.js_dom_get_attr(&vm.dom, cn, "type"))
-                        if (ty_a == "checkbox" || ty_a == "radio") && !hdom.js_dom_has_attr(&vm.dom, cn, "checked") { -> }
-                        $val_a := js_ctrl_value(vm, cn)
-                        if vm.dom.nodes[cn].tag == "select" {
-                            val_a = js_dom_select_value(&vm.dom, cn)
-                        }
-                        vm.arrs[ks_a].items.push(jv_str(nm_a))
-                        vm.arrs[vs_a].items.push(jv_str(val_a))
-                    }
+                $sub_id := -1
+                if args.len >= 2 && args[1].kind == JS_DOM { sub_id = args[1].id }
+                $eks := []string{}
+                $evs := []string{}
+                js_collect_form_entries(&vm.dom, args[0].id, sub_id, $&eks, $&evs)
+                for fi in 0:eks.len {
+                    vm.arrs[ks_a].items.push(jv_str(eks[fi]))
+                    vm.arrs[vs_a].items.push(jv_str(evs[fi]))
                 }
             }
             js_obj_set(vm, eo, "append", jv_native("fd.append", eo))
@@ -8563,7 +8952,7 @@ fn js_call_native_range_intl(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&bo
 fn js_call_native_webapi(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal) JsVal {
     $handled := false
     nm := &fn_v.s
-    if hcore.aq_starts_with(nm, "cl.") || hcore.aq_starts_with(nm, "sty.") {
+    if hcore.aq_starts_with(nm, "cl.") || hcore.aq_starts_with(nm, "rl.") || hcore.aq_starts_with(nm, "sty.") {
         r0 := js_call_native_cl_sty(vm, fn_v, args, $&handled)
         if handled { << r0 }
         << jv_undef()
@@ -8607,7 +8996,7 @@ fn js_call_native(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal) JsVal {
         if handled { << ra }
         << js_call_native_dom_b(vm, meth, fn_v.aux, args, $&handled)
     }
-    if hcore.aq_starts_with(nm, "cl.") || hcore.aq_starts_with(nm, "sty.") {
+    if hcore.aq_starts_with(nm, "cl.") || hcore.aq_starts_with(nm, "rl.") || hcore.aq_starts_with(nm, "sty.") {
         r0 := js_call_native_cl_sty(vm, fn_v, args, $&handled)
         if handled { << r0 }
         << jv_undef()

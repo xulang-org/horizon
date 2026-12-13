@@ -625,6 +625,7 @@ fn eng_load_html_internal_meta(v $&WebView, base_url string, html &string, push_
         v.js_vm.req_cookie_hdr = hnet.br_cookie_header_for_req(&v.cookies, &ck_host, &ck_path, ck_tls, false)
     }
     hjs.js_set_viewport_size($&v.js_vm, hcore.aq_max_i(64, v.cfg.viewport_w), hcore.aq_max_i(64, v.cfg.viewport_h))
+    hjs.js_set_dpr($&v.js_vm, f64(v.cfg.dpr))
     eng_sync_subresources(v, &base_url)
     eng_apply_user_styles(v, &base_url)
     if v.cfg.enable_js && v.health_st.status != ENG_HEALTH_TRIPPED {
@@ -1000,6 +1001,13 @@ pub fn (v $&WebView) eval_js_val(code &string) hjs.JsVal {
         v.layout_dirty = true
         eng_sync_title(v)
     }
+    if v.js_vm.has_pending_scroll {
+        psy := v.js_vm.pending_scroll_y
+        psx := v.js_vm.pending_scroll_x
+        v.js_vm.has_pending_scroll = false
+        v.scroll_to(psy)
+        hjs.js_set_scroll_pos($&v.js_vm, psx, v.scroll_y)
+    }
     << res
 }
 
@@ -1090,6 +1098,7 @@ pub fn (v $&WebView) resize(w int, h int, dpr int) {
     v.cfg.viewport_h = nh
     v.cfg.dpr = ndpr
     hjs.js_set_viewport_size($&v.js_vm, nw, nh)
+    hjs.js_set_dpr($&v.js_vm, f64(ndpr))
     v.layout_dirty = true
 }
 
@@ -1205,6 +1214,13 @@ pub fn (v $&WebView) send_key(key string, mods int) bool {
             eng_sync_title(v)
             dom_changed = true
         }
+        if v.js_vm.has_pending_scroll {
+            psy_t := v.js_vm.pending_scroll_y
+            psx_t := v.js_vm.pending_scroll_x
+            v.js_vm.has_pending_scroll = false
+            v.scroll_to(psy_t)
+            hjs.js_set_scroll_pos($&v.js_vm, psx_t, v.scroll_y)
+        }
         if v.js_vm.pending_nav.len > 0 {
             pnav := v.js_vm.pending_nav + ""
             v.js_vm.pending_nav = ""
@@ -1238,12 +1254,36 @@ pub fn (v $&WebView) send_key(key string, mods int) bool {
 }
 
 pub fn (v $&WebView) scroll_to(y int) {
+    prev_y := v.scroll_y
     max_sc := hcore.aq_max_i(0, v.content_h - v.cfg.viewport_h)
-    v.scroll_y = hcore.aq_clamp_i(y, 0, max_sc)
+    new_y := hcore.aq_clamp_i(y, 0, max_sc)
+    v.scroll_y = new_y
+    hjs.js_set_scroll_pos($&v.js_vm, v.js_vm.scroll_x, new_y)
+    if new_y != prev_y && v.cfg.enable_js && v.health_st.status != ENG_HEALTH_TRIPPED {
+        hjs.js_dispatch_scroll_event($&v.js_vm)
+    }
 }
 
 pub fn (v $&WebView) scroll_by(dy int) {
     v.scroll_to(v.scroll_y + dy)
+}
+
+pub fn (v $&WebView) send_key_up(key string, mods int) bool {
+    if !v.cfg.enable_js || v.health_st.status == ENG_HEALTH_TRIPPED { << false }
+    $nid := v.js_vm.active_nid
+    if nid < 0 || nid >= v.js_vm.dom.nodes.len {
+        nid = eng_dom_root_id(v)
+        if nid < 0 { nid = 0 }
+    }
+    res := hjs.js_dispatch_keyup_ex($&v.js_vm, nid, key, (mods & hcore.AQ_MOD_CTRL) != 0, (mods & hcore.AQ_MOD_SHIFT) != 0, (mods & hcore.AQ_MOD_ALT) != 0, (mods & hcore.AQ_MOD_CMD) != 0)
+    eng_collect_host_messages(v)
+    if v.js_vm.dom.dirty {
+        v.dom_html = hdom.js_dom_serialize(&v.js_vm.dom)
+        v.js_vm.dom.dirty = false
+        v.layout_dirty = true
+        eng_sync_title(v)
+    }
+    << res
 }
 
 pub fn (v $&WebView) tick(dt_ms int) bool {
@@ -1269,6 +1309,14 @@ pub fn (v $&WebView) tick(dt_ms int) bool {
         v.js_vm.dom.dirty = false
         v.layout_dirty = true
         eng_sync_title(v)
+        changed = true
+    }
+    if v.js_vm.has_pending_scroll {
+        psy_t := v.js_vm.pending_scroll_y
+        psx_t := v.js_vm.pending_scroll_x
+        v.js_vm.has_pending_scroll = false
+        v.scroll_to(psy_t)
+        hjs.js_set_scroll_pos($&v.js_vm, psx_t, v.scroll_y)
         changed = true
     }
     if v.js_vm.pending_nav.len > 0 {
@@ -1419,6 +1467,13 @@ pub fn (v $&WebView) click(vx int, vy int) bool {
             v.layout_dirty = true
             eng_sync_title(v)
         }
+        if v.js_vm.has_pending_scroll {
+            psy_t := v.js_vm.pending_scroll_y
+            psx_t := v.js_vm.pending_scroll_x
+            v.js_vm.has_pending_scroll = false
+            v.scroll_to(psy_t)
+            hjs.js_set_scroll_pos($&v.js_vm, psx_t, v.scroll_y)
+        }
         if v.js_vm.pending_nav.len > 0 {
             pnav := v.js_vm.pending_nav + ""
             v.js_vm.pending_nav = ""
@@ -1559,15 +1614,11 @@ pub fn (v $&WebView) click_selector(sel &string) bool {
     nid := v.query_selector_nid(sel)
     if nid < 0 || nid >= v.js_vm.dom.nodes.len { << false }
     tag_l := hcore.br_to_lower_ascii(&v.js_vm.dom.nodes[nid].tag)
-    if tag_l == "input" {
+    if !v.cfg.enable_js && tag_l == "input" {
         type_raw := hdom.js_dom_get_attr(&v.js_vm.dom, nid, "type")
         type_l := hcore.br_to_lower_ascii(&type_raw)
         if type_l == "checkbox" {
-            if hdom.js_dom_has_attr(&v.js_vm.dom, nid, "checked") {
-                hdom.js_dom_remove_attr($&v.js_vm.dom, nid, "checked")
-            } else {
-                hdom.js_dom_set_attr($&v.js_vm.dom, nid, "checked", "checked")
-            }
+            hdom.js_dom_set_checked($&v.js_vm.dom, nid, !hdom.js_dom_is_checked(&v.js_vm.dom, nid))
             v.js_vm.dom.dirty = true
         }
     }
@@ -1586,6 +1637,13 @@ pub fn (v $&WebView) click_selector(sel &string) bool {
     if v.cfg.enable_js && v.health_st.status != ENG_HEALTH_TRIPPED {
         v.last_err = ""
         prevented = hjs.js_dispatch_click($&v.js_vm, nid)
+        if tag_l == "input" && hcore.br_to_lower_ascii(&hdom.js_dom_get_attr(&v.js_vm.dom, nid, "type")) == "checkbox" {
+            if hdom.js_dom_is_checked(&v.js_vm.dom, nid) {
+                hdom.js_dom_set_attr($&v.js_vm.dom, nid, "checked", "checked")
+            } else {
+                hdom.js_dom_remove_attr($&v.js_vm.dom, nid, "checked")
+            }
+        }
         eng_collect_host_messages(v)
         v.last_err = v.js_vm.last_err + ""
         if v.last_err.len > 0 {
@@ -1601,6 +1659,13 @@ pub fn (v $&WebView) click_selector(sel &string) bool {
             v.js_vm.dom.dirty = false
             v.layout_dirty = true
             eng_sync_title(v)
+        }
+        if v.js_vm.has_pending_scroll {
+            psy_t := v.js_vm.pending_scroll_y
+            psx_t := v.js_vm.pending_scroll_x
+            v.js_vm.has_pending_scroll = false
+            v.scroll_to(psy_t)
+            hjs.js_set_scroll_pos($&v.js_vm, psx_t, v.scroll_y)
         }
         if v.js_vm.pending_nav.len > 0 {
             pnav := v.js_vm.pending_nav + ""

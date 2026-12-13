@@ -561,7 +561,13 @@ fn js_et_dispatch_phase(vm $&JsVm, oid int, ev_val JsVal, phase_mode int) bool {
             vm.ev_cur_passive = (ef & 4) != 0
             js_invoke_ev_listener(vm, jv_clone(&snap_fns[i]), jv_obj(oid), jv_clone(&ev_val))
             vm.ev_cur_passive = prev_pas
-            if vm.sig != JS_SIG_NONE { << false }
+            if vm.sig != JS_SIG_NONE {
+                if vm.last_err.len == 0 && vm.sig == JS_SIG_THROW {
+                    vm.last_err = js_to_str(vm, &vm.sig_val)
+                }
+                vm.sig = JS_SIG_NONE
+                vm.sig_val = jv_undef()
+            }
         }
     }
     if phase_mode == 0 {
@@ -2030,18 +2036,7 @@ fn js_next_rand_f64(vm $&JsVm) f64 {
 }
 
 fn js_ctrl_value(vm &JsVm, nid int) string {
-    if nid < 0 || nid >= vm.dom.nodes.len { << "" }
-    if vm.dom.nodes[nid].tag == "input" {
-        eoid := js_dom_find_exp(vm, nid)
-        if eoid >= 0 && js_obj_get(vm, eoid, &"__val_dirty").b {
-            cv := js_obj_get(vm, eoid, &"__cur_val")
-            if cv.kind == JS_STR { << cv.s + "" }
-        }
-    }
-    if vm.dom.nodes[nid].tag == "textarea" && !hdom.js_dom_has_attr(&vm.dom, nid, "value") {
-        << hdom.js_dom_get_text(&vm.dom, nid)
-    }
-    << hdom.js_dom_get_attr(&vm.dom, nid, "value")
+    << hdom.js_dom_get_ctrl_value(&vm.dom, nid)
 }
 
 fn js_compute_validity(vm &JsVm, nid int, out_flags $&[]bool, out_msg $&string) bool {
@@ -2056,7 +2051,7 @@ fn js_compute_validity(vm &JsVm, nid int, out_flags $&[]bool, out_msg $&string) 
     $f_bad_in := false
     $f_cust := false
     *out_msg = ""
-    if nid >= 0 && nid < vm.dom.nodes.len {
+    if nid >= 0 && nid < vm.dom.nodes.len && !hdom.js_dom_is_control_disabled(&vm.dom, nid) {
         for ci in 0:vm.custom_valid_nids.len {
             if vm.custom_valid_nids[ci] == nid && vm.custom_valid_msgs[ci].len > 0 {
                 f_cust = true
@@ -2066,8 +2061,37 @@ fn js_compute_validity(vm &JsVm, nid int, out_flags $&[]bool, out_msg $&string) 
         }
         tg := &vm.dom.nodes[nid].tag
         if *tg == "input" || *tg == "textarea" || *tg == "select" {
+            ity_v := hcore.aq_sel_s(*tg == "input", hcore.br_to_lower_ascii(&hdom.js_dom_get_attr(&vm.dom, nid, "type")), "")
             val_s := js_ctrl_value(vm, nid)
-            if hdom.js_dom_has_attr(&vm.dom, nid, "required") && val_s.len == 0 {
+            if *tg == "input" && ity_v == "checkbox" {
+                if hdom.js_dom_has_attr(&vm.dom, nid, "required") && !hdom.js_dom_is_checked(&vm.dom, nid) {
+                    f_val_miss = true
+                    if out_msg.len == 0 { *out_msg = "Please check this box if you want to proceed." }
+                }
+            } else if *tg == "input" && ity_v == "radio" {
+                rname := hdom.js_dom_get_attr(&vm.dom, nid, "name")
+                owner := hdom.js_dom_find_form_owner(&vm.dom, nid)
+                $any_req := hdom.js_dom_has_attr(&vm.dom, nid, "required")
+                $any_chk := hdom.js_dom_is_checked(&vm.dom, nid)
+                if rname.len > 0 && !any_chk {
+                    for ri in 1:vm.dom.nodes.len {
+                        if !vm.dom.nodes[ri].is_text && vm.dom.nodes[ri].tag == "input" &&
+                           hcore.br_to_lower_ascii(&hdom.js_dom_get_attr(&vm.dom, ri, "type")) == "radio" &&
+                           hdom.js_dom_get_attr(&vm.dom, ri, "name") == rname &&
+                           hdom.js_dom_find_form_owner(&vm.dom, ri) == owner {
+                            if hdom.js_dom_has_attr(&vm.dom, ri, "required") { any_req = true }
+                            if hdom.js_dom_is_checked(&vm.dom, ri) {
+                                any_chk = true
+                                <-
+                            }
+                        }
+                    }
+                }
+                if any_req && !any_chk {
+                    f_val_miss = true
+                    if out_msg.len == 0 { *out_msg = "Please select one of these options." }
+                }
+            } else if hdom.js_dom_has_attr(&vm.dom, nid, "required") && val_s.len == 0 {
                 f_val_miss = true
                 if out_msg.len == 0 { *out_msg = "Please fill out this field." }
             }
@@ -2082,7 +2106,6 @@ fn js_compute_validity(vm &JsVm, nid int, out_flags $&[]bool, out_msg $&string) 
                 if out_msg.len == 0 { *out_msg = "Value is too long." }
             }
             if *tg == "input" {
-                ity_v := hcore.br_to_lower_ascii(&hdom.js_dom_get_attr(&vm.dom, nid, "type"))
                 if ity_v == "email" && val_s.len > 0 && (hcore.br_index_of(&val_s, "@", 0) < 1 || hcore.br_index_of(&val_s, ".", 0) < 0) {
                     f_ty_mis = true
                     if out_msg.len == 0 { *out_msg = "Please enter an email address." }
@@ -4184,7 +4207,7 @@ fn js_call_native_core(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal, hand
 
     if *nm == "win.addEventListener" && args.len >= 2 {
         ev := js_to_str(vm, &args[0])
-        if args[1].kind == JS_FUNC && (ev == "load" || ev == "DOMContentLoaded") {
+        if args[1].kind == JS_FUNC && ev == "load" {
             vm.load_fns.push(args[1].id)
         }
         $cap := false
@@ -4194,6 +4217,42 @@ fn js_call_native_core(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal, hand
         js_parse_ev_opts(vm, args, 2, $&cap, $&once, $&pas, $&sig_oid)
         flags := hcore.aq_sel_i(cap, 1, 0) + hcore.aq_sel_i(once, 2, 0) + hcore.aq_sel_i(pas, 4, 0)
         js_et_add_ex(vm, vm.window_obj, ev, jv_clone(&args[1]), flags, sig_oid)
+        << jv_undef()
+    }
+    if *nm == "win.scrollTo" || *nm == "win.scroll" || *nm == "win.scrollBy" {
+        $sx := vm.scroll_x
+        $sy := vm.scroll_y
+        if *nm == "win.scrollBy" {
+            if args.len >= 1 && args[0].kind == JS_OBJ {
+                lv := js_obj_get(vm, args[0].id, &"left")
+                tv := js_obj_get(vm, args[0].id, &"top")
+                if lv.kind == JS_NUM { sx += int(lv.n) }
+                if tv.kind == JS_NUM { sy += int(tv.n) }
+            } else {
+                if args.len >= 1 { sx += int(js_to_num(&args[0])) }
+                if args.len >= 2 { sy += int(js_to_num(&args[1])) }
+            }
+        } else {
+            if args.len >= 1 && args[0].kind == JS_OBJ {
+                lv := js_obj_get(vm, args[0].id, &"left")
+                tv := js_obj_get(vm, args[0].id, &"top")
+                if lv.kind == JS_NUM { sx = int(lv.n) }
+                if tv.kind == JS_NUM { sy = int(tv.n) }
+            } else {
+                if args.len >= 1 { sx = int(js_to_num(&args[0])) }
+                if args.len >= 2 { sy = int(js_to_num(&args[1])) }
+            }
+        }
+        nx := hcore.aq_max_i(0, sx)
+        ny := hcore.aq_max_i(0, sy)
+        changed_sc := nx != vm.scroll_x || ny != vm.scroll_y
+        js_set_scroll_pos(vm, nx, ny)
+        vm.pending_scroll_x = nx
+        vm.pending_scroll_y = ny
+        vm.has_pending_scroll = true
+        if changed_sc {
+            js_dispatch_scroll_event(vm)
+        }
         << jv_undef()
     }
     if *nm == "win.removeEventListener" && args.len >= 2 {

@@ -2417,7 +2417,9 @@ fn br_lay_build_boxes_rec(
             }
         } else {
             $src := hdom.js_dom_get_attr(ctx.doc, nid, "src")
-            // Check enclosing <picture><source ...> and <img> srcset
+            // Check enclosing <picture><source ...> before <img> srcset
+            $picked_from_picture := false
+            lay_dpr := f64(hplat.aq_fb_dpr())
             if n_par >= 0 && n_par < ctx.doc.nodes.len && ctx.doc.nodes[n_par].tag == "picture" {
                 $pic_src := ""
                 for pci in 0:ctx.doc.nodes[n_par].children.len {
@@ -2430,7 +2432,8 @@ fn br_lay_build_boxes_rec(
                         mq_ok := typ_ok && (mq_s.len == 0 || br_eval_media_query(&hcore.br_to_lower_ascii(&mq_s), ctx.dark, ctx.vw))
                         if mq_ok {
                             ss := hdom.js_dom_get_attr(ctx.doc, scid, "srcset")
-                            cand_u := hcore.aq_sel_s(ss.len > 0, br_pick_srcset_url(&ss), hdom.js_dom_get_attr(ctx.doc, scid, "src"))
+                            sz_s := hdom.js_dom_get_attr(ctx.doc, scid, "sizes")
+                            cand_u := hcore.aq_sel_s(ss.len > 0, br_pick_srcset_url_ex(&ss, &sz_s, ctx.vw, lay_dpr), hdom.js_dom_get_attr(ctx.doc, scid, "src"))
                             if cand_u.len > 0 {
                                 pic_src = cand_u
                                 <-
@@ -2438,12 +2441,18 @@ fn br_lay_build_boxes_rec(
                         }
                     }
                 }
-                if pic_src.len > 0 { src = pic_src }
+                if pic_src.len > 0 {
+                    src = pic_src
+                    picked_from_picture = true
+                }
             }
-            img_ss := hdom.js_dom_get_attr(ctx.doc, nid, "srcset")
-            if img_ss.len > 0 {
-                picked := br_pick_srcset_url(&img_ss)
-                if picked.len > 0 { src = picked }
+            if !picked_from_picture {
+                img_ss := hdom.js_dom_get_attr(ctx.doc, nid, "srcset")
+                if img_ss.len > 0 {
+                    img_sz := hdom.js_dom_get_attr(ctx.doc, nid, "sizes")
+                    picked := br_pick_srcset_url_ex(&img_ss, &img_sz, ctx.vw, lay_dpr)
+                    if picked.len > 0 { src = picked }
+                }
             }
             if src.len > 0 && ctx.ext_img_cnt < 96 {
                 src_l := hcore.br_to_lower_ascii(&src)
@@ -2516,7 +2525,7 @@ fn br_lay_build_boxes_rec(
     if tag == "input" {
         ityp := hcore.br_to_lower_ascii(&hdom.js_dom_get_attr(ctx.doc, nid, "type"))
         if ityp == "hidden" { << }
-        ival := hdom.js_dom_get_attr(ctx.doc, nid, "value")
+        ival := hdom.js_dom_get_ctrl_value(ctx.doc, nid)
         xjs_id := br_lay_node_xjs_id(ctx.doc, nid)
         $rk := BR_REP_INPUT
         $nw := hcore.aq_sel_i(r.has_width && r.width_px > 0, r.width_px, 180)
@@ -2527,14 +2536,14 @@ fn br_lay_build_boxes_rec(
             rk = BR_REP_CHECKBOX
             nw = 18
             nh = 18
-            chk := hdom.js_dom_has_attr(ctx.doc, nid, "checked")
+            chk := hdom.js_dom_is_checked(ctx.doc, nid)
             dtxt = hcore.aq_sel_s(chk, hcore.br_encode_utf8(0xEA20), " ")
             if xjs_id.len > 0 { ihref = "xjs-click:" + xjs_id }
         } else if ityp == "radio" {
             rk = BR_REP_RADIO
             nw = 18
             nh = 18
-            chk := hdom.js_dom_has_attr(ctx.doc, nid, "checked")
+            chk := hdom.js_dom_is_checked(ctx.doc, nid)
             dtxt = hcore.aq_sel_s(chk, "•", " ")
             if xjs_id.len > 0 { ihref = "xjs-click:" + xjs_id }
         } else if ityp == "range" {
@@ -2543,7 +2552,8 @@ fn br_lay_build_boxes_rec(
             nh = 16
         } else if ityp == "submit" || ityp == "button" || ityp == "reset" {
             rk = BR_REP_BTN
-            dtxt = hcore.aq_sel_s(ival.len > 0, ival, hcore.aq_sel_s(ityp == "reset", "Reset", "Submit"))
+            has_val_a := hdom.js_dom_has_attr(ctx.doc, nid, "value") || ctx.doc.nodes[nid].value_dirty
+            dtxt = hcore.aq_sel_s(has_val_a && ival.len > 0, ival, hcore.aq_sel_s(ityp == "reset", "Reset", "Submit"))
             nw = int(br_lay_text_width(&dtxt, 12.5 * ctx.z_f, true, false, 0)) + 24
             nh = 28
             if xjs_id.len > 0 { ihref = "xjs-click:" + xjs_id }
@@ -2625,12 +2635,7 @@ fn br_lay_build_boxes_rec(
     }
 
     if tag == "textarea" {
-        $ttxt := ""
-        if hdom.js_dom_has_attr(ctx.doc, nid, "value") {
-            ttxt = hdom.js_dom_get_attr(ctx.doc, nid, "value")
-        } else {
-            ttxt = hdom.js_dom_get_text(ctx.doc, nid)
-        }
+        $ttxt := hdom.js_dom_get_ctrl_value(ctx.doc, nid)
         if ttxt.len == 0 { ttxt = hdom.js_dom_get_attr(ctx.doc, nid, "placeholder") }
         if ttxt.len == 0 { ttxt = " " }
         xjs_id := br_lay_node_xjs_id(ctx.doc, nid)
@@ -7270,7 +7275,7 @@ fn br_lay_collect_doc_meta_rec(
     style_hash $&u64,
     style_cnt $&int
 ) {
-    if nid < 0 || nid >= doc.nodes.len || depth > 96 { << }
+    if nid < 0 || nid >= doc.nodes.len || depth > 512 { << }
     n := &doc.nodes[nid]
     if n.is_text { << }
     tg := &n.tag
@@ -7293,6 +7298,10 @@ fn br_lay_collect_doc_meta_rec(
         <<
     }
     if *tg == "style" {
+        s_media := hcore.br_to_lower_ascii(&strings.trim_space(&hdom.js_dom_get_attr(doc, nid, "media")))
+        if s_media.len > 0 && !br_eval_media_query(&s_media, dark, viewport_w) {
+            <<
+        }
         sty_chunk := hdom.js_dom_get_text(doc, nid)
         for si in 0:sty_chunk.len {
             *style_hash = (*style_hash ^ u64(sty_chunk[si] & 255)) * u64(1099511628211u64)

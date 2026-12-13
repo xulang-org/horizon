@@ -1636,6 +1636,8 @@ pub fn br_init_page_js_priv_ha_meta(
     vm.vm_id = cand
     vm.dom.vm_id = cand
     hjs.js_set_viewport_size($&vm, hcore.aq_max_i(320, hplat.aq_fb_w() - 16), hcore.aq_max_i(80, hplat.aq_fb_h() - 122))
+    hjs.js_set_dpr($&vm, f64(hplat.aq_fb_dpr()))
+    eff_base := hdom.js_dom_extract_base_href(&vm.dom, url)
     $ck_tls := false
     $ck_host := ""
     $ck_port := 80
@@ -1658,6 +1660,7 @@ pub fn br_init_page_js_priv_ha_meta(
         $css_seen_u := []string{}
         for ni in 0:vm.dom.nodes.len {
             if vm.dom.nodes[ni].tag != "link" { -> }
+            if !hdom.js_dom_is_connected(&vm.dom, ni) { -> }
             if hdom.js_dom_has_attr(&vm.dom, ni, "disabled") { -> }
             lrel := hcore.br_to_lower_ascii(&hdom.js_dom_get_attr(&vm.dom, ni, "rel"))
             if hcore.br_index_of(&lrel, "stylesheet", 0) < 0 { -> }
@@ -1685,7 +1688,7 @@ pub fn br_init_page_js_priv_ha_meta(
                     sheet = hnet.br_decode_data_uri_asset(&lhref)
                 }
             } else {
-                css_u := hcore.br_resolve_url(url, &lhref)
+                css_u := hcore.br_resolve_url(&eff_base, &lhref)
                 if css_u.len == 0 || !hcore.br_is_allowed_target_url(url, &css_u) { -> }
                 $cs_pol_hdrs := ""
                 if !hjs.js_vm_csp_allows_url(&vm, "style-src", &css_u) || !hengine.eng_eval_net_policy(net_rules, &css_u, $&cs_pol_hdrs) {
@@ -1741,7 +1744,7 @@ pub fn br_init_page_js_priv_ha_meta(
         typ_i := vm.dom.scripts[i].typ + ""
         def_i := vm.dom.scripts[i].is_defer
         asy_i := vm.dom.scripts[i].is_async
-        if def_i && src_i.len > 0 && hcore.js_should_fetch_script(&src_i, url) {
+        if def_i && src_i.len > 0 && hcore.js_should_fetch_script(&src_i, &eff_base) {
             if typ_i.len == 0 || typ_i == "text/javascript" || typ_i == "application/javascript" || typ_i == "module" {
                 has_ext_defer = true
             }
@@ -2938,7 +2941,7 @@ pub fn aq_browser_state_new_loading(init_url string) AqBrowserState {
         url_focused: false, url_sel_anchor: -1, url_drag: false, url_scroll_x: 0,
         url_glyph_str: "", url_glyph_pos: []int{}, url_glyph_xs: []int{},
         sel_active: false, sel_r0: 0, sel_c0: 0, sel_r1: 0, sel_c1: 0,
-        drag_sel: false, hov_href: "", hov_line_y0: -1, hov_line_y1: -1, nav_seq: 1, dom_input_nid: -1, dom_input_cur: -1, dom_canvas_nid: -1,
+        drag_sel: false, hov_href: "", hov_line_y0: -1, hov_line_y1: -1, nav_seq: 1, dom_input_nid: -1, dom_input_cur: -1, dom_canvas_nid: -1, dom_down_nid: -1,
         dom_canvas_drag: false, dom_canvas_btn: 0, dom_canvas_x: 0, dom_canvas_y: 0, dom_canvas_w: 640, dom_canvas_h: 360,
         hov_canvas_nid: -1, last_doc_mx: -1, last_doc_my: -1, img_cache: cache,
         play_wasm_loaded: false, play_wasm_url: "", play_wasm_mod: hwasm.wasm_module_empty(),
@@ -3035,7 +3038,7 @@ pub fn aq_browser_state_new(is_macos bool) AqBrowserState {
         url_focused: false, url_sel_anchor: -1, url_drag: false, url_scroll_x: 0,
         url_glyph_str: "", url_glyph_pos: []int{}, url_glyph_xs: []int{},
         sel_active: false, sel_r0: 0, sel_c0: 0, sel_r1: 0, sel_c1: 0,
-        drag_sel: false, hov_href: "", hov_line_y0: -1, hov_line_y1: -1, nav_seq: 1, dom_input_nid: -1, dom_input_cur: -1, dom_canvas_nid: -1,
+        drag_sel: false, hov_href: "", hov_line_y0: -1, hov_line_y1: -1, nav_seq: 1, dom_input_nid: -1, dom_input_cur: -1, dom_canvas_nid: -1, dom_down_nid: -1,
         dom_canvas_drag: false, dom_canvas_btn: 0, dom_canvas_x: 0, dom_canvas_y: 0, dom_canvas_w: 640, dom_canvas_h: 360,
         hov_canvas_nid: -1, last_doc_mx: -1, last_doc_my: -1, img_cache: cache,
         play_wasm_loaded: false, play_wasm_url: "", play_wasm_mod: hwasm.wasm_module_empty(),
@@ -3701,6 +3704,8 @@ fn br_apply_tab_layout(d $&AqDesktop, ti int, vw int, vp_h int, is_new_nav bool,
     br_ref.tabs[ti].has_focus_rules = has_foc_r
     br_ref.tabs[ti].anim_nav_seq = nav_seq_now
     br_ref.tabs[ti].js_vm.dom.dirty = false
+    hjs.js_set_scroll_pos($&d.br.tabs[ti].js_vm, 0, sc_now)
+    hjs.js_set_dpr($&d.br.tabs[ti].js_vm, f64(hplat.aq_fb_dpr()))
     br_sync_layout_rects_to_vm($&d.br.tabs[ti], &css_c.dom, use_live)
     hstyle.br_swap_css_cache($&d.br.tabs[ti].css_cache, $&css_c)
     br_compute_tab_cull_bounds($&d.br.tabs[ti])
@@ -3742,6 +3747,10 @@ pub fn (d $&AqDesktop) browser_hard_reload() {
 }
 
 pub fn (d $&AqDesktop) browser_submit_post(dest_url string, post_body string) {
+    d.browser_submit_post_ct(dest_url, "application/x-www-form-urlencoded", post_body)
+}
+
+pub fn (d $&AqDesktop) browser_submit_post_ct(dest_url string, content_type string, post_body string) {
     if d.br.tabs.len == 0 { << }
     $is_tls := false
     $host := ""
@@ -3768,7 +3777,10 @@ pub fn (d $&AqDesktop) browser_submit_post(dest_url string, post_body string) {
     }
     auth_hdr := hnet.br_extract_url_basic_auth(&dest_url)
     $set_cks := []string{}
-    body := hnet.br_tcp_request_single("POST", is_tls, &host, port, &path_q, &post_body, &ck_hdr, &auth_hdr, $&set_cks, $&st, $&ip_s, $&loc, $&err_s, $&post_tv)
+    $extra_h := ""
+    if content_type.len > 0 { extra_h = "Content-Type: " + content_type + "\r\n" }
+    $resp_h := ""
+    body := hnet.br_tcp_request_ex("POST", is_tls, &host, port, &path_q, &post_body, &ck_hdr, &auth_hdr, &extra_h, $&set_cks, $&resp_h, $&st, $&ip_s, $&loc, $&err_s, $&post_tv)
     if !is_priv_post {
         $nlog_p := hnet.br_clone_net_log(&d.br.net_log)
         hnet.br_push_net_log($&nlog_p, hcore.AqNetLogEntry{method: "POST", url: hnet.br_strip_url_userinfo(&dest_url), status: hcore.aq_sel_i(st > 0, st, 502), remote_ip: ip_s + "", bytes: body.len, hops: 1, set_ck_cnt: set_cks.len, has_auth: auth_hdr.len > 0, tls_verified: post_tv})
@@ -3802,6 +3814,7 @@ pub fn (d $&AqDesktop) browser_submit_post(dest_url string, post_body string) {
         d.br.has_vis_anim = false
         d.br.dom_input_nid = -1
         d.br.dom_canvas_nid = -1
+        d.br.dom_down_nid = -1
         d.br.hov_canvas_nid = -1
         br_gc_browser_resources($&d.br, &host)
         vw := hcore.aq_max_i(320, d.wins[5].w - 16)
@@ -3847,6 +3860,7 @@ pub fn (d $&AqDesktop) browser_submit_post(dest_url string, post_body string) {
         d.br.has_vis_anim = false
         d.br.dom_input_nid = -1
         d.br.dom_canvas_nid = -1
+        d.br.dom_down_nid = -1
         d.br.hov_canvas_nid = -1
         br_gc_browser_resources($&d.br, &host)
         d.br.url_buf = dest_url + ""
@@ -5178,6 +5192,7 @@ pub fn (d $&AqDesktop) browser_close_tab(idx int) {
         d.br.has_vis_anim = false
         d.br.dom_input_nid = -1
         d.br.dom_canvas_nid = -1
+        d.br.dom_down_nid = -1
         d.br.hov_canvas_nid = -1
         br_gc_browser_resources($&d.br, &"")
         hnet.br_ka_pool_close_current()

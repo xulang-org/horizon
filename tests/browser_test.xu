@@ -12549,6 +12549,252 @@ fn suite_m16_security_net_cookies_and_encoding(fails $&int) {
     t_check("m16.charset_sniffing_gbk_and_text_decoder", u8_ok && u16_ok && w_ok && gbk_ok && cs_res == "OK" && td_res == "OK", fails)
 }
 
+fn suite_m17_html5_forms_dom_and_events(fails $&int) {
+    println("[SUITE] m17_html5_forms_dom_and_events")
+
+    // 1. HTML5 rawtext/script states, <noscript>, detached <template>, comments, legacy entities, <style media>
+    m17_html1 := "<!doctype html><html><head>" +
+        "<style media=\"print\">#m17box{color:#ff0000;}</style>" +
+        "<style media=\"screen\">#m17box{color:#008000;}</style>" +
+        "</head><body>" +
+        "<script>window.__s17 = '<!-- <script></scr" + "ipt> -->'; window.__after17 = 7;</scr" + "ipt>" +
+        "<noscript id=\"ns17\"><p id=\"nsp17\">NoJS</p></noscript>" +
+        "<template id=\"tpl17\"><p class=\"in_tpl\">Inside17</p></template>" +
+        "<!--><!--c2--><!---><div id=\"cmtbox\">A<!-- x --!>B</div>" +
+        "<div id=\"entbox\">&#xD800;&#56320;</div>" +
+        "<div id=\"m17box\">Color</div>" +
+        "</body></html>"
+    $wv1 := hengine.webview_new(hengine.engine_config_default())
+    wv1.load_html("https://example.com/m17", &m17_html1)
+    r1_js := "var d='';\n" +
+        "if (!(window.__after17 === 7 && window.__s17 === '<!-- <script></scr' + 'ipt> -->')) d += 'sc:' + window.__after17 + ':' + window.__s17 + ';';\n" +
+        "if (document.getElementById('nsp17') !== null || document.getElementById('ns17').textContent.indexOf('NoJS') < 0) d += 'ns;';\n" +
+        "var tpl = document.getElementById('tpl17');\n" +
+        "if (document.querySelector('.in_tpl') !== null || !tpl.content || tpl.content.querySelector('.in_tpl').textContent !== 'Inside17') d += 'tpl1;';\n" +
+        "if (tpl.innerHTML.indexOf('Inside17') < 0) d += 'tpl2:' + tpl.innerHTML + ';';\n" +
+        "var cmtbox = document.getElementById('cmtbox');\n" +
+        "if (cmtbox.children.length !== 0 || cmtbox.textContent !== 'AB') d += 'cmt:' + cmtbox.children.length + ':' + cmtbox.textContent + ';';\n" +
+        "var cs = getComputedStyle(document.getElementById('m17box')).color;\n" +
+        "if (cs === 'rgb(255, 0, 0)' || document.getElementById('entbox').textContent.length !== 2) d += 'cs:' + cs + ':' + document.getElementById('entbox').textContent.length + ';';\n" +
+        "d === '' ? 'OK' : d;"
+    r1_s := wv1.eval_js(&r1_js)
+    $nojs_doc := hdom.js_dom_new()
+    hdom.js_dom_parse_fragment($&nojs_doc, 0, &"<html><body><noscript><p id='nj'>Off</p></noscript></body></html>", false)
+    nj_nid := hdom.js_dom_get_by_id(&nojs_doc, &"nj")
+    ent_plain := hcore.br_decode_entities_ex(&"&copy 2026&nbspok", false)
+    ent_attr := hcore.br_decode_entities_ex(&"/?a=1&copy=2&copy1=3", true)
+    sur_dec := hcore.br_decode_entities(&"&#xD800;")
+    ok_g1 := r1_s == "OK" &&
+        nj_nid >= 0 && nojs_doc.nodes[nj_nid].tag == "p" &&
+        hcore.aq_starts_with(&ent_plain, "© 2026") && hcore.br_index_of(&ent_plain, "&nbsp", 0) < 0 &&
+        ent_attr == "/?a=1&copy=2&copy1=3" &&
+        sur_dec == hcore.br_encode_utf8(0xFFFD)
+    if !ok_g1 {
+        println("  [m17.g1] js=" + r1_s + " nj=" + str(nj_nid) + " ep=" + ent_plain + " ea=" + ent_attr + " err=" + wv1.last_err)
+    }
+    t_check("m17.html5_rawtext_noscript_template_comments_entities", ok_g1, fails)
+    wv1.close()
+
+    // 2. Foreign SVG/MathML, CDATA, <base href>, <picture>/srcset CDN URLs, implicit closes
+    m17_html2 := "<!doctype html><html><head>" +
+        "<!-- <base href=\"https://evil.test/\"> -->" +
+        "<template><base href=\"https://tpl.test/\"></template>" +
+        "<base href=\"https://sub.example.com/dir/page.html\">" +
+        "</head><body>" +
+        "<svg id=\"svg17\" viewBox=\"0 0 20 20\"><linearGradient id=\"lg17\"></linearGradient><text id=\"svt17\"><![CDATA[x<y]]></text><foreignObject><div id=\"fo17\">ok</div></foreignObject></svg>" +
+        "<math><mi id=\"mi17\"><b id=\"mib17\">M</b></mi></math>" +
+        "<div id=\"imp17\"><h1>A<h2>B<a id=\"a1\" href=\"#1\">X<a id=\"a2\" href=\"#2\">Y</a><table><td id=\"td17\">Cell</td></table></div>" +
+        "</body></html>"
+    $vm2 := hjs.js_vm_new("https://example.com/root", &m17_html2, true)
+    r2_js := "var d='';\n" +
+        "if (document.baseURI !== 'https://sub.example.com/dir/page.html') d += 'base:' + document.baseURI + ';';\n" +
+        "var sv = document.getElementById('svg17'); var lg = document.getElementById('lg17'); var fo = document.getElementById('fo17');\n" +
+        "if (!sv.hasAttribute('viewBox') || lg.tagName !== 'linearGradient' || fo.tagName !== 'DIV') d += 'svg:' + lg.tagName + ':' + fo.tagName + ';';\n" +
+        "var svt = document.getElementById('svt17');\n" +
+        "if (!svt.firstChild || svt.firstChild.nodeType !== 3 || svt.firstChild.nodeValue !== 'x<y') d += 'cd:' + (svt.firstChild ? svt.firstChild.nodeType + ':' + svt.firstChild.nodeValue : 'null') + ';';\n" +
+        "if (document.getElementById('mib17').tagName !== 'B') d += 'math:' + document.getElementById('mib17').tagName + ';';\n" +
+        "var imp = document.getElementById('imp17');\n" +
+        "if (imp.firstElementChild.tagName !== 'H1' || imp.firstElementChild.nextElementSibling.tagName !== 'H2') d += 'h12;';\n" +
+        "if (document.getElementById('a1').nextElementSibling.id !== 'a2') d += 'a12;';\n" +
+        "var td = document.getElementById('td17');\n" +
+        "if (td.parentNode.tagName !== 'TR' || td.parentNode.parentNode.tagName !== 'TBODY') d += 'tbl:' + td.parentNode.tagName + ';';\n" +
+        "d === '' ? 'OK' : d;"
+    r2_v := hjs.js_eval_script($&vm2, &r2_js)
+    ss_cdn := "https://cdn.example/w_400,f_auto/sm.jpg 400w, https://cdn.example/w_1200,f_auto/lg.jpg 1200w"
+    sz_cdn := "(max-width: 600px) 400px, 1200px"
+    pick_lg := hstyle.br_pick_srcset_url_ex(&ss_cdn, &sz_cdn, 1280, 1.0)
+    pick_sm := hstyle.br_pick_srcset_url_ex(&ss_cdn, &sz_cdn, 400, 1.0)
+    pic_html := "<html><body><picture><source srcset=\"data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%2233%22%20height%3D%2211%22%3E%3C%2Fsvg%3E\"><img src=\"data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%2255%22%20height%3D%2211%22%3E%3C%2Fsvg%3E\" srcset=\"data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%2277%22%20height%3D%2211%22%3E%3C%2Fsvg%3E 2x\"></picture></body></html>"
+    $pl := []hstyle.AqDomLine{}
+    $pb := []hstyle.AqDomBox{}
+    $pi := []hstyle.AqDomImg{}
+    $pbar := []hstyle.AqDomBar{}
+    $pa := []string{}
+    $pay := []int{}
+    $pbg := -1
+    $pttl := ""
+    $pic_c := []himg.AqImgCacheEntry{}
+    $pcc := hstyle.br_css_cache_new()
+    _ := hstyle.br_parse_and_layout_html(&pic_html, &"https://example.com/", "P", 800, false, false, 100, $&pic_c, $&pcc, $&pttl, $&pl, $&pb, $&pi, $&pbar, $&pa, $&pay, $&pbg)
+    $pic_ok := false
+    for ii in 0:pi.len {
+        if pi[ii].w == 33 { pic_ok = true }
+    }
+    base_ext := hcore.br_extract_base_href(&m17_html2, &"https://example.com/root")
+    ok_g2 := r2_v.s == "OK" &&
+        pick_lg == "https://cdn.example/w_1200,f_auto/lg.jpg" &&
+        pick_sm == "https://cdn.example/w_400,f_auto/sm.jpg" &&
+        pic_ok && base_ext == "https://sub.example.com/dir/page.html"
+    if !ok_g2 {
+        println("  [m17.g2] js=" + r2_v.s + " lg=" + pick_lg + " sm=" + pick_sm + " pic=" + hcore.aq_sel_s(pic_ok, "1", "0") + " pi_len=" + str(pi.len) + " base=" + base_ext)
+    }
+    t_check("m17.foreign_svg_mathml_base_picture_implicit_close", ok_g2, fails)
+    hjs.js_vm_release($&vm2)
+
+    // 3. Unified form state, radio/checkbox preventDefault, fieldset disabled, form="id", reset/submit/requestSubmit, multipart, labels
+    m17_html3 := "<!doctype html><html><body>" +
+        "<label for=\"iv3\">L1</label>" +
+        "<label id=\"wl3\">L2<input id=\"win3\" name=\"win\" value=\"w0\"></label>" +
+        "<form id=\"f3\" action=\"/submit3\" method=\"post\" enctype=\"multipart/form-data\">" +
+        "<input id=\"iv3\" name=\"u\" value=\"init\">" +
+        "<input id=\"cb3\" type=\"checkbox\" name=\"agree\" value=\"yes\">" +
+        "<input id=\"r1\" type=\"radio\" name=\"rg\" value=\"a\" checked required>" +
+        "<input id=\"r2\" type=\"radio\" name=\"rg\" value=\"b\" required>" +
+        "<fieldset disabled><legend><input id=\"leg3\" name=\"leg\" value=\"lv\"></legend><input id=\"dis3\" name=\"dis\" value=\"dv\"></fieldset>" +
+        "<button id=\"btn_main\" type=\"submit\" name=\"go\" value=\"m\">Main</button>" +
+        "<button id=\"btn_alt\" type=\"submit\" name=\"go\" value=\"alt\" formaction=\"/alt3\" formmethod=\"post\" formenctype=\"text/plain\">Alt</button>" +
+        "</form>" +
+        "<input id=\"ext3\" form=\"f3\" name=\"ext\" value=\"e0\">" +
+        "</body></html>"
+    $vm3 := hjs.js_vm_new("https://example.com/form3", &m17_html3, true)
+    r3_js := "var d='';\n" +
+        "var iv = document.getElementById('iv3'); var f = document.getElementById('f3');\n" +
+        "var cb = document.getElementById('cb3'); var r1 = document.getElementById('r1'); var r2 = document.getElementById('r2');\n" +
+        "iv.value = 'changed';\n" +
+        "if (!(iv.value === 'changed' && iv.defaultValue === 'init' && iv.getAttribute('value') === 'init')) d += 'v1;';\n" +
+        "iv.defaultValue = 'def2'; if (!(iv.value === 'changed' && iv.getAttribute('value') === 'def2')) d += 'v2;';\n" +
+        "var cbEvs = []; cb.addEventListener('input', function(){ cbEvs.push('i'); }); cb.addEventListener('change', function(){ cbEvs.push('c'); });\n" +
+        "cb.click(); if (!(cb.checked === true && cb.defaultChecked === false && cbEvs.join(',') === 'i,c')) d += 'cb1;';\n" +
+        "cb.addEventListener('click', function(e){ e.preventDefault(); }); cb.click();\n" +
+        "if (cb.checked !== true) d += 'cb2;';\n" +
+        "r2.click(); if (!(!r1.checked && r2.checked && r1.checkValidity() && r2.checkValidity())) d += 'rad1;';\n" +
+        "r1.addEventListener('click', function(e){ e.preventDefault(); }); r1.click();\n" +
+        "if (!(!r1.checked && r2.checked)) d += 'rad2;';\n" +
+        "if (!(!document.getElementById('leg3').disabled && document.getElementById('dis3').disabled)) d += 'fs;';\n" +
+        "var ext = document.getElementById('ext3');\n" +
+        "if (!(ext.form === f && f.elements.length === 10)) d += 'fe:' + f.elements.length + ';';\n" +
+        "var fd = new FormData(f, document.getElementById('btn_main'));\n" +
+        "if (!(fd.get('u') === 'changed' && fd.get('ext') === 'e0' && fd.get('leg') === 'lv' && !fd.has('dis') && fd.get('go') === 'm' && fd.get('rg') === 'b')) d += 'fd:' + fd.get('go') + ';';\n" +
+        "var subCalls = 0; var subTag = '';\n" +
+        "f.addEventListener('submit', function(e){ subCalls++; subTag = e.submitter ? e.submitter.id : 'none'; e.preventDefault(); });\n" +
+        "f.submit(); if (subCalls !== 0) d += 'sub0;';\n" +
+        "f.requestSubmit(document.getElementById('btn_alt')); if (!(subCalls === 1 && subTag === 'btn_alt')) d += 'rsub:' + subCalls + ':' + subTag + ';';\n" +
+        "var rstEv = 0; f.addEventListener('reset', function(){ rstEv++; }); f.reset();\n" +
+        "if (!(rstEv === 1 && iv.value === 'def2' && !cb.checked)) d += 'rst:' + rstEv + ':' + iv.value + ':' + cb.checked + ';';\n" +
+        "var lbl1 = document.querySelector('label[for=\"iv3\"]'); var wl = document.getElementById('wl3'); var win = document.getElementById('win3');\n" +
+        "if (!(lbl1.control === iv && wl.control === win && iv.labels.length === 1 && win.labels.length === 1)) d += 'lbl;';\n" +
+        "d === '' ? 'OK' : d;"
+    r3_v := hjs.js_eval_script($&vm3, &r3_js)
+    f3_nid := hdom.js_dom_get_by_id(&vm3.dom, &"f3")
+    btn_main_nid := hdom.js_dom_get_by_id(&vm3.dom, &"btn_main")
+    btn_alt_nid := hdom.js_dom_get_by_id(&vm3.dom, &"btn_alt")
+    sub_mp := hjs.js_build_form_submission(&vm3, f3_nid, btn_main_nid, &vm3.url)
+    sub_tp := hjs.js_build_form_submission(&vm3, f3_nid, btn_alt_nid, &vm3.url)
+    ok_g3 := r3_v.s == "OK" &&
+        hcore.aq_starts_with(&sub_mp, "__POST_CT__|https://example.com/submit3\nmultipart/form-data; boundary=") &&
+        hcore.br_index_of(&sub_mp, "Content-Disposition: form-data; name=\"ext\"", 0) >= 0 &&
+        hcore.aq_starts_with(&sub_tp, "__POST_CT__|https://example.com/alt3\ntext/plain\n") &&
+        hcore.br_index_of(&sub_tp, "go=alt\r\n", 0) >= 0 &&
+        hcore.aq_starts_with(&vm3.pending_form_sub, "__POST_CT__|https://example.com/submit3\nmultipart/form-data")
+    if !ok_g3 {
+        println("  [m17.g3] js=" + r3_v.s + " pend=" + vm3.pending_form_sub + " mp=" + sub_mp + " tp=" + sub_tp)
+    }
+    t_check("m17.forms_unified_state_validation_multipart_labels", ok_g3, fails)
+    hjs.js_vm_release($&vm3)
+
+    // 4. DOM mutations, geometry/scroll, focusin/out, relList, DOMContentLoaded, inline handlers, listener isolation, keyup
+    m17_html4 := "<!doctype html><html><body>" +
+        "<div id=\"rc4\"><p id=\"old4\">Old</p></div>" +
+        "<div id=\"aft4\"><span id=\"an4\">A</span></div>" +
+        "<table><tbody id=\"tb4\"></tbody></table>" +
+        "<a id=\"a4\" href=\"/x\" rel=\"noopener\">L</a>" +
+        "<input id=\"in4a\"><input id=\"in4b\">" +
+        "<div id=\"vis4\" style=\"position:absolute;left:10px;top:200px;width:80px;height:30px;\">V</div>" +
+        "<div id=\"fix4\" style=\"position:fixed;left:10px;top:50px;width:40px;height:20px;\">F</div>" +
+        "<div id=\"hid4\" style=\"display:none;\"><div id=\"hidchild\" style=\"width:50px;height:50px;\">H</div></div>" +
+        "<button id=\"inl4\" onclick=\"this.dataset.hit='1';return false;\">Inl</button>" +
+        "<button id=\"iso4\">Iso</button>" +
+        "<input id=\"cb4\" type=\"checkbox\">" +
+        "</body></html>"
+    $wv4 := hengine.webview_new(hengine.engine_config_default())
+    wv4.load_html("https://example.com/m17_4", &m17_html4)
+    vis4_nid := hdom.js_dom_get_by_id(&wv4.js_vm.dom, &"vis4")
+    fix4_nid := hdom.js_dom_get_by_id(&wv4.js_vm.dom, &"fix4")
+    hidc_nid := hdom.js_dom_get_by_id(&wv4.js_vm.dom, &"hidchild")
+    hjs.js_set_dom_rect($&wv4.js_vm, vis4_nid, 10, 200, 80, 30)
+    hjs.js_set_dom_rect($&wv4.js_vm, fix4_nid, 10, 50, 40, 20)
+    hjs.js_set_dom_rect($&wv4.js_vm, hidc_nid, 0, 0, 50, 50)
+    $dcl_wv := hengine.webview_new(hengine.engine_config_default())
+    dcl_html := "<html><body><script>window.__dcl=0;function h1(){window.__dcl+=10;}function h2(){window.__dcl+=1;}document.addEventListener('DOMContentLoaded',h1,{once:true});document.addEventListener('DOMContentLoaded',h2);document.removeEventListener('DOMContentLoaded',h2);</scr" + "ipt></body></html>"
+    dcl_wv.load_html("https://example.com/dcl", &dcl_html)
+    dcl_ok := dcl_wv.eval_js(&"String(window.__dcl)") == "10"
+    r4_js := "var d='';\n" +
+        "var old4 = document.getElementById('old4'); var np = document.createElement('b');\n" +
+        "document.getElementById('rc4').replaceChildren(np);\n" +
+        "if (old4.parentNode !== null || np.parentNode.id !== 'rc4') d += 'rc;';\n" +
+        "var frag = document.createDocumentFragment(); var f1 = document.createElement('i'); var f2 = document.createElement('u'); frag.appendChild(f1); frag.appendChild(f2);\n" +
+        "var n2 = document.createElement('em'); document.getElementById('an4').after(frag, n2);\n" +
+        "var aft = document.getElementById('aft4');\n" +
+        "if (aft.children.length !== 4 || aft.children[1].tagName !== 'I' || aft.children[2].tagName !== 'U' || aft.children[3].tagName !== 'EM') d += 'aft;';\n" +
+        "document.getElementById('tb4').insertAdjacentHTML('beforeend', '<tr><td>C</td></tr>');\n" +
+        "if (!document.getElementById('tb4').firstElementChild || document.getElementById('tb4').firstElementChild.tagName !== 'TR') d += 'iah;';\n" +
+        "var synErr = ''; try { aft.insertAdjacentHTML('invalid', '<p></p>'); } catch (e) { synErr = e.name || ''; }\n" +
+        "if (synErr !== 'SyntaxError') d += 'syn:' + synErr + ';';\n" +
+        "var detA = document.createElement('div'); var detB = document.createElement('div');\n" +
+        "if ((detA.compareDocumentPosition(detB) ^ detB.compareDocumentPosition(detA)) !== 6) d += 'cdp;';\n" +
+        "var a4 = document.getElementById('a4'); a4.relList.add('nofollow'); a4.relList.remove('noopener'); a4.relList.toggle('external');\n" +
+        "if (!a4.relList.contains('nofollow') || a4.relList.contains('noopener') || a4.rel.indexOf('external') < 0) d += 'rl:' + a4.rel + ';';\n" +
+        "var fevs = []; var inA = document.getElementById('in4a'); var inB = document.getElementById('in4b');\n" +
+        "inA.addEventListener('focus', function(){ fevs.push('af'); }); inA.addEventListener('blur', function(){ fevs.push('ab'); });\n" +
+        "document.body.addEventListener('focusin', function(e){ fevs.push('fi:' + e.target.id); }); document.body.addEventListener('focusout', function(e){ fevs.push('fo:' + e.target.id); });\n" +
+        "inB.addEventListener('focus', function(){ fevs.push('bf'); });\n" +
+        "inA.focus(); inB.focus();\n" +
+        "if (fevs.join(',') !== 'af,fi:in4a,ab,fo:in4a,bf,fi:in4b') d += 'foc:' + fevs.join(',') + ';';\n" +
+        "var scCnt = 0; window.addEventListener('scroll', function(){ scCnt++; }); document.addEventListener('scroll', function(){ scCnt++; });\n" +
+        "window.scrollTo(0, 120);\n" +
+        "if (window.scrollY !== 120 || scCnt !== 2) d += 'sc:' + window.scrollY + ':' + scCnt + ';';\n" +
+        "var rDet = detA.getBoundingClientRect(); var rHid = document.getElementById('hidchild').getBoundingClientRect();\n" +
+        "var rVis = document.getElementById('vis4').getBoundingClientRect(); var rFix = document.getElementById('fix4').getBoundingClientRect();\n" +
+        "if (rDet.width !== 0 || rHid.width !== 0 || rVis.top !== 80 || rFix.top !== 50) d += 'rect:' + rDet.width + ':' + rHid.width + ':' + rVis.top + ':' + rFix.top + ';';\n" +
+        "var isoLog = []; var isoBtn = document.getElementById('iso4');\n" +
+        "isoBtn.addEventListener('click', function(){ throw new Error('boom'); });\n" +
+        "isoBtn.addEventListener('click', function(){ isoLog.push('second'); });\n" +
+        "isoBtn.click(); if (isoLog.join(',') !== 'second') d += 'iso;';\n" +
+        "window.__ku = ''; window.addEventListener('keyup', function(e){ window.__ku = e.key; });\n" +
+        "d === '' ? 'OK' : d;"
+    wv4.content_h = 2000
+    r4_s := wv4.eval_js(&r4_js)
+    r4_ok := r4_s == "OK"
+    inl_nid := hdom.js_dom_get_by_id(&wv4.js_vm.dom, &"inl4")
+    inl_prev := hjs.js_dispatch_click($&wv4.js_vm, inl_nid)
+    inl_hit := wv4.eval_js(&"document.getElementById('inl4').dataset.hit")
+    body_nid4 := wv4.js_vm.dom.body_id
+    _ := hjs.js_dispatch_keyup_ex($&wv4.js_vm, body_nid4, "KeyK", false, false, false, false)
+    ku_val := wv4.eval_js(&"window.__ku")
+    wv4.scroll_to(50)
+    sc50 := wv4.eval_js(&"String(window.scrollY)") == "50"
+    cb4_sel := "#cb4"
+    cb4_clk := wv4.click_selector(&cb4_sel)
+    cb4_chk := wv4.eval_js(&"String(document.getElementById('cb4').checked)") == "true"
+    ok_g4 := dcl_ok && r4_ok && inl_prev && inl_hit == "1" && ku_val == "KeyK" && sc50 && cb4_clk && cb4_chk
+    if !ok_g4 {
+        println("  [m17.g4] dcl=" + hcore.aq_sel_s(dcl_ok, "1", "0") + " r4=" + r4_s + " inl=" + hcore.aq_sel_s(inl_prev, "1", "0") + ":" + inl_hit + " ku=" + ku_val + " sc=" + hcore.aq_sel_s(sc50, "1", "0") + " cb=" + hcore.aq_sel_s(cb4_clk && cb4_chk, "1", "0"))
+    }
+    t_check("m17.dom_apis_geometry_scroll_and_events", ok_g4, fails)
+    wv4.close()
+    dcl_wv.close()
+}
+
 fn main() int {
     $fails := 0
     suite_security_and_cookies($&fails)
@@ -12636,6 +12882,7 @@ fn main() int {
     suite_m13_unified_pages_and_start_search($&fails)
     suite_m15_complete_dual_mode_i18n_and_chrome($&fails)
     suite_m16_security_net_cookies_and_encoding($&fails)
+    suite_m17_html5_forms_dom_and_events($&fails)
     println("Total failed assertions: " + str(fails))
     if fails > 0 { << 1 }
     << 0
