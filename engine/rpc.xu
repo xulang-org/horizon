@@ -3,7 +3,11 @@
 hcore #"github.com/xulang-org/horizon/core"
 hplat #"github.com/xulang-org/horizon/platform"
 #encoding/json
+#errors
 #strings
+
+pub const RPC_MAX_CONTEXTS = 16
+pub const RPC_MAX_PAGES = 32
 
 fn rpc_get_str(doc &json.Doc, obj int, key string, def string) string {
     n := doc.get(obj, key)
@@ -52,6 +56,22 @@ fn rpc_id_json(doc &json.Doc, obj int) string {
     << "null"
 }
 
+pub struct EngineRpcSession {
+    pub base_cfg EngineConfig
+    pub contexts []EngineContext
+    pub context_ids []int
+    pub ctx_open []bool
+    pub next_ctx_id int
+    pub pages []WebView
+    pub page_ids []int
+    pub page_ctx_ids []int
+    pub page_open []bool
+    pub active_page_idx int
+    pub next_page_id int
+    pub fonts EngineFonts
+    pub fonts_loaded bool
+}
+
 fn rpc_ok_bool(id_j string, key string, b bool) string {
     << "{\"id\":" + id_j + ",\"ok\":true,\"" + key + "\":" + hcore.aq_sel_s(b, "true", "false") + "}"
 }
@@ -60,33 +80,17 @@ fn rpc_err(id_j string, msg string) string {
     << "{\"id\":" + id_j + ",\"ok\":false,\"error\":\"" + eng_json_escape(&msg) + "\"}"
 }
 
-pub fn engine_rpc_dispatch_line(
+fn rpc_dispatch_page_method(
     wv $&WebView,
     fonts $&EngineFonts,
     fonts_loaded $&bool,
-    line &string,
+    doc &json.Doc,
+    id_j string,
+    meth string,
+    params int,
     out_quit $&bool
 ) string {
     *out_quit = false
-    tr := strings.trim_space(line)
-    if tr.len == 0 { << "" }
-    doc := json.parse_max(&tr, 1048576)
-    if !doc.ok() {
-        << rpc_err("null", "parse_error: " + doc.error())
-    }
-    root := doc.root()
-    if !doc.is_dict(root) {
-        << rpc_err("null", "request must be JSON object")
-    }
-    id_j := rpc_id_json(&doc, root)
-    meth := rpc_get_str(&doc, root, "method", "")
-    if meth.len == 0 {
-        << rpc_err(id_j, "missing method")
-    }
-    $params := doc.get(root, "params")
-    if params < 0 || !doc.is_dict(params) {
-        params = root
-    }
 
     if meth == "ping" {
         << "{\"id\":" + id_j + ",\"ok\":true,\"pong\":true,\"version\":\"0.2.0\"}"
@@ -96,7 +100,7 @@ pub fn engine_rpc_dispatch_line(
         << rpc_ok_bool(id_j, "bye", true)
     }
     if meth == "navigate" {
-        u := rpc_get_str(&doc, params, "url", "")
+        u := rpc_get_str(doc, params, "url", "")
         if u.len == 0 { << rpc_err(id_j, "missing url") }
         ok := wv.navigate(u + "")
         wv.layout()
@@ -106,20 +110,20 @@ pub fn engine_rpc_dispatch_line(
             ",\"title\":\"" + eng_json_escape(&wv.title) + "\"}"
     }
     if meth == "load_html" {
-        u := rpc_get_str(&doc, params, "url", "about:blank")
-        h := rpc_get_str(&doc, params, "html", "")
+        u := rpc_get_str(doc, params, "url", "about:blank")
+        h := rpc_get_str(doc, params, "html", "")
         wv.load_html(u + "", &h)
         wv.layout()
         << "{\"id\":" + id_j + ",\"ok\":true,\"url\":\"" + eng_json_escape(&wv.url) + "\",\"title\":\"" + eng_json_escape(&wv.title) + "\"}"
     }
     if meth == "eval_js" {
-        code := rpc_get_str(&doc, params, "code", "")
+        code := rpc_get_str(doc, params, "code", "")
         res := wv.eval_js(&code)
         << "{\"id\":" + id_j + ",\"ok\":true,\"result\":\"" + eng_json_escape(&res) + "\",\"last_err\":\"" + eng_json_escape(&wv.last_err) + "\"}"
     }
     if meth == "query" {
-        sel := rpc_get_str(&doc, params, "selector", "")
-        attr := rpc_get_str(&doc, params, "attr", "")
+        sel := rpc_get_str(doc, params, "selector", "")
+        attr := rpc_get_str(doc, params, "attr", "")
         if sel.len == 0 { << rpc_err(id_j, "missing selector") }
         cnt := wv.query_selector_count(&sel)
         ex := cnt > 0
@@ -131,98 +135,98 @@ pub fn engine_rpc_dispatch_line(
             ",\"attr\":\"" + eng_json_escape(&av) + "\"}"
     }
     if meth == "wait_selector" {
-        sel := rpc_get_str(&doc, params, "selector", "")
-        mt := rpc_get_int(&doc, params, "max_ticks", 25)
-        sm := rpc_get_int(&doc, params, "step_ms", 16)
+        sel := rpc_get_str(doc, params, "selector", "")
+        mt := rpc_get_int(doc, params, "max_ticks", 25)
+        sm := rpc_get_int(doc, params, "step_ms", 16)
         if sel.len == 0 { << rpc_err(id_j, "missing selector") }
         ok := wv.wait_for_selector(&sel, mt, sm)
         << rpc_ok_bool(id_j, "found", ok)
     }
     if meth == "click" {
-        vx := rpc_get_int(&doc, params, "x", 0)
-        vy := rpc_get_int(&doc, params, "y", 0)
+        vx := rpc_get_int(doc, params, "x", 0)
+        vy := rpc_get_int(doc, params, "y", 0)
         ok := wv.click(vx, vy)
         wv.layout()
         << "{\"id\":" + id_j + ",\"ok\":true,\"clicked\":" + hcore.aq_sel_s(ok, "true", "false") +
             ",\"url\":\"" + eng_json_escape(&wv.url) + "\"}"
     }
     if meth == "touch" {
-        ph := rpc_get_int(&doc, params, "phase", 0)
-        tid := rpc_get_int(&doc, params, "touch_id", 1)
-        vx := rpc_get_int(&doc, params, "x", 0)
-        vy := rpc_get_int(&doc, params, "y", 0)
+        ph := rpc_get_int(doc, params, "phase", 0)
+        tid := rpc_get_int(doc, params, "touch_id", 1)
+        vx := rpc_get_int(doc, params, "x", 0)
+        vy := rpc_get_int(doc, params, "y", 0)
         ok := wv.send_touch(ph, tid, vx, vy)
         << "{\"id\":" + id_j + ",\"ok\":true,\"handled\":" + hcore.aq_sel_s(ok, "true", "false") + ",\"scroll_y\":" + str(wv.scroll_y) + "}"
     }
     if meth == "wheel" {
-        vx := rpc_get_int(&doc, params, "x", 0)
-        vy := rpc_get_int(&doc, params, "y", 0)
-        dx := rpc_get_int(&doc, params, "dx", 0)
-        dy := rpc_get_int(&doc, params, "dy", 0)
+        vx := rpc_get_int(doc, params, "x", 0)
+        vy := rpc_get_int(doc, params, "y", 0)
+        dx := rpc_get_int(doc, params, "dx", 0)
+        dy := rpc_get_int(doc, params, "dy", 0)
         ok := wv.send_wheel(vx, vy, dx, dy)
         << "{\"id\":" + id_j + ",\"ok\":true,\"scrolled\":" + hcore.aq_sel_s(ok, "true", "false") + ",\"scroll_y\":" + str(wv.scroll_y) + "}"
     }
     if meth == "key" {
-        k := rpc_get_str(&doc, params, "key", "")
-        mods := rpc_get_int(&doc, params, "mods", 0)
+        k := rpc_get_str(doc, params, "key", "")
+        mods := rpc_get_int(doc, params, "mods", 0)
         ok := wv.send_key(k + "", mods)
         << "{\"id\":" + id_j + ",\"ok\":true,\"handled\":" + hcore.aq_sel_s(ok, "true", "false") + ",\"scroll_y\":" + str(wv.scroll_y) + "}"
     }
     if meth == "resize" {
-        w := rpc_get_int(&doc, params, "width", wv.cfg.viewport_w)
-        h := rpc_get_int(&doc, params, "height", wv.cfg.viewport_h)
-        dpr := rpc_get_int(&doc, params, "dpr", wv.cfg.dpr)
+        w := rpc_get_int(doc, params, "width", wv.cfg.viewport_w)
+        h := rpc_get_int(doc, params, "height", wv.cfg.viewport_h)
+        dpr := rpc_get_int(doc, params, "dpr", wv.cfg.dpr)
         wv.resize(w, h, dpr)
         wv.layout()
         << "{\"id\":" + id_j + ",\"ok\":true,\"width\":" + str(wv.cfg.viewport_w) + ",\"height\":" + str(wv.cfg.viewport_h) + "}"
     }
     if meth == "set_dark_mode" {
-        dk := rpc_get_bool(&doc, params, "dark", false)
+        dk := rpc_get_bool(doc, params, "dark", false)
         wv.set_dark_mode(dk)
         wv.layout()
         << rpc_ok_bool(id_j, "dark_mode", wv.page_dark)
     }
     if meth == "set_zoom" {
-        pct := rpc_get_int(&doc, params, "zoom_pct", 100)
+        pct := rpc_get_int(doc, params, "zoom_pct", 100)
         wv.set_zoom(pct)
         wv.layout()
         << "{\"id\":" + id_j + ",\"ok\":true,\"zoom_pct\":" + str(wv.cfg.zoom_pct) + "}"
     }
     if meth == "add_policy" {
-        pat := rpc_get_str(&doc, params, "pattern", "")
-        act := rpc_get_int(&doc, params, "action", ENG_ACT_BLOCK)
-        hn := rpc_get_str(&doc, params, "hdr_name", "")
-        hv := rpc_get_str(&doc, params, "hdr_val", "")
+        pat := rpc_get_str(doc, params, "pattern", "")
+        act := rpc_get_int(doc, params, "action", ENG_ACT_BLOCK)
+        hn := rpc_get_str(doc, params, "hdr_name", "")
+        hv := rpc_get_str(doc, params, "hdr_val", "")
         wv.add_net_policy(pat + "", act, hn + "", hv + "")
         << rpc_ok_bool(id_j, "added", pat.len > 0)
     }
     if meth == "add_user_script" {
-        pat := rpc_get_str(&doc, params, "pattern", "*")
-        code := rpc_get_str(&doc, params, "code", "")
-        ra := rpc_get_int(&doc, params, "run_at", ENG_RUN_DOC_START)
+        pat := rpc_get_str(doc, params, "pattern", "*")
+        code := rpc_get_str(doc, params, "code", "")
+        ra := rpc_get_int(doc, params, "run_at", ENG_RUN_DOC_START)
         wv.add_user_script(pat + "", code + "", ra)
         << rpc_ok_bool(id_j, "added", code.len > 0)
     }
     if meth == "add_user_style" {
-        pat := rpc_get_str(&doc, params, "pattern", "*")
-        css := rpc_get_str(&doc, params, "css", "")
+        pat := rpc_get_str(doc, params, "pattern", "*")
+        css := rpc_get_str(doc, params, "css", "")
         wv.add_user_style(pat + "", css + "")
         << rpc_ok_bool(id_j, "added", css.len > 0)
     }
     if meth == "register_route" {
-        pfx := rpc_get_str(&doc, params, "prefix", "")
-        mime := rpc_get_str(&doc, params, "mime", "text/html")
-        body := rpc_get_str(&doc, params, "body", "")
+        pfx := rpc_get_str(doc, params, "prefix", "")
+        mime := rpc_get_str(doc, params, "mime", "text/html")
+        body := rpc_get_str(doc, params, "body", "")
         wv.register_route(pfx + "", mime + "", body + "")
         << rpc_ok_bool(id_j, "registered", pfx.len > 0)
     }
     if meth == "set_cookie" {
-        dom := rpc_get_str(&doc, params, "domain", "")
-        pth := rpc_get_str(&doc, params, "path", "/")
-        nm := rpc_get_str(&doc, params, "name", "")
-        val := rpc_get_str(&doc, params, "value", "")
-        sec := rpc_get_bool(&doc, params, "secure", false)
-        ho := rpc_get_bool(&doc, params, "http_only", false)
+        dom := rpc_get_str(doc, params, "domain", "")
+        pth := rpc_get_str(doc, params, "path", "/")
+        nm := rpc_get_str(doc, params, "name", "")
+        val := rpc_get_str(doc, params, "value", "")
+        sec := rpc_get_bool(doc, params, "secure", false)
+        ho := rpc_get_bool(doc, params, "http_only", false)
         wv.set_cookie(dom + "", pth + "", nm + "", val + "", sec, ho)
         << "{\"id\":" + id_j + ",\"ok\":true,\"cookie_count\":" + str(wv.cookie_count()) + "}"
     }
@@ -243,19 +247,19 @@ pub fn engine_rpc_dispatch_line(
         << "{\"id\":" + id_j + ",\"ok\":true,\"messages\":[" + arr + "]}"
     }
     if meth == "emit_host_event" {
-        ev := rpc_get_str(&doc, params, "event", "")
-        pl := rpc_get_str(&doc, params, "payload", "")
+        ev := rpc_get_str(doc, params, "event", "")
+        pl := rpc_get_str(doc, params, "payload", "")
         wv.emit_host_event(ev + "", pl + "")
         << rpc_ok_bool(id_j, "emitted", ev.len > 0)
     }
     if meth == "tick" {
-        dt := rpc_get_int(&doc, params, "dt_ms", 16)
+        dt := rpc_get_int(doc, params, "dt_ms", 16)
         ch := wv.tick(dt)
         wv.layout()
         << rpc_ok_bool(id_j, "changed", ch)
     }
     if meth == "screenshot" {
-        sp := rpc_get_str(&doc, params, "path", "")
+        sp := rpc_get_str(doc, params, "path", "")
         if sp.len == 0 || hcore.br_index_of(&sp, "..", 0) >= 0 {
             << rpc_err(id_j, "invalid screenshot path")
         }
@@ -294,7 +298,99 @@ pub fn engine_rpc_dispatch_line(
         t := wv.text_content()
         << "{\"id\":" + id_j + ",\"ok\":true,\"text\":\"" + eng_json_escape(&t) + "\"}"
     }
+    if meth == "back" {
+        ok := wv.go_back()
+        wv.layout()
+        << "{\"id\":" + id_j + ",\"ok\":true,\"navigated\":" + hcore.aq_sel_s(ok, "true", "false") +
+            ",\"url\":\"" + eng_json_escape(&wv.url) + "\"}"
+    }
+    if meth == "forward" {
+        ok := wv.go_forward()
+        wv.layout()
+        << "{\"id\":" + id_j + ",\"ok\":true,\"navigated\":" + hcore.aq_sel_s(ok, "true", "false") +
+            ",\"url\":\"" + eng_json_escape(&wv.url) + "\"}"
+    }
+    if meth == "reload" {
+        ok := wv.reload()
+        wv.layout()
+        << "{\"id\":" + id_j + ",\"ok\":true,\"navigated\":" + hcore.aq_sel_s(ok, "true", "false") +
+            ",\"url\":\"" + eng_json_escape(&wv.url) + "\"}"
+    }
+    if meth == "query_all" {
+        sel := rpc_get_str(doc, params, "selector", "")
+        lim := rpc_get_int(doc, params, "limit", 50)
+        if sel.len == 0 { << rpc_err(id_j, "missing selector") }
+        elems := wv.query_selector_all_json(&sel, lim)
+        << "{\"id\":" + id_j + ",\"ok\":true,\"elements\":" + elems + "}"
+    }
+    if meth == "click_selector" {
+        sel := rpc_get_str(doc, params, "selector", "")
+        if sel.len == 0 { << rpc_err(id_j, "missing selector") }
+        ok := wv.click_selector(&sel)
+        wv.layout()
+        << "{\"id\":" + id_j + ",\"ok\":true,\"clicked\":" + hcore.aq_sel_s(ok, "true", "false") +
+            ",\"url\":\"" + eng_json_escape(&wv.url) + "\"}"
+    }
+    if meth == "fill_selector" {
+        sel := rpc_get_str(doc, params, "selector", "")
+        val := rpc_get_str(doc, params, "value", "")
+        if sel.len == 0 { << rpc_err(id_j, "missing selector") }
+        ok := wv.fill_selector(&sel, &val)
+        wv.layout()
+        << rpc_ok_bool(id_j, "filled", ok)
+    }
+    if meth == "set_form_factor" {
+        preset := rpc_get_str(doc, params, "preset", "")
+        ok := wv.set_form_factor(&preset)
+        wv.layout()
+        ff_n := engine_form_factor_name(wv.cfg.form_factor)
+        << "{\"id\":" + id_j + ",\"ok\":true,\"changed\":" + hcore.aq_sel_s(ok, "true", "false") +
+            ",\"form_factor\":\"" + eng_json_escape(&ff_n) + "\"" +
+            ",\"width\":" + str(wv.cfg.viewport_w) +
+            ",\"height\":" + str(wv.cfg.viewport_h) + "}"
+    }
+    if meth == "clear_policies" {
+        wv.clear_net_policies()
+        << rpc_ok_bool(id_j, "cleared", true)
+    }
+    if meth == "register_route_file" {
+        pfx := rpc_get_str(doc, params, "prefix", "")
+        pth := rpc_get_str(doc, params, "path", "")
+        if pfx.len == 0 || pth.len == 0 { << rpc_err(id_j, "missing prefix or path") }
+        ok := wv.register_route_file(pfx + "", pth + "")
+        << rpc_ok_bool(id_j, "registered", ok)
+    }
     << rpc_err(id_j, "unknown_method: " + meth)
+}
+
+pub fn engine_rpc_dispatch_line(
+    wv $&WebView,
+    fonts $&EngineFonts,
+    fonts_loaded $&bool,
+    line &string,
+    out_quit $&bool
+) string {
+    *out_quit = false
+    tr := strings.trim_space(line)
+    if tr.len == 0 { << "" }
+    doc := json.parse_max(&tr, 1048576)
+    if !doc.ok() {
+        << rpc_err("null", "parse_error: " + doc.error())
+    }
+    root := doc.root()
+    if !doc.is_dict(root) {
+        << rpc_err("null", "request must be JSON object")
+    }
+    id_j := rpc_id_json(&doc, root)
+    meth := rpc_get_str(&doc, root, "method", "")
+    if meth.len == 0 {
+        << rpc_err(id_j, "missing method")
+    }
+    $params := doc.get(root, "params")
+    if params < 0 || !doc.is_dict(params) {
+        params = root
+    }
+    << rpc_dispatch_page_method(wv, fonts, fonts_loaded, &doc, id_j, meth, params, out_quit)
 }
 
 pub fn engine_rpc_serve_stdio(wv $&WebView) int {
@@ -323,6 +419,419 @@ pub fn engine_rpc_serve_stdio(wv $&WebView) int {
                 rem := buf + ""
                 buf = ""
                 resp := engine_rpc_dispatch_line(wv, $&fonts, $&fonts_loaded, &rem, $&quit)
+                if resp.len > 0 {
+                    _ := hplat.host_stdio_write(resp + "\n")
+                }
+            }
+            <-
+        }
+        buf.push_str(chunk)
+    }
+    << 0
+}
+
+pub fn engine_rpc_session_new(
+    base_cfg EngineConfig,
+    profile_dir string,
+    is_private bool
+) EngineRpcSession {
+    fonts := engine_fonts_empty() >>> (err) {
+        >> errors.new(err.msg())
+    }
+    cfg_saved := eng_clone_config(&base_cfg)
+    $ctx0 := engine_context_new(profile_dir + "", is_private)
+    $wv0 := ctx0.spawn_webview(base_cfg)
+    << EngineRpcSession{
+        base_cfg: cfg_saved,
+        contexts: [ctx0],
+        context_ids: [1],
+        ctx_open: [true],
+        next_ctx_id: 2,
+        pages: [wv0],
+        page_ids: [1],
+        page_ctx_ids: [1],
+        page_open: [true],
+        active_page_idx: 0,
+        next_page_id: 2,
+        fonts: fonts,
+        fonts_loaded: false
+    }
+}
+
+fn rpc_find_open_ctx_idx(s &EngineRpcSession, cid int) int {
+    for i in 0:s.contexts.len {
+        if i < s.ctx_open.len && s.ctx_open[i] && s.context_ids[i] == cid {
+            << i
+        }
+    }
+    << -1
+}
+
+fn rpc_find_open_page_idx(s &EngineRpcSession, pid int) int {
+    for i in 0:s.pages.len {
+        if i < s.page_open.len && s.page_open[i] && s.page_ids[i] == pid {
+            << i
+        }
+    }
+    << -1
+}
+
+fn rpc_open_context_count(s &EngineRpcSession) int {
+    $cnt := 0
+    for i in 0:s.ctx_open.len {
+        if s.ctx_open[i] { cnt += 1 }
+    }
+    << cnt
+}
+
+fn rpc_open_page_count(s &EngineRpcSession) int {
+    $cnt := 0
+    for i in 0:s.page_open.len {
+        if s.page_open[i] { cnt += 1 }
+    }
+    << cnt
+}
+
+fn rpc_first_open_ctx_id(s &EngineRpcSession) int {
+    for i in 0:s.ctx_open.len {
+        if s.ctx_open[i] { << s.context_ids[i] }
+    }
+    << -1
+}
+
+fn rpc_first_open_page_idx(s &EngineRpcSession) int {
+    for i in 0:s.page_open.len {
+        if s.page_open[i] { << i }
+    }
+    << -1
+}
+
+pub fn (s $&EngineRpcSession) add_default_policy(pattern string, action int, hdr_name string, hdr_val string) {
+    if s.contexts.len > 0 && s.ctx_open[0] {
+        c0 := $&s.contexts[0]
+        c0.add_net_policy(pattern + "", action, hdr_name + "", hdr_val + "")
+    }
+    if s.pages.len > 0 && s.page_open[0] {
+        p0 := $&s.pages[0]
+        p0.add_net_policy(pattern + "", action, hdr_name + "", hdr_val + "")
+    }
+}
+
+pub fn (s $&EngineRpcSession) add_default_user_script(pattern string, code string, run_at int) {
+    if s.contexts.len > 0 && s.ctx_open[0] {
+        c0 := $&s.contexts[0]
+        c0.add_user_script(pattern + "", code + "", run_at)
+    }
+    if s.pages.len > 0 && s.page_open[0] {
+        p0 := $&s.pages[0]
+        p0.add_user_script(pattern + "", code + "", run_at)
+    }
+}
+
+pub fn (s $&EngineRpcSession) add_default_user_style(pattern string, css string) {
+    if s.contexts.len > 0 && s.ctx_open[0] {
+        c0 := $&s.contexts[0]
+        c0.add_user_style(pattern + "", css + "")
+    }
+    if s.pages.len > 0 && s.page_open[0] {
+        p0 := $&s.pages[0]
+        p0.add_user_style(pattern + "", css + "")
+    }
+}
+
+fn rpc_sync_page_to_ctx_idx(s $&EngineRpcSession, pi int, ci int) {
+    if ci < 0 || ci >= s.contexts.len || pi < 0 || pi >= s.pages.len { << }
+    if s.contexts[ci].is_private || s.pages[pi].cfg.is_private { << }
+    $cks := []hcore.AqHttpCookie{}
+    for ki in 0:s.pages[pi].cookies.len {
+        c := &s.pages[pi].cookies[ki]
+        cks.push(hcore.AqHttpCookie{
+            domain: c.domain + "", path: c.path + "", name: c.name + "", val: c.val + "",
+            secure: c.secure, http_only: c.http_only, host_only: c.host_only
+        })
+    }
+    c_mut := $&s.contexts[ci]
+    for ki in 0:cks.len {
+        c := &cks[ki]
+        c_mut.set_cookie(c.domain + "", c.path + "", c.name + "", c.val + "", c.secure, c.http_only)
+    }
+}
+
+pub fn (s $&EngineRpcSession) close_all() {
+    for pi in 0:s.pages.len {
+        if pi < s.page_open.len && s.page_open[pi] {
+            ci := rpc_find_open_ctx_idx(s, s.page_ctx_ids[pi])
+            if ci >= 0 && !s.contexts[ci].is_private && !s.pages[pi].cfg.is_private {
+                rpc_sync_page_to_ctx_idx(s, pi, ci)
+                _ := s.contexts[ci].save_state()
+            }
+            pm := $&s.pages[pi]
+            pm.close()
+            s.page_open[pi] = false
+        }
+    }
+    s.active_page_idx = -1
+}
+
+pub fn (s $&EngineRpcSession) dispatch_line(line &string, out_quit $&bool) string {
+    *out_quit = false
+    tr := strings.trim_space(line)
+    if tr.len == 0 { << "" }
+    doc := json.parse_max(&tr, 1048576)
+    if !doc.ok() {
+        << rpc_err("null", "parse_error: " + doc.error())
+    }
+    root := doc.root()
+    if !doc.is_dict(root) {
+        << rpc_err("null", "request must be JSON object")
+    }
+    id_j := rpc_id_json(&doc, root)
+    meth := rpc_get_str(&doc, root, "method", "")
+    if meth.len == 0 {
+        << rpc_err(id_j, "missing method")
+    }
+    $params := doc.get(root, "params")
+    if params < 0 || !doc.is_dict(params) {
+        params = root
+    }
+
+    if meth == "ping" {
+        oc := rpc_open_context_count(s)
+        op := rpc_open_page_count(s)
+        << "{\"id\":" + id_j + ",\"ok\":true,\"pong\":true,\"version\":\"0.2.0\",\"multi_page\":true,\"contexts\":" + str(oc) + ",\"pages\":" + str(op) + "}"
+    }
+    if meth == "quit" {
+        s.close_all()
+        *out_quit = true
+        << rpc_ok_bool(id_j, "bye", true)
+    }
+    if meth == "new_context" {
+        if rpc_open_context_count(s) >= RPC_MAX_CONTEXTS {
+            << rpc_err(id_j, "max_contexts_reached")
+        }
+        prof := rpc_get_str(&doc, params, "profile_dir", "")
+        is_priv := rpc_get_bool(&doc, params, "is_private", false)
+        cid := s.next_ctx_id
+        s.next_ctx_id += 1
+        $slot := -1
+        for i in 0:s.ctx_open.len {
+            if !s.ctx_open[i] {
+                slot = i
+                <-
+            }
+        }
+        if slot >= 0 {
+            s.contexts[slot] = engine_context_new(prof + "", is_priv)
+            s.context_ids[slot] = cid
+            s.ctx_open[slot] = true
+        } else {
+            s.contexts.push(engine_context_new(prof + "", is_priv))
+            s.context_ids.push(cid)
+            s.ctx_open.push(true)
+        }
+        << "{\"id\":" + id_j + ",\"ok\":true,\"context_id\":" + str(cid) +
+            ",\"is_private\":" + hcore.aq_sel_s(is_priv, "true", "false") + "}"
+    }
+    if meth == "list_contexts" {
+        $arr := ""
+        for i in 0:s.contexts.len {
+            if i < s.ctx_open.len && s.ctx_open[i] {
+                if arr.len > 0 { arr.push_str(",") }
+                c := &s.contexts[i]
+                arr = arr + "{\"context_id\":" + str(s.context_ids[i]) +
+                    ",\"is_private\":" + hcore.aq_sel_s(c.is_private, "true", "false") +
+                    ",\"cookie_count\":" + str(c.cookies.len) +
+                    ",\"policy_count\":" + str(c.net_rules.len) +
+                    ",\"views_spawned\":" + str(c.views_spawned) + "}"
+            }
+        }
+        << "{\"id\":" + id_j + ",\"ok\":true,\"contexts\":[" + arr + "]}"
+    }
+    if meth == "close_context" {
+        cid := rpc_get_int(&doc, params, "context_id", -1)
+        ci := rpc_find_open_ctx_idx(s, cid)
+        if ci < 0 { << rpc_err(id_j, "context_not_found") }
+        if rpc_open_context_count(s) <= 1 {
+            << rpc_err(id_j, "cannot_close_last_context")
+        }
+        for pi in 0:s.pages.len {
+            if pi < s.page_open.len && s.page_open[pi] && s.page_ctx_ids[pi] == cid {
+                rpc_sync_page_to_ctx_idx(s, pi, ci)
+                pm := $&s.pages[pi]
+                pm.close()
+                s.page_open[pi] = false
+            }
+        }
+        _ := s.contexts[ci].save_state()
+        s.ctx_open[ci] = false
+        if s.active_page_idx < 0 || s.active_page_idx >= s.page_open.len || !s.page_open[s.active_page_idx] {
+            s.active_page_idx = rpc_first_open_page_idx(s)
+        }
+        << rpc_ok_bool(id_j, "closed", true)
+    }
+    if meth == "new_page" {
+        if rpc_open_page_count(s) >= RPC_MAX_PAGES {
+            << rpc_err(id_j, "max_pages_reached")
+        }
+        $cid := rpc_get_int(&doc, params, "context_id", -1)
+        if cid < 0 { cid = rpc_first_open_ctx_id(s) }
+        ci := rpc_find_open_ctx_idx(s, cid)
+        if ci < 0 { << rpc_err(id_j, "context_not_found") }
+        ff_p := rpc_get_str(&doc, params, "form_factor", "")
+        u_p := rpc_get_str(&doc, params, "url", "")
+        act_p := rpc_get_bool(&doc, params, "activate", true)
+        pid := s.next_page_id
+        s.next_page_id += 1
+        $slot := -1
+        for i in 0:s.page_open.len {
+            if !s.page_open[i] {
+                slot = i
+                <-
+            }
+        }
+        $target_slot := slot
+        if slot >= 0 {
+            ctx_sp := $&s.contexts[ci]
+            s.pages[slot] = ctx_sp.spawn_webview(eng_clone_config(&s.base_cfg))
+            s.page_ids[slot] = pid
+            s.page_ctx_ids[slot] = cid
+            s.page_open[slot] = true
+        } else {
+            ctx_sp := $&s.contexts[ci]
+            s.pages.push(ctx_sp.spawn_webview(eng_clone_config(&s.base_cfg)))
+            s.page_ids.push(pid)
+            s.page_ctx_ids.push(cid)
+            s.page_open.push(true)
+            target_slot = s.pages.len - 1
+        }
+        p_mut := $&s.pages[target_slot]
+        if ff_p.len > 0 {
+            _ := p_mut.set_form_factor(&ff_p)
+        }
+        if u_p.len > 0 {
+            _ := p_mut.navigate(u_p + "")
+            p_mut.layout()
+        }
+        final_u := p_mut.url + ""
+        if act_p || s.active_page_idx < 0 { s.active_page_idx = target_slot }
+        << "{\"id\":" + id_j + ",\"ok\":true,\"page_id\":" + str(pid) + ",\"context_id\":" + str(cid) +
+            ",\"url\":\"" + eng_json_escape(&final_u) + "\"}"
+    }
+    if meth == "list_pages" {
+        $arr := ""
+        for i in 0:s.pages.len {
+            if i < s.page_open.len && s.page_open[i] {
+                if arr.len > 0 { arr.push_str(",") }
+                p := &s.pages[i]
+                h_n := engine_health_name(p.health_st.status)
+                ff_n := engine_form_factor_name(p.cfg.form_factor)
+                is_act := i == s.active_page_idx
+                arr = arr + "{\"page_id\":" + str(s.page_ids[i]) +
+                    ",\"context_id\":" + str(s.page_ctx_ids[i]) +
+                    ",\"active\":" + hcore.aq_sel_s(is_act, "true", "false") +
+                    ",\"url\":\"" + eng_json_escape(&p.url) + "\"" +
+                    ",\"title\":\"" + eng_json_escape(&p.title) + "\"" +
+                    ",\"health\":\"" + h_n + "\"" +
+                    ",\"form_factor\":\"" + ff_n + "\"}"
+            }
+        }
+        << "{\"id\":" + id_j + ",\"ok\":true,\"pages\":[" + arr + "]}"
+    }
+    if meth == "switch_page" {
+        pid := rpc_get_int(&doc, params, "page_id", -1)
+        pi := rpc_find_open_page_idx(s, pid)
+        if pi < 0 { << rpc_err(id_j, "page_not_found") }
+        s.active_page_idx = pi
+        << "{\"id\":" + id_j + ",\"ok\":true,\"page_id\":" + str(pid) + "}"
+    }
+    if meth == "close_page" {
+        pid := rpc_get_int(&doc, params, "page_id", -1)
+        pi := rpc_find_open_page_idx(s, pid)
+        if pi < 0 { << rpc_err(id_j, "page_not_found") }
+        cid := s.page_ctx_ids[pi]
+        ci := rpc_find_open_ctx_idx(s, cid)
+        if ci >= 0 && !s.contexts[ci].is_private && !s.pages[pi].cfg.is_private {
+            rpc_sync_page_to_ctx_idx(s, pi, ci)
+            _ := s.contexts[ci].save_state()
+        }
+        pm := $&s.pages[pi]
+        pm.close()
+        s.page_open[pi] = false
+        if s.active_page_idx == pi {
+            s.active_page_idx = rpc_first_open_page_idx(s)
+        }
+        << rpc_ok_bool(id_j, "closed", true)
+    }
+    if meth == "sync_context" {
+        $pi := s.active_page_idx
+        req_pid := rpc_get_int(&doc, params, "page_id", -1)
+        if req_pid >= 0 {
+            pi = rpc_find_open_page_idx(s, req_pid)
+        }
+        if pi < 0 || pi >= s.page_open.len || !s.page_open[pi] {
+            << rpc_err(id_j, "page_not_found")
+        }
+        cid := s.page_ctx_ids[pi]
+        ci := rpc_find_open_ctx_idx(s, cid)
+        if ci < 0 { << rpc_err(id_j, "context_not_found") }
+        if !s.contexts[ci].is_private && !s.pages[pi].cfg.is_private {
+            rpc_sync_page_to_ctx_idx(s, pi, ci)
+            _ := s.contexts[ci].save_state()
+            $ctx_cks := []hcore.AqHttpCookie{}
+            for ki in 0:s.contexts[ci].cookies.len {
+                c := &s.contexts[ci].cookies[ki]
+                ctx_cks.push(hcore.AqHttpCookie{
+                    domain: c.domain + "", path: c.path + "", name: c.name + "", val: c.val + "",
+                    secure: c.secure, http_only: c.http_only, host_only: c.host_only
+                })
+            }
+            for pj in 0:s.pages.len {
+                if pj < s.page_open.len && s.page_open[pj] && s.page_ctx_ids[pj] == cid && pj != pi && !s.pages[pj].cfg.is_private {
+                    pj_mut := $&s.pages[pj]
+                    for ki in 0:ctx_cks.len {
+                        c := &ctx_cks[ki]
+                        pj_mut.set_cookie(c.domain + "", c.path + "", c.name + "", c.val + "", c.secure, c.http_only)
+                    }
+                }
+            }
+        }
+        << "{\"id\":" + id_j + ",\"ok\":true,\"context_id\":" + str(cid) + ",\"cookie_count\":" + str(s.contexts[ci].cookies.len) + "}"
+    }
+
+    $target_pi := s.active_page_idx
+    req_pid := rpc_get_int(&doc, params, "page_id", -1)
+    if req_pid >= 0 {
+        target_pi = rpc_find_open_page_idx(s, req_pid)
+        if target_pi < 0 {
+            << rpc_err(id_j, "page_not_found")
+        }
+    } else if target_pi < 0 || target_pi >= s.page_open.len || !s.page_open[target_pi] {
+        << rpc_err(id_j, "no_active_page")
+    }
+    << rpc_dispatch_page_method($&s.pages[target_pi], $&s.fonts, $&s.fonts_loaded, &doc, id_j, meth, params, out_quit)
+}
+
+pub fn (s $&EngineRpcSession) serve_stdio() int {
+    $buf := ""
+    $quit := false
+    while !quit {
+        $nl := hcore.br_index_of(&buf, "\n", 0)
+        while nl >= 0 {
+            line := buf[0:nl]
+            buf = buf[nl + 1 : buf.len]
+            resp := s.dispatch_line(&line, $&quit)
+            if resp.len > 0 {
+                if !hplat.host_stdio_write(resp + "\n") { << 1 }
+            }
+            if quit { << 0 }
+            nl = hcore.br_index_of(&buf, "\n", 0)
+        }
+        chunk := hplat.host_stdio_read(4096)
+        if chunk.len == 0 {
+            if buf.len > 0 {
+                rem := buf + ""
+                buf = ""
+                resp := s.dispatch_line(&rem, $&quit)
                 if resp.len > 0 {
                     _ := hplat.host_stdio_write(resp + "\n")
                 }

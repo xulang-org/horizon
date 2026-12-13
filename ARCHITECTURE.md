@@ -32,7 +32,7 @@ Packages strictly depend downward with zero cycles and zero external sibling che
 ## 2. Multi-Platform Abstraction (`platform/`)
 
 - **Capabilities (`platform/caps.xu`)**: `platform_caps()` exposes OS identity (`PLAT_MACOS`, `PLAT_LINUX`, `PLAT_WINDOWS`, `PLAT_XUOS`), window control side, HiDPI support, Wasm AArch64 baseline JIT availability, keyboard modifier label (`platform_mod_label()` -> `Cmd` vs `Ctrl`), and asset discovery (`platform_find_asset()` with `HORIZON_ASSETS`, executable-relative `assets/`, and OS system TTF fallbacks).
-- **Native Paths (`platform/paths.xu`)**: `platform_resolve_data_dir`, `platform_resolve_cache_dir`, and `platform_resolve_downloads_dir` map persistent state to native OS directories (`~/Library/...` on macOS, XDG dirs on Linux, `%LOCALAPPDATA%` / `%APPDATA%` / `%USERPROFILE%\Downloads` on Windows, `/tmp` on XUOS), with runtime override via `--profile-dir` / `HORIZON_PROFILE_DIR`.
+- **Native Paths (`platform/paths.xu`)**: `platform_resolve_data_dir`, `platform_resolve_cache_dir`, and `platform_resolve_downloads_dir` map persistent state (bookmarks, history, prefs, session, downloads, `horizon_ls.txt`, `cookies.tsv`) to native OS directories (`~/Library/...` on macOS, XDG dirs on Linux, `%LOCALAPPDATA%` / `%APPDATA%` / `%USERPROFILE%\Downloads` on Windows, `/tmp` on XUOS), with runtime override via `--profile-dir` / `HORIZON_PROFILE_DIR`. All persistent browser and engine writes use `atomic_write_file`.
 - **Desktop & OS Backends**:
   - `platform/desktop.xu`: `#window` + `#audio/stream` + SDL3 dynamic symbol lookup across macOS (`libSDL3.dylib`), multi-distro Linux (`libSDL3.so.0` / Debian/Fedora/Arch paths), and Windows (`SDL3.dll`).
   - `platform/cancel.xu`: Crash-safe `atomic_write_file` (`.tmp` write + atomic rename on hosted systems) and cancellation polling.
@@ -62,8 +62,8 @@ Packages strictly depend downward with zero cycles and zero external sibling che
 - **Session Context, Storage, Query & Stdio RPC (`engine/storage.xu`, `engine/context.xu`, `engine/rpc.xu`)**:
   - `EngineContext` shares cookie jars, `BrHttpCache`, network policy rules, and user scripts/styles across isolated child `WebView` instances.
   - `storage.xu` persists cookies and `localStorage` via crash-safe atomic TSV files (`atomic_write_file`) and exposes MIME mapping (`eng_mime_for_path`).
-  - `webview.xu` provides `query_selector`, `query_selector_all`, `wait_for_selector`, `register_route_file`, `set_cookie`, and `export_har_json`.
-  - `engine/rpc.xu` exposes a 25-method NDJSON stdio RPC daemon (`horizon --serve-stdio`) with lazy font loading for sub-10ms non-render queries (`examples/rpc_client.py`).
+  - `webview.xu` provides `query_selector_*`, `query_selector_all_json`, `wait_for_selector`, `click_selector`, `fill_selector`, `set_form_factor`, `reload`, `register_route_file`, `set_cookie`, and `export_har_json`.
+  - `engine/rpc.xu` provides `EngineRpcSession` for multi-context (`<= 16`), multi-page (`<= 32`) NDJSON stdio RPC automation (`horizon --serve-stdio`, [RPC_PROTOCOL.md](RPC_PROTOCOL.md)) with lazy font loading and Python/Node.js SDK clients (`examples/rpc_client.py`, `examples/rpc_client.mjs`).
 
 ## 5. Browser Shell HA Parity (`browser/`)
 

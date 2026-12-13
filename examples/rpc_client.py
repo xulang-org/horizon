@@ -106,6 +106,57 @@ def main() -> int:
 
         har = cli.call("har")
         assert har["har"]["log"]["version"] == "1.2"
+
+        # M7 selector actions, form-factor switching, and history
+        cli.call("register_route", {
+            "prefix": "app://form",
+            "mime": "text/html",
+            "body": (
+                "<!doctype html><html><head><title>Form</title></head><body>"
+                "<input id='user' value=''><button id='btn'>Go</button>"
+                "<ul id='items'><li class='it'>First</li><li class='it'>Second</li></ul>"
+                "<a id='next' href='app://done'>Done</a>"
+                "<script>"
+                "window.__evs=[];"
+                "document.getElementById('user').addEventListener('change', function(){ window.__evs.push('chg'); });"
+                "</script></body></html>"
+            ),
+        })
+        cli.call("register_route", {"prefix": "app://done", "mime": "text/html", "body": "<h1>DonePage</h1>"})
+        cli.call("navigate", {"url": "app://form"})
+        assert cli.call("fill_selector", {"selector": "#user", "value": "Ada"})["filled"] is True
+        assert cli.call("eval_js", {"code": "window.__evs.join(',')"})["result"] == "chg"
+        qa = cli.call("query_all", {"selector": "li.it"})
+        assert len(qa["elements"]) == 2 and qa["elements"][1]["text"] == "Second"
+
+        assert cli.call("click_selector", {"selector": "#next"})["url"] == "app://done"
+        assert cli.call("back")["url"] == "app://form"
+        assert cli.call("forward")["url"] == "app://done"
+        assert cli.call("reload")["navigated"] is True
+
+        ff = cli.call("set_form_factor", {"preset": "tablet"})
+        assert ff["changed"] is True and ff["form_factor"] == "tablet" and ff["width"] == 820
+
+        # M7 multi-page & isolated private context verification
+        cli.call("set_cookie", {"domain": "app.test", "path": "/", "name": "sid", "value": "pub1"})
+        sync_r = cli.call("sync_context", {})
+        assert sync_r["cookie_count"] == 1
+
+        p2 = cli.call("new_page", {"context_id": 1, "form_factor": "desktop"})
+        p2_id = p2["page_id"]
+        assert cli.call("eval_js", {"page_id": p2_id, "code": "1"})["ok"] is True
+
+        priv_ctx = cli.call("new_context", {"is_private": True})
+        priv_cid = priv_ctx["context_id"]
+        p3 = cli.call("new_page", {"context_id": priv_cid, "url": "app://done"})
+        p3_id = p3["page_id"]
+        assert cli.call("diagnostics", {"page_id": p3_id})["ok"] is True
+        assert len(cli.call("list_pages")["pages"]) == 3
+
+        assert cli.call("switch_page", {"page_id": 1})["page_id"] == 1
+        assert cli.call("close_page", {"page_id": p3_id})["closed"] is True
+        assert cli.call("close_page", {"page_id": p2_id})["closed"] is True
+        assert cli.call("close_context", {"context_id": priv_cid})["closed"] is True
     finally:
         rc = cli.close()
 

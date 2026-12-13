@@ -1363,3 +1363,178 @@ pub fn (v &WebView) export_har_json() string {
     }
     << "{\"log\":{\"version\":\"1.2\",\"creator\":{\"name\":\"Horizon\",\"version\":\"0.2.0\"},\"entries\":[" + entries + "]}}"
 }
+
+pub fn (v $&WebView) reload() bool {
+    if v.url.len == 0 { << false }
+    << eng_navigate_internal(v, v.url + "", false, false)
+}
+
+pub fn (v $&WebView) set_form_factor(preset &string) bool {
+    p_trim := strings.trim_space(preset)
+    p_low := hcore.br_to_lower_ascii(&p_trim)
+    if p_low == "desktop" {
+        v.cfg.form_factor = ENG_FORM_DESKTOP
+        v.cfg.touch_enabled = false
+        v.resize(1280, 800, 1)
+        << true
+    }
+    if p_low == "mobile" {
+        v.cfg.form_factor = ENG_FORM_MOBILE
+        v.cfg.touch_enabled = true
+        v.resize(390, 844, 2)
+        << true
+    }
+    if p_low == "tablet" {
+        v.cfg.form_factor = ENG_FORM_TABLET
+        v.cfg.touch_enabled = true
+        v.resize(820, 1180, 2)
+        << true
+    }
+    if p_low == "headless" || p_low == "embedded" {
+        v.cfg.form_factor = ENG_FORM_EMBEDDED
+        v.cfg.touch_enabled = false
+        v.resize(1280, 800, 1)
+        << true
+    }
+    << false
+}
+
+pub fn (v $&WebView) click_selector(sel &string) bool {
+    nid := v.query_selector_nid(sel)
+    if nid < 0 || nid >= v.js_vm.dom.nodes.len { << false }
+    tag_l := hcore.br_to_lower_ascii(&v.js_vm.dom.nodes[nid].tag)
+    if tag_l == "input" {
+        type_raw := hdom.js_dom_get_attr(&v.js_vm.dom, nid, "type")
+        type_l := hcore.br_to_lower_ascii(&type_raw)
+        if type_l == "checkbox" {
+            if hdom.js_dom_has_attr(&v.js_vm.dom, nid, "checked") {
+                hdom.js_dom_remove_attr($&v.js_vm.dom, nid, "checked")
+            } else {
+                hdom.js_dom_set_attr($&v.js_vm.dom, nid, "checked", "checked")
+            }
+            v.js_vm.dom.dirty = true
+        }
+    }
+    $href := ""
+    $cur_id := nid
+    for _ in 0:6 {
+        if cur_id < 0 || cur_id >= v.js_vm.dom.nodes.len { <- }
+        ct_l := hcore.br_to_lower_ascii(&v.js_vm.dom.nodes[cur_id].tag)
+        if ct_l == "a" && hdom.js_dom_has_attr(&v.js_vm.dom, cur_id, "href") {
+            href = hdom.js_dom_get_attr(&v.js_vm.dom, cur_id, "href")
+            <-
+        }
+        cur_id = v.js_vm.dom.nodes[cur_id].parent
+    }
+    $prevented := false
+    if v.cfg.enable_js && v.health_st.status != ENG_HEALTH_TRIPPED {
+        v.last_err = ""
+        prevented = hjs.js_dispatch_click($&v.js_vm, nid)
+        eng_collect_host_messages(v)
+        v.last_err = v.js_vm.last_err + ""
+        if v.last_err.len > 0 {
+            _ := eng_health_record_error($&v.health_st, &v.last_err, v.cfg.max_consecutive_errors)
+        } else if v.js_vm.dom.nodes.len > v.cfg.max_dom_nodes {
+            v.last_err = "dom_node_budget_exceeded"
+            _ := eng_health_record_error($&v.health_st, &v.last_err, v.cfg.max_consecutive_errors)
+        } else {
+            eng_health_record_ok($&v.health_st)
+        }
+        if v.js_vm.dom.dirty {
+            v.dom_html = hdom.js_dom_serialize(&v.js_vm.dom)
+            v.js_vm.dom.dirty = false
+            v.layout_dirty = true
+            eng_sync_title(v)
+        }
+        if v.js_vm.pending_nav.len > 0 {
+            pnav := v.js_vm.pending_nav + ""
+            v.js_vm.pending_nav = ""
+            res_p := hcore.br_resolve_url(&v.url, &pnav)
+            if res_p.len > 0 && hcore.br_is_allowed_target_url(&v.url, &res_p) {
+                << eng_navigate_internal(v, res_p, true, true)
+            }
+        }
+    } else if v.js_vm.dom.dirty {
+        v.dom_html = hdom.js_dom_serialize(&v.js_vm.dom)
+        v.js_vm.dom.dirty = false
+        v.layout_dirty = true
+    }
+    if !prevented && href.len > 0 {
+        if hcore.aq_starts_with(&href, "#") {
+            v.layout()
+            target_id := href[1:href.len]
+            for ai in 0:v.anchor_ids.len {
+                if v.anchor_ids[ai] == target_id {
+                    v.scroll_to(v.anchor_ys[ai])
+                    << true
+                }
+            }
+            << true
+        }
+        if eng_match_route(&v.routes, &href) >= 0 {
+            << eng_navigate_internal(v, href, true, true)
+        }
+        resolved := hcore.br_resolve_url(&v.url, &href)
+        if resolved.len > 0 {
+            << eng_navigate_internal(v, resolved, true, true)
+        }
+    }
+    << true
+}
+
+pub fn (v $&WebView) fill_selector(sel &string, val &string) bool {
+    nid := v.query_selector_nid(sel)
+    if nid < 0 || nid >= v.js_vm.dom.nodes.len { << false }
+    tag_l := hcore.br_to_lower_ascii(&v.js_vm.dom.nodes[nid].tag)
+    editable := tag_l == "input" || tag_l == "textarea" || tag_l == "select" || hdom.js_dom_has_attr(&v.js_vm.dom, nid, "contenteditable")
+    if !editable { << false }
+    hdom.js_dom_set_attr($&v.js_vm.dom, nid, "value", *val + "")
+    if v.cfg.enable_js && v.health_st.status != ENG_HEALTH_TRIPPED {
+        v.last_err = ""
+        hjs.js_dispatch_input($&v.js_vm, nid, *val + "")
+        _ := hjs.js_dispatch_event($&v.js_vm, nid, "change", "")
+        eng_collect_host_messages(v)
+        v.last_err = v.js_vm.last_err + ""
+        if v.last_err.len > 0 {
+            _ := eng_health_record_error($&v.health_st, &v.last_err, v.cfg.max_consecutive_errors)
+        } else if v.js_vm.dom.nodes.len > v.cfg.max_dom_nodes {
+            v.last_err = "dom_node_budget_exceeded"
+            _ := eng_health_record_error($&v.health_st, &v.last_err, v.cfg.max_consecutive_errors)
+        } else {
+            eng_health_record_ok($&v.health_st)
+        }
+    }
+    v.dom_html = hdom.js_dom_serialize(&v.js_vm.dom)
+    v.js_vm.dom.dirty = false
+    v.layout_dirty = true
+    eng_sync_title(v)
+    << true
+}
+
+pub fn (v &WebView) query_selector_all_json(sel &string, limit int) string {
+    if sel.len == 0 { << "[]" }
+    root_id := eng_dom_root_id(v)
+    if root_id < 0 { << "[]" }
+    hits := hdom.js_dom_query_all(&v.js_vm.dom, root_id, sel)
+    cap := hcore.aq_clamp_i(hcore.aq_sel_i(limit <= 0, 50, limit), 1, 200)
+    n := hcore.aq_min_i(hits.len, cap)
+    $arr := ""
+    for i in 0:n {
+        nid := hits[i]
+        if nid < 0 || nid >= v.js_vm.dom.nodes.len { -> }
+        if arr.len > 0 { arr.push_str(",") }
+        tag_s := v.js_vm.dom.nodes[nid].tag + ""
+        id_s := hdom.js_dom_get_attr(&v.js_vm.dom, nid, "id")
+        cls_s := hdom.js_dom_get_attr(&v.js_vm.dom, nid, "class")
+        txt_s := hdom.js_dom_get_text(&v.js_vm.dom, nid)
+        href_s := hdom.js_dom_get_attr(&v.js_vm.dom, nid, "href")
+        val_s := hdom.js_dom_get_attr(&v.js_vm.dom, nid, "value")
+        arr = arr + "{\"tag\":\"" + eng_json_escape(&tag_s) + "\"," +
+            "\"id\":\"" + eng_json_escape(&id_s) + "\"," +
+            "\"class\":\"" + eng_json_escape(&cls_s) + "\"," +
+            "\"text\":\"" + eng_json_escape(&txt_s) + "\"," +
+            "\"href\":\"" + eng_json_escape(&href_s) + "\"," +
+            "\"value\":\"" + eng_json_escape(&val_s) + "\"}"
+    }
+    << "[" + arr + "]"
+}

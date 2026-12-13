@@ -11082,6 +11082,178 @@ fn suite_m6_browser_shell_ha(fails $&int) {
     hbrowser.br_close_all_tabs_rtc($&d)
 }
 
+fn suite_m7_multi_context_rpc_and_actions(fails $&int) {
+    // 1. Profile-isolated atomic localStorage persistence
+    tmp_prof := "/tmp/horizon_m7_prof"
+    _ := hplat.platform_set_profile_dir(tmp_prof + "")
+    ls_p := hnet.br_tmp_path("horizon_ls.txt")
+    orig_u := "https://m7.test"
+    ks := ["token"]
+    vs := ["abc123"]
+    hnet.br_ls_save_origin(&orig_u, &ks, &vs)
+    $rk := []string{}
+    $rv := []string{}
+    hnet.br_ls_load_origin(&orig_u, $&rk, $&rv)
+    ls_ok := strings.contains(&ls_p, "horizon_m7_prof") &&
+        rk.len == 1 && rk[0] == "token" && rv.len == 1 && rv[0] == "abc123" &&
+        hnet.br_ls_count_all() == 1
+    hnet.br_ls_clear_all()
+    ls_clr := hnet.br_ls_count_all() == 0
+    _ := m2_rm_quiet(ls_p + "")
+    _ := hplat.platform_set_profile_dir("")
+    t_check("m7.atomic_profile_local_storage", ls_ok && ls_clr, fails)
+
+    // 2. WebView selector actions (fill_selector, click_selector, query_selector_all_json, set_form_factor, reload)
+    $wv := hengine.webview_new(hengine.engine_config_default())
+    html_m7 := "<!doctype html><html><head><title>M7</title></head><body>" +
+        "<input id='name' value='init'>" +
+        "<input id='agree' type='checkbox'>" +
+        "<a id='go' href='app://next'>Next</a>" +
+        "<ul><li class='item'>A</li><li class='item'>B</li></ul>" +
+        "<p id='log'></p>" +
+        "<script>" +
+        "window.__evs=[];" +
+        "var el=document.getElementById('name');" +
+        "el.addEventListener('input', function(){ window.__evs.push('in'); });" +
+        "el.addEventListener('change', function(){ window.__evs.push('ch'); document.getElementById('log').textContent=window.__evs.join(','); });" +
+        "</script></body></html>"
+    wv.register_route("app://form", "text/html", html_m7 + "")
+    wv.register_route("app://next", "text/html", "<html><head><title>Next</title></head><body><h1>NextPage</h1></body></html>")
+    _ := wv.navigate("app://form")
+    sel_name := "#name"
+    val_name := "Horizon"
+    filled := wv.fill_selector(&sel_name, &val_name)
+    val_attr := "value"
+    got_val := wv.query_selector_attr(&sel_name, &val_attr)
+    sel_log := "#log"
+    got_log := wv.query_selector_text(&sel_log)
+
+    sel_agree := "#agree"
+    chk_attr := "checked"
+    c1 := wv.click_selector(&sel_agree)
+    chk1 := wv.query_selector_attr(&sel_agree, &chk_attr)
+    c2 := wv.click_selector(&sel_agree)
+    chk2 := wv.query_selector_attr(&sel_agree, &chk_attr)
+
+    sel_li := "li.item"
+    qa_json := wv.query_selector_all_json(&sel_li, 10)
+    ff_mob := "mobile"
+    ff_ok := wv.set_form_factor(&ff_mob) &&
+        wv.cfg.form_factor == hengine.ENG_FORM_MOBILE &&
+        wv.cfg.touch_enabled &&
+        wv.cfg.viewport_w == 390
+
+    sel_go := "#go"
+    nav_clk := wv.click_selector(&sel_go) && wv.current_url() == "app://next"
+    back_ok := wv.go_back() && wv.current_url() == "app://form"
+    fwd_ok := wv.go_forward() && wv.current_url() == "app://next"
+    rel_ok := wv.reload() && wv.current_url() == "app://next"
+    wv.close()
+    act_ok := filled && got_val == "Horizon" && got_log == "in,ch" &&
+        c1 && chk1 == "checked" && c2 && chk2 == "" &&
+        strings.contains(&qa_json, "\"A\"") && strings.contains(&qa_json, "\"B\"") &&
+        ff_ok && nav_clk && back_ok && fwd_ok && rel_ok
+    t_check("m7.webview_selector_click_fill_and_query_all", act_ok, fails)
+
+    // 3. EngineRpcSession multi-page & isolated private context lifecycle
+    $sess := hengine.engine_rpc_session_new(hengine.engine_config_default(), "", false) >>> (err) {
+        _ := err
+        t_check("m7.rpc_session_multi_page_and_context_isolation", false, fails)
+        <<
+    }
+    $dq := false
+    l1 := "{\"id\":1,\"method\":\"set_cookie\",\"params\":{\"domain\":\"app.test\",\"name\":\"sid\",\"value\":\"pub1\"}}"
+    _ := sess.dispatch_line(&l1, $&dq)
+    l2 := "{\"id\":2,\"method\":\"sync_context\"}"
+    r2 := sess.dispatch_line(&l2, $&dq)
+    l3 := "{\"id\":3,\"method\":\"new_page\",\"params\":{\"context_id\":1}}"
+    r3 := sess.dispatch_line(&l3, $&dq)
+    page2_ck_ok := sess.pages.len >= 2 && sess.pages[1].cookie_count() == 1
+
+    l4 := "{\"id\":4,\"method\":\"new_context\",\"params\":{\"is_private\":true}}"
+    r4 := sess.dispatch_line(&l4, $&dq)
+    l5 := "{\"id\":5,\"method\":\"new_page\",\"params\":{\"context_id\":2}}"
+    r5 := sess.dispatch_line(&l5, $&dq)
+    l6 := "{\"id\":6,\"method\":\"set_cookie\",\"params\":{\"domain\":\"priv.test\",\"name\":\"p\",\"value\":\"secret\"}}"
+    _ := sess.dispatch_line(&l6, $&dq)
+    priv_iso := sess.pages.len >= 3 &&
+        sess.pages[2].cfg.is_private &&
+        sess.contexts[0].cookies.len == 1 &&
+        sess.pages[0].cookie_count() == 1
+
+    l7 := "{\"id\":7,\"method\":\"load_html\",\"params\":{\"page_id\":1,\"url\":\"app://p1\",\"html\":\"<h1 id='p1t'>PageOne</h1>\"}}"
+    _ := sess.dispatch_line(&l7, $&dq)
+    l8 := "{\"id\":8,\"method\":\"query\",\"params\":{\"page_id\":1,\"selector\":\"#p1t\"}}"
+    r8 := sess.dispatch_line(&l8, $&dq)
+    l9 := "{\"id\":9,\"method\":\"list_pages\"}"
+    r9 := sess.dispatch_line(&l9, $&dq)
+    l10 := "{\"id\":10,\"method\":\"switch_page\",\"params\":{\"page_id\":1}}"
+    r10 := sess.dispatch_line(&l10, $&dq)
+    l11 := "{\"id\":11,\"method\":\"close_page\",\"params\":{\"page_id\":2}}"
+    r11 := sess.dispatch_line(&l11, $&dq)
+    l12 := "{\"id\":12,\"method\":\"close_context\",\"params\":{\"context_id\":2}}"
+    r12 := sess.dispatch_line(&l12, $&dq)
+    l13 := "{\"id\":13,\"method\":\"quit\"}"
+    r13 := sess.dispatch_line(&l13, $&dq)
+
+    sess_ok := strings.contains(&r2, "\"cookie_count\":1") &&
+        strings.contains(&r3, "\"page_id\":2") && page2_ck_ok &&
+        strings.contains(&r4, "\"context_id\":2") &&
+        strings.contains(&r5, "\"page_id\":3") && priv_iso &&
+        strings.contains(&r8, "\"text\":\"PageOne\"") &&
+        strings.contains(&r9, "\"pages\":[") &&
+        strings.contains(&r10, "\"page_id\":1") &&
+        strings.contains(&r11, "\"closed\":true") &&
+        strings.contains(&r12, "\"closed\":true") &&
+        strings.contains(&r13, "\"bye\":true") && dq
+    t_check("m7.rpc_session_multi_page_and_context_isolation", sess_ok, fails)
+
+    // 4. RPC selector actions, route file, policies clear, form factor & history
+    $sess2 := hengine.engine_rpc_session_new(hengine.engine_config_default(), "", false) >>> (err) {
+        _ := err
+        t_check("m7.rpc_selector_actions_and_history", false, fails)
+        <<
+    }
+    rf_m7 := "/tmp/horizon_m7_route.html"
+    _ := hplat.atomic_write_file(rf_m7 + "", "<html><head><title>RF</title></head><body><input id='f' value=''><a id='l' href='app://rf2'>L</a><ul><li class='x'>X1</li></ul></body></html>")
+    $dq2 := false
+    a1 := "{\"id\":1,\"method\":\"register_route_file\",\"params\":{\"prefix\":\"app://rf1\",\"path\":\"" + rf_m7 + "\"}}"
+    b1 := sess2.dispatch_line(&a1, $&dq2)
+    a2 := "{\"id\":2,\"method\":\"register_route\",\"params\":{\"prefix\":\"app://rf2\",\"body\":\"<h1>RF2</h1>\"}}"
+    _ := sess2.dispatch_line(&a2, $&dq2)
+    a3 := "{\"id\":3,\"method\":\"navigate\",\"params\":{\"url\":\"app://rf1\"}}"
+    _ := sess2.dispatch_line(&a3, $&dq2)
+    a4 := "{\"id\":4,\"method\":\"fill_selector\",\"params\":{\"selector\":\"#f\",\"value\":\"Val\"}}"
+    b4 := sess2.dispatch_line(&a4, $&dq2)
+    a5 := "{\"id\":5,\"method\":\"query_all\",\"params\":{\"selector\":\"li.x\"}}"
+    b5 := sess2.dispatch_line(&a5, $&dq2)
+    a6 := "{\"id\":6,\"method\":\"click_selector\",\"params\":{\"selector\":\"#l\"}}"
+    b6 := sess2.dispatch_line(&a6, $&dq2)
+    a7 := "{\"id\":7,\"method\":\"back\"}"
+    b7 := sess2.dispatch_line(&a7, $&dq2)
+    a8 := "{\"id\":8,\"method\":\"forward\"}"
+    b8 := sess2.dispatch_line(&a8, $&dq2)
+    a9 := "{\"id\":9,\"method\":\"reload\"}"
+    b9 := sess2.dispatch_line(&a9, $&dq2)
+    a10 := "{\"id\":10,\"method\":\"set_form_factor\",\"params\":{\"preset\":\"tablet\"}}"
+    b10 := sess2.dispatch_line(&a10, $&dq2)
+    a11 := "{\"id\":11,\"method\":\"clear_policies\"}"
+    b11 := sess2.dispatch_line(&a11, $&dq2)
+    sess2.close_all()
+    _ := m2_rm_quiet(rf_m7 + "")
+
+    rpc_act_ok := strings.contains(&b1, "\"registered\":true") &&
+        strings.contains(&b4, "\"filled\":true") &&
+        strings.contains(&b5, "\"X1\"") &&
+        strings.contains(&b6, "\"url\":\"app://rf2\"") &&
+        strings.contains(&b7, "\"url\":\"app://rf1\"") &&
+        strings.contains(&b8, "\"url\":\"app://rf2\"") &&
+        strings.contains(&b9, "\"navigated\":true") &&
+        strings.contains(&b10, "\"form_factor\":\"tablet\"") &&
+        strings.contains(&b11, "\"cleared\":true")
+    t_check("m7.rpc_selector_actions_and_history", rpc_act_ok, fails)
+}
+
 fn main() int {
     $fails := 0
     suite_security_and_cookies($&fails)
@@ -11160,6 +11332,7 @@ fn main() int {
     suite_m3_multiplatform_and_multiend($&fails)
     suite_m5_sdk_storage_and_rpc($&fails)
     suite_m6_browser_shell_ha($&fails)
+    suite_m7_multi_context_rpc_and_actions($&fails)
     println("Total failed assertions: " + str(fails))
     if fails > 0 { << 1 }
     << 0
