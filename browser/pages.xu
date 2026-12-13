@@ -10,6 +10,7 @@ hwasm #"github.com/xulang-org/horizon/wasm"
 hnet #"github.com/xulang-org/horizon/net"
 hstyle #"github.com/xulang-org/horizon/style"
 hjs #"github.com/xulang-org/horizon/js"
+hengine #"github.com/xulang-org/horizon/engine"
 #media/container
 #os
 #strings
@@ -210,16 +211,83 @@ fn aq_default_settings_html_ex(cookies &[]hcore.AqHttpCookie, cache_cnt int) str
     << hcore.br_tag("html", head + "\n" + body)
 }
 
-fn aq_default_net_html(net_log &[]hcore.AqNetLogEntry, cookies &[]hcore.AqHttpCookie, cache_cnt int) string {
+fn br_swap_http_cache(a $&hnet.BrHttpCache, b $&hnet.BrHttpCache) {
+    tme := a.max_entries
+    a.max_entries = b.max_entries
+    b.max_entries = tme
+    tmb := a.max_bytes
+    a.max_bytes = b.max_bytes
+    b.max_bytes = tmb
+    ttb := a.total_bytes
+    a.total_bytes = b.total_bytes
+    b.total_bytes = ttb
+    tseq := a.seq
+    a.seq = b.seq
+    b.seq = tseq
+    thits := a.hits
+    a.hits = b.hits
+    b.hits = thits
+    tmiss := a.misses
+    a.misses = b.misses
+    b.misses = tmiss
+    trev := a.revals
+    a.revals = b.revals
+    b.revals = trev
+    tevic := a.evictions
+    a.evictions = b.evictions
+    b.evictions = tevic
+    unsafe {
+        hcore.wasm_swap_desc((&a.entries) as *raw u64, (&b.entries) as *raw u64)
+    }
+}
+
+fn br_clone_net_rules(rules &[]hengine.EngineNetPolicyRule) []hengine.EngineNetPolicyRule {
+    $out := []hengine.EngineNetPolicyRule{}
+    for i in 0:rules.len {
+        r := &rules[i]
+        out.push(hengine.EngineNetPolicyRule{
+            pattern: r.pattern + "",
+            action: r.action,
+            hdr_name: r.hdr_name + "",
+            hdr_val: r.hdr_val + ""
+        })
+    }
+    << out
+}
+
+fn aq_default_net_html_ex(
+    net_log &[]hcore.AqNetLogEntry,
+    cookies &[]hcore.AqHttpCookie,
+    cache_cnt int,
+    http_cache &hnet.BrHttpCache,
+    policy_cnt int,
+    tabs &[]AqBrowserTab
+) string {
     ck_cnt := hnet.br_active_cookie_count(cookies)
     ls_cnt := hnet.br_ls_count_all()
     css := ".hero { background: #1A1824; border: 1px solid #2A2738; border-left: 4px solid #38BDF8; padding: 14px; border-radius: 10px; }\n.card { background: #15131E; border: 1px solid #2A2738; padding: 12px; border-radius: 8px; margin-top: 8px; }\nh1 { color: #F8FAFC; font-size: 20px; }\nh2 { color: #38BDF8; font-size: 16px; margin-top: 10px; }\n"
     head := hcore.br_tag("head", hcore.br_tag("title", "Horizon — Network Diagnostics") + "\n" + hcore.br_tag("style", css))
     nav := hcore.br_tag("p", hcore.br_link("horizon://home", "Portal") + " · " + hcore.br_link("horizon://settings", "Settings") + " · " + hcore.br_link("horizon://settings?clear=cookies", "Clear Cookies") + " · " + hcore.br_link("horizon://settings?clear=cache", "Clear Cache") + " · " + hcore.br_link("horizon://settings?clear=storage", "Clear Storage"))
-    hero := hcore.br_tag_cls("div", "hero", hcore.br_tag("h1", "Network Diagnostics (horizon://net)") + hcore.br_tag("p", "Live HTTP/HTTPS + fetch/XHR request log, HTTP Basic Auth status, and session cookie jar.") + nav)
-    sum_r := hcore.br_tag("tr", hcore.br_tag("th", "Logged Requests") + hcore.br_tag("th", "Active Cookies") + hcore.br_tag("th", "Cached Assets") + hcore.br_tag("th", "LocalStorage")) +
-        hcore.br_tag("tr", hcore.br_tag("td", str(net_log.len) + " / 24") + hcore.br_tag("td", str(ck_cnt) + " / 64") + hcore.br_tag("td", str(cache_cnt)) + hcore.br_tag("td", str(ls_cnt)))
+    hero := hcore.br_tag_cls("div", "hero", hcore.br_tag("h1", "Network Diagnostics (horizon://net)") + hcore.br_tag("p", "Live HTTP/HTTPS + fetch/XHR request log, HTTP Cache, Policy Rules, and Tab Health diagnostics.") + nav)
+    sum_r := hcore.br_tag("tr", hcore.br_tag("th", "Logged Requests") + hcore.br_tag("th", "Active Cookies") + hcore.br_tag("th", "Cached Assets") + hcore.br_tag("th", "LocalStorage") + hcore.br_tag("th", "Policy Rules")) +
+        hcore.br_tag("tr", hcore.br_tag("td", str(net_log.len) + " / 24") + hcore.br_tag("td", str(ck_cnt) + " / 64") + hcore.br_tag("td", str(cache_cnt)) + hcore.br_tag("td", str(ls_cnt)) + hcore.br_tag("td", str(policy_cnt) + " active"))
     sum_tbl := hcore.br_tag("table", sum_r)
+    hc_r := hcore.br_tag("tr", hcore.br_tag("th", "Entries") + hcore.br_tag("th", "Hits") + hcore.br_tag("th", "Misses") + hcore.br_tag("th", "304 Revals") + hcore.br_tag("th", "Bytes")) +
+        hcore.br_tag("tr", hcore.br_tag("td", str(http_cache.entries.len) + " / " + str(http_cache.max_entries)) + hcore.br_tag("td", str(http_cache.hits)) + hcore.br_tag("td", str(http_cache.misses)) + hcore.br_tag("td", str(http_cache.revals)) + hcore.br_tag("td", str(http_cache.total_bytes) + " B"))
+    hc_tbl := hcore.br_tag("table", hc_r)
+    $tab_rows := hcore.br_tag("tr", hcore.br_tag("th", "Tab") + hcore.br_tag("th", "URL") + hcore.br_tag("th", "Health") + hcore.br_tag("th", "Errors") + hcore.br_tag("th", "Action"))
+    if tabs.len == 0 {
+        tab_rows = tab_rows + hcore.br_tag("tr", hcore.br_tag("td", "-") + hcore.br_tag("td", "No active tabs") + hcore.br_tag("td", "ok") + hcore.br_tag("td", "0") + hcore.br_tag("td", "-"))
+    } else {
+        for ti in 0:tabs.len {
+            tb := &tabs[ti]
+            h_name := hengine.engine_health_name(tb.health.status)
+            err_meta := str(tb.health.consecutive_errors) + " consec / " + str(tb.health.total_errors) + " total (trips=" + str(tb.health.trip_count) + ")"
+            act_cell := hcore.aq_sel_s(tb.health.status == hengine.ENG_HEALTH_OK, "OK", hcore.br_link("horizon://net?recover=" + str(ti), "Recover JS Engine"))
+            tab_rows = tab_rows + hcore.br_tag("tr", hcore.br_tag("td", "Tab " + str(ti + 1)) + hcore.br_tag("td", hcore.br_html_escape(&tb.url)) + hcore.br_tag("td", h_name) + hcore.br_tag("td", err_meta) + hcore.br_tag("td", act_cell))
+        }
+    }
+    tab_tbl := hcore.br_tag("table", tab_rows)
     $req_rows := hcore.br_tag("tr", hcore.br_tag("th", "Method") + hcore.br_tag("th", "Status") + hcore.br_tag("th", "URL") + hcore.br_tag("th", "IP / Bytes / Hops / Set-Cookie / Auth"))
     if net_log.len == 0 {
         req_rows = req_rows + hcore.br_tag("tr", hcore.br_tag("td", "-") + hcore.br_tag("td", "-") + hcore.br_tag("td", "No HTTP/HTTPS requests recorded yet.") + hcore.br_tag("td", "Visit an http(s):// site to populate."))
@@ -245,8 +313,14 @@ fn aq_default_net_html(net_log &[]hcore.AqNetLogEntry, cookies &[]hcore.AqHttpCo
         }
     }
     ck_tbl := hcore.br_tag("table", ck_rows)
-    body := hcore.br_tag("body", hero + "\n" + hcore.br_tag("h2", "Session Summary") + "\n" + sum_tbl + "\n" + hcore.br_tag("h2", "Recent HTTP/HTTPS Requests") + "\n" + req_tbl + "\n" + hcore.br_tag("h2", "Active Session Cookies") + "\n" + ck_tbl)
+    body := hcore.br_tag("body", hero + "\n" + hcore.br_tag("h2", "Session Summary") + "\n" + sum_tbl + "\n" + hcore.br_tag("h2", "HTTP Cache") + "\n" + hc_tbl + "\n" + hcore.br_tag("h2", "Tab Health") + "\n" + tab_tbl + "\n" + hcore.br_tag("h2", "Recent HTTP/HTTPS Requests") + "\n" + req_tbl + "\n" + hcore.br_tag("h2", "Active Session Cookies") + "\n" + ck_tbl)
     << hcore.br_tag("html", head + "\n" + body)
+}
+
+fn aq_default_net_html(net_log &[]hcore.AqNetLogEntry, cookies &[]hcore.AqHttpCookie, cache_cnt int) string {
+    empty_hc := hnet.br_http_cache_new(1, 1024)
+    empty_tabs := []AqBrowserTab{}
+    << aq_default_net_html_ex(net_log, cookies, cache_cnt, &empty_hc, 0, &empty_tabs)
 }
 
 fn aq_default_workspace_html() string {
@@ -262,6 +336,24 @@ pub fn aq_seed_index_html() {
     if hplat.try_read(idx_p + "", "").len == 0 {
         _ := os.write(idx_p, aq_default_workspace_html()) >>> (err) { << }
     }
+}
+
+fn br_fetch_url_content_cached_ha(
+    url &string,
+    img_cache $&[]himg.AqImgCacheEntry,
+    cookies $&[]hcore.AqHttpCookie,
+    net_log $&[]hcore.AqNetLogEntry,
+    http_cache $&hnet.BrHttpCache,
+    net_rules &[]hengine.EngineNetPolicyRule,
+    use_cache bool,
+    is_private bool,
+    out_final_url $&string,
+    out_status $&int,
+    out_ip $&string,
+    out_title $&string
+) string {
+    empty_tabs := []AqBrowserTab{}
+    << br_fetch_url_content_cookies_ha(url, cookies, img_cache.len, net_log, http_cache, net_rules, &empty_tabs, use_cache, is_private, out_final_url, out_status, out_ip, out_title)
 }
 
 fn br_fetch_url_content_cached(url &string, img_cache $&[]himg.AqImgCacheEntry, cookies $&[]hcore.AqHttpCookie, net_log $&[]hcore.AqNetLogEntry, use_cache bool, out_final_url $&string, out_status $&int, out_ip $&string, out_title $&string) string {
@@ -346,7 +438,21 @@ pub fn br_fetch_url_content(url &string, out_final_url $&string, out_status $&in
     << br_fetch_url_content_cookies(url, $&tmp_ck, 0, $&tmp_nl, out_final_url, out_status, out_ip, out_title)
 }
 
-fn br_fetch_url_content_cookies(url &string, cookies $&[]hcore.AqHttpCookie, cache_cnt int, net_log $&[]hcore.AqNetLogEntry, out_final_url $&string, out_status $&int, out_ip $&string, out_title $&string) string {
+fn br_fetch_url_content_cookies_ha(
+    url &string,
+    cookies $&[]hcore.AqHttpCookie,
+    cache_cnt int,
+    net_log $&[]hcore.AqNetLogEntry,
+    http_cache $&hnet.BrHttpCache,
+    net_rules &[]hengine.EngineNetPolicyRule,
+    tabs &[]AqBrowserTab,
+    enable_http_cache bool,
+    is_private bool,
+    out_final_url $&string,
+    out_status $&int,
+    out_ip $&string,
+    out_title $&string
+) string {
     $frag := ""
     base_in := hcore.br_split_frag(url, $&frag)
     base_low := hcore.br_to_lower_ascii(&base_in)
@@ -396,7 +502,7 @@ fn br_fetch_url_content_cookies(url &string, cookies $&[]hcore.AqHttpCookie, cac
         $in_st := 200
         $in_ip := "horizon-internal"
         $in_ttl := inner_u + ""
-        inner_raw := br_fetch_url_content_cookies(&inner_u, cookies, 0, net_log, $&in_final, $&in_st, $&in_ip, $&in_ttl)
+        inner_raw := br_fetch_url_content_cookies_ha(&inner_u, cookies, 0, net_log, http_cache, net_rules, tabs, enable_http_cache, is_private, $&in_final, $&in_st, $&in_ip, $&in_ttl)
         *out_status = in_st
         *out_ip = in_ip
         *out_title = "view-source:" + in_final
@@ -477,7 +583,7 @@ fn br_fetch_url_content_cookies(url &string, cookies $&[]hcore.AqHttpCookie, cac
         *out_status = 200
         *out_ip = "xuos-internal"
         *out_title = "Network Diagnostics"
-        << aq_default_net_html(net_log, cookies, cache_cnt)
+        << aq_default_net_html_ex(net_log, cookies, cache_cnt, http_cache, net_rules.len, tabs)
     }
     if base_in == "horizon://settings" {
         raw_sloc := hplat.locale_native_get()
@@ -539,6 +645,19 @@ fn br_fetch_url_content_cookies(url &string, cookies $&[]hcore.AqHttpCookie, cac
     $total_sc := 0
     $used_auth := false
     for hop in 0:6 {
+        $policy_hdrs := ""
+        if !hengine.eng_eval_net_policy(net_rules, &cur_u, $&policy_hdrs) {
+            hnet.br_push_net_log(net_log, hcore.AqNetLogEntry{method: "GET", url: hnet.br_strip_url_userinfo(&cur_u), status: 403, remote_ip: "policy-blocked", bytes: 0, hops: hops_done, set_ck_cnt: total_sc, has_auth: false, tls_verified: false})
+            *out_status = 403
+            *out_ip = "policy-blocked"
+            *out_title = "Blocked by Policy"
+            *out_final_url = cur_u + ""
+            cu_blk := hcore.br_html_escape(&cur_u)
+            blk_css := "body { background: #0A090D; color: #F8FAFC; font-family: sans-serif; padding: 20px; } .blk { background: #221419; color: #F8FAFC; border: 1px solid #E11D48; border-left: 4px solid #FF385C; padding: 14px; border-radius: 8px; } .blk a { color: #38BDF8; }"
+            blk_hd := hcore.br_tag("head", hcore.br_tag("title", "Blocked by Policy") + hcore.br_tag("style", blk_css))
+            blk_bd := hcore.br_tag_cls("div", "blk", hcore.br_tag("h1", "Request Blocked (403)") + hcore.br_tag("p", "Network policy blocked navigation to " + cu_blk + ".") + hcore.br_tag("p", hcore.br_link("horizon://home", "Return to Portal")))
+            << hcore.br_tag("html", blk_hd + hcore.br_tag("body", blk_bd))
+        }
         $is_tls := false
         $host := ""
         $port := 80
@@ -553,32 +672,74 @@ fn br_fetch_url_content_cookies(url &string, cookies $&[]hcore.AqHttpCookie, cac
             init_tls = is_tls
             init_port = port
         }
+        now_ms := int(time.now() / 1000000)
+        $cond_etag := ""
+        $cond_lm := ""
+        if enable_http_cache && !is_private {
+            $cache_hit := false
+            ce := hnet.br_http_cache_lookup(http_cache, &cur_u, now_ms, $&cache_hit, $&cond_etag, $&cond_lm)
+            if cache_hit {
+                *out_status = ce.status
+                *out_ip = "cache"
+                *out_title = cur_u + ""
+                if frag.len > 0 { *out_final_url = cur_u + "#" + frag }
+                else { *out_final_url = cur_u + "" }
+                if hwasm.wasm_is_binary(&ce.body) {
+                    << hwasm.br_render_wasm_inspector_html(&cur_u, &ce.body)
+                }
+                << ce.body
+            }
+        }
         $use_auth := ""
         if init_auth.len > 0 && host_low == init_host && port == init_port && !(init_tls && !is_tls) {
             use_auth = init_auth + ""
             used_auth = true
+        }
+        $extra_req := policy_hdrs + ""
+        if cond_etag.len > 0 {
+            extra_req = extra_req + "If-None-Match: " + cond_etag + "\r\n"
+        }
+        if cond_lm.len > 0 {
+            extra_req = extra_req + "If-Modified-Since: " + cond_lm + "\r\n"
         }
         $st := 0
         $ip_s := "0.0.0.0"
         $loc := ""
         $err_s := ""
         $tls_v := false
+        $resp_hdrs := ""
         ck_hdr := hnet.br_cookie_header_for_req(cookies, &host, &path_q, is_tls, false)
         $set_cks := []string{}
         empty_post := ""
-        body := hnet.br_tcp_request_single("GET", is_tls, &host, port, &path_q, &empty_post, &ck_hdr, &use_auth, $&set_cks, $&st, $&ip_s, $&loc, $&err_s, $&tls_v)
+        $body := hnet.br_tcp_request_ex("GET", is_tls, &host, port, &path_q, &empty_post, &ck_hdr, &use_auth, &extra_req, $&set_cks, $&resp_hdrs, $&st, $&ip_s, $&loc, $&err_s, $&tls_v)
         last_tls_v = tls_v
         hops_done += 1
         total_sc += set_cks.len
         for sci in 0:set_cks.len {
             hnet.br_cookie_store_header_tls(cookies, &host, &set_cks[sci], true, is_tls)
         }
+        if st == 304 && enable_http_cache && !is_private && (cond_etag.len > 0 || cond_lm.len > 0) {
+            ce_r := hnet.br_http_cache_revalidate(http_cache, &cur_u, &resp_hdrs, now_ms)
+            if ce_r.body.len > 0 {
+                st = 200
+                body = ce_r.body + ""
+                ip_s = "cache-304"
+            }
+        }
         last_ip = ip_s + ""
         if (st == 301 || st == 302 || st == 303 || st == 307 || st == 308) && loc.len > 0 {
-            cur_u = hcore.br_resolve_url(&cur_u, &loc)
+            next_u := hcore.br_resolve_url(&cur_u, &loc)
+            if next_u.len == 0 || !hcore.br_is_allowed_target_url(&cur_u, &next_u) {
+                last_err = "blocked_redirect"
+                <-
+            }
+            cur_u = next_u
             ->
         }
         if st > 0 && (body.len > 0 || st == 204) {
+            if enable_http_cache && !is_private && st == 200 && ip_s != "cache-304" {
+                hnet.br_http_cache_store(http_cache, &cur_u, st, &resp_hdrs, &body, now_ms, is_private)
+            }
             hnet.br_push_net_log(net_log, hcore.AqNetLogEntry{method: "GET", url: hnet.br_strip_url_userinfo(&cur_u), status: st, remote_ip: ip_s + "", bytes: body.len, hops: hops_done, set_ck_cnt: total_sc, has_auth: used_auth, tls_verified: tls_v})
             *out_status = st
             *out_ip = ip_s
@@ -608,6 +769,13 @@ fn br_fetch_url_content_cookies(url &string, cookies $&[]hcore.AqHttpCookie, cac
     err_hd := hcore.br_tag("head", hcore.br_tag("title", "Network Diagnostic") + hcore.br_tag("style", err_css))
     err_bd := hcore.br_tag_cls("div", "err", hcore.br_tag("h1", "HTTPS / TCP Connection Notice") + hcore.br_tag("p", reason) + hcore.br_tag("p", "Target URL: " + cu_esc + " · Resolved IPv4: " + last_ip) + hcore.br_tag("p", hcore.br_link("horizon://home", "Return to Portal") + "   " + hcore.br_link(xu_u, "Retry https://xulang.org") + "   " + hcore.br_link("file:///tmp/index.html", "Open /tmp/index.html")))
     << hcore.br_tag("html", err_hd + hcore.br_tag("body", err_bd))
+}
+
+fn br_fetch_url_content_cookies(url &string, cookies $&[]hcore.AqHttpCookie, cache_cnt int, net_log $&[]hcore.AqNetLogEntry, out_final_url $&string, out_status $&int, out_ip $&string, out_title $&string) string {
+    $dummy_hc := hnet.br_http_cache_new(1, 1024)
+    empty_rules := []hengine.EngineNetPolicyRule{}
+    empty_tabs := []AqBrowserTab{}
+    << br_fetch_url_content_cookies_ha(url, cookies, cache_cnt, net_log, $&dummy_hc, &empty_rules, &empty_tabs, false, false, out_final_url, out_status, out_ip, out_title)
 }
 
 fn br_find_anchor_y(ids &[]string, ys &[]int, frag &string) int {
@@ -1511,7 +1679,7 @@ fn br_extract_meta_refresh(html &string, base_url &string) string {
     << ""
 }
 
-fn br_fetch_and_init_doc_priv(
+fn br_fetch_and_init_doc_priv_ha(
     in_url &string,
     dm bool,
     use_cache bool,
@@ -1520,6 +1688,8 @@ fn br_fetch_and_init_doc_priv(
     img_cache $&[]himg.AqImgCacheEntry,
     cookies $&[]hcore.AqHttpCookie,
     net_log $&[]hcore.AqNetLogEntry,
+    http_cache $&hnet.BrHttpCache,
+    net_rules &[]hengine.EngineNetPolicyRule,
     out_url $&string,
     out_st $&int,
     out_ip $&string,
@@ -1538,7 +1708,7 @@ fn br_fetch_and_init_doc_priv(
         $ip := "xuos-internal"
         $fb_ttl := cur_u + ""
         $eff_u := cur_u + ""
-        raw := br_fetch_url_content_cached(&cur_u, img_cache, cookies, net_log, cur_uc, $&eff_u, $&st, $&ip, $&fb_ttl)
+        raw := br_fetch_url_content_cached_ha(&cur_u, img_cache, cookies, net_log, http_cache, net_rules, cur_uc, is_private, $&eff_u, $&st, $&ip, $&fb_ttl)
         $tv := false
         if net_log.len > 0 && hcore.br_is_remote_url(&eff_u) {
             tv = net_log[net_log.len - 1].tls_verified
@@ -1592,6 +1762,29 @@ fn br_fetch_and_init_doc_priv(
     << hjs.js_vm_new_ex(*in_url + "", &"", dm, is_private)
 }
 
+fn br_fetch_and_init_doc_priv(
+    in_url &string,
+    dm bool,
+    use_cache bool,
+    defer_post_paint bool,
+    is_private bool,
+    img_cache $&[]himg.AqImgCacheEntry,
+    cookies $&[]hcore.AqHttpCookie,
+    net_log $&[]hcore.AqNetLogEntry,
+    out_url $&string,
+    out_st $&int,
+    out_ip $&string,
+    out_fb_ttl $&string,
+    out_tv $&bool,
+    out_pdark $&bool,
+    out_raw $&string,
+    out_dom_h $&string
+) hjs.JsVm {
+    $dummy_hc := hnet.br_http_cache_new(1, 1024)
+    empty_rules := []hengine.EngineNetPolicyRule{}
+    << br_fetch_and_init_doc_priv_ha(in_url, dm, use_cache, defer_post_paint, is_private, img_cache, cookies, net_log, $&dummy_hc, &empty_rules, out_url, out_st, out_ip, out_fb_ttl, out_tv, out_pdark, out_raw, out_dom_h)
+}
+
 fn br_fetch_and_init_doc_ex(
     in_url &string,
     dm bool,
@@ -1631,7 +1824,7 @@ fn br_fetch_and_init_doc(
     << br_fetch_and_init_doc_ex(in_url, dm, use_cache, false, img_cache, cookies, net_log, out_url, out_st, out_ip, out_fb_ttl, out_tv, out_pdark, out_raw, out_dom_h)
 }
 
-fn br_make_tab_priv(url string, vw int, os_dark bool, defer_post_paint bool, is_private bool, img_cache $&[]himg.AqImgCacheEntry, css_cache $&hstyle.AqCssCache, cookies $&[]hcore.AqHttpCookie, net_log $&[]hcore.AqNetLogEntry) AqBrowserTab {
+fn br_make_tab_priv_ha(url string, vw int, os_dark bool, defer_post_paint bool, is_private bool, img_cache $&[]himg.AqImgCacheEntry, css_cache $&hstyle.AqCssCache, cookies $&[]hcore.AqHttpCookie, net_log $&[]hcore.AqNetLogEntry, http_cache $&hnet.BrHttpCache, net_rules &[]hengine.EngineNetPolicyRule) AqBrowserTab {
     _ := css_cache
     $st := 200
     $ip := "xuos-internal"
@@ -1641,7 +1834,7 @@ fn br_make_tab_priv(url string, vw int, os_dark bool, defer_post_paint bool, is_
     $pdark := os_dark
     $raw := ""
     $dom_h := ""
-    $vm := br_fetch_and_init_doc_priv(&url, os_dark, true, defer_post_paint, is_private, img_cache, cookies, net_log, $&eff_u, $&st, $&ip, $&fb_ttl, $&tv, $&pdark, $&raw, $&dom_h)
+    $vm := br_fetch_and_init_doc_priv_ha(&url, os_dark, true, defer_post_paint, is_private, img_cache, cookies, net_log, http_cache, net_rules, $&eff_u, $&st, $&ip, $&fb_ttl, $&tv, $&pdark, $&raw, $&dom_h)
     if vm.dom.html_id >= 0 {
         dt := hdom.js_dom_get_attr(&vm.dom, vm.dom.html_id, "data-theme")
         if dt == "dark" { pdark = true }
@@ -1693,13 +1886,24 @@ fn br_make_tab_priv(url string, vw int, os_dark bool, defer_post_paint bool, is_
         keyframes: kfs, motions: mots, motion_frames: []hstyle.BrAnimFrameState{}, node_snaps: init_snaps,
         hover_nid: -1, active_nid: -1, focus_nid: -1,
         has_hover_rules: has_hov_r, has_active_rules: has_act_r, has_focus_rules: has_foc_r,
-        anim_nav_seq: 0, css_cache: hstyle.br_css_cache_new(), private_cookies: []hcore.AqHttpCookie{}
+        anim_nav_seq: 0, css_cache: hstyle.br_css_cache_new(), private_cookies: []hcore.AqHttpCookie{},
+        health: hengine.engine_health_new()
     }
     tab_new.js_vm.dom.dirty = false
     br_sync_layout_rects_to_vm($&tab_new, &tab_css.dom, use_live)
     hstyle.br_swap_css_cache($&tab_new.css_cache, $&tab_css)
     br_compute_tab_cull_bounds($&tab_new)
     << tab_new
+}
+
+fn br_make_tab_ex_ha(url string, vw int, os_dark bool, defer_post_paint bool, img_cache $&[]himg.AqImgCacheEntry, css_cache $&hstyle.AqCssCache, cookies $&[]hcore.AqHttpCookie, net_log $&[]hcore.AqNetLogEntry, http_cache $&hnet.BrHttpCache, net_rules &[]hengine.EngineNetPolicyRule) AqBrowserTab {
+    << br_make_tab_priv_ha(url, vw, os_dark, defer_post_paint, false, img_cache, css_cache, cookies, net_log, http_cache, net_rules)
+}
+
+fn br_make_tab_priv(url string, vw int, os_dark bool, defer_post_paint bool, is_private bool, img_cache $&[]himg.AqImgCacheEntry, css_cache $&hstyle.AqCssCache, cookies $&[]hcore.AqHttpCookie, net_log $&[]hcore.AqNetLogEntry) AqBrowserTab {
+    $dummy_hc := hnet.br_http_cache_new(1, 1024)
+    empty_rules := []hengine.EngineNetPolicyRule{}
+    << br_make_tab_priv_ha(url, vw, os_dark, defer_post_paint, is_private, img_cache, css_cache, cookies, net_log, $&dummy_hc, &empty_rules)
 }
 
 fn br_make_tab_ex(url string, vw int, os_dark bool, defer_post_paint bool, img_cache $&[]himg.AqImgCacheEntry, css_cache $&hstyle.AqCssCache, cookies $&[]hcore.AqHttpCookie, net_log $&[]hcore.AqNetLogEntry) AqBrowserTab {
@@ -2210,7 +2414,8 @@ pub fn aq_browser_state_new_loading(init_url string) AqBrowserState {
         keyframes: []hstyle.BrKeyframeRule{}, motions: []hstyle.BrMotionNode{}, motion_frames: []hstyle.BrAnimFrameState{}, node_snaps: []hstyle.BrNodeStyleSnap{},
         hover_nid: -1, active_nid: -1, focus_nid: -1,
         has_hover_rules: false, has_active_rules: false, has_focus_rules: false,
-        anim_nav_seq: 0, css_cache: hstyle.br_css_cache_new(), private_cookies: []hcore.AqHttpCookie{}
+        anim_nav_seq: 0, css_cache: hstyle.br_css_cache_new(), private_cookies: []hcore.AqHttpCookie{},
+        health: hengine.engine_health_new()
     })
     init_zoom := br_pref_zoom_pct()
     $zh_k := []string{}
@@ -2254,6 +2459,8 @@ pub fn aq_browser_state_new_loading(init_url string) AqBrowserState {
         css_cache: css_c,
         cookies: cookies,
         net_log: net_log,
+        http_cache: hnet.br_http_cache_new(64, 8388608),
+        net_rules: []hengine.EngineNetPolicyRule{},
         devtools_open: false,
         devtools_input: "",
         devtools_focused: false,
@@ -2338,6 +2545,8 @@ pub fn aq_browser_state_new(is_macos bool) AqBrowserState {
         css_cache: css_c,
         cookies: cookies,
         net_log: net_log,
+        http_cache: hnet.br_http_cache_new(64, 8388608),
+        net_rules: []hengine.EngineNetPolicyRule{},
         devtools_open: false,
         devtools_input: "",
         devtools_focused: false,
@@ -2584,7 +2793,8 @@ fn br_empty_tab() AqBrowserTab {
         keyframes: []hstyle.BrKeyframeRule{}, motions: []hstyle.BrMotionNode{}, motion_frames: []hstyle.BrAnimFrameState{}, node_snaps: []hstyle.BrNodeStyleSnap{},
         hover_nid: -1, active_nid: -1, focus_nid: -1,
         has_hover_rules: false, has_active_rules: false, has_focus_rules: false,
-        anim_nav_seq: 0, css_cache: hstyle.br_css_cache_new(), private_cookies: []hcore.AqHttpCookie{}
+        anim_nav_seq: 0, css_cache: hstyle.br_css_cache_new(), private_cookies: []hcore.AqHttpCookie{},
+        health: hengine.engine_health_new()
     }
 }
 
@@ -2676,7 +2886,8 @@ fn br_clone_tab(src &AqBrowserTab) AqBrowserTab {
         hover_nid: src.hover_nid, active_nid: src.active_nid, focus_nid: src.focus_nid,
         has_hover_rules: src.has_hover_rules, has_active_rules: src.has_active_rules, has_focus_rules: src.has_focus_rules,
         anim_nav_seq: src.anim_nav_seq, css_cache: hstyle.br_css_cache_new(),
-        private_cookies: hnet.br_clone_cookies(&src.private_cookies)
+        private_cookies: hnet.br_clone_cookies(&src.private_cookies),
+        health: hengine.engine_health_new()
     }
     br_compute_tab_cull_bounds($&tab_c)
     << tab_c
@@ -3128,6 +3339,7 @@ pub fn (d $&AqDesktop) browser_navigate_ex(raw_url string, push_hist bool, use_c
         d.br.cookies = []hcore.AqHttpCookie{}
         d.br.img_cache = []himg.AqImgCacheEntry{}
         d.br.css_cache = hstyle.br_css_cache_new()
+        hnet.br_http_cache_clear($&d.br.http_cache)
         _ := br_try_write_file(hnet.br_tmp_path("history.txt"), "")
         hnet.br_ls_clear_all()
         if d.br.tabs.len > 0 {
@@ -3163,6 +3375,7 @@ pub fn (d $&AqDesktop) browser_navigate_ex(raw_url string, push_hist bool, use_c
     } else if url == "horizon://settings?clear=cache" {
         d.br.img_cache = []himg.AqImgCacheEntry{}
         d.br.css_cache = hstyle.br_css_cache_new()
+        hnet.br_http_cache_clear($&d.br.http_cache)
         d.show_hud("Cleared page & image cache")
         url = "horizon://settings"
         use_cache_eff = false
@@ -3201,6 +3414,15 @@ pub fn (d $&AqDesktop) browser_navigate_ex(raw_url string, push_hist bool, use_c
     } else if url == "horizon://settings?zoom=inc" {
         d.browser_set_zoom(d.br.zoom_pct + 10)
         url = "horizon://settings"
+        use_cache_eff = false
+    } else if hcore.aq_starts_with(&url, "horizon://net?recover=") {
+        rec_s := url[22 : url.len]
+        rec_i := hcore.aq_parse_int(&rec_s)
+        if rec_i >= 0 && rec_i < d.br.tabs.len {
+            d.br_tab_recover(rec_i)
+            d.show_hud("Recovered tab " + str(rec_i + 1) + " JS engine")
+        }
+        url = "horizon://net"
         use_cache_eff = false
     } else if url == "horizon://downloads?clear=1" {
         _ := br_try_write_file(hnet.br_tmp_path("downloads.txt"), "")
@@ -3306,7 +3528,11 @@ pub fn (d $&AqDesktop) browser_navigate_ex(raw_url string, push_hist bool, use_c
         hstyle.br_swap_css_cache($&css_c, $&br_ref.css_cache)
         $cks_n := hnet.br_clone_cookies(&br_ref.cookies)
         $nlog_n := hnet.br_clone_net_log(&br_ref.net_log)
-        nt := br_make_tab_ex(url + "", vw, dm, true, $&br_ref.img_cache, $&css_c, $&cks_n, $&nlog_n)
+        $hc_n := hnet.br_http_cache_new(128, 16777216)
+        br_swap_http_cache($&hc_n, $&br_ref.http_cache)
+        rules_n := br_clone_net_rules(&br_ref.net_rules)
+        nt := br_make_tab_ex_ha(url + "", vw, dm, true, $&br_ref.img_cache, $&css_c, $&cks_n, $&nlog_n, $&hc_n, &rules_n)
+        br_swap_http_cache($&br_ref.http_cache, $&hc_n)
         hstyle.br_swap_css_cache($&br_ref.css_cache, $&css_c)
         br_ref.cookies = cks_n
         br_ref.net_log = nlog_n
@@ -3348,6 +3574,12 @@ pub fn (d $&AqDesktop) browser_navigate_ex(raw_url string, push_hist bool, use_c
             d.br.tabs[ti].url = url + ""
             final_u = url + ""
         } else {
+            $nav_f := ""
+            base_nav := hcore.br_split_frag(&url, $&nav_f)
+            $net_override := ""
+            if base_nav == "horizon://net" {
+                net_override = aq_default_net_html_ex(&d.br.net_log, &d.br.cookies, d.br.img_cache.len, &d.br.http_cache, d.br.net_rules.len, &d.br.tabs)
+            }
             is_s := d.br.tabs[ti].is_source
             next_host := hcore.br_host_from_url(&url)
             br_release_tab_resources($&d.br.tabs[ti])
@@ -3371,12 +3603,29 @@ pub fn (d $&AqDesktop) browser_navigate_ex(raw_url string, push_hist bool, use_c
                 cks_nav = hnet.br_clone_cookies(&d.br.cookies)
                 nlog_nav = hnet.br_clone_net_log(&d.br.net_log)
             }
+            $hc_nav := hnet.br_http_cache_new(128, 16777216)
+            br_swap_http_cache($&hc_nav, $&d.br.http_cache)
+            rules_nav := br_clone_net_rules(&d.br.net_rules)
             br_ref := $&d.br
             $nav_tv := false
             $pdark := dm_nav
             $raw := ""
             $dom_h := ""
-            vm := br_fetch_and_init_doc_priv(&url, dm_nav, use_cache_eff, true, is_priv_nav, $&br_ref.img_cache, $&cks_nav, $&nlog_nav, $&final_u, $&st, $&ip, $&fb_ttl, $&nav_tv, $&pdark, $&raw, $&dom_h)
+            $vm := hjs.js_vm_new_ex(url + "", &"", dm_nav, is_priv_nav)
+            if net_override.len > 0 {
+                st = 200
+                ip = "xuos-internal"
+                fb_ttl = "Network Diagnostics"
+                raw = net_override
+                pdark = hnet.br_detect_page_dark(&raw, &url, dm_nav)
+                dom_h = "__LIVE_DOM__"
+                $carry_u_n := []string{}
+                $carry_a_n := []hjs.JsAst{}
+                vm = br_init_page_js_priv(&url, &raw, pdark, true, is_priv_nav, $&br_ref.img_cache, $&cks_nav, $&nlog_nav, $&carry_u_n, $&carry_a_n, $&dom_h)
+            } else {
+                vm = br_fetch_and_init_doc_priv_ha(&url, dm_nav, use_cache_eff, true, is_priv_nav, $&br_ref.img_cache, $&cks_nav, $&nlog_nav, $&hc_nav, &rules_nav, $&final_u, $&st, $&ip, $&fb_ttl, $&nav_tv, $&pdark, $&raw, $&dom_h)
+            }
+            br_swap_http_cache($&br_ref.http_cache, $&hc_nav)
             if is_priv_nav {
                 unsafe {
                     hcore.wasm_swap_desc((&br_ref.tabs[ti].private_cookies) as *raw u64, (&cks_nav) as *raw u64)
@@ -3404,6 +3653,9 @@ pub fn (d $&AqDesktop) browser_navigate_ex(raw_url string, push_hist bool, use_c
             d.br.tabs[ti].js_vm = vm
             d.br.tabs[ti].page_dark = pdark
             d.br.tabs[ti].theme_inited = true
+            if base_nav != "horizon://net" {
+                d.br.tabs[ti].health = hengine.engine_health_new()
+            }
             d.br.tabs[ti].hover_nid = -1
             d.br.tabs[ti].active_nid = -1
             d.br.tabs[ti].focus_nid = -1
@@ -3890,7 +4142,11 @@ pub fn (d $&AqDesktop) browser_open_url(raw_url string, in_new_tab bool) {
         hstyle.br_swap_css_cache($&css_c, $&br_ref.css_cache)
         $cks_o := hnet.br_clone_cookies(&br_ref.cookies)
         $nlog_o := hnet.br_clone_net_log(&br_ref.net_log)
-        nt := br_make_tab_ex(url + "", vw, dm, true, $&br_ref.img_cache, $&css_c, $&cks_o, $&nlog_o)
+        $hc_o := hnet.br_http_cache_new(128, 16777216)
+        br_swap_http_cache($&hc_o, $&br_ref.http_cache)
+        rules_o := br_clone_net_rules(&br_ref.net_rules)
+        nt := br_make_tab_ex_ha(url + "", vw, dm, true, $&br_ref.img_cache, $&css_c, $&cks_o, $&nlog_o, $&hc_o, &rules_o)
+        br_swap_http_cache($&br_ref.http_cache, $&hc_o)
         hstyle.br_swap_css_cache($&br_ref.css_cache, $&css_c)
         br_ref.cookies = cks_o
         br_ref.net_log = nlog_o
@@ -3974,7 +4230,9 @@ pub fn (d $&AqDesktop) browser_new_private_tab(raw_url string) {
     hstyle.br_swap_css_cache($&css_c, $&br_ref.css_cache)
     $cks_t := []hcore.AqHttpCookie{}
     $nlog_t := []hcore.AqNetLogEntry{}
-    $nt := br_make_tab_priv(url + "", vw, dm, true, true, $&br_ref.img_cache, $&css_c, $&cks_t, $&nlog_t)
+    $hc_t := hnet.br_http_cache_new(1, 1024)
+    rules_t := br_clone_net_rules(&br_ref.net_rules)
+    $nt := br_make_tab_priv_ha(url + "", vw, dm, true, true, $&br_ref.img_cache, $&css_c, $&cks_t, $&nlog_t, $&hc_t, &rules_t)
     nt.private_cookies = cks_t
     hstyle.br_swap_css_cache($&br_ref.css_cache, $&css_c)
     eff_u := nt.url + ""

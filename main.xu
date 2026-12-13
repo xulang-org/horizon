@@ -703,6 +703,9 @@ fn main() int {
     }
     $raster := hplat.sw_raster_new(win_w * eff_init_dpr, win_h * eff_init_dpr)
     $d := hbrowser.br_host_new_ex(defer_init, start_url + "", !is_xuos, win_w, win_h)
+    for bi in 0:block_patterns.len {
+        d.br_add_net_policy(block_patterns[bi] + "", hengine.ENG_ACT_BLOCK, "", "")
+    }
     d.dark_mode = boot_dark
     if boot_clip.len > 0 { d.ed_clip = boot_clip + "" }
 
@@ -840,10 +843,14 @@ fn main() int {
             d.browser_ensure_layout()
             for step in 0:shot_ticks {
                 _ := step
+                if d.br.tabs[ti0].health.status == hengine.ENG_HEALTH_TRIPPED {
+                    <-
+                }
                 _ := hjs.js_drain_timers_budget($&d.br.tabs[ti0].js_vm, 16.0, 12)
                 _ := hjs.js_rtc_tick($&d.br.tabs[ti0].js_vm, 30)
                 _ := hjs.js_ws_tick($&d.br.tabs[ti0].js_vm)
                 hjs.js_tick_raf($&d.br.tabs[ti0].js_vm, 30)
+                _ := d.br_tab_record_js_health(ti0)
                 br_ref_s := $&d.br
                 _ := br_ref_s.tick_tab_media(ti0, 30)
             }
@@ -1379,15 +1386,27 @@ fn main() int {
                     ti_r := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
                     if true {
                         br_r := $&d.br
-                        if has_timers {
-                            tab_t := $&br_r.tabs[ti_r]
-                            _ := hjs.js_drain_timers_budget($&tab_t.js_vm, f64(dt_w), 8)
-                            dom_dirty = dom_dirty || tab_t.js_vm.dom.dirty
-                        }
-                        if has_raf {
-                            tab_r := $&br_r.tabs[ti_r]
-                            hjs.js_tick_raf($&tab_r.js_vm, 1)
-                            dom_dirty = dom_dirty || tab_r.js_vm.dom.dirty
+                        tab_tripped := br_r.tabs[ti_r].health.status == hengine.ENG_HEALTH_TRIPPED
+                        if !tab_tripped {
+                            if has_timers {
+                                tab_t := $&br_r.tabs[ti_r]
+                                _ := hjs.js_drain_timers_budget($&tab_t.js_vm, f64(dt_w), 8)
+                                dom_dirty = dom_dirty || tab_t.js_vm.dom.dirty
+                            }
+                            if has_raf {
+                                tab_r := $&br_r.tabs[ti_r]
+                                hjs.js_tick_raf($&tab_r.js_vm, 1)
+                                dom_dirty = dom_dirty || tab_r.js_vm.dom.dirty
+                            }
+                            if has_timers || has_raf {
+                                tab_h := $&br_r.tabs[ti_r]
+                                if tab_h.js_vm.last_err.len > 0 {
+                                    rsn_h := tab_h.js_vm.last_err + ""
+                                    _ := hengine.eng_health_record_error($&tab_h.health, &rsn_h, 8)
+                                } else {
+                                    hengine.eng_health_record_ok($&tab_h.health)
+                                }
+                            }
                         }
                         if has_webrtc {
                             tab_w := $&br_r.tabs[ti_r]

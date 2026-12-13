@@ -27,9 +27,9 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for full dependency DAG, security boundar
 - `net/` (`net.xu`, `resilience.xu`, `cache.xu`): Pure-Xu TLS 1.3/1.2, HTTP/1.1 keep-alive, HTTP/HTTPS proxy (`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` + `CONNECT`), idempotent retry backoff, bounded `ETag`/`Last-Modified`/`Cache-Control` 304 cache, cookie/CORS/SSRF guards, gzip/brotli/zstd/deflate.
 - `style/` (`types.xu`, `css.xu`, `anim.xu`, `layout.xu`): CSS3 cascade/variables/media/container, animations, Flexbox/Grid/Float/Table/Block layout.
 - `js/` (`value.xu`, `parse.xu`, `stdlib.xu`, `canvas.xu`, `vm.xu`, `builtins.xu`, `webapi.xu`, `eval.xu`, `webrtc.xu`, `websocket.xu`): ES5/ES6+ VM, internal-slot security hardening, Web APIs, WebRTC 1.0 & WebSocket stacks.
-- `engine/` (`config.xu`, `ext.xu`, `health.xu`, `input.xu`, `fonts.xu`, `webview.xu`, `render.xu`): Chrome-free multi-end `WebView` API (`engine_config_mobile`/`tablet`/`headless`), URL block/header policy engine, `DOC_START`/`DOC_END` user scripts & user styles, opt-in `window.horizon.postMessage` host bridge, unified touch/mouse/wheel/key input, circuit breaker (`OK -> DEGRADED -> TRIPPED -> recover()`), and single-line JSON diagnostics (`diagnostics_json()`).
-- `browser/` (`state.xu`, `pages.xu`, `ui.xu`): Multi-tab browser shell, built-in `horizon://` pages, chrome UI & rendering.
-- `examples/` (`embed_webview.xu`, `headless_audit.xu`): Runnable WebView embedding and mobile/policy/host-bridge automation examples.
+- `engine/` (`config.xu`, `ext.xu`, `health.xu`, `input.xu`, `fonts.xu`, `storage.xu`, `context.xu`, `rpc.xu`, `webview.xu`, `render.xu`): Chrome-free multi-end `WebView` API (`engine_config_mobile`/`tablet`/`headless`), `EngineContext` multi-tab sessions, atomic TSV cookie/localStorage persistence (`storage.xu`), URL block/header policy engine, `DOC_START`/`DOC_END` user scripts & user styles, opt-in `window.horizon.postMessage` host bridge, unified touch/mouse/wheel/key input, DOM selector/wait helpers, HAR export, 25-method NDJSON stdio RPC daemon (`--serve-stdio`), circuit breaker (`OK -> DEGRADED -> TRIPPED -> recover()`), and single-line JSON diagnostics (`diagnostics_json()`).
+- `browser/` (`state.xu`, `pages.xu`, `ui.xu`): Multi-tab browser shell, built-in `horizon://` pages (`horizon://net` cache/policy/tab-health diagnostics & recovery), shared `BrHttpCache`, network policy enforcement, per-tab JS circuit breaker, chrome UI & rendering.
+- `examples/` (`embed_webview.xu`, `headless_audit.xu`, `rpc_client.py`): Runnable WebView embedding, mobile/policy/host-bridge automation examples, and multi-language stdio RPC client SDK demo.
 - `scripts/` (`check_version.py`, `install_xu_sdk.py`, `package.py`): Version alignment + standalone boundary checker, SHA-256 verified Xu SDK installer, and cross-platform distribution/macOS `.app` packager.
 
 ## Prerequisites
@@ -50,15 +50,19 @@ make build
 ./build/horizon
 ./build/horizon horizon://webrtc
 
-# Headless / Multi-End WebView & JSON Diagnostics
+# Headless / Multi-End WebView, Automation CLI & Stdio RPC SDK
 ./build/horizon --headless --viewport-only --mobile --dump-diag-json "data:text/html,<h1>Mobile</h1>"
 ./build/horizon --headless --viewport-only --block-url "*://tracker.test/*" --dump-diag-json "https://tracker.test/ad"
+./build/horizon --headless --viewport-only --wait-selector "#ready" --eval-js "document.title" --dump-dom "data:text/html,<h1 id=ready>OK</h1>"
+./build/horizon --headless --viewport-only --export-har build/trace.har "data:text/html,<h1>Trace</h1>"
+./build/horizon --serve-stdio   # 25-method NDJSON stdio RPC server (see examples/rpc_client.py)
 ./build/horizon --headless --viewport-only --tablet --user-agent "CustomApp/1.0" --screenshot build/tablet.png "https://xulang.org/"
 ./build/horizon --headless --profile-dir /tmp/my-profile horizon://settings
 
 # Examples, tests, static cross-checks, standalone verification, and packaging
 make example
 make audit-example
+make rpc-test
 make test
 make check
 make verify-version

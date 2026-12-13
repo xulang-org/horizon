@@ -11020,6 +11020,68 @@ fn suite_m5_sdk_storage_and_rpc(fails $&int) {
     wv_f.close()
 }
 
+fn suite_m6_browser_shell_ha(fails $&int) {
+    $d := hbrowser.br_host_new_ex(false, "horizon://home", true, 1280, 800)
+
+    // 1. Network policy blocking at browser shell level
+    d.br_add_net_policy("*://blocked.m6.test/*", hengine.ENG_ACT_BLOCK, "", "")
+    d.browser_navigate("https://blocked.m6.test/ad", true)
+    blk_ok := d.br.tabs.len == 1 &&
+        d.br.tabs[0].status_code == 403 &&
+        d.br.tabs[0].remote_ip == "policy-blocked" &&
+        strings.contains(&d.br.tabs[0].raw_html, "Request Blocked (403)")
+    t_check("m6.browser_shell_net_policy_block", blk_ok, fails)
+
+    // 2. Shared BrHttpCache hit & horizon://settings?clear=cache parity
+    now_ms := int(time.now() / 1000000)
+    cache_u := "https://cache.m6.test/page"
+    cache_hdrs := "Cache-Control: max-age=300\r\nETag: \"m6-v1\"\r\n"
+    cache_body := "<html><head><title>CachedM6</title></head><body><h1>FromHttpCache</h1></body></html>"
+    hnet.br_http_cache_store($&d.br.http_cache, &cache_u, 200, &cache_hdrs, &cache_body, now_ms, false)
+    d.browser_navigate_ex(cache_u + "", true, true)
+    cache_hit_ok := d.br.tabs[0].status_code == 200 &&
+        d.br.tabs[0].remote_ip == "cache" &&
+        d.br.http_cache.hits >= 1 &&
+        strings.contains(&d.br.tabs[0].raw_html, "FromHttpCache")
+    d.browser_navigate("horizon://settings?clear=cache", true)
+    cache_clr_ok := d.br.http_cache.entries.len == 0 && d.br.http_cache.total_bytes == 0
+    t_check("m6.browser_shell_http_cache_hit_and_clear", cache_hit_ok && cache_clr_ok, fails)
+
+    // 3. Per-tab JS circuit breaker trips after 8 errors without breaking sibling tabs & recovers via horizon://net?recover=0
+    d.browser_open_url("horizon://home", true)
+    two_tabs := d.br.tabs.len == 2
+    for _ in 0:8 {
+        d.br.tabs[0].js_vm.last_err = "runtime_budget_exceeded"
+        _ := d.br_tab_record_js_health(0)
+    }
+    tripped_ok := two_tabs &&
+        d.br.tabs[0].health.status == hengine.ENG_HEALTH_TRIPPED &&
+        d.br.tabs[0].health.trip_count == 1 &&
+        d.br.tabs[1].health.status == hengine.ENG_HEALTH_OK
+    d.br.active_tab = 0
+    d.br.tabs[0].js_vm.has_deferred_js = true
+    skipped_deferred := !d.browser_run_deferred_js()
+
+    d.br.active_tab = 1
+    d.browser_navigate("horizon://net", true)
+    diag_tripped := d.br.tabs[0].health.status == hengine.ENG_HEALTH_TRIPPED &&
+        strings.contains(&d.br.tabs[1].raw_html, "horizon://net?recover=0")
+    d.browser_navigate("horizon://net?recover=0", true)
+    recovered_ok := d.br.tabs[0].health.status == hengine.ENG_HEALTH_OK &&
+        d.br.tabs[0].health.consecutive_errors == 0 &&
+        d.br.tabs[0].js_vm.last_err.len == 0
+    t_check("m6.browser_shell_tab_circuit_breaker_and_recover", tripped_ok && skipped_deferred && diag_tripped && recovered_ok, fails)
+
+    // 4. horizon://net diagnostics resilience sections
+    net_html := d.br.tabs[1].raw_html + ""
+    diag_ok := strings.contains(&net_html, "HTTP Cache") &&
+        strings.contains(&net_html, "Policy Rules") &&
+        strings.contains(&net_html, "Tab Health")
+    t_check("m6.browser_shell_net_diagnostics_resilience_panel", diag_ok, fails)
+
+    hbrowser.br_close_all_tabs_rtc($&d)
+}
+
 fn main() int {
     $fails := 0
     suite_security_and_cookies($&fails)
@@ -11097,6 +11159,7 @@ fn main() int {
     suite_m2_extensibility_and_ha($&fails)
     suite_m3_multiplatform_and_multiend($&fails)
     suite_m5_sdk_storage_and_rpc($&fails)
+    suite_m6_browser_shell_ha($&fails)
     println("Total failed assertions: " + str(fails))
     if fails > 0 { << 1 }
     << 0

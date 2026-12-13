@@ -59,3 +59,14 @@ Packages strictly depend downward with zero cycles and zero external sibling che
 - **High Availability (`engine/health.xu`)**:
   - Consecutive JS/DOM-budget error tracker transitions `ENG_HEALTH_OK -> ENG_HEALTH_DEGRADED -> ENG_HEALTH_TRIPPED`, short-circuiting runaway scripts until explicit host recovery (`wv.recover()`).
   - `wv.diagnostics_json()` emits single-line escaped JSON telemetry (`url`, `status_code`, `form_factor`, `touch_enabled`, `dom_nodes`, `health`, `trip_count`, `cache_hits`, `cache_misses`, `last_err`).
+- **Session Context, Storage, Query & Stdio RPC (`engine/storage.xu`, `engine/context.xu`, `engine/rpc.xu`)**:
+  - `EngineContext` shares cookie jars, `BrHttpCache`, network policy rules, and user scripts/styles across isolated child `WebView` instances.
+  - `storage.xu` persists cookies and `localStorage` via crash-safe atomic TSV files (`atomic_write_file`) and exposes MIME mapping (`eng_mime_for_path`).
+  - `webview.xu` provides `query_selector`, `query_selector_all`, `wait_for_selector`, `register_route_file`, `set_cookie`, and `export_har_json`.
+  - `engine/rpc.xu` exposes a 25-method NDJSON stdio RPC daemon (`horizon --serve-stdio`) with lazy font loading for sub-10ms non-render queries (`examples/rpc_client.py`).
+
+## 5. Browser Shell HA Parity (`browser/`)
+
+- `AqBrowserState` shares a bounded LRU `BrHttpCache` and `EngineNetPolicyRule` rules across top-level tab navigations and `--block-url` CLI flags, cleared atomically via `horizon://settings?clear=cache|all`.
+- Each `AqBrowserTab` tracks an independent `EngineHealthState` circuit breaker across deferred scripts, timers, and RAF frames, short-circuiting tripped tabs without affecting sibling tabs.
+- `horizon://net` surfaces live `HTTP Cache`, `Policy Rules`, and `Tab Health` tables with one-click `horizon://net?recover=<idx>` recovery.
