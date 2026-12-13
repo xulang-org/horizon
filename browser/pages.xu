@@ -634,6 +634,28 @@ pub fn aq_seed_index_html() {
     }
 }
 
+fn br_fetch_url_content_cached_ha_meta(
+    url &string,
+    img_cache $&[]himg.AqImgCacheEntry,
+    cookies $&[]hcore.AqHttpCookie,
+    net_log $&[]hcore.AqNetLogEntry,
+    http_cache $&hnet.BrHttpCache,
+    net_rules &[]hengine.EngineNetPolicyRule,
+    use_cache bool,
+    is_private bool,
+    offline_mode bool,
+    custom_ua &string,
+    out_final_url $&string,
+    out_status $&int,
+    out_ip $&string,
+    out_title $&string,
+    out_charset $&string,
+    out_csp $&string
+) string {
+    empty_tabs := []AqBrowserTab{}
+    << br_fetch_url_content_cookies_ha_meta(url, cookies, img_cache.len, net_log, http_cache, net_rules, &empty_tabs, use_cache, is_private, offline_mode, custom_ua, out_final_url, out_status, out_ip, out_title, out_charset, out_csp)
+}
+
 fn br_fetch_url_content_cached_ha(
     url &string,
     img_cache $&[]himg.AqImgCacheEntry,
@@ -650,8 +672,9 @@ fn br_fetch_url_content_cached_ha(
     out_ip $&string,
     out_title $&string
 ) string {
-    empty_tabs := []AqBrowserTab{}
-    << br_fetch_url_content_cookies_ha(url, cookies, img_cache.len, net_log, http_cache, net_rules, &empty_tabs, use_cache, is_private, offline_mode, custom_ua, out_final_url, out_status, out_ip, out_title)
+    $drop_cs := ""
+    $drop_csp := ""
+    << br_fetch_url_content_cached_ha_meta(url, img_cache, cookies, net_log, http_cache, net_rules, use_cache, is_private, offline_mode, custom_ua, out_final_url, out_status, out_ip, out_title, $&drop_cs, $&drop_csp)
 }
 
 fn br_fetch_url_content_cached(url &string, img_cache $&[]himg.AqImgCacheEntry, cookies $&[]hcore.AqHttpCookie, net_log $&[]hcore.AqNetLogEntry, use_cache bool, out_final_url $&string, out_status $&int, out_ip $&string, out_title $&string) string {
@@ -729,7 +752,7 @@ pub fn br_fetch_url_content(url &string, out_final_url $&string, out_status $&in
     << br_fetch_url_content_cookies(url, $&tmp_ck, 0, $&tmp_nl, out_final_url, out_status, out_ip, out_title)
 }
 
-fn br_fetch_url_content_cookies_ha(
+fn br_fetch_url_content_cookies_ha_meta(
     url &string,
     cookies $&[]hcore.AqHttpCookie,
     cache_cnt int,
@@ -744,8 +767,12 @@ fn br_fetch_url_content_cookies_ha(
     out_final_url $&string,
     out_status $&int,
     out_ip $&string,
-    out_title $&string
+    out_title $&string,
+    out_charset $&string,
+    out_csp $&string
 ) string {
+    *out_charset = "UTF-8"
+    *out_csp = ""
     $frag := ""
     base_in := hcore.br_split_frag(url, $&frag)
     base_low := hcore.br_to_lower_ascii(&base_in)
@@ -942,7 +969,9 @@ fn br_fetch_url_content_cookies_ha(
     $hops_done := 0
     $total_sc := 0
     $used_auth := false
-    for hop in 0:6 {
+    page_host := hcore.br_host_from_url(url)
+    is_rem_pub := hcore.br_is_remote_url(url) && !hcore.br_is_private_or_loopback_host(&page_host)
+    for hop in 0:10 {
         $policy_hdrs := ""
         if !hengine.eng_eval_net_policy(net_rules, &cur_u, $&policy_hdrs) {
             hnet.br_push_net_log(net_log, hcore.AqNetLogEntry{method: "GET", url: hnet.br_strip_url_userinfo(&cur_u), status: 403, remote_ip: "policy-blocked", bytes: 0, hops: hops_done, set_ck_cnt: total_sc, has_auth: false, tls_verified: false})
@@ -964,6 +993,10 @@ fn br_fetch_url_content_cookies_ha(
             <-
         }
         host_low := hcore.br_to_lower_ascii(&host)
+        if hop > 0 && is_rem_pub && hnet.br_host_resolves_to_private(&host_low) {
+            last_err = "blocked_private_redirect"
+            <-
+        }
         if hop == 0 {
             init_host = host_low + ""
             init_tls = is_tls
@@ -983,6 +1016,17 @@ fn br_fetch_url_content_cookies_ha(
                 else { *out_final_url = cur_u + "" }
                 if hwasm.wasm_is_binary(&ce.body) {
                     << hwasm.br_render_wasm_inspector_html(&cur_u, &ce.body)
+                }
+                $has_cct := false
+                cct := hnet.br_http_hdr_lookup(&ce.resp_hdrs, &"content-type", $&has_cct)
+                $has_ccsp := false
+                ccsp := hnet.br_http_hdr_lookup(&ce.resp_hdrs, &"content-security-policy", $&has_ccsp)
+                *out_csp = ccsp
+                ccs := hcore.br_sniff_html_charset(&cct, &ce.body)
+                *out_charset = hcore.br_charset_display_name(&ccs)
+                has_cbom := ce.body.len >= 3 && (ce.body[0] & 255) == 0xEF && (ce.body[1] & 255) == 0xBB && (ce.body[2] & 255) == 0xBF
+                if ccs != "utf-8" || has_cbom {
+                    << hcore.br_decode_bytes_to_utf8(&ce.body, &ccs, true)
                 }
                 << ce.body
             }
@@ -1063,6 +1107,17 @@ fn br_fetch_url_content_cookies_ha(
             if hwasm.wasm_is_binary(&body) {
                 << hwasm.br_render_wasm_inspector_html(&cur_u, &body)
             }
+            $has_ct := false
+            ct_val := hnet.br_http_hdr_lookup(&resp_hdrs, &"content-type", $&has_ct)
+            $has_csp := false
+            csp_val := hnet.br_http_hdr_lookup(&resp_hdrs, &"content-security-policy", $&has_csp)
+            *out_csp = csp_val
+            cs := hcore.br_sniff_html_charset(&ct_val, &body)
+            *out_charset = hcore.br_charset_display_name(&cs)
+            has_bom := body.len >= 3 && (body[0] & 255) == 0xEF && (body[1] & 255) == 0xBB && (body[2] & 255) == 0xBF
+            if cs != "utf-8" || has_bom {
+                << hcore.br_decode_bytes_to_utf8(&body, &cs, true)
+            }
             << body
         }
         last_err = err_s
@@ -1083,6 +1138,28 @@ fn br_fetch_url_content_cookies_ha(
         hcore.br_link(xu_u, "Open xulang.org") +
         hcore.br_link("horizon://net", "Network Diagnostics")
     << hz_render_notice_shell("Network Diagnostic", "502 · CONNECTION", "HTTPS / TCP Connection Notice", reason + " Target URL: " + cu_esc + " · IP: " + last_ip, err_acts)
+}
+
+fn br_fetch_url_content_cookies_ha(
+    url &string,
+    cookies $&[]hcore.AqHttpCookie,
+    cache_cnt int,
+    net_log $&[]hcore.AqNetLogEntry,
+    http_cache $&hnet.BrHttpCache,
+    net_rules &[]hengine.EngineNetPolicyRule,
+    tabs &[]AqBrowserTab,
+    enable_http_cache bool,
+    is_private bool,
+    offline_mode bool,
+    custom_ua &string,
+    out_final_url $&string,
+    out_status $&int,
+    out_ip $&string,
+    out_title $&string
+) string {
+    $drop_cs := ""
+    $drop_csp := ""
+    << br_fetch_url_content_cookies_ha_meta(url, cookies, cache_cnt, net_log, http_cache, net_rules, tabs, enable_http_cache, is_private, offline_mode, custom_ua, out_final_url, out_status, out_ip, out_title, $&drop_cs, $&drop_csp)
 }
 
 fn br_fetch_url_content_cookies(url &string, cookies $&[]hcore.AqHttpCookie, cache_cnt int, net_log $&[]hcore.AqNetLogEntry, out_final_url $&string, out_status $&int, out_ip $&string, out_title $&string) string {
@@ -1501,7 +1578,7 @@ pub fn br_eval_script_with_ast_cache(vm $&hjs.JsVm, code &string, src_url &strin
     _ := hjs.js_eval_ast(vm, hjs.js_parse(code), *src_url + "")
 }
 
-pub fn br_init_page_js_priv_ha(
+pub fn br_init_page_js_priv_ha_meta(
     url &string,
     raw_html &string,
     page_dark bool,
@@ -1509,6 +1586,8 @@ pub fn br_init_page_js_priv_ha(
     is_private bool,
     offline_mode bool,
     custom_ua &string,
+    page_charset &string,
+    page_csp &string,
     img_cache $&[]himg.AqImgCacheEntry,
     cookies $&[]hcore.AqHttpCookie,
     net_log $&[]hcore.AqNetLogEntry,
@@ -1522,6 +1601,15 @@ pub fn br_init_page_js_priv_ha(
     skip_ser := *out_dom_html == "__LIVE_DOM__"
     styled_html := br_apply_user_styles_html(url, raw_html, user_styles)
     $vm := hjs.js_vm_new_ex(*url + "", &styled_html, page_dark, is_private)
+    if page_charset.len > 0 {
+        vm.doc_charset = *page_charset + ""
+    } else {
+        sn := hcore.br_sniff_html_charset(&"", raw_html)
+        vm.doc_charset = hcore.br_charset_display_name(&sn)
+    }
+    if page_csp.len > 0 {
+        hjs.js_vm_add_csp($&vm, page_csp)
+    }
     $active_ua := hnet.br_ua_active_string()
     if custom_ua.len > 0 {
         san_cua := hcore.br_sanitize_hdr_part(custom_ua)
@@ -1557,6 +1645,7 @@ pub fn br_init_page_js_priv_ha(
     }
     if ck_host.len > 0 {
         vm.doc_cookie = hnet.br_cookie_header_for_req(cookies, &ck_host, &ck_path, ck_tls, true)
+        vm.req_cookie_hdr = hnet.br_cookie_header_for_req(cookies, &ck_host, &ck_path, ck_tls, false)
     }
     if hcore.br_is_remote_url(url) || hcore.br_index_of_ci(raw_html, "stylesheet", 0) >= 0 {
         css_vw := hcore.aq_max_i(320, hplat.aq_fb_w() - 16)
@@ -1592,12 +1681,14 @@ pub fn br_init_page_js_priv_ha(
             }
             $sheet := ""
             if hcore.aq_starts_with(&lh_low, "data:") {
-                sheet = hnet.br_decode_data_uri_asset(&lhref)
+                if hjs.js_vm_csp_allows_url(&vm, "style-src", &lhref) {
+                    sheet = hnet.br_decode_data_uri_asset(&lhref)
+                }
             } else {
                 css_u := hcore.br_resolve_url(url, &lhref)
                 if css_u.len == 0 || !hcore.br_is_allowed_target_url(url, &css_u) { -> }
                 $cs_pol_hdrs := ""
-                if !hengine.eng_eval_net_policy(net_rules, &css_u, $&cs_pol_hdrs) {
+                if !hjs.js_vm_csp_allows_url(&vm, "style-src", &css_u) || !hengine.eng_eval_net_policy(net_rules, &css_u, $&cs_pol_hdrs) {
                     hnet.br_push_net_log(net_log, hcore.AqNetLogEntry{method: "GET", url: hnet.br_strip_url_userinfo(&css_u), status: 403, remote_ip: "policy-blocked", bytes: 0, hops: 0, set_ck_cnt: 0, has_auth: false, tls_verified: false})
                     himg.br_cache_store_raw(img_cache, "raw:" + css_u, "")
                     ->
@@ -1684,7 +1775,7 @@ pub fn br_init_page_js_priv_ha(
                 if s_src.len > 0 && hcore.js_should_fetch_script(s_src, url) {
                     res_u := hcore.br_resolve_url(url, s_src)
                     $b_pol_hdrs := ""
-                    if (hcore.aq_starts_with(&res_u, "http://") || hcore.aq_starts_with(&res_u, "https://")) && hcore.br_is_allowed_target_url(url, &res_u) && hengine.eng_eval_net_policy(net_rules, &res_u, $&b_pol_hdrs) {
+                    if (hcore.aq_starts_with(&res_u, "http://") || hcore.aq_starts_with(&res_u, "https://")) && hcore.br_is_allowed_target_url(url, &res_u) && hjs.js_vm_csp_allows_url(&vm, "script-src", &res_u) && hengine.eng_eval_net_policy(net_rules, &res_u, $&b_pol_hdrs) {
                         rkey := "raw:" + res_u
                         if himg.br_cache_find(img_cache, &rkey) < 0 {
                             $dup_j := false
@@ -1725,19 +1816,21 @@ pub fn br_init_page_js_priv_ha(
             if s_src.len > 0 {
                 s_low := hcore.br_to_lower_ascii(s_src)
                 if hcore.aq_starts_with(&s_low, "data:") {
-                    dcode := hnet.br_decode_data_uri_asset(s_src)
-                    if dcode.len > 0 {
-                        if *tp == "module" {
-                            _ := hjs.js_eval_module_ast($&vm, hjs.js_parse(&dcode), *url + "")
-                        } else {
-                            _ := hjs.js_eval_ast($&vm, hjs.js_parse(&dcode), "")
+                    if hjs.js_vm_csp_allows_url(&vm, "script-src", s_src) {
+                        dcode := hnet.br_decode_data_uri_asset(s_src)
+                        if dcode.len > 0 {
+                            if *tp == "module" {
+                                _ := hjs.js_eval_module_ast($&vm, hjs.js_parse(&dcode), *url + "")
+                            } else {
+                                _ := hjs.js_eval_ast($&vm, hjs.js_parse(&dcode), "")
+                            }
                         }
                     }
                 } else if hcore.js_should_fetch_script(s_src, url) {
                     res_u := hcore.br_resolve_url(url, s_src)
                     if res_u.len > 0 && hcore.br_is_allowed_target_url(url, &res_u) {
                         $sc_pol_hdrs := ""
-                        if !hengine.eng_eval_net_policy(net_rules, &res_u, $&sc_pol_hdrs) {
+                        if !hjs.js_vm_csp_allows_url(&vm, "script-src", &res_u) || !hengine.eng_eval_net_policy(net_rules, &res_u, $&sc_pol_hdrs) {
                             hnet.br_push_net_log(net_log, hcore.AqNetLogEntry{method: "GET", url: hnet.br_strip_url_userinfo(&res_u), status: 403, remote_ip: "policy-blocked", bytes: 0, hops: 0, set_ck_cnt: 0, has_auth: false, tls_verified: false})
                             vm.cur_script_nid = -1
                             ->
@@ -1775,10 +1868,12 @@ pub fn br_init_page_js_priv_ha(
                     }
                 }
             } else if sc_bodies[i].len > 0 {
-                if *tp == "module" {
-                    _ := hjs.js_eval_module_ast($&vm, hjs.js_parse(&sc_bodies[i]), *url + "")
-                } else {
-                    _ := hjs.js_eval_ast($&vm, hjs.js_parse(&sc_bodies[i]), "")
+                if hjs.js_vm_csp_allows_inline(&vm, "script-src") {
+                    if *tp == "module" {
+                        _ := hjs.js_eval_module_ast($&vm, hjs.js_parse(&sc_bodies[i]), *url + "")
+                    } else {
+                        _ := hjs.js_eval_ast($&vm, hjs.js_parse(&sc_bodies[i]), "")
+                    }
                 }
             }
             vm.cur_script_nid = -1
@@ -1834,6 +1929,27 @@ pub fn br_init_page_js_priv_ha(
         *out_dom_html = styled_html + ""
     }
     << vm
+}
+
+pub fn br_init_page_js_priv_ha(
+    url &string,
+    raw_html &string,
+    page_dark bool,
+    defer_post_paint bool,
+    is_private bool,
+    offline_mode bool,
+    custom_ua &string,
+    img_cache $&[]himg.AqImgCacheEntry,
+    cookies $&[]hcore.AqHttpCookie,
+    net_log $&[]hcore.AqNetLogEntry,
+    net_rules &[]hengine.EngineNetPolicyRule,
+    user_scripts &[]hengine.EngineUserScript,
+    user_styles &[]hengine.EngineUserStyle,
+    carry_urls $&[]string,
+    carry_asts $&[]hjs.JsAst,
+    out_dom_html $&string
+) hjs.JsVm {
+    << br_init_page_js_priv_ha_meta(url, raw_html, page_dark, defer_post_paint, is_private, offline_mode, custom_ua, &"", &"", img_cache, cookies, net_log, net_rules, user_scripts, user_styles, carry_urls, carry_asts, out_dom_html)
 }
 
 pub fn br_init_page_js_priv(
@@ -2082,6 +2198,8 @@ fn br_fetch_and_init_doc_priv_ha(
         clean_rt_u := hcore.br_split_frag(&cur_u, $&frag_r)
         rt_i := hengine.eng_match_route(routes, &clean_rt_u)
         $raw := ""
+        $fetched_cs := "UTF-8"
+        $fetched_csp := ""
         if rt_i >= 0 {
             st = 200
             ip = "app-route"
@@ -2103,7 +2221,7 @@ fn br_fetch_and_init_doc_priv_ha(
             eff_u = cur_u + ""
             raw = aq_default_settings_html_with_theme(cookies, img_cache.len, dm)
         } else {
-            raw = br_fetch_url_content_cached_ha(&cur_u, img_cache, cookies, net_log, http_cache, net_rules, cur_uc, is_private, offline_mode, custom_ua, $&eff_u, $&st, $&ip, $&fb_ttl)
+            raw = br_fetch_url_content_cached_ha_meta(&cur_u, img_cache, cookies, net_log, http_cache, net_rules, cur_uc, is_private, offline_mode, custom_ua, $&eff_u, $&st, $&ip, $&fb_ttl, $&fetched_cs, $&fetched_csp)
         }
         $tv := false
         if net_log.len > 0 && hcore.br_is_remote_url(&eff_u) {
@@ -2117,7 +2235,7 @@ fn br_fetch_and_init_doc_priv_ha(
             }
         }
         $dom_h := "__LIVE_DOM__"
-        $vm := br_init_page_js_priv_ha(&eff_u, &raw, pdark, defer_post_paint, is_private, offline_mode, custom_ua, img_cache, cookies, net_log, net_rules, user_scripts, user_styles, $&carry_urls, $&carry_asts, $&dom_h)
+        $vm := br_init_page_js_priv_ha_meta(&eff_u, &raw, pdark, defer_post_paint, is_private, offline_mode, custom_ua, &fetched_cs, &fetched_csp, img_cache, cookies, net_log, net_rules, user_scripts, user_styles, $&carry_urls, $&carry_asts, $&dom_h)
         $next_nav := vm.pending_nav + ""
         vm.pending_nav = ""
         if next_nav.len == 0 && raw.len < 4096 {
@@ -4740,7 +4858,7 @@ pub fn (d $&AqDesktop) br_clear_host_cookies(host &string) int {
         if c.domain.len > 0 && hnet.br_cookie_domain_matches(&hl, &c.domain) {
             removed += 1
         } else {
-            kept.push(hcore.AqHttpCookie{domain: c.domain + "", path: c.path + "", name: c.name + "", val: c.val + "", secure: c.secure, http_only: c.http_only, host_only: c.host_only})
+            kept.push(hcore.AqHttpCookie{domain: c.domain + "", path: c.path + "", name: c.name + "", val: c.val + "", secure: c.secure, http_only: c.http_only, host_only: c.host_only, expires_ms: c.expires_ms, same_site: c.same_site})
         }
     }
     d.br.cookies = kept
@@ -5650,6 +5768,7 @@ pub fn (d $&AqDesktop) browser_devtools_eval(code_raw string) {
     ti := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
     cur_u_tab := d.br.tabs[ti].url + ""
     $p_cks := []string{}
+    $p_http_cks := []string{}
     $p_nlogs := []hcore.AqNetLogEntry{}
     if true {
         br_ref := $&d.br
@@ -5658,6 +5777,7 @@ pub fn (d $&AqDesktop) browser_devtools_eval(code_raw string) {
         tab_ref.js_vm.dom.dirty = false
         tab_ref.js_vm.last_err = ""
         tab_ref.js_vm.pending_cookies = []string{}
+        tab_ref.js_vm.pending_http_cookies = []string{}
         tab_ref.js_vm.pending_net_logs = []hcore.AqNetLogEntry{}
         tab_ref.js_vm.clip_text = d.ed_clip + ""
         vm_eval := $&tab_ref.js_vm
@@ -5667,6 +5787,10 @@ pub fn (d $&AqDesktop) browser_devtools_eval(code_raw string) {
         if tab_ref.js_vm.last_err.len == 0 {
             tab_ref.js_vm.console_logs.push("<= " + res_s)
         }
+        for pci in 0:tab_ref.js_vm.pending_http_cookies.len {
+            p_http_cks.push(tab_ref.js_vm.pending_http_cookies[pci] + "")
+        }
+        tab_ref.js_vm.pending_http_cookies = []string{}
         for pci in 0:tab_ref.js_vm.pending_cookies.len {
             p_cks.push(tab_ref.js_vm.pending_cookies[pci] + "")
         }
@@ -5683,7 +5807,7 @@ pub fn (d $&AqDesktop) browser_devtools_eval(code_raw string) {
             tab_ref.layout_w = -1
         }
     }
-    if p_cks.len > 0 {
+    if p_cks.len > 0 || p_http_cks.len > 0 {
         $ck_tls := false
         $ck_h := ""
         $ck_port := 80
@@ -5694,17 +5818,25 @@ pub fn (d $&AqDesktop) browser_devtools_eval(code_raw string) {
         if ck_h.len > 0 {
             if d.br.tabs[ti].is_private {
                 $cks_dt := hnet.br_clone_cookies(&d.br.tabs[ti].private_cookies)
+                for pci in 0:p_http_cks.len {
+                    hnet.br_cookie_store_header_tls($&cks_dt, &ck_h, &p_http_cks[pci], true, ck_tls)
+                }
                 for pci in 0:p_cks.len {
                     hnet.br_cookie_store_header_tls($&cks_dt, &ck_h, &p_cks[pci], false, ck_tls)
                 }
                 d.br.tabs[ti].js_vm.doc_cookie = hnet.br_cookie_header_for_req(&cks_dt, &ck_h, &ck_path, ck_tls, true)
+                d.br.tabs[ti].js_vm.req_cookie_hdr = hnet.br_cookie_header_for_req(&cks_dt, &ck_h, &ck_path, ck_tls, false)
                 d.br.tabs[ti].private_cookies = cks_dt
             } else {
                 $cks_dt := hnet.br_clone_cookies(&d.br.cookies)
+                for pci in 0:p_http_cks.len {
+                    hnet.br_cookie_store_header_tls($&cks_dt, &ck_h, &p_http_cks[pci], true, ck_tls)
+                }
                 for pci in 0:p_cks.len {
                     hnet.br_cookie_store_header_tls($&cks_dt, &ck_h, &p_cks[pci], false, ck_tls)
                 }
                 d.br.tabs[ti].js_vm.doc_cookie = hnet.br_cookie_header_for_req(&cks_dt, &ck_h, &ck_path, ck_tls, true)
+                d.br.tabs[ti].js_vm.req_cookie_hdr = hnet.br_cookie_header_for_req(&cks_dt, &ck_h, &ck_path, ck_tls, false)
                 d.br.cookies = cks_dt
             }
         }

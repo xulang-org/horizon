@@ -99,7 +99,11 @@ pub fn js_vm_bare() JsVm {
         cs_style_ver: -1,
         cs_style_roots: []int{},
         cs_style_sh_ids: []int{},
-        is_private: false
+        is_private: false,
+        doc_charset: "UTF-8",
+        req_cookie_hdr: "",
+        pending_http_cookies: []string{},
+        csp_policies: []hnet.BrCspPolicy{}
     }
 }
 
@@ -213,7 +217,11 @@ pub fn js_vm_new_ex(url string, html &string, page_dark bool, is_private bool) J
         cs_style_ver: -1,
         cs_style_roots: []int{},
         cs_style_sh_ids: []int{},
-        is_private: is_private
+        is_private: is_private,
+        doc_charset: "UTF-8",
+        req_cookie_hdr: "",
+        pending_http_cookies: []string{},
+        csp_policies: []hnet.BrCspPolicy{}
     }
     $uh_i := 0
     while uh_i < url.len {
@@ -459,7 +467,7 @@ pub fn js_vm_new_ex(url string, html &string, page_dark bool, is_private bool) J
     js_obj_set($&vm, agp, "name", jv_str("AggregateError"))
 
     // localStorage (per-origin persisted via /tmp/horizon_ls.txt) & sessionStorage
-    ls_orig := hcore.br_host_from_url(&vm.url)
+    ls_orig := hcore.br_storage_origin_key(&vm.url)
     if !vm.is_private && ls_orig.len > 0 {
         $init_lsk := []string{}
         $init_lsv := []string{}
@@ -514,11 +522,13 @@ pub fn js_vm_new_ex(url string, html &string, page_dark bool, is_private bool) J
 
     subtle := js_new_obj($&vm, -1)
     js_obj_set($&vm, subtle, "digest", jv_native("crypto.subtle.digest", 0))
-    js_obj_set($&vm, subtle, "encrypt", jv_native("Promise.resolve", 0))
-    js_obj_set($&vm, subtle, "decrypt", jv_native("Promise.resolve", 0))
-    js_obj_set($&vm, subtle, "sign", jv_native("Promise.resolve", 0))
-    js_obj_set($&vm, subtle, "verify", jv_native("Promise.resolve", 0))
-    js_obj_set($&vm, subtle, "generateKey", jv_native("Promise.resolve", 0))
+    js_obj_set($&vm, subtle, "importKey", jv_native("crypto.subtle.importKey", 0))
+    js_obj_set($&vm, subtle, "exportKey", jv_native("crypto.subtle.exportKey", 0))
+    js_obj_set($&vm, subtle, "generateKey", jv_native("crypto.subtle.generateKey", 0))
+    js_obj_set($&vm, subtle, "sign", jv_native("crypto.subtle.sign", 0))
+    js_obj_set($&vm, subtle, "verify", jv_native("crypto.subtle.verify", 0))
+    js_obj_set($&vm, subtle, "encrypt", jv_native("crypto.subtle.encrypt", 0))
+    js_obj_set($&vm, subtle, "decrypt", jv_native("crypto.subtle.decrypt", 0))
     cry := js_new_obj($&vm, -1)
     js_obj_set($&vm, cry, "getRandomValues", jv_native("crypto.getRandomValues", 0))
     js_obj_set($&vm, cry, "randomUUID", jv_native("crypto.randomUUID", 0))
@@ -926,6 +936,15 @@ pub fn js_vm_new_ex(url string, html &string, page_dark bool, is_private bool) J
     js_env_define($&vm, genv, "Infinity", jv_num(math.inf(1)))
     js_env_define($&vm, genv, "undefined", jv_undef())
 
+    metas := hdom.js_dom_query_all(&vm.dom, 0, &"meta")
+    for mi in 0:metas.len {
+        heq := hcore.br_to_lower_ascii(&strings.trim_space(&hdom.js_dom_get_attr(&vm.dom, metas[mi], "http-equiv")))
+        if heq == "content-security-policy" {
+            mc := hdom.js_dom_get_attr(&vm.dom, metas[mi], "content")
+            if mc.len > 0 { js_vm_add_csp($&vm, &mc) }
+        }
+    }
+
     << vm
 }
 
@@ -1020,6 +1039,10 @@ pub fn js_vm_clone(src &JsVm) JsVm {
     for i in 0:src.timer_canceled.len { tc.push(src.timer_canceled[i]) }
     $pck := []string{}
     for i in 0:src.pending_cookies.len { pck.push(src.pending_cookies[i] + "") }
+    $phck := []string{}
+    for i in 0:src.pending_http_cookies.len { phck.push(src.pending_http_cookies[i] + "") }
+    $csp_c := []hnet.BrCspPolicy{}
+    for i in 0:src.csp_policies.len { csp_c.push(hnet.br_csp_clone(&src.csp_policies[i])) }
     $pnl := []hcore.AqNetLogEntry{}
     for i in 0:src.pending_net_logs.len {
         nl := &src.pending_net_logs[i]
@@ -1326,7 +1349,11 @@ pub fn js_vm_clone(src &JsVm) JsVm {
         cs_style_ver: -1,
         cs_style_roots: []int{},
         cs_style_sh_ids: []int{},
-        is_private: src.is_private
+        is_private: src.is_private,
+        doc_charset: src.doc_charset + "",
+        req_cookie_hdr: src.req_cookie_hdr + "",
+        pending_http_cookies: phck,
+        csp_policies: csp_c
     }
 }
 
@@ -3118,7 +3145,10 @@ fn js_get_prop_recv_impl(vm $&JsVm, obj JsVal, key &string, receiver JsVal) JsVa
             if *key == "compatMode" { << jv_str("CSS1Compat") }
             if *key == "visibilityState" { << jv_str("visible") }
             if *key == "hidden" { << jv_bool(false) }
-            if *key == "characterSet" || *key == "charset" { << jv_str("UTF-8") }
+            if *key == "characterSet" || *key == "charset" || *key == "inputEncoding" {
+                if vm.doc_charset.len > 0 { << jv_str(vm.doc_charset + "") }
+                << jv_str("UTF-8")
+            }
             if *key == "contentType" { << jv_str("text/html") }
             if *key == "URL" || *key == "documentURI" {
                 if nid > 0 {
@@ -4167,23 +4197,7 @@ fn js_set_prop_recv(vm $&JsVm, obj JsVal, key string, val JsVal, receiver JsVal)
            rkey != "getItem" && rkey != "setItem" && rkey != "removeItem" &&
            rkey != "clear" && rkey != "key" && rkey != "length" {
             ls_val_s := js_to_str(vm, &cb_val)
-            $found_ls := false
-            for i in 0:vm.ls_keys.len {
-                if vm.ls_keys[i] == rkey {
-                    vm.ls_vals[i] = ls_val_s + ""
-                    found_ls = true
-                    <-
-                }
-            }
-            if !found_ls && vm.ls_keys.len < 64 {
-                vm.ls_keys.push(rkey + "")
-                vm.ls_vals.push(ls_val_s + "")
-            }
-            vm.ls_dirty = true
-            js_obj_set(vm, vm.ls_obj, rkey + "", jv_str(ls_val_s + ""))
-            js_obj_set(vm, vm.ls_obj, "length", jv_num(f64(vm.ls_keys.len)))
-            ls_orig := hcore.br_host_from_url(&vm.url)
-            if !vm.is_private && ls_orig.len > 0 { hnet.br_ls_save_origin(&ls_orig, &vm.ls_keys, &vm.ls_vals) }
+            _ := js_ls_set_kv(vm, &rkey, &ls_val_s)
         }
         if res_ok && obj.id == vm.window_obj && vm.global_env >= 0 && vm.global_env < vm.envs.len {
             ge := vm.global_env
@@ -4320,9 +4334,14 @@ fn js_set_prop_recv(vm $&JsVm, obj JsVal, key string, val JsVal, receiver JsVal)
         }
         if nid == 0 && key == "cookie" {
             raw_c := js_to_str(vm, &val)
-            vm.doc_cookie = js_apply_doc_cookie(&vm.doc_cookie, &raw_c)
-            if vm.pending_cookies.len < 64 {
-                vm.pending_cookies.push(raw_c)
+            cname := js_cookie_name_of(&raw_c)
+            is_existing_ho := cname.len > 0 && js_cookie_hdr_has_name(&vm.req_cookie_hdr, &cname) && !js_cookie_hdr_has_name(&vm.doc_cookie, &cname)
+            if !is_existing_ho && !js_cookie_has_flag(&raw_c, "httponly") {
+                vm.doc_cookie = js_apply_doc_cookie(&vm.doc_cookie, &raw_c)
+                vm.req_cookie_hdr = js_apply_doc_cookie(&vm.req_cookie_hdr, &raw_c)
+                if vm.pending_cookies.len < 128 {
+                    vm.pending_cookies.push(raw_c)
+                }
             }
             << true
         }
@@ -4654,7 +4673,7 @@ fn js_set_prop(vm $&JsVm, obj JsVal, key string, val JsVal) {
 }
 
 pub fn br_sync_vm_cookies_out(vm $&JsVm, url &string, cookies $&[]hcore.AqHttpCookie) {
-    if vm.pending_cookies.len == 0 { << }
+    if vm.pending_cookies.len == 0 && vm.pending_http_cookies.len == 0 { << }
     $is_tls := false
     $host := ""
     $port := 80
@@ -4663,12 +4682,17 @@ pub fn br_sync_vm_cookies_out(vm $&JsVm, url &string, cookies $&[]hcore.AqHttpCo
         host = hcore.br_host_from_url(url)
     }
     if host.len > 0 {
+        for i in 0:vm.pending_http_cookies.len {
+            hnet.br_cookie_store_header_tls(cookies, &host, &vm.pending_http_cookies[i], true, is_tls)
+        }
         for i in 0:vm.pending_cookies.len {
             hnet.br_cookie_store_header_tls(cookies, &host, &vm.pending_cookies[i], false, is_tls)
         }
         vm.doc_cookie = hnet.br_cookie_header_for_req(cookies, &host, &path_q, is_tls, true)
+        vm.req_cookie_hdr = hnet.br_cookie_header_for_req(cookies, &host, &path_q, is_tls, false)
     }
     vm.pending_cookies = []string{}
+    vm.pending_http_cookies = []string{}
 }
 
 pub fn br_sync_vm_net_logs_out(vm $&JsVm, net_log $&[]hcore.AqNetLogEntry) {
@@ -4813,4 +4837,76 @@ pub fn js_vm_release(vm $&JsVm) {
     vm.cs_style_ver = -1
     vm.cs_style_roots = []int{}
     vm.cs_style_sh_ids = []int{}
+    vm.doc_charset = "UTF-8"
+    vm.req_cookie_hdr = ""
+    vm.pending_http_cookies = []string{}
+    vm.csp_policies = []hnet.BrCspPolicy{}
+}
+
+fn js_ls_set_kv(vm $&JsVm, k &string, v &string) bool {
+    $found_ls := false
+    $cur_bytes := 0
+    $old_v_len := 0
+    for i in 0:vm.ls_keys.len {
+        cur_bytes += vm.ls_keys[i].len + vm.ls_vals[i].len
+        if vm.ls_keys[i] == *k {
+            found_ls = true
+            old_v_len = vm.ls_vals[i].len
+        }
+    }
+    new_bytes := cur_bytes - old_v_len + v.len + hcore.aq_sel_i(found_ls, 0, k.len)
+    if (!found_ls && vm.ls_keys.len >= 512) || new_bytes > 2097152 {
+        _ := js_throw_dom_exc(vm, "QuotaExceededError", 22, "Failed to execute 'setItem' on 'Storage': Setting the value exceeded the quota.")
+        << false
+    }
+    if found_ls {
+        for i in 0:vm.ls_keys.len {
+            if vm.ls_keys[i] == *k {
+                vm.ls_vals[i] = *v + ""
+                <-
+            }
+        }
+    } else {
+        vm.ls_keys.push(*k + "")
+        vm.ls_vals.push(*v + "")
+    }
+    vm.ls_dirty = true
+    if vm.ls_obj >= 0 {
+        if *k != "getItem" && *k != "setItem" && *k != "removeItem" && *k != "clear" && *k != "key" && *k != "length" && !js_is_internal_key(k) {
+            js_obj_set(vm, vm.ls_obj, *k + "", jv_str(*v + ""))
+        }
+        js_obj_set(vm, vm.ls_obj, "length", jv_num(f64(vm.ls_keys.len)))
+    }
+    ls_orig := hcore.br_storage_origin_key(&vm.url)
+    if !vm.is_private && ls_orig.len > 0 {
+        hnet.br_ls_save_origin(&ls_orig, &vm.ls_keys, &vm.ls_vals)
+    }
+    << true
+}
+
+pub fn js_vm_add_csp(vm $&JsVm, raw_hdr &string) {
+    if raw_hdr.len == 0 { << }
+    parts := strings.split(raw_hdr, ",")
+    for i in 0:parts.len {
+        p := hnet.br_csp_parse(&parts[i])
+        if p.active { vm.csp_policies.push(hnet.br_csp_clone(&p)) }
+    }
+}
+
+pub fn js_vm_csp_allows_url(vm &JsVm, directive string, target_url &string) bool {
+    for i in 0:vm.csp_policies.len {
+        if !hnet.br_csp_allows_url(&vm.csp_policies[i], directive, &vm.url, target_url) {
+            << false
+        }
+    }
+    << true
+}
+
+pub fn js_vm_csp_allows_inline(vm &JsVm, directive string) bool {
+    for i in 0:vm.csp_policies.len {
+        if !hnet.br_csp_allows_inline(&vm.csp_policies[i], directive) {
+            << false
+        }
+    }
+    << true
 }

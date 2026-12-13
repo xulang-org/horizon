@@ -12,9 +12,22 @@ himg #"github.com/xulang-org/horizon/img"
 #crypto/x509
 #encoding/base64
 #net
+#net/http2
 #os
 #strings
 #time
+
+pub struct BrKeepAliveSlot {
+    pub active bool
+    pub is_tls bool
+    pub host string
+    pub port int
+    pub remote_ip string
+    pub tls_verified bool
+    pub last_used_ms int
+    pub tls_conns []tls.Conn
+    pub tcp_conns []net.Conn
+}
 
 pub struct BrKeepAlivePool {
     pub active bool
@@ -31,6 +44,7 @@ pub struct BrKeepAlivePool {
     pub cached_has_roots bool
     pub reused_hits int
     pub fresh_dials int
+    pub slots []BrKeepAliveSlot
 }
 
 fn br_http_url(rest string) string {
@@ -302,55 +316,59 @@ pub fn br_http_check_done_ex(
     out_conn_close $&bool
 ) bool {
     if !(*hdr_parsed) {
-        hdr_end := hcore.br_index_of(raw, "\r\n\r\n", 0)
-        if hdr_end < 0 { << false }
-        *hdr_parsed = true
-        *body_off = hdr_end + 4
-        *out_conn_close = false
-        hdr_raw := (*raw)[0:hdr_end]
-        hdr_low := hcore.br_to_lower_ascii(&hdr_raw)
+        $scan := 0
+        $final_end := -1
         $status_code := 200
-        sl_end := hcore.br_index_of(&hdr_low, "\r\n", 0)
-        $sl0 := ""
-        if sl_end > 0 { sl0 = hdr_low[0:sl_end] }
-        else { sl0 = hdr_low + "" }
-        sp1 := hcore.br_index_of(&sl0, " ", 0)
-        if sp1 > 0 && sp1 + 4 <= sl0.len {
-            code_str := sl0[sp1 + 1 : sp1 + 4]
-            status_code = hcore.br_parse_px_int(&code_str, 200)
-        }
-        cn_idx := hcore.br_index_of(&hdr_low, "connection:", 0)
-        if cn_idx >= 0 {
-            cn_nl := hcore.br_index_of(&hdr_low, "\r\n", cn_idx)
-            $cn_end := hdr_low.len
-            if cn_nl > cn_idx { cn_end = cn_nl }
-            cn_line := hdr_low[cn_idx:cn_end]
-            if hcore.br_index_of(&cn_line, "close", 0) >= 0 {
-                *out_conn_close = true
+        for _ in 0:8 {
+            he := hcore.br_index_of(raw, "\r\n\r\n", scan)
+            if he < 0 { << false }
+            hdr_blk := (*raw)[scan:he]
+            sl_end := hcore.br_index_of(&hdr_blk, "\r\n", 0)
+            $sl0 := ""
+            if sl_end > 0 { sl0 = hdr_blk[0:sl_end] }
+            else { sl0 = hdr_blk + "" }
+            $sc := 200
+            sp1 := hcore.br_index_of(&sl0, " ", 0)
+            if sp1 > 0 && sp1 + 4 <= sl0.len {
+                code_str := sl0[sp1 + 1 : sp1 + 4]
+                sc = hcore.br_parse_px_int(&code_str, 200)
             }
+            if sc >= 100 && sc < 200 {
+                scan = he + 4
+                ->
+            }
+            status_code = sc
+            final_end = he
+            <-
         }
-        if is_head || (status_code >= 100 && status_code < 200) || status_code == 204 || status_code == 304 {
+        if final_end < 0 { << false }
+        *hdr_parsed = true
+        *body_off = final_end + 4
+        *out_conn_close = false
+        hdr_raw := (*raw)[scan:final_end]
+        lines := strings.split(&hdr_raw, "\n")
+        if is_head || status_code == 204 || status_code == 304 {
             *exp_clen = 0
             *exp_chunked = false
-        } else {
-            te_idx := hcore.br_index_of(&hdr_low, "transfer-encoding:", 0)
-            if te_idx >= 0 {
-                te_nl := hcore.br_index_of(&hdr_low, "\r\n", te_idx)
-                $te_end := hdr_low.len
-                if te_nl > te_idx { te_end = te_nl }
-                te_line := hdr_low[te_idx:te_end]
-                if hcore.br_index_of(&te_line, "chunked", 0) >= 0 {
-                    *exp_chunked = true
+        }
+        for li in 1:lines.len {
+            hl := strings.trim_space(&lines[li])
+            col := hcore.br_index_of(&hl, ":", 0)
+            if col <= 0 { -> }
+            hk := hcore.br_to_lower_ascii(&strings.trim_space(&hl[0:col]))
+            hv := strings.trim_space(&hl[col + 1 : hl.len])
+            hv_low := hcore.br_to_lower_ascii(&hv)
+            if hk == "connection" {
+                if hcore.br_index_of(&hv_low, "close", 0) >= 0 {
+                    *out_conn_close = true
                 }
-            }
-            if !(*exp_chunked) {
-                cl_idx := hcore.br_index_of(&hdr_low, "content-length:", 0)
-                if cl_idx >= 0 {
-                    cl_nl := hcore.br_index_of(&hdr_low, "\r\n", cl_idx)
-                    $cl_end := hdr_low.len
-                    if cl_nl > cl_idx { cl_end = cl_nl }
-                    val_s := hdr_low[cl_idx + 15 : cl_end]
-                    *exp_clen = hcore.br_parse_px_int(&val_s, -1)
+            } else if !(is_head || status_code == 204 || status_code == 304) {
+                if hk == "transfer-encoding" {
+                    if hcore.br_index_of(&hv_low, "chunked", 0) >= 0 {
+                        *exp_chunked = true
+                    }
+                } else if hk == "content-length" && !(*exp_chunked) {
+                    *exp_clen = hcore.br_parse_px_int(&hv, -1)
                 }
             }
         }
@@ -437,11 +455,12 @@ pub fn br_ka_pool_new() BrKeepAlivePool {
         tls_verified: false, last_used_ms: 0,
         tls_conns: []tls.Conn{}, tcp_conns: []net.Conn{},
         roots_inited: false, cached_roots: x509.new_cert_pool(), cached_has_roots: false,
-        reused_hits: 0, fresh_dials: 0
+        reused_hits: 0, fresh_dials: 0,
+        slots: []BrKeepAliveSlot{}
     }
 }
 
-pub fn br_ka_pool_close(p $&BrKeepAlivePool) {
+fn br_ka_close_primary(p $&BrKeepAlivePool) {
     if p.tls_conns.len > 0 {
         br_close_tls($&p.tls_conns[0])
         p.tls_conns = []tls.Conn{}
@@ -463,6 +482,124 @@ pub fn br_ka_pool_close(p $&BrKeepAlivePool) {
     p.remote_ip = ""
     p.tls_verified = false
     p.last_used_ms = 0
+}
+
+fn br_ka_slot_remove_at(p $&BrKeepAlivePool, idx int) {
+    if idx < 0 || idx >= p.slots.len { << }
+    $next := []BrKeepAliveSlot{}
+    for i in 0:p.slots.len {
+        if i == idx { -> }
+        $s_tls := []tls.Conn{}
+        $s_tcp := []net.Conn{}
+        unsafe {
+            hcore.wasm_swap_desc((&p.slots[i].tls_conns) as *raw u64, (&s_tls) as *raw u64)
+            hcore.wasm_swap_desc((&p.slots[i].tcp_conns) as *raw u64, (&s_tcp) as *raw u64)
+        }
+        next.push(BrKeepAliveSlot{
+            active: p.slots[i].active, is_tls: p.slots[i].is_tls,
+            host: p.slots[i].host + "", port: p.slots[i].port,
+            remote_ip: p.slots[i].remote_ip + "", tls_verified: p.slots[i].tls_verified,
+            last_used_ms: p.slots[i].last_used_ms,
+            tls_conns: s_tls, tcp_conns: s_tcp
+        })
+    }
+    p.slots = next
+}
+
+fn br_ka_park_primary(p $&BrKeepAlivePool) {
+    if !p.active || xu_target_os() == 6 {
+        br_ka_close_primary(p)
+        <<
+    }
+    if p.tls_conns.len == 0 && p.tcp_conns.len == 0 {
+        br_ka_close_primary(p)
+        <<
+    }
+    if p.slots.len >= 5 {
+        $old_i := 0
+        $old_t := p.slots[0].last_used_ms
+        for i in 1:p.slots.len {
+            if p.slots[i].last_used_ms < old_t {
+                old_t = p.slots[i].last_used_ms
+                old_i = i
+            }
+        }
+        if p.slots[old_i].tls_conns.len > 0 { br_close_tls($&p.slots[old_i].tls_conns[0]) }
+        if p.slots[old_i].tcp_conns.len > 0 { br_close_tcp($&p.slots[old_i].tcp_conns[0]) }
+        br_ka_slot_remove_at(p, old_i)
+    }
+    $s_tls := []tls.Conn{}
+    $s_tcp := []net.Conn{}
+    unsafe {
+        hcore.wasm_swap_desc((&p.tls_conns) as *raw u64, (&s_tls) as *raw u64)
+        hcore.wasm_swap_desc((&p.tcp_conns) as *raw u64, (&s_tcp) as *raw u64)
+    }
+    p.slots.push(BrKeepAliveSlot{
+        active: true, is_tls: p.is_tls,
+        host: p.host + "", port: p.port,
+        remote_ip: p.remote_ip + "", tls_verified: p.tls_verified,
+        last_used_ms: p.last_used_ms,
+        tls_conns: s_tls, tcp_conns: s_tcp
+    })
+    p.active = false
+    p.is_tls = false
+    p.host = ""
+    p.port = 0
+    p.remote_ip = ""
+    p.tls_verified = false
+    p.last_used_ms = 0
+}
+
+fn br_ka_promote_slot(p $&BrKeepAlivePool, is_tls bool, host_low &string, port int, now_ms int) bool {
+    if xu_target_os() == 6 || p.slots.len == 0 { << false }
+    $match_i := -1
+    for i in 0:p.slots.len {
+        s := &p.slots[i]
+        if s.active && s.is_tls == is_tls && s.host == *host_low && s.port == port && now_ms >= s.last_used_ms && (now_ms - s.last_used_ms) < 25000 {
+            if (is_tls && s.tls_conns.len == 1) || (!is_tls && s.tcp_conns.len == 1) {
+                match_i = i
+                <-
+            }
+        }
+    }
+    if match_i < 0 { << false }
+    br_ka_park_primary(p)
+    // Re-find after parking since match_i may have shifted if evicted (unlikely when fresh)
+    $mi := -1
+    for i in 0:p.slots.len {
+        s := &p.slots[i]
+        if s.active && s.is_tls == is_tls && s.host == *host_low && s.port == port {
+            mi = i
+            <-
+        }
+    }
+    if mi < 0 { << false }
+    $n_tls := []tls.Conn{}
+    $n_tcp := []net.Conn{}
+    unsafe {
+        hcore.wasm_swap_desc((&p.slots[mi].tls_conns) as *raw u64, (&n_tls) as *raw u64)
+        hcore.wasm_swap_desc((&p.slots[mi].tcp_conns) as *raw u64, (&n_tcp) as *raw u64)
+        hcore.wasm_swap_desc((&p.tls_conns) as *raw u64, (&n_tls) as *raw u64)
+        hcore.wasm_swap_desc((&p.tcp_conns) as *raw u64, (&n_tcp) as *raw u64)
+    }
+    p.active = true
+    p.is_tls = p.slots[mi].is_tls
+    p.host = p.slots[mi].host + ""
+    p.port = p.slots[mi].port
+    p.remote_ip = p.slots[mi].remote_ip + ""
+    p.tls_verified = p.slots[mi].tls_verified
+    p.last_used_ms = p.slots[mi].last_used_ms
+    br_ka_slot_remove_at(p, mi)
+    << true
+}
+
+pub fn br_ka_pool_close(p $&BrKeepAlivePool) {
+    br_ka_close_primary(p)
+    for i in 0:p.slots.len {
+        if p.slots[i].tls_conns.len > 0 { br_close_tls($&p.slots[i].tls_conns[0]) }
+        if p.slots[i].tcp_conns.len > 0 { br_close_tcp($&p.slots[i].tcp_conns[0]) }
+    }
+    p.slots = []BrKeepAliveSlot{}
 }
 
 pub fn br_ka_pool_bind(p $&BrKeepAlivePool) {
@@ -525,13 +662,131 @@ pub fn br_try_zstd(src &string) string {
     << zstd.decompress_limit(src, 16 * 1024 * 1024, 8 * 1024 * 1024) >>> (err) { << "" }
 }
 
+pub fn br_http_decompress_body(body_in &string, content_enc_list &string) string {
+    if content_enc_list.len == 0 || body_in.len == 0 { << *body_in + "" }
+    toks := strings.split(content_enc_list, ",")
+    $cur := *body_in + ""
+    $ti := toks.len - 1
+    while ti >= 0 {
+        tk := hcore.br_to_lower_ascii(&strings.trim_space(&toks[ti]))
+        if tk == "br" {
+            u := br_try_brotli(&cur)
+            if u.len > 0 { cur = u } else { << cur }
+        } else if tk == "zstd" {
+            u := br_try_zstd(&cur)
+            if u.len > 0 { cur = u } else { << cur }
+        } else if tk == "deflate" {
+            u := br_try_inflate_deflate(&cur)
+            if u.len > 0 { cur = u } else { << cur }
+        } else if tk == "gzip" || tk == "x-gzip" {
+            u := br_try_gunzip(&cur)
+            if u.len > 0 { cur = u } else { << cur }
+        }
+        ti -= 1
+    }
+    << cur
+}
+
+fn br_http_month_num(m &string) int {
+    ml := hcore.br_to_lower_ascii(m)
+    if ml == "jan" { << 1 }
+    if ml == "feb" { << 2 }
+    if ml == "mar" { << 3 }
+    if ml == "apr" { << 4 }
+    if ml == "may" { << 5 }
+    if ml == "jun" { << 6 }
+    if ml == "jul" { << 7 }
+    if ml == "aug" { << 8 }
+    if ml == "sep" { << 9 }
+    if ml == "oct" { << 10 }
+    if ml == "nov" { << 11 }
+    if ml == "dec" { << 12 }
+    << 0
+}
+
+fn br_days_from_civil(y_in int, m int, d int) i64 {
+    $y := y_in
+    if m <= 2 { y -= 1 }
+    $era := 0
+    if y >= 0 { era = y / 400 } else { era = (y - 399) / 400 }
+    yoe := y - era * 400
+    $m2 := m
+    if m > 2 { m2 = m - 3 } else { m2 = m + 9 }
+    doy := (153 * m2 + 2) / 5 + d - 1
+    doe := yoe * 365 + yoe / 4 - yoe / 100 + doy
+    << i64(era) * i64(146097) + i64(doe) - i64(719468)
+}
+
+pub fn br_parse_http_date_ms(raw &string) i64 {
+    s := strings.trim_space(raw)
+    if s.len < 16 { << i64(-1) }
+    $rest := s + ""
+    cm := hcore.br_index_of(&rest, ",", 0)
+    if cm >= 0 {
+        rest = strings.trim_space(&rest[cm + 1 : rest.len])
+    } else {
+        sp0 := hcore.br_index_of(&rest, " ", 0)
+        if sp0 > 0 { rest = strings.trim_space(&rest[sp0 + 1 : rest.len]) }
+    }
+    // Split space/hyphen tokens cleanly
+    $toks := []string{}
+    $cur := ""
+    for i in 0:rest.len {
+        c := rest[i] & 255
+        if c == 32 || c == 9 || c == 45 {
+            if cur.len > 0 {
+                toks.push(cur)
+                cur = ""
+            }
+        } else {
+            cur.push_byte(c)
+        }
+    }
+    if cur.len > 0 { toks.push(cur) }
+    if toks.len < 4 { << i64(-1) }
+    $day := 0
+    $mon := 0
+    $yr := 0
+    $hms := ""
+    m0 := br_http_month_num(&toks[0])
+    if m0 > 0 {
+        // asctime: Nov 6 08:49:37 1994
+        if toks.len < 4 { << i64(-1) }
+        mon = m0
+        day = hcore.br_parse_px_int(&toks[1], -1)
+        hms = toks[2] + ""
+        yr = hcore.br_parse_px_int(&toks[3], -1)
+    } else {
+        // IMF-fixdate / RFC 850: 06 Nov 1994 08:49:37 [GMT]
+        if toks.len < 4 { << i64(-1) }
+        day = hcore.br_parse_px_int(&toks[0], -1)
+        mon = br_http_month_num(&toks[1])
+        yr = hcore.br_parse_px_int(&toks[2], -1)
+        if toks[2].len == 2 && yr >= 0 {
+            if yr >= 70 { yr += 1900 } else { yr += 2000 }
+        }
+        hms = toks[3] + ""
+    }
+    if yr < 1970 || yr > 9999 || mon < 1 || mon > 12 || day < 1 || day > 31 { << i64(-1) }
+    tp := strings.split(&hms, ":")
+    if tp.len != 3 { << i64(-1) }
+    hh := hcore.br_parse_px_int(&tp[0], -1)
+    mm := hcore.br_parse_px_int(&tp[1], -1)
+    ss := hcore.br_parse_px_int(&tp[2], -1)
+    if hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 60 { << i64(-1) }
+    days := br_days_from_civil(yr, mon, day)
+    secs := days * i64(86400) + i64(hh * 3600 + mm * 60 + ss)
+    << secs * i64(1000)
+}
+
 pub fn br_clone_cookies(src &[]hcore.AqHttpCookie) []hcore.AqHttpCookie {
     $out := []hcore.AqHttpCookie{}
     for i in 0:src.len {
         c := &src[i]
         out.push(hcore.AqHttpCookie{
             domain: c.domain + "", path: c.path + "", name: c.name + "", val: c.val + "",
-            secure: c.secure, http_only: c.http_only, host_only: c.host_only
+            secure: c.secure, http_only: c.http_only, host_only: c.host_only,
+            expires_ms: c.expires_ms, same_site: c.same_site
         })
     }
     << out
@@ -543,8 +798,18 @@ fn br_is_public_suffix(d &string) bool {
     if dot < 0 { << true }
     if *d == "co.uk" || *d == "org.uk" || *d == "ac.uk" || *d == "gov.uk" ||
        *d == "com.cn" || *d == "net.cn" || *d == "org.cn" || *d == "gov.cn" || *d == "edu.cn" ||
-       *d == "co.jp" || *d == "ne.jp" || *d == "or.jp" || *d == "com.au" || *d == "net.au" ||
-       *d == "co.kr" || *d == "com.tw" || *d == "com.hk" || *d == "com.br" || *d == "co.in" {
+       *d == "co.jp" || *d == "ne.jp" || *d == "or.jp" || *d == "ac.jp" || *d == "go.jp" ||
+       *d == "com.au" || *d == "net.au" || *d == "gov.au" || *d == "edu.au" || *d == "org.au" ||
+       *d == "co.kr" || *d == "or.kr" || *d == "ne.kr" ||
+       *d == "com.tw" || *d == "gov.tw" || *d == "edu.tw" || *d == "org.tw" ||
+       *d == "com.hk" || *d == "gov.hk" || *d == "edu.hk" || *d == "org.hk" ||
+       *d == "com.br" || *d == "co.in" || *d == "co.nz" || *d == "co.za" ||
+       *d == "com.sg" || *d == "com.my" || *d == "com.mx" || *d == "com.ar" ||
+       *d == "co.id" || *d == "com.tr" || *d == "com.ua" || *d == "com.vn" || *d == "co.th" ||
+       *d == "github.io" || *d == "gitlab.io" || *d == "pages.dev" || *d == "workers.dev" ||
+       *d == "vercel.app" || *d == "netlify.app" || *d == "herokuapp.com" || *d == "appspot.com" ||
+       *d == "cloudfront.net" || *d == "s3.amazonaws.com" || *d == "azurewebsites.net" ||
+       *d == "firebaseapp.com" || *d == "web.app" || *d == "eu.org" {
         << true
     }
     << false
@@ -580,21 +845,40 @@ pub fn br_cookie_path_matches(req_path &string, ck_path &string) bool {
     << false
 }
 
-pub fn br_cookie_header_for_req(cookies &[]hcore.AqHttpCookie, host &string, path &string, is_tls bool, for_js bool) string {
+pub fn br_cookie_header_for_req_site(
+    cookies &[]hcore.AqHttpCookie,
+    host &string,
+    path &string,
+    is_tls bool,
+    for_js bool,
+    is_same_site bool,
+    is_top_nav_get bool
+) string {
     if cookies.len == 0 || host.len == 0 { << "" }
     hl := hcore.br_to_lower_ascii(host)
+    now_ms := i64(time.now_time().sec) * i64(1000) + i64(time.now_time().nsec / 1000000)
     $out := ""
     for i in 0:cookies.len {
         c := &cookies[i]
         if c.domain.len == 0 || c.name.len == 0 { -> }
+        if c.expires_ms > i64(0) && c.expires_ms <= now_ms { -> }
         if c.secure && !is_tls { -> }
         if c.http_only && for_js { -> }
+        if !is_same_site {
+            if c.same_site == 2 { -> }
+            if c.same_site == 1 && !is_top_nav_get { -> }
+            if c.same_site == 0 && !c.secure { -> }
+        }
         if !br_cookie_domain_matches_ex(&hl, &c.domain, c.host_only) { -> }
         if !br_cookie_path_matches(path, &c.path) { -> }
         if out.len > 0 { out = out + "; " }
         out = out + c.name + "=" + c.val
     }
     << out
+}
+
+pub fn br_cookie_header_for_req(cookies &[]hcore.AqHttpCookie, host &string, path &string, is_tls bool, for_js bool) string {
+    << br_cookie_header_for_req_site(cookies, host, path, is_tls, for_js, true, true)
 }
 
 fn br_cookie_header_for_host(cookies &[]hcore.AqHttpCookie, host &string) string {
@@ -619,6 +903,14 @@ pub fn br_cookie_store_header_tls(cookies $&[]hcore.AqHttpCookie, host &string, 
     $is_ho := false
     $is_host_only := true
     $del_c := false
+    now_ms := i64(time.now_time().sec) * i64(1000) + i64(time.now_time().nsec / 1000000)
+    $has_max_age := false
+    $max_age_exp := i64(0)
+    $has_expires := false
+    $expires_ep := i64(0)
+    $same_site := 1
+    $has_domain_attr := false
+    $domain_valid := true
     for pi in 1:parts.len {
         at := strings.trim_space(&parts[pi])
         at_low := hcore.br_to_lower_ascii(&at)
@@ -635,9 +927,12 @@ pub fn br_cookie_store_header_tls(cookies $&[]hcore.AqHttpCookie, host &string, 
             ak := hcore.br_to_lower_ascii(&strings.trim_space(&at[0:aeq]))
             av := strings.trim_space(&at[aeq + 1 : at.len])
             if ak == "domain" {
+                has_domain_attr = true
                 $dl := hcore.br_to_lower_ascii(&av)
                 if dl.len > 0 && (dl[0] & 255) == 46 { dl = dl[1:dl.len] }
-                if dl.len > 0 && !br_is_public_suffix(&dl) && br_cookie_domain_matches_ex(&hl, &dl, false) {
+                if dl.len == 0 || hcore.br_is_numeric_ip_literal(&hl) || br_is_public_suffix(&dl) || !br_cookie_domain_matches_ex(&hl, &dl, false) {
+                    domain_valid = false
+                } else {
                     dom = dl
                     is_host_only = false
                 }
@@ -646,8 +941,42 @@ pub fn br_cookie_store_header_tls(cookies $&[]hcore.AqHttpCookie, host &string, 
                     cpath = hcore.br_sanitize_hdr_part(&av)
                 }
             } else if ak == "max-age" {
-                if av == "0" || hcore.aq_starts_with(&av, "-") { del_c = true }
+                ma := hcore.br_parse_px_int(&av, -999999)
+                if ma != -999999 {
+                    has_max_age = true
+                    if ma <= 0 {
+                        del_c = true
+                    } else {
+                        max_age_exp = now_ms + i64(ma) * i64(1000)
+                    }
+                } else if av == "0" || hcore.aq_starts_with(&av, "-") {
+                    has_max_age = true
+                    del_c = true
+                }
+            } else if ak == "expires" {
+                ep := br_parse_http_date_ms(&av)
+                if ep >= i64(0) {
+                    has_expires = true
+                    expires_ep = ep
+                }
+            } else if ak == "samesite" {
+                ss_low := hcore.br_to_lower_ascii(&av)
+                if ss_low == "strict" { same_site = 2 }
+                else if ss_low == "lax" { same_site = 1 }
+                else if ss_low == "none" { same_site = 0 }
             }
+        }
+    }
+    if has_domain_attr && !domain_valid { << }
+    if same_site == 0 && !is_sec { << }
+    $final_exp := i64(0)
+    if has_max_age {
+        final_exp = max_age_exp
+    } else if has_expires {
+        if expires_ep <= now_ms {
+            del_c = true
+        } else {
+            final_exp = expires_ep
         }
     }
     if del_c {
@@ -662,6 +991,8 @@ pub fn br_cookie_store_header_tls(cookies $&[]hcore.AqHttpCookie, host &string, 
                 cookies[i].secure = false
                 cookies[i].http_only = false
                 cookies[i].host_only = false
+                cookies[i].expires_ms = i64(0)
+                cookies[i].same_site = 0
             }
         }
         <<
@@ -676,9 +1007,11 @@ pub fn br_cookie_store_header_tls(cookies $&[]hcore.AqHttpCookie, host &string, 
             cookies[i].secure = is_sec
             cookies[i].http_only = is_ho
             cookies[i].host_only = is_host_only
+            cookies[i].expires_ms = final_exp
+            cookies[i].same_site = same_site
             <<
         }
-        if empty_slot < 0 && cookies[i].domain.len == 0 {
+        if empty_slot < 0 && (cookies[i].domain.len == 0 || (cookies[i].expires_ms > i64(0) && cookies[i].expires_ms <= now_ms)) {
             empty_slot = i
         }
     }
@@ -690,9 +1023,11 @@ pub fn br_cookie_store_header_tls(cookies $&[]hcore.AqHttpCookie, host &string, 
         cookies[empty_slot].secure = is_sec
         cookies[empty_slot].http_only = is_ho
         cookies[empty_slot].host_only = is_host_only
+        cookies[empty_slot].expires_ms = final_exp
+        cookies[empty_slot].same_site = same_site
         <<
     }
-    if cookies.len >= 64 {
+    if cookies.len >= 1024 {
         $ev_idx := 0
         if !is_http_resp {
             ev_idx = -1
@@ -711,9 +1046,11 @@ pub fn br_cookie_store_header_tls(cookies $&[]hcore.AqHttpCookie, host &string, 
         cookies[ev_idx].secure = is_sec
         cookies[ev_idx].http_only = is_ho
         cookies[ev_idx].host_only = is_host_only
+        cookies[ev_idx].expires_ms = final_exp
+        cookies[ev_idx].same_site = same_site
         <<
     }
-    cookies.push(hcore.AqHttpCookie{domain: dom, path: cpath, name: cname, val: cval, secure: is_sec, http_only: is_ho, host_only: is_host_only})
+    cookies.push(hcore.AqHttpCookie{domain: dom, path: cpath, name: cname, val: cval, secure: is_sec, http_only: is_ho, host_only: is_host_only, expires_ms: final_exp, same_site: same_site})
 }
 
 pub fn br_cookie_store_header_ex(cookies $&[]hcore.AqHttpCookie, host &string, raw_sc &string, is_http_resp bool) {
@@ -725,9 +1062,13 @@ fn br_cookie_store_header(cookies $&[]hcore.AqHttpCookie, host &string, raw_sc &
 }
 
 pub fn br_active_cookie_count(cookies &[]hcore.AqHttpCookie) int {
+    now_ms := i64(time.now_time().sec) * i64(1000) + i64(time.now_time().nsec / 1000000)
     $cnt := 0
     for i in 0:cookies.len {
-        if cookies[i].domain.len > 0 && cookies[i].name.len > 0 { cnt += 1 }
+        c := &cookies[i]
+        if c.domain.len > 0 && c.name.len > 0 && !(c.expires_ms > i64(0) && c.expires_ms <= now_ms) {
+            cnt += 1
+        }
     }
     << cnt
 }
@@ -811,7 +1152,7 @@ pub fn br_ls_load_origin(origin &string, out_keys $&[]string, out_vals $&[]strin
         if orig != *origin { -> }
         t2 := hcore.br_index_of(&ln, "\t", t1 + 1)
         if t2 <= t1 + 1 { -> }
-        if out_keys.len < 64 {
+        if out_keys.len < 512 {
             ek := ln[t1 + 1 : t2]
             ev := ln[t2 + 1 : ln.len]
             out_keys.push(br_ls_unesc(&ek))
@@ -831,14 +1172,14 @@ pub fn br_ls_save_origin(origin &string, keys &[]string, vals &[]string) {
         for i in 0:lines.len {
             ln := lines[i]
             t1 := hcore.br_index_of(&ln, "\t", 0)
-            if t1 > 0 && ln[0:t1] != *origin && total < 192 {
+            if t1 > 0 && ln[0:t1] != *origin && total < 3584 {
                 out = out + ln + "\n"
                 total += 1
             }
         }
     }
     for i in 0:keys.len {
-        if keys[i].len > 0 && i < vals.len && total < 256 {
+        if keys[i].len > 0 && i < vals.len && total < 4096 {
             out = out + *origin + "\t" + br_ls_esc(&keys[i]) + "\t" + br_ls_esc(&vals[i]) + "\n"
             total += 1
         }
@@ -931,6 +1272,139 @@ pub fn br_sanitize_extra_req_hdrs(extra &string) string {
     << out
 }
 
+pub fn br_host_resolves_to_private(host &string) bool {
+    if host.len == 0 { << false }
+    if hcore.br_is_private_or_loopback_host(host) { << true }
+    if xu_target_os() == 6 || hcore.br_is_numeric_ip_literal(host) { << false }
+    ips := net.lookup_ip(*host + "") >>> (err) {
+        _ := err
+        << false
+    }
+    for i in 0:ips.len {
+        ip := ips[i] + ""
+        if hcore.br_is_private_or_loopback_host(&ip) { << true }
+    }
+    << false
+}
+
+fn br_cors_is_safelisted_req_hdr(kl &string, val &string) bool {
+    if *kl == "accept" || *kl == "accept-language" || *kl == "content-language" { << true }
+    if *kl == "content-type" {
+        $ct := hcore.br_to_lower_ascii(&strings.trim_space(val))
+        sc := hcore.br_index_of(&ct, ";", 0)
+        if sc >= 0 { ct = strings.trim_space(&ct[0:sc]) }
+        if ct == "application/x-www-form-urlencoded" || ct == "multipart/form-data" || ct == "text/plain" {
+            << true
+        }
+        << false
+    }
+    << false
+}
+
+fn br_cors_collect_req_hdr_names(req_hdrs &string) []string {
+    $names := []string{}
+    if req_hdrs.len == 0 { << names }
+    lines := strings.split(req_hdrs, "\n")
+    for i in 0:lines.len {
+        ln := strings.trim_space(&lines[i])
+        col := hcore.br_index_of(&ln, ":", 0)
+        if col <= 0 { -> }
+        k := strings.trim_space(&ln[0:col])
+        kl := hcore.br_to_lower_ascii(&k)
+        v := strings.trim_space(&ln[col + 1 : ln.len])
+        if br_cors_is_safelisted_req_hdr(&kl, &v) { -> }
+        $seen := false
+        for j in 0:names.len {
+            if names[j] == kl {
+                seen = true
+                <-
+            }
+        }
+        if !seen && kl.len > 0 { names.push(kl) }
+    }
+    << names
+}
+
+pub fn br_cors_needs_preflight(method &string, req_hdrs &string) bool {
+    if *method != "GET" && *method != "HEAD" && *method != "POST" { << true }
+    req_names := br_cors_collect_req_hdr_names(req_hdrs)
+    << req_names.len > 0
+}
+
+fn br_cors_list_allows(allow_hdr &string, token_low &string) bool {
+    if allow_hdr.len == 0 { << false }
+    toks := strings.split(allow_hdr, ",")
+    for i in 0:toks.len {
+        tk := hcore.br_to_lower_ascii(&strings.trim_space(&toks[i]))
+        if tk == "*" || tk == *token_low { << true }
+    }
+    << false
+}
+
+pub fn br_cors_filter_resp_hdrs(resp_hdrs &string) string {
+    if resp_hdrs.len == 0 { << "" }
+    $has_exp := false
+    exp_v := br_http_hdr_lookup(resp_hdrs, &"access-control-expose-headers", $&has_exp)
+    $expose_all := false
+    $exposed := []string{}
+    if has_exp && exp_v.len > 0 {
+        toks := strings.split(&exp_v, ",")
+        for i in 0:toks.len {
+            tk := hcore.br_to_lower_ascii(&strings.trim_space(&toks[i]))
+            if tk == "*" { expose_all = true }
+            else if tk.len > 0 { exposed.push(tk) }
+        }
+    }
+    lines := strings.split(resp_hdrs, "\n")
+    $out := ""
+    for i in 0:lines.len {
+        ln := strings.trim_space(&lines[i])
+        col := hcore.br_index_of(&ln, ":", 0)
+        if col <= 0 { -> }
+        hk := hcore.br_to_lower_ascii(&strings.trim_space(&ln[0:col]))
+        if hk == "set-cookie" || hk == "set-cookie2" { -> }
+        $keep := hk == "cache-control" || hk == "content-language" || hk == "content-length" ||
+                 hk == "content-type" || hk == "expires" || hk == "last-modified" || hk == "pragma"
+        if !keep && expose_all { keep = true }
+        if !keep {
+            for ei in 0:exposed.len {
+                if exposed[ei] == hk {
+                    keep = true
+                    <-
+                }
+            }
+        }
+        if keep {
+            out = out + ln + "\r\n"
+        }
+    }
+    << out
+}
+
+fn br_merge_hop_cookie(cur_ck &string, raw_sc &string) string {
+    semi := hcore.br_index_of(raw_sc, ";", 0)
+    $nv := *raw_sc + ""
+    if semi >= 0 { nv = (*raw_sc)[0:semi] }
+    nv = strings.trim_space(&nv)
+    eq := hcore.br_index_of(&nv, "=", 0)
+    if eq <= 0 { << *cur_ck + "" }
+    cname := strings.trim_space(&nv[0:eq])
+    $out := ""
+    if cur_ck.len > 0 {
+        parts := strings.split(cur_ck, ";")
+        for i in 0:parts.len {
+            p := strings.trim_space(&parts[i])
+            if p.len == 0 { -> }
+            peq := hcore.br_index_of(&p, "=", 0)
+            if peq > 0 && strings.trim_space(&p[0:peq]) == cname { -> }
+            if out.len > 0 { out = out + "; " }
+            out = out + p
+        }
+    }
+    if out.len > 0 { out = out + "; " }
+    << out + nv
+}
+
 pub fn br_js_http_request_ex(
     method string,
     url &string,
@@ -998,7 +1472,8 @@ pub fn br_js_http_request_ex(
     $used_auth := false
     $last_ip := "0.0.0.0"
     $last_tls_v := false
-    for hop in 0:4 {
+    $hop_ck_ovr := *doc_cookie + ""
+    for hop in 0:10 {
         if !hcore.br_is_allowed_target_url(page_url, &cur_u) {
             *out_status = 403
             << ""
@@ -1009,7 +1484,7 @@ pub fn br_js_http_request_ex(
         $path_q := "/"
         if !hcore.br_parse_net_url(&cur_u, $&is_tls, $&host, $&port, $&path_q) { <- }
         host_low := hcore.br_to_lower_ascii(&host)
-        if is_remote_pub_page && hcore.br_is_private_or_loopback_host(&host_low) {
+        if is_remote_pub_page && br_host_resolves_to_private(&host_low) {
             *out_status = 0
             << ""
         }
@@ -1027,12 +1502,57 @@ pub fn br_js_http_request_ex(
         }
         same_orig := (page_origin.len > 0 && page_origin == hcore.br_url_origin(&cur_u)) || is_priv_page
         $ck_hdr := ""
-        if same_orig && doc_cookie.len > 0 {
-            ck_hdr = *doc_cookie + ""
+        if same_orig && hop_ck_ovr.len > 0 {
+            ck_hdr = hop_ck_ovr + ""
         }
         $hop_origin := ""
         if !same_orig && page_origin.len > 0 {
             hop_origin = page_origin + ""
+        }
+        if enforce_cors && !same_orig && page_origin.len > 0 && br_cors_needs_preflight(&cur_m, &cur_hdrs) {
+            acrh_list := br_cors_collect_req_hdr_names(&cur_hdrs)
+            $acrh_s := ""
+            for ahi in 0:acrh_list.len {
+                if ahi > 0 { acrh_s = acrh_s + ", " }
+                acrh_s = acrh_s + acrh_list[ahi]
+            }
+            $pf_hdrs := "Access-Control-Request-Method: " + cur_m + "\r\n"
+            if acrh_s.len > 0 {
+                pf_hdrs = pf_hdrs + "Access-Control-Request-Headers: " + acrh_s + "\r\n"
+            }
+            $pf_st := 0
+            $pf_ip := "0.0.0.0"
+            $pf_loc := ""
+            $pf_err := ""
+            $pf_rh := ""
+            $pf_tv := false
+            $pf_sc := []string{}
+            _ := br_tcp_request_with_pool_orig(hplat.br_ka_pool_va_get(), "OPTIONS", is_tls, &host, port, &path_q, &"", &"", &use_auth, &pf_hdrs, &hop_origin, $&pf_sc, $&pf_rh, $&pf_st, $&pf_ip, $&pf_loc, $&pf_err, $&pf_tv)
+            $has_pf_acao := false
+            pf_acao := strings.trim_space(&br_http_hdr_lookup(&pf_rh, &"access-control-allow-origin", $&has_pf_acao))
+            $has_pf_m := false
+            pf_m := br_http_hdr_lookup(&pf_rh, &"access-control-allow-methods", $&has_pf_m)
+            $has_pf_h := false
+            pf_h := br_http_hdr_lookup(&pf_rh, &"access-control-allow-headers", $&has_pf_h)
+            $pf_ok := pf_st >= 200 && pf_st < 300 && has_pf_acao && (pf_acao == "*" || pf_acao == page_origin)
+            if pf_ok && cur_m != "GET" && cur_m != "HEAD" && cur_m != "POST" {
+                m_low := hcore.br_to_lower_ascii(&cur_m)
+                if !has_pf_m || !br_cors_list_allows(&pf_m, &m_low) { pf_ok = false }
+            }
+            if pf_ok && acrh_list.len > 0 {
+                for ahi in 0:acrh_list.len {
+                    if !has_pf_h || !br_cors_list_allows(&pf_h, &acrh_list[ahi]) {
+                        pf_ok = false
+                        <-
+                    }
+                }
+            }
+            if !pf_ok {
+                br_push_net_log(out_net_logs, hcore.AqNetLogEntry{method: "OPTIONS", url: br_strip_url_userinfo(&cur_u), status: 0, remote_ip: pf_ip + "", bytes: 0, hops: hops_done + 1, set_ck_cnt: 0, has_auth: false, tls_verified: pf_tv})
+                *out_resp_hdrs = ""
+                *out_status = 0
+                << ""
+            }
         }
         $st := 0
         $ip_s := "0.0.0.0"
@@ -1047,17 +1567,19 @@ pub fn br_js_http_request_ex(
         total_sc += set_cks.len
         if same_orig {
             for sci in 0:set_cks.len {
-                if out_pending_cks.len < 64 { out_pending_cks.push(set_cks[sci] + "") }
+                if out_pending_cks.len < 128 { out_pending_cks.push(set_cks[sci] + "") }
+                hop_ck_ovr = br_merge_hop_cookie(&hop_ck_ovr, &set_cks[sci])
             }
         }
         last_ip = ip_s + ""
         if (st == 301 || st == 302 || st == 303 || st == 307 || st == 308) && loc.len > 0 {
             cur_u = hcore.br_resolve_url(&cur_u, &loc)
-            if st == 301 || st == 302 || st == 303 {
-                if cur_m != "GET" && cur_m != "HEAD" {
-                    cur_m = "GET"
-                    cur_b = ""
-                }
+            if (st == 301 || st == 302) && cur_m == "POST" {
+                cur_m = "GET"
+                cur_b = ""
+            } else if st == 303 && cur_m != "GET" && cur_m != "HEAD" {
+                cur_m = "GET"
+                cur_b = ""
             }
             ->
         }
@@ -1071,6 +1593,7 @@ pub fn br_js_http_request_ex(
                     *out_status = 0
                     << ""
                 }
+                resp_h = br_cors_filter_resp_hdrs(&resp_h)
             }
             br_push_net_log(out_net_logs, hcore.AqNetLogEntry{method: cur_m + "", url: br_strip_url_userinfo(&cur_u), status: st, remote_ip: ip_s + "", bytes: body.len, hops: hops_done, set_ck_cnt: total_sc, has_auth: used_auth, tls_verified: tls_v})
             *out_resp_hdrs = resp_h
@@ -1124,11 +1647,77 @@ fn br_tls_set_deadline_quiet(tc $&tls.Conn, t_ns int) {
     }
 }
 
+fn br_tls_do_h2_req_raw(
+    tconn tls.Conn,
+    method string,
+    authority &string,
+    path_q &string,
+    raw_req &string,
+    post_body &string,
+    out_status $&int,
+    out_location $&string,
+    out_set_cookies $&[]string,
+    out_resp_hdrs $&string,
+    out_err $&string
+) string {
+    $h2c := http2.from_tls_conn(tconn, http2.default_client_config()) >>> (err) {
+        *out_err = "h2_init:" + err.msg()
+        << ""
+    }
+    $extra_names := []string{}
+    $extra_vals := []string{}
+    hdr_end := hcore.br_index_of(raw_req, "\r\n\r\n", 0)
+    if hdr_end > 0 {
+        hdr_blk := (*raw_req)[0:hdr_end]
+        lines := strings.split(&hdr_blk, "\n")
+        for li in 1:lines.len {
+            hl := strings.trim_space(&lines[li])
+            col := hcore.br_index_of(&hl, ":", 0)
+            if col <= 0 { -> }
+            hk := hcore.br_to_lower_ascii(&strings.trim_space(&hl[0:col]))
+            if hk == "host" || hk == "connection" || hk == "proxy-connection" || hk == "content-length" || hk == "transfer-encoding" { -> }
+            hv := strings.trim_space(&hl[col + 1 : hl.len])
+            extra_names.push(hk)
+            extra_vals.push(hv)
+        }
+    }
+    $resp := h2c.request(method, *authority + "", *path_q + "", extra_names, extra_vals, *post_body + "")
+    h2c.close()
+    if !resp.ok {
+        *out_err = "h2_req:" + resp.err
+        << ""
+    }
+    *out_status = resp.status
+    *out_location = ""
+    *out_resp_hdrs = ""
+    $content_enc := ""
+    for hi in 0:resp.headers.len {
+        hk := hcore.br_to_lower_ascii(&resp.headers[hi].name)
+        hv := resp.headers[hi].value + ""
+        if (*out_resp_hdrs).len < 32768 && hk.len > 0 {
+            *out_resp_hdrs = *out_resp_hdrs + hk + ": " + hv + "\r\n"
+        }
+        if hk == "location" {
+            *out_location = hv
+        } else if hk == "set-cookie" && hv.len > 0 {
+            out_set_cookies.push(hv)
+        } else if hk == "content-encoding" {
+            if content_enc.len > 0 { content_enc = content_enc + ", " + hv }
+            else { content_enc = hv }
+        }
+    }
+    << br_http_decompress_body(&resp.body, &content_enc)
+}
+
 fn br_tls_fetch_fresh(
     nc_in net.Conn,
     clean_host &string,
     clean_host_low &string,
     port int,
+    method string,
+    host_hdr &string,
+    path_q &string,
+    post_body &string,
     req &string,
     max_resp int,
     is_head_req bool,
@@ -1137,9 +1726,16 @@ fn br_tls_fetch_fresh(
     use_ka bool,
     out_ip &string,
     out_raw $&string,
+    out_h2_done $&bool,
+    out_h2_body $&string,
+    out_h2_status $&int,
+    out_h2_loc $&string,
+    out_h2_set_cks $&[]string,
+    out_h2_resp_hdrs $&string,
     out_tls_verified $&bool,
     out_err $&string
 ) bool {
+    *out_h2_done = false
     $nc_tls := nc_in
     _ := nc_tls.set_deadline(now_ns() + 15 * time.second()) >>> (err) { _ := err }
     $cfg := tls.new_config(*clean_host + "")
@@ -1164,13 +1760,23 @@ fn br_tls_fetch_fresh(
         cfg.insecure_skip_verify = false
         *out_tls_verified = false
     }
-    cfg.set_next_protos(["http/1.1"])
+    if xu_target_os() != 6 {
+        cfg.set_next_protos(["h2", "http/1.1"])
+    } else {
+        cfg.set_next_protos(["http/1.1"])
+    }
     $tconn := tls.client(nc_tls, &cfg) >>> (err) {
         _ := hplat.net_native_tcp_close()
         *out_err = "tls:" + err.msg()
         << false
     }
     br_tls_set_deadline_quiet($&tconn, now_ns() + 30 * time.second())
+    if xu_target_os() != 6 && tconn.negotiated_protocol == "h2" {
+        *out_h2_done = true
+        *out_h2_body = br_tls_do_h2_req_raw(tconn, method, host_hdr, path_q, req, post_body, out_h2_status, out_h2_loc, out_h2_set_cks, out_h2_resp_hdrs, out_err)
+        _ := hplat.net_native_tcp_close()
+        << *out_h2_status > 0
+    }
     $w_err2 := ""
     write_ok := br_tls_write_ok($&tconn, req, $&w_err2)
     if !write_ok {
@@ -1363,6 +1969,109 @@ fn br_proxy_connect_tunnel(
     << true
 }
 
+fn br_proxy_connect_tunnel_tls(
+    tc $&tls.Conn,
+    target_host &string,
+    target_port int,
+    proxy &BrProxyTarget,
+    out_err $&string
+) bool {
+    br_tls_set_deadline_quiet(tc, now_ns() + 10 * time.second())
+    hp := *target_host + ":" + str(target_port)
+    $auth_line := ""
+    if proxy.auth_hdr.len > 0 {
+        auth_line = "Proxy-Authorization: " + proxy.auth_hdr + "\r\n"
+    }
+    creq := "CONNECT " + hp + " HTTP/1.1\r\nHost: " + hp + "\r\n" + auth_line + "Proxy-Connection: keep-alive\r\n\r\n"
+    $w_err := ""
+    if !br_tls_write_ok(tc, &creq, $&w_err) {
+        *out_err = "proxy_write:" + w_err
+        << false
+    }
+    $raw := ""
+    for _ in 0:128 {
+        chunk := tc.read(4096) >>> (err) {
+            _ := err
+            <-
+        }
+        if chunk.len <= 0 { <- }
+        raw.push_str(chunk)
+        if hcore.br_index_of(&raw, "\r\n\r\n", 0) >= 0 || hcore.br_index_of(&raw, "\n\n", 0) >= 0 { <- }
+        if raw.len >= 32768 { <- }
+    }
+    if raw.len == 0 {
+        *out_err = "proxy_eof"
+        << false
+    }
+    sp1 := hcore.br_index_of(&raw, " ", 0)
+    $code := 0
+    if sp1 > 0 && sp1 + 4 <= raw.len {
+        code_s := raw[sp1 + 1 : sp1 + 4]
+        code = hcore.aq_parse_int(&code_s)
+    }
+    if code < 200 || code >= 300 {
+        *out_err = "proxy_connect_" + str(code)
+        << false
+    }
+    << true
+}
+
+fn br_tls_proxy_http_fetch(
+    nc_in net.Conn,
+    proxy &BrProxyTarget,
+    req &string,
+    max_resp int,
+    is_head_req bool,
+    has_pool bool,
+    pool_va u64,
+    out_raw $&string,
+    out_err $&string
+) bool {
+    $nc := nc_in
+    _ := nc.set_deadline(now_ns() + 15 * time.second()) >>> (err) { _ := err }
+    $cfg := tls.new_config(proxy.host + "")
+    $has_roots := false
+    if has_pool {
+        unsafe {
+            p := (pool_va as *raw BrKeepAlivePool) as $&BrKeepAlivePool
+            cfg.root_cas = br_ka_get_roots(p, $&has_roots)
+        }
+    } else {
+        roots := x509.system_cert_pool()
+        has_roots = roots.certs.len > 0
+        cfg.root_cas = roots
+    }
+    cfg.insecure_skip_verify = !has_roots
+    cfg.set_next_protos(["http/1.1"])
+    $tc := tls.client(nc, &cfg) >>> (err) {
+        *out_err = "proxy_tls:" + err.msg()
+        << false
+    }
+    br_tls_set_deadline_quiet($&tc, now_ns() + 30 * time.second())
+    $w_err := ""
+    if !br_tls_write_ok($&tc, req, $&w_err) {
+        *out_err = "proxy_tls_write:" + w_err
+        br_close_tls($&tc)
+        << false
+    }
+    $hdr_parsed := false
+    $body_off_p := 0
+    $exp_clen := -1
+    $exp_chunked := false
+    $resp_conn_close := false
+    for rg in 0:16384 {
+        chunk := tc.read(32768) >>> (err) {
+            _ := err
+            <-
+        }
+        if chunk.len <= 0 { <- }
+        out_raw.push_str(chunk)
+        if out_raw.len >= max_resp || br_http_check_done_ex(out_raw, $&hdr_parsed, $&body_off_p, $&exp_clen, $&exp_chunked, is_head_req, $&resp_conn_close) { <- }
+    }
+    br_close_tls($&tc)
+    << out_raw.len > 0
+}
+
 fn br_tcp_request_with_pool_orig(
     pool_va u64,
     method string,
@@ -1415,7 +2124,7 @@ fn br_tcp_request_with_pool_orig(
     eh_low := hcore.br_to_lower_ascii(&san_extra)
     has_ct := hcore.br_index_of(&eh_low, "content-type:", 0) >= 0
     $post_hdrs := ""
-    if method == "POST" || method == "PUT" || (method == "DELETE" && post_body.len > 0) {
+    if method == "POST" || method == "PUT" || method == "PATCH" || (method == "DELETE" && post_body.len > 0) {
         if !has_ct && method == "POST" {
             post_hdrs = "Content-Type: application/x-www-form-urlencoded\r\n"
         }
@@ -1436,7 +2145,7 @@ fn br_tcp_request_with_pool_orig(
     if clean_orig.len > 0 {
         orig_hdr_line = "Origin: " + clean_orig + "\r\n"
     }
-    has_body_out := method == "POST" || method == "PUT" || (method == "DELETE" && post_body.len > 0)
+    has_body_out := method == "POST" || method == "PUT" || method == "PATCH" || (method == "DELETE" && post_body.len > 0)
     $req_target := clean_pq + ""
     $proxy_hdrs := ""
     if use_proxy && !is_tls {
@@ -1460,7 +2169,7 @@ fn br_tcp_request_with_pool_orig(
         san_extra +
         post_hdrs +
         "Accept: text/html,application/xhtml+xml,image/png,image/jpeg,image/svg+xml,image/*,*/*\r\n" +
-        "Accept-Encoding: gzip, deflate\r\n" +
+        "Accept-Encoding: gzip, deflate, br, zstd\r\n" +
         conn_hdr_line + hcore.aq_sel_s(has_body_out, *post_body + "", "")
 
     low_pq := hcore.br_to_lower_ascii(path_q)
@@ -1477,6 +2186,8 @@ fn br_tcp_request_with_pool_orig(
     max_resp := hcore.aq_sel_i(is_media_req, 16777216, hcore.aq_sel_i(is_js_req, 8388608, hcore.aq_sel_i(is_img_req, 1048576, 2097152)))
 
     $raw := ""
+    $h2_done := false
+    $h2_body := ""
     max_att := hcore.aq_sel_i(use_ka, 2, 1)
     for attempt in 0:max_att {
         raw = ""
@@ -1492,6 +2203,9 @@ fn br_tcp_request_with_pool_orig(
             unsafe {
                 p := (pool_va as *raw BrKeepAlivePool) as $&BrKeepAlivePool
                 now_ms := int(time.now() / 1000000)
+                if !(p.active && p.is_tls == is_tls && p.host == clean_host_low && p.port == port && now_ms >= p.last_used_ms && (now_ms - p.last_used_ms) < 25000) {
+                    _ := br_ka_promote_slot(p, is_tls, &clean_host_low, port, now_ms)
+                }
                 if p.active && p.is_tls == is_tls && p.host == clean_host_low && p.port == port && now_ms >= p.last_used_ms && (now_ms - p.last_used_ms) < 25000 {
                     if is_tls && p.tls_conns.len == 1 { can_reuse = true }
                     else if !is_tls && xu_target_os() == 6 { can_reuse = true }
@@ -1580,7 +2294,7 @@ fn br_tcp_request_with_pool_orig(
             if stale_retry {
                 unsafe {
                     p := (pool_va as *raw BrKeepAlivePool) as $&BrKeepAlivePool
-                    br_ka_pool_close(p)
+                    br_ka_close_primary(p)
                 }
                 ->
             }
@@ -1597,17 +2311,17 @@ fn br_tcp_request_with_pool_orig(
             } else {
                 unsafe {
                     p := (pool_va as *raw BrKeepAlivePool) as $&BrKeepAlivePool
-                    br_ka_pool_close(p)
+                    br_ka_close_primary(p)
                 }
             }
             <-
         }
 
-        // Fresh connection path: always release any previous pooled socket first
+        // Fresh connection path: park any previous pooled primary socket into multi-host slots first
         if has_pool {
             unsafe {
                 p := (pool_va as *raw BrKeepAlivePool) as $&BrKeepAlivePool
-                br_ka_pool_close(p)
+                br_ka_park_primary(p)
             }
         }
         $ip_raw := u32(0)
@@ -1671,7 +2385,7 @@ fn br_tcp_request_with_pool_orig(
                     *out_err = "-5"
                     << ""
                 }
-                if !br_tls_fetch_fresh(nc_x, &clean_host, &clean_host_low, port, &req, max_resp, is_head_req, has_pool, pool_va, use_ka, out_ip, $&raw, out_tls_verified, out_err) {
+                if !br_tls_fetch_fresh(nc_x, &clean_host, &clean_host_low, port, method, &host_hdr, &clean_pq, post_body, &req, max_resp, is_head_req, has_pool, pool_va, use_ka, out_ip, $&raw, $&h2_done, $&h2_body, out_status, out_location, out_set_cookies, out_resp_hdrs, out_tls_verified, out_err) {
                     << ""
                 }
             }
@@ -1679,6 +2393,38 @@ fn br_tcp_request_with_pool_orig(
             proxy_target := proxy.host + ":" + str(proxy.port)
             *out_ip = proxy.host + ""
             if is_tls {
+                if proxy.scheme == "https" {
+                    $dc_hp := net.dial_timeout("tcp", proxy_target, 10 * time.second()) >>> (err) {
+                        _ := err
+                        *out_ip = "0.0.0.0"
+                        *out_err = "-4"
+                        << ""
+                    }
+                    $pcfg := tls.new_config(proxy.host + "")
+                    $phas_roots := false
+                    if has_pool {
+                        unsafe {
+                            p := (pool_va as *raw BrKeepAlivePool) as $&BrKeepAlivePool
+                            pcfg.root_cas = br_ka_get_roots(p, $&phas_roots)
+                        }
+                    } else {
+                        pr0 := x509.system_cert_pool()
+                        phas_roots = pr0.certs.len > 0
+                        pcfg.root_cas = pr0
+                    }
+                    pcfg.insecure_skip_verify = !phas_roots
+                    pcfg.set_next_protos(["http/1.1"])
+                    $ptc := tls.client(dc_hp, &pcfg) >>> (err) {
+                        *out_err = "proxy_tls:" + err.msg()
+                        << ""
+                    }
+                    _ := br_proxy_connect_tunnel_tls($&ptc, &clean_host, port, &proxy, out_err)
+                    br_close_tls($&ptc)
+                    if (*out_err).len == 0 {
+                        *out_err = "https_proxy_tls_nest_unsupported"
+                    }
+                    << ""
+                }
                 $dc_p := net.dial_timeout("tcp", proxy_target, 10 * time.second()) >>> (err) {
                     _ := err
                     *out_ip = "0.0.0.0"
@@ -1689,7 +2435,17 @@ fn br_tcp_request_with_pool_orig(
                     br_close_tcp($&dc_p)
                     << ""
                 }
-                if !br_tls_fetch_fresh(dc_p, &clean_host, &clean_host_low, port, &req, max_resp, is_head_req, false, u64(0), false, out_ip, $&raw, out_tls_verified, out_err) {
+                if !br_tls_fetch_fresh(dc_p, &clean_host, &clean_host_low, port, method, &host_hdr, &clean_pq, post_body, &req, max_resp, is_head_req, false, u64(0), false, out_ip, $&raw, $&h2_done, $&h2_body, out_status, out_location, out_set_cookies, out_resp_hdrs, out_tls_verified, out_err) {
+                    << ""
+                }
+            } else if proxy.scheme == "https" {
+                $dc_rs := net.dial_timeout("tcp", proxy_target, 10 * time.second()) >>> (err) {
+                    _ := err
+                    *out_ip = "0.0.0.0"
+                    *out_err = "-4"
+                    << ""
+                }
+                if !br_tls_proxy_http_fetch(dc_rs, &proxy, &req, max_resp, is_head_req, has_pool, pool_va, $&raw, out_err) {
                     << ""
                 }
             } else {
@@ -1712,7 +2468,7 @@ fn br_tcp_request_with_pool_orig(
                     *out_err = "-4"
                     << ""
                 }
-                if !br_tls_fetch_fresh(dc, &clean_host, &clean_host_low, port, &req, max_resp, is_head_req, has_pool, pool_va, use_ka, out_ip, $&raw, out_tls_verified, out_err) {
+                if !br_tls_fetch_fresh(dc, &clean_host, &clean_host_low, port, method, &host_hdr, &clean_pq, post_body, &req, max_resp, is_head_req, has_pool, pool_va, use_ka, out_ip, $&raw, $&h2_done, $&h2_body, out_status, out_location, out_set_cookies, out_resp_hdrs, out_tls_verified, out_err) {
                     << ""
                 }
             } else {
@@ -1730,6 +2486,9 @@ fn br_tcp_request_with_pool_orig(
         <-
     }
 
+    if h2_done {
+        << h2_body
+    }
     if raw.len == 0 {
         *out_err = "empty_response"
         << ""
@@ -1805,28 +2564,53 @@ pub fn br_http_decode_raw_response(
     *out_resp_hdrs = ""
     if raw.len == 0 { << "" }
 
-    $hdr_end := hcore.br_index_of(raw, "\r\n\r\n", 0)
+    $scan := 0
+    $hdr_end := -1
     $hdr_sep := 4
-    if hdr_end < 0 {
-        hdr_end = hcore.br_index_of(raw, "\n\n", 0)
-        hdr_sep = 2
+    $status_code := 200
+    for _ in 0:8 {
+        $he := hcore.br_index_of(raw, "\r\n\r\n", scan)
+        $hsep := 4
+        if he < 0 {
+            he = hcore.br_index_of(raw, "\n\n", scan)
+            hsep = 2
+        }
+        if he < 0 {
+            if scan == 0 {
+                *out_status = 200
+                << *raw + ""
+            }
+            <-
+        }
+        hdr_blk0 := (*raw)[scan:he]
+        blk_lines := strings.split(&hdr_blk0, "\n")
+        $sc := 200
+        if blk_lines.len > 0 {
+            sl0 := strings.trim_space(&blk_lines[0])
+            sp1 := hcore.br_index_of(&sl0, " ", 0)
+            if sp1 > 0 && sp1 + 4 <= sl0.len {
+                code_s := sl0[sp1 + 1 : sp1 + 4]
+                sc = hcore.aq_parse_int(&code_s)
+            }
+        }
+        if sc >= 100 && sc < 200 {
+            scan = he + hsep
+            ->
+        }
+        hdr_end = he
+        hdr_sep = hsep
+        status_code = sc
+        <-
     }
     if hdr_end < 0 {
         *out_status = 200
         << *raw + ""
     }
 
-    hdr_block := (*raw)[0:hdr_end]
+    *out_status = status_code
+    hdr_block := (*raw)[scan:hdr_end]
     $body := (*raw)[hdr_end + hdr_sep : raw.len]
     hdr_lines := strings.split(&hdr_block, "\n")
-    if hdr_lines.len > 0 {
-        sl0 := strings.trim_space(&hdr_lines[0])
-        sp1 := hcore.br_index_of(&sl0, " ", 0)
-        if sp1 > 0 && sp1 + 4 <= sl0.len {
-            code_s := sl0[sp1 + 1 : sp1 + 4]
-            *out_status = hcore.aq_parse_int(&code_s)
-        }
-    }
     $is_chunked := false
     $content_enc := ""
     $clen := -1
@@ -1839,7 +2623,7 @@ pub fn br_http_decode_raw_response(
             hk := hcore.br_to_lower_ascii(&strings.trim_space(&hk_raw))
             hv := strings.trim_space(&hv_raw)
             hv_low := hcore.br_to_lower_ascii(&hv)
-            if (*out_resp_hdrs).len < 4096 && hk.len > 0 {
+            if (*out_resp_hdrs).len < 32768 && hk.len > 0 {
                 *out_resp_hdrs = *out_resp_hdrs + hk + ": " + hv + "\r\n"
             }
             if hk == "location" {
@@ -1849,10 +2633,8 @@ pub fn br_http_decode_raw_response(
             } else if hk == "transfer-encoding" && hcore.br_index_of(&hv_low, "chunked", 0) >= 0 {
                 is_chunked = true
             } else if hk == "content-encoding" {
-                if hcore.br_index_of(&hv_low, "br", 0) >= 0 { content_enc = "br" }
-                else if hcore.br_index_of(&hv_low, "zstd", 0) >= 0 { content_enc = "zstd" }
-                else if hcore.br_index_of(&hv_low, "deflate", 0) >= 0 { content_enc = "deflate" }
-                else if hcore.br_index_of(&hv_low, "gzip", 0) >= 0 { content_enc = "gzip" }
+                if content_enc.len > 0 { content_enc = content_enc + ", " + hv_low }
+                else { content_enc = hv_low }
             } else if hk == "content-length" {
                 clen = hcore.br_parse_px_int(&hv, -1)
             }
@@ -1863,21 +2645,7 @@ pub fn br_http_decode_raw_response(
     } else if clen >= 0 && body.len > clen {
         body = body[0:clen]
     }
-    has_gz_magic := body.len >= 18 && (body[0] & 255) == 31 && (body[1] & 255) == 139
-    if content_enc == "br" {
-        unpacked := br_try_brotli(&body)
-        if unpacked.len > 0 { body = unpacked }
-    } else if content_enc == "zstd" {
-        unpacked := br_try_zstd(&body)
-        if unpacked.len > 0 { body = unpacked }
-    } else if content_enc == "deflate" {
-        unpacked := br_try_inflate_deflate(&body)
-        if unpacked.len > 0 { body = unpacked }
-    } else if content_enc == "gzip" || (content_enc.len == 0 && has_gz_magic) {
-        unpacked := br_try_gunzip(&body)
-        if unpacked.len > 0 { body = unpacked }
-    }
-    << body
+    << br_http_decompress_body(&body, &content_enc)
 }
 
 pub fn br_http_pipeline_split_next(buf &string, out_conn_close $&bool) int {
@@ -2024,7 +2792,7 @@ pub fn br_ka_pipeline_prefetch(base_url &string, urls &[]string, img_cache $&[]h
             accept_lang +
             ck_line +
             "Accept: text/css,application/javascript,image/svg+xml,image/*,*/*\r\n" +
-            "Accept-Encoding: gzip, deflate\r\n" +
+            "Accept-Encoding: gzip, deflate, br, zstd\r\n" +
             "Connection: keep-alive\r\n\r\n"
         $dup_r := false
         for di in 0:cand_urls.len {
@@ -2277,10 +3045,10 @@ pub fn br_fetch_binary_asset_for(page_url &string, url &string, out_status $&int
         *out_err = "blocked_scheme"
         << ""
     }
-    << br_fetch_binary_asset_diag(url, out_status, out_err)
+    << br_fetch_binary_asset_diag_for(page_url, url, out_status, out_err)
 }
 
-fn br_fetch_binary_asset_diag(url &string, out_status $&int, out_err $&string) string {
+fn br_fetch_binary_asset_diag_for(page_url &string, url &string, out_status $&int, out_err $&string) string {
     *out_status = 0
     *out_err = ""
     url_low := hcore.br_to_lower_ascii(url)
@@ -2295,18 +3063,36 @@ fn br_fetch_binary_asset_diag(url &string, out_status $&int, out_err $&string) s
         $fp := clean[7:clean.len]
         qm := hcore.br_index_of(&fp, "?", 0)
         if qm >= 0 { fp = fp[0:qm] }
+        if !hcore.br_is_safe_file_url_path(&fp) {
+            *out_status = 403
+            *out_err = "blocked_file_path"
+            << ""
+        }
         raw := hplat.try_read(fp + "", "")
         if raw.len > 0 { *out_status = 200 } else { *out_err = "file_not_found" }
         << raw
     }
+    page_host := hcore.br_host_from_url(page_url)
+    is_remote_pub_page := page_url.len > 0 && hcore.br_is_remote_url(page_url) && !hcore.br_is_private_or_loopback_host(&page_host)
     $cur_u := clean + ""
-    for hop in 0:4 {
+    for hop in 0:10 {
+        if page_url.len > 0 && !hcore.br_is_allowed_target_url(page_url, &cur_u) {
+            *out_status = 403
+            *out_err = "blocked_redirect_scheme"
+            << ""
+        }
         $is_tls := false
         $host := ""
         $port := 80
         $path_q := "/"
         if !hcore.br_parse_net_url(&cur_u, $&is_tls, $&host, $&port, $&path_q) {
             *out_err = "bad_url"
+            << ""
+        }
+        host_low := hcore.br_to_lower_ascii(&host)
+        if is_remote_pub_page && br_host_resolves_to_private(&host_low) {
+            *out_status = 0
+            *out_err = "blocked_private_ip"
             << ""
         }
         $st := 0
@@ -2328,20 +3114,35 @@ fn br_fetch_binary_asset_diag(url &string, out_status $&int, out_err $&string) s
     << ""
 }
 
-fn br_fetch_binary_asset_with_pool(pool_va u64, url &string, out_status $&int, out_err $&string) string {
+fn br_fetch_binary_asset_diag(url &string, out_status $&int, out_err $&string) string {
+    << br_fetch_binary_asset_diag_for(&"", url, out_status, out_err)
+}
+
+fn br_fetch_binary_asset_with_pool(pool_va u64, base_url &string, block_private bool, url &string, out_status $&int, out_err $&string) string {
     *out_status = 0
     *out_err = ""
     $frag := ""
     clean := hcore.br_split_frag(url, $&frag)
     $cur_u := clean + ""
     empty_s := ""
-    for hop in 0:4 {
+    for hop in 0:10 {
+        if base_url.len > 0 && !hcore.br_is_allowed_target_url(base_url, &cur_u) {
+            *out_status = 403
+            *out_err = "blocked_scheme"
+            << ""
+        }
         $is_tls := false
         $host := ""
         $port := 80
         $path_q := "/"
         if !hcore.br_parse_net_url(&cur_u, $&is_tls, $&host, $&port, $&path_q) {
             *out_err = "bad_url"
+            << ""
+        }
+        host_low := hcore.br_to_lower_ascii(&host)
+        if block_private && br_host_resolves_to_private(&host_low) {
+            *out_status = 0
+            *out_err = "blocked_private_ip"
             << ""
         }
         $st := 0
@@ -2371,7 +3172,7 @@ struct BrBatchFetchItem {
     body string
 }
 
-fn br_batch_fetch_worker(urls []string, roots x509.CertPool, has_roots bool, ch chan BrBatchFetchItem) {
+fn br_batch_fetch_worker(base_url string, block_private bool, urls []string, roots x509.CertPool, has_roots bool, ch chan BrBatchFetchItem) {
     $wpool := br_ka_pool_new()
     wpool.cached_roots = roots
     wpool.cached_has_roots = has_roots
@@ -2381,7 +3182,7 @@ fn br_batch_fetch_worker(urls []string, roots x509.CertPool, has_roots bool, ch 
     for i in 0:urls.len {
         $st := 0
         $err_s := ""
-        body := br_fetch_binary_asset_with_pool(wva, &urls[i], $&st, $&err_s)
+        body := br_fetch_binary_asset_with_pool(wva, &base_url, block_private, &urls[i], $&st, $&err_s)
         if st >= 200 && st < 400 && body.len > 0 && body.len <= 2097152 {
             ch <- BrBatchFetchItem{url: urls[i] + "", body: body}
         } else {
@@ -2393,6 +3194,8 @@ fn br_batch_fetch_worker(urls []string, roots x509.CertPool, has_roots bool, ch 
 
 pub fn br_fetch_batch_parallel(base_url &string, urls &[]string, max_workers int, out_urls $&[]string, out_bodies $&[]string) int {
     if xu_target_os() == 6 || urls.len < 2 { << 0 }
+    base_host := hcore.br_host_from_url(base_url)
+    is_remote_pub_page := hcore.br_is_remote_url(base_url) && !hcore.br_is_private_or_loopback_host(&base_host)
     $cand := []string{}
     $hosts := []string{}
     $uniq_hosts := []string{}
@@ -2415,6 +3218,7 @@ pub fn br_fetch_batch_parallel(base_url &string, urls &[]string, max_workers int
         $pq := "/"
         if !hcore.br_parse_net_url(u, $&t, $&h, $&p, $&pq) { -> }
         hl := hcore.br_to_lower_ascii(&h)
+        if is_remote_pub_page && br_host_resolves_to_private(&hl) { -> }
         cand.push(*u + "")
         hosts.push(hl + "")
         $h_seen := false
@@ -2464,7 +3268,7 @@ pub fn br_fetch_batch_parallel(base_url &string, urls &[]string, max_workers int
             total_sent += buckets[wi].len
             $w_urls := []string{}
             for ui in 0:buckets[wi].len { w_urls.push(buckets[wi][ui] + "") }
-            xu br_batch_fetch_worker(w_urls, base_roots.clone(), has_roots, ch)
+            xu br_batch_fetch_worker(*base_url + "", is_remote_pub_page, w_urls, base_roots.clone(), has_roots, ch)
         }
     }
     $fetched := 0

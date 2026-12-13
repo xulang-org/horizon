@@ -7,9 +7,13 @@ hwasm #"github.com/xulang-org/horizon/wasm"
 hnet #"github.com/xulang-org/horizon/net"
 himg #"github.com/xulang-org/horizon/img"
 hstyle #"github.com/xulang-org/horizon/style"
+#crypto/aes
+#crypto/cipher
+#crypto/hmac
 #crypto/sha1
 #crypto/sha256
 #crypto/sha512
+#crypto/subtle
 #encoding/hex
 #math
 #strings
@@ -227,8 +231,30 @@ fn js_html_escape_plain_text(s &string) string {
     << out
 }
 
+fn js_iframe_sandbox_allows(doc &hdom.JsDomDoc, nid int, token string) bool {
+    if nid < 0 || nid >= doc.nodes.len { << false }
+    if doc.nodes[nid].tag != "iframe" { << true }
+    if !hdom.js_dom_has_attr(doc, nid, "sandbox") { << true }
+    sb := hcore.br_to_lower_ascii(&hdom.js_dom_get_attr(doc, nid, "sandbox"))
+    if sb.len == 0 { << false }
+    want := hcore.br_to_lower_ascii(&token)
+    $i := 0
+    while i < sb.len {
+        while i < sb.len && ((sb[i] & 255) <= 32) { i += 1 }
+        if i >= sb.len { <- }
+        $j := i
+        while j < sb.len && ((sb[j] & 255) > 32) { j += 1 }
+        if sb[i:j] == want { << true }
+        i = j
+    }
+    << false
+}
+
 fn js_subdoc_is_same_origin(vm &JsVm, nid int) bool {
     if nid < 0 || nid >= vm.dom.nodes.len { << false }
+    if vm.dom.nodes[nid].tag == "iframe" && !js_iframe_sandbox_allows(&vm.dom, nid, "allow-same-origin") {
+        << false
+    }
     $attr_name := "src"
     if vm.dom.nodes[nid].tag == "object" { attr_name = "data" }
     raw_u := hdom.js_dom_get_attr(&vm.dom, nid, attr_name)
@@ -269,7 +295,7 @@ fn js_ensure_subdoc(vm $&JsVm, nid int) int {
         } else if durl.len > 0 {
             res_u := hcore.br_resolve_url(&vm.url, &durl)
             doc_u = res_u + ""
-            if res_u.len > 0 && res_u != vm.url && hcore.br_is_allowed_target_url(&vm.url, &res_u) {
+            if res_u.len > 0 && res_u != vm.url && hcore.br_is_allowed_target_url(&vm.url, &res_u) && js_vm_csp_allows_url(vm, "object-src", &res_u) {
                 $fst := 0
                 $fhdr := ""
                 $ncks := []string{}
@@ -294,13 +320,17 @@ fn js_ensure_subdoc(vm $&JsVm, nid int) int {
         << sd_nid
     }
     // <iframe>
+    srcdoc_u := hdom.js_dom_get_attr(&vm.dom, nid, "srcdoc")
     src_u := hdom.js_dom_get_attr(&vm.dom, nid, "src")
     src_l := hcore.br_to_lower_ascii(&src_u)
     $body := ""
     $doc_u := "about:blank"
-    if hcore.aq_starts_with(&src_l, "data:") {
+    if srcdoc_u.len > 0 {
+        doc_u = "about:srcdoc"
+        body = srcdoc_u + ""
+    } else if hcore.aq_starts_with(&src_l, "data:") {
         doc_u = src_u + ""
-        if hcore.br_index_of(&src_l, "text/html", 0) >= 0 || hcore.br_index_of(&src_l, "svg", 0) >= 0 || hcore.br_index_of(&src_l, "xml", 0) >= 0 {
+        if (hcore.br_index_of(&src_l, "text/html", 0) >= 0 || hcore.br_index_of(&src_l, "svg", 0) >= 0 || hcore.br_index_of(&src_l, "xml", 0) >= 0) && js_vm_csp_allows_url(vm, "frame-src", &src_u) {
             body = hnet.br_decode_data_uri_asset(&src_u)
         }
     } else if src_u.len > 0 && src_l != "about:blank" {
@@ -308,7 +338,7 @@ fn js_ensure_subdoc(vm $&JsVm, nid int) int {
         doc_u = res_u + ""
         res_l := hcore.br_to_lower_ascii(&res_u)
         is_bin_img := hcore.aq_ends_with(&res_l, ".png") || hcore.aq_ends_with(&res_l, ".jpg") || hcore.aq_ends_with(&res_l, ".jpeg") || hcore.aq_ends_with(&res_l, ".gif") || hcore.aq_ends_with(&res_l, ".webp")
-        if !is_bin_img && res_u.len > 0 && res_u != vm.url && hcore.br_is_allowed_target_url(&vm.url, &res_u) {
+        if !is_bin_img && res_u.len > 0 && res_u != vm.url && hcore.br_is_allowed_target_url(&vm.url, &res_u) && js_vm_csp_allows_url(vm, "frame-src", &res_u) {
             $fst := 0
             $fhdr := ""
             $ncks := []string{}
@@ -458,19 +488,30 @@ fn js_run_subdoc_onload(vm $&JsVm, nid int) {
             if duv.kind == JS_STR { doc_u = duv.s + "" }
             if rxv.kind == JS_STR { raw_x = rxv.s + "" }
         }
-        du_l := hcore.br_to_lower_ascii(&doc_u)
-        is_xml_like := hcore.br_index_of(&du_l, "xhtml", 0) >= 0 || hcore.aq_ends_with(&du_l, ".xml") ||
-                       hcore.aq_starts_with(&raw_x, "<?xml") || hcore.br_index_of(&raw_x, "xmlns=", 0) >= 0
-        if is_xml_like && raw_x.len > 0 && js_xml_is_well_formed(&raw_x) {
-            sc_ids := hdom.js_dom_query_all(&vm.dom, sd_nid, &"script")
-            for sci in 0:sc_ids.len {
-                sn := sc_ids[sci]
-                if !js_xhtml_script_has_valid_ns(&vm.dom, sn, sd_nid) { -> }
-                code := hdom.js_dom_get_text(&vm.dom, sn)
-                if code.len > 0 && vm.global_env >= 0 && vm.global_env < vm.envs.len {
-                    js_env_set(vm, vm.global_env, "document", jv_dom(sd_nid))
-                    _ := js_eval_ast(vm, js_parse(&code), doc_u + "")
-                    js_env_set(vm, vm.global_env, "document", jv_dom(0))
+        allow_scripts := js_iframe_sandbox_allows(&vm.dom, nid, "allow-scripts")
+        if allow_scripts && js_vm_csp_allows_inline(vm, "script-src") {
+            du_l := hcore.br_to_lower_ascii(&doc_u)
+            is_xml_like := hcore.br_index_of(&du_l, "xhtml", 0) >= 0 || hcore.aq_ends_with(&du_l, ".xml") ||
+                           hcore.aq_starts_with(&raw_x, "<?xml") || hcore.br_index_of(&raw_x, "xmlns=", 0) >= 0
+            if is_xml_like && raw_x.len > 0 && js_xml_is_well_formed(&raw_x) {
+                sc_ids := hdom.js_dom_query_all(&vm.dom, sd_nid, &"script")
+                for sci in 0:sc_ids.len {
+                    sn := sc_ids[sci]
+                    if !js_xhtml_script_has_valid_ns(&vm.dom, sn, sd_nid) { -> }
+                    code := hdom.js_dom_get_text(&vm.dom, sn)
+                    if code.len > 0 && vm.global_env >= 0 && vm.global_env < vm.envs.len {
+                        js_env_set(vm, vm.global_env, "document", jv_dom(sd_nid))
+                        _ := js_eval_ast(vm, js_parse(&code), doc_u + "")
+                        js_env_set(vm, vm.global_env, "document", jv_dom(0))
+                    }
+                }
+            } else if doc_u == "about:srcdoc" && raw_x.len > 0 {
+                sc_ids := hdom.js_dom_query_all(&vm.dom, sd_nid, &"script")
+                for sci in 0:sc_ids.len {
+                    code := hdom.js_dom_get_text(&vm.dom, sc_ids[sci])
+                    if code.len > 0 && vm.global_env >= 0 && vm.global_env < vm.envs.len {
+                        _ := js_eval_ast(vm, js_parse(&code), "about:srcdoc")
+                    }
                 }
             }
         }
@@ -3145,7 +3186,7 @@ fn js_call_native_web_env(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&bool)
         vm.ls_keys = []string{}
         vm.ls_vals = []string{}
         vm.ls_dirty = true
-        ls_orig := hcore.br_host_from_url(&vm.url)
+        ls_orig := hcore.br_storage_origin_key(&vm.url)
         if !vm.is_private && ls_orig.len > 0 { hnet.br_ls_save_origin(&ls_orig, &vm.ls_keys, &vm.ls_vals) }
         << jv_undef()
     }
@@ -3284,37 +3325,52 @@ fn js_call_native_web_env(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&bool)
         << jv_num(f64(vm.steps) * 0.01 + 1.0)
     }
     if *nm == "crypto.getRandomValues" {
-        if args.len >= 1 {
-            if args[0].kind == JS_TYPED_ARR && args[0].id >= 0 && args[0].id < vm.typed_arrs.len {
-                tid := args[0].id
-                bid := vm.typed_arrs[tid].buf_id
-                bo := vm.typed_arrs[tid].byte_offset
-                tot := vm.typed_arrs[tid].length * vm.typed_arrs[tid].elem_size
-                if bid >= 0 && bid < vm.bufs.len && tot > 0 {
-                    rb := js_try_rand_read(tot)
-                    for i in 0:tot {
-                        if bo + i < vm.bufs[bid].data.len {
-                            $r := 0
-                            if i < rb.len { r = rb[i] & 255 }
-                            else { r = int(js_next_rand_f64(vm) * 256.0) & 255 }
-                            vm.bufs[bid].data[bo + i] = u8(r)
-                        }
-                    }
-                }
-            } else if args[0].kind == JS_ARR && args[0].id >= 0 && args[0].id < vm.arrs.len {
-                aid := args[0].id
-                tot := vm.arrs[aid].items.len
+        if args.len < 1 {
+            << js_throw_error(vm, "TypeError", "Failed to execute 'getRandomValues' on 'Crypto': 1 argument required.")
+        }
+        if args[0].kind == JS_TYPED_ARR && args[0].id >= 0 && args[0].id < vm.typed_arrs.len {
+            tid := args[0].id
+            tk := vm.typed_arrs[tid].kind
+            if tk == TA_F32 || tk == TA_F64 || tk == TA_F16 {
+                << js_throw_dom_exc(vm, "TypeMismatchError", 17, "The type of an object was incompatible with the expected type.")
+            }
+            bid := vm.typed_arrs[tid].buf_id
+            bo := vm.typed_arrs[tid].byte_offset
+            tot := vm.typed_arrs[tid].length * vm.typed_arrs[tid].elem_size
+            if tot > 65536 {
+                << js_throw_dom_exc(vm, "QuotaExceededError", 22, "The requested length exceeds 65536 bytes.")
+            }
+            if bid >= 0 && bid < vm.bufs.len && tot > 0 {
                 rb := js_try_rand_read(tot)
+                if rb.len < tot {
+                    << js_throw_dom_exc(vm, "OperationError", 0, "Cryptographically strong random number generator unavailable.")
+                }
                 for i in 0:tot {
-                    $r := 0
-                    if i < rb.len { r = rb[i] & 255 }
-                    else { r = (vm.steps + i * 37 + 13) & 255 }
-                    vm.arrs[aid].items[i] = jv_num(f64(r))
+                    if bo + i < vm.bufs[bid].data.len {
+                        vm.bufs[bid].data[bo + i] = u8(rb[i] & 255)
+                    }
                 }
             }
             << jv_clone(&args[0])
         }
-        << js_make_ta_alloc(vm, TA_U8, 0)
+        if args[0].kind == JS_ARR && args[0].id >= 0 && args[0].id < vm.arrs.len {
+            aid := args[0].id
+            tot := vm.arrs[aid].items.len
+            if tot > 65536 {
+                << js_throw_dom_exc(vm, "QuotaExceededError", 22, "The requested length exceeds 65536 bytes.")
+            }
+            if tot > 0 {
+                rb := js_try_rand_read(tot)
+                if rb.len < tot {
+                    << js_throw_dom_exc(vm, "OperationError", 0, "Cryptographically strong random number generator unavailable.")
+                }
+                for i in 0:tot {
+                    vm.arrs[aid].items[i] = jv_num(f64(rb[i] & 255))
+                }
+            }
+            << jv_clone(&args[0])
+        }
+        << js_throw_dom_exc(vm, "TypeMismatchError", 17, "Failed to execute 'getRandomValues' on 'Crypto': parameter 1 is not of type 'ArrayBufferView'.")
     }
     if *nm == "crypto.randomUUID" {
         $raw_u := js_try_rand_read(16)
@@ -3390,51 +3446,80 @@ fn js_call_native_web_env(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&bool)
         << jv_typed_arr(tid, TA_U8)
     }
     if *nm == "TextDecoder" {
+        $label := "utf-8"
+        if args.len >= 1 && args[0].kind != JS_UNDEF {
+            label = js_to_str(vm, &args[0])
+        }
+        canon := hcore.br_normalize_charset(&label)
+        if canon.len == 0 {
+            << js_throw_error(vm, "RangeError", "Failed to construct 'TextDecoder': The encoding label provided ('" + label + "') is invalid.")
+        }
+        $fatal := false
+        $ignore_bom := false
+        if args.len >= 2 && args[1].kind == JS_OBJ && args[1].id >= 0 && args[1].id < vm.objs.len {
+            fv := js_obj_get(vm, args[1].id, &"fatal")
+            fatal = js_to_bool(&fv)
+            iv := js_obj_get(vm, args[1].id, &"ignoreBOM")
+            ignore_bom = js_to_bool(&iv)
+        }
         td := js_new_obj(vm, -1)
-        js_obj_set(vm, td, "encoding", jv_str("utf-8"))
-        js_obj_set(vm, td, "decode", jv_native("td.decode", 0))
+        js_obj_set(vm, td, "encoding", jv_str(canon))
+        js_obj_set(vm, td, "fatal", jv_bool(fatal))
+        js_obj_set(vm, td, "ignoreBOM", jv_bool(ignore_bom))
+        js_obj_set(vm, td, "decode", jv_native("td.decode", td))
         << jv_obj(td)
     }
     if *nm == "td.decode" {
-        if args.len >= 1 {
+        $enc := "utf-8"
+        $fatal := false
+        $ignore_bom := false
+        if aux >= 0 && aux < vm.objs.len {
+            ev := js_obj_get(vm, aux, &"encoding")
+            if ev.kind == JS_STR && ev.s.len > 0 { enc = ev.s + "" }
+            fatal = js_obj_get(vm, aux, &"fatal").b
+            ignore_bom = js_obj_get(vm, aux, &"ignoreBOM").b
+        }
+        $raw := ""
+        if args.len >= 1 && args[0].kind != JS_UNDEF {
             if args[0].kind == JS_TYPED_ARR && args[0].id >= 0 && args[0].id < vm.typed_arrs.len {
                 tid := args[0].id
                 bid := vm.typed_arrs[tid].buf_id
                 bo := vm.typed_arrs[tid].byte_offset
                 tot := vm.typed_arrs[tid].length * vm.typed_arrs[tid].elem_size
-                $out := ""
                 if bid >= 0 && bid < vm.bufs.len {
                     for i in 0:tot {
-                        if bo + i < vm.bufs[bid].data.len { out.push_byte(int(vm.bufs[bid].data[bo + i])) }
+                        if bo + i < vm.bufs[bid].data.len { raw.push_byte(int(vm.bufs[bid].data[bo + i])) }
                     }
                 }
-                << jv_str(out)
-            }
-            if args[0].kind == JS_OBJ && args[0].id >= 0 && args[0].id < vm.objs.len {
+            } else if args[0].kind == JS_OBJ && args[0].id >= 0 && args[0].id < vm.objs.len {
                 bid_v := js_obj_get(vm, args[0].id, &"__buf_id")
                 if bid_v.kind == JS_NUM {
                     bid := int(bid_v.n)
                     bo := hcore.aq_max_i(0, int(js_obj_get(vm, args[0].id, &"__bo").n))
                     bl := hcore.aq_max_i(0, int(js_obj_get(vm, args[0].id, &"byteLength").n))
-                    $out := ""
                     if bid >= 0 && bid < vm.bufs.len {
                         for i in 0:bl {
-                            if bo + i < vm.bufs[bid].data.len { out.push_byte(int(vm.bufs[bid].data[bo + i])) }
+                            if bo + i < vm.bufs[bid].data.len { raw.push_byte(int(vm.bufs[bid].data[bo + i])) }
                         }
                     }
-                    << jv_str(out)
+                } else {
+                    raw = js_to_str(vm, &args[0])
                 }
-            }
-            if args[0].kind == JS_ARR && args[0].id >= 0 && args[0].id < vm.arrs.len {
+            } else if args[0].kind == JS_ARR && args[0].id >= 0 && args[0].id < vm.arrs.len {
                 aid := args[0].id
-                $out := ""
                 for i in 0:vm.arrs[aid].items.len {
-                    out.push_byte(int(js_to_num(&vm.arrs[aid].items[i])) & 255)
+                    raw.push_byte(int(js_to_num(&vm.arrs[aid].items[i])) & 255)
                 }
-                << jv_str(out)
+            } else {
+                raw = js_to_str(vm, &args[0])
             }
         }
-        << jv_str(js_arg_str(vm, args, 0, ""))
+        $dec_err := false
+        decoded := hcore.br_decode_bytes_to_utf8_ex(&raw, &enc, !ignore_bom, fatal, $&dec_err)
+        if fatal && dec_err {
+            << js_throw_error(vm, "TypeError", "Failed to execute 'decode' on 'TextDecoder': The encoded data was not valid.")
+        }
+        << jv_str(decoded)
     }
     if *nm == "URLSearchParams" {
         $raw_q := ""
@@ -4079,6 +4164,7 @@ fn js_call_native_fetch_buf(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
         $f_req_body := ""
         $f_req_hdrs := ""
         $f_resp_hdrs := ""
+        $f_creds := "same-origin"
         $lazy_wasm_u := ""
         $sig_aborted := false
         $sig_reason := jv_undef()
@@ -4090,6 +4176,8 @@ fn js_call_native_fetch_buf(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
             if rb_v.kind == JS_STR { f_req_body = rb_v.s + "" }
             rh_v := js_obj_get(vm, roid, &"headers")
             if rh_v.kind == JS_OBJ { f_req_hdrs = js_headers_serialize_req(vm, rh_v.id) }
+            rc_v := js_obj_get(vm, roid, &"credentials")
+            if rc_v.kind == JS_STR && rc_v.s.len > 0 { f_creds = hcore.br_to_lower_ascii(&rc_v.s) }
             rs_v := js_obj_get(vm, roid, &"signal")
             if rs_v.kind == JS_OBJ && js_obj_get(vm, rs_v.id, &"aborted").b {
                 sig_aborted = true
@@ -4109,6 +4197,11 @@ fn js_call_native_fetch_buf(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
                 else if ml == "head" { f_method = "HEAD" }
                 else if ml == "options" { f_method = "OPTIONS" }
                 else { f_method = "GET" }
+            }
+            c_v := js_obj_get(vm, args[1].id, &"credentials")
+            if c_v.kind == JS_STR && c_v.s.len > 0 {
+                cl := hcore.br_to_lower_ascii(&c_v.s)
+                if cl == "omit" || cl == "include" || cl == "same-origin" { f_creds = cl }
             }
             s_v := js_obj_get(vm, args[1].id, &"signal")
             if s_v.kind == JS_OBJ && js_obj_get(vm, s_v.id, &"aborted").b {
@@ -4160,30 +4253,89 @@ fn js_call_native_fetch_buf(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
                 raw_u = js_to_str(vm, &args[0])
             }
             if raw_u.len > 0 {
-                res_u := hcore.br_resolve_url(&vm.url, &raw_u)
+                raw_tr := strings.trim_space(&raw_u)
+                raw_tl := hcore.br_to_lower_ascii(&raw_tr)
+                $res_u := ""
+                if hcore.aq_starts_with(&raw_tl, "data:") || hcore.aq_starts_with(&raw_tl, "blob:") {
+                    res_u = raw_tr + ""
+                } else {
+                    res_u = hcore.br_resolve_url(&vm.url, &raw_u)
+                }
                 f_url = res_u + ""
                 low_ru := hcore.br_to_lower_ascii(&res_u)
-                is_rem_wasm := vm.in_initial_load && hcore.br_index_of(&low_ru, ".wasm", 0) >= 0 &&
-                    (hcore.aq_starts_with(&low_ru, "http://") || hcore.aq_starts_with(&low_ru, "https://")) &&
-                    hcore.br_index_of(&low_ru, "://127.0.0.1", 0) < 0 && hcore.br_index_of(&low_ru, "://localhost", 0) < 0
-                if is_rem_wasm {
-                    // Defer remote .wasm fetch until Worker execution to keep initial load fast.
+                if !js_vm_csp_allows_url(vm, "connect-src", &res_u) {
+                    p_csp := js_make_promise(vm)
+                    js_promise_settle(vm, p_csp, true, js_make_error(vm, "TypeError", "Refused to connect to '" + res_u + "' because it violates Content Security Policy."))
+                    << jv_obj(p_csp)
+                }
+                if hcore.aq_starts_with(&low_ru, "data:") {
+                    f_body = hnet.br_decode_data_uri_asset(&res_u)
                     f_status = 200
-                    f_body = ""
-                    lazy_wasm_u = res_u + ""
-                } else {
-                    cur_ck := vm.doc_cookie + ""
-                    cur_pu := vm.url + ""
-                    $new_cks := []string{}
-                    f_body = hnet.br_js_http_request_ex(f_method, &res_u, &f_req_body, &f_req_hdrs, &cur_ck, &cur_pu, true, $&new_cks, $&vm.pending_net_logs, $&f_resp_hdrs, $&f_status)
-                    for nci in 0:new_cks.len {
-                        vm.doc_cookie = js_apply_doc_cookie(&vm.doc_cookie, &new_cks[nci])
-                        if vm.pending_cookies.len < 64 { vm.pending_cookies.push(new_cks[nci] + "") }
+                    $d_ct := "text/plain;charset=US-ASCII"
+                    cm_d := hcore.br_index_of(&res_u, ",", 5)
+                    if cm_d > 5 {
+                        meta_d := res_u[5:cm_d]
+                        sc_d := hcore.br_index_of(&meta_d, ";base64", 0)
+                        if sc_d > 0 { d_ct = meta_d[0:sc_d] }
+                        else if meta_d.len > 0 && meta_d != ";base64" { d_ct = meta_d }
                     }
-                    if f_status == 0 {
-                        p_fail := js_make_promise(vm)
-                        js_promise_settle(vm, p_fail, true, js_make_error(vm, "TypeError", "Failed to fetch"))
-                        << jv_obj(p_fail)
+                    f_resp_hdrs = "content-type: " + d_ct + "\r\ncontent-length: " + str(f_body.len) + "\r\n"
+                } else if hcore.aq_starts_with(&low_ru, "blob:horizon://object/") {
+                    bid_s := res_u[22:res_u.len]
+                    bid_i := hcore.br_parse_px_int(&bid_s, -1)
+                    if bid_i >= 0 && bid_i < vm.blobs.len {
+                        f_body = vm.blobs[bid_i] + ""
+                        $b_ct := "application/octet-stream"
+                        if bid_i < vm.blob_types.len && vm.blob_types[bid_i].len > 0 {
+                            b_ct = vm.blob_types[bid_i] + ""
+                        }
+                        f_status = 200
+                        f_resp_hdrs = "content-type: " + b_ct + "\r\ncontent-length: " + str(f_body.len) + "\r\n"
+                    } else {
+                        p_bf := js_make_promise(vm)
+                        js_promise_settle(vm, p_bf, true, js_make_error(vm, "TypeError", "Failed to fetch blob URL"))
+                        << jv_obj(p_bf)
+                    }
+                } else {
+                    is_rem_wasm := vm.in_initial_load && hcore.br_index_of(&low_ru, ".wasm", 0) >= 0 &&
+                        (hcore.aq_starts_with(&low_ru, "http://") || hcore.aq_starts_with(&low_ru, "https://")) &&
+                        hcore.br_index_of(&low_ru, "://127.0.0.1", 0) < 0 && hcore.br_index_of(&low_ru, "://localhost", 0) < 0
+                    if is_rem_wasm {
+                        // Defer remote .wasm fetch until Worker execution to keep initial load fast.
+                        f_status = 200
+                        f_body = ""
+                        lazy_wasm_u = res_u + ""
+                    } else {
+                        $cur_ck := ""
+                        if f_creds != "omit" {
+                            cur_ck = js_merge_cookie_headers(&vm.req_cookie_hdr, &vm.doc_cookie)
+                        }
+                        cur_pu := vm.url + ""
+                        $new_cks := []string{}
+                        f_body = hnet.br_js_http_request_ex(f_method, &res_u, &f_req_body, &f_req_hdrs, &cur_ck, &cur_pu, true, $&new_cks, $&vm.pending_net_logs, $&f_resp_hdrs, $&f_status)
+                        if f_status > 0 && f_creds == "include" && !hcore.br_same_origin(&vm.url, &res_u) && !hcore.br_is_privileged_url(&vm.url) {
+                            $has_acao_c := false
+                            acao_c := strings.trim_space(&hnet.br_http_hdr_lookup(&f_resp_hdrs, &"access-control-allow-origin", $&has_acao_c))
+                            $has_acac := false
+                            acac := hcore.br_to_lower_ascii(&strings.trim_space(&hnet.br_http_hdr_lookup(&f_resp_hdrs, &"access-control-allow-credentials", $&has_acac)))
+                            if !has_acao_c || acao_c == "*" || !has_acac || acac != "true" {
+                                p_cf := js_make_promise(vm)
+                                js_promise_settle(vm, p_cf, true, js_make_error(vm, "TypeError", "Failed to fetch: CORS credentials not allowed"))
+                                << jv_obj(p_cf)
+                            }
+                        }
+                        for nci in 0:new_cks.len {
+                            if vm.pending_http_cookies.len < 128 { vm.pending_http_cookies.push(new_cks[nci] + "") }
+                            vm.req_cookie_hdr = js_apply_doc_cookie_ex(&vm.req_cookie_hdr, &new_cks[nci], true)
+                            if !js_cookie_has_flag(&new_cks[nci], "httponly") {
+                                vm.doc_cookie = js_apply_doc_cookie(&vm.doc_cookie, &new_cks[nci])
+                            }
+                        }
+                        if f_status == 0 {
+                            p_fail := js_make_promise(vm)
+                            js_promise_settle(vm, p_fail, true, js_make_error(vm, "TypeError", "Failed to fetch"))
+                            << jv_obj(p_fail)
+                        }
                     }
                 }
             }
@@ -6074,22 +6226,25 @@ fn js_call_native_web_ctors(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
         $res_xu := ""
         if xu_s.len > 0 && !hcore.aq_starts_with(&xu_s, "about:") { res_xu = hcore.br_resolve_url(&vm.url, &xu_s) }
         is_real_xhr := (rt_s.len == 0 || rt_s == "text" || rt_s == "json") && res_xu.len > 0 && hcore.br_is_allowed_target_url(&vm.url, &res_xu) && (hcore.aq_starts_with(&res_xu, hs + "") || hcore.aq_starts_with(&res_xu, hss + "") || hcore.aq_starts_with(&res_xu, "file://"))
-        if res_xu.len > 0 && !hcore.br_is_allowed_target_url(&vm.url, &res_xu) {
+        if res_xu.len > 0 && (!hcore.br_is_allowed_target_url(&vm.url, &res_xu) || !js_vm_csp_allows_url(vm, "connect-src", &res_xu)) {
             js_obj_set(vm, aux, "readyState", jv_num(4.0))
-            js_obj_set(vm, aux, "status", jv_num(403.0))
+            js_obj_set(vm, aux, "status", jv_num(hcore.aq_sel_f(!hcore.br_is_allowed_target_url(&vm.url, &res_xu), 403.0, 0.0)))
             js_obj_set(vm, aux, "responseText", jv_str(""))
             js_obj_set(vm, aux, "response", jv_str(""))
         } else if is_real_xhr {
             $x_st := 0
             $x_rh := ""
-            cur_ck := vm.doc_cookie + ""
+            cur_ck := js_merge_cookie_headers(&vm.req_cookie_hdr, &vm.doc_cookie)
             cur_pu := vm.url + ""
             $new_cks := []string{}
             resp_txt := hnet.br_js_http_request_ex(xm_s, &res_xu, &xbody, &xh_s, &cur_ck, &cur_pu, true, $&new_cks, $&vm.pending_net_logs, $&x_rh, $&x_st)
             js_obj_set(vm, aux, "__resp_hdrs", jv_str(x_rh))
             for nci in 0:new_cks.len {
-                vm.doc_cookie = js_apply_doc_cookie(&vm.doc_cookie, &new_cks[nci])
-                if vm.pending_cookies.len < 64 { vm.pending_cookies.push(new_cks[nci] + "") }
+                if vm.pending_http_cookies.len < 128 { vm.pending_http_cookies.push(new_cks[nci] + "") }
+                vm.req_cookie_hdr = js_apply_doc_cookie_ex(&vm.req_cookie_hdr, &new_cks[nci], true)
+                if !js_cookie_has_flag(&new_cks[nci], "httponly") {
+                    vm.doc_cookie = js_apply_doc_cookie(&vm.doc_cookie, &new_cks[nci])
+                }
             }
             js_obj_set(vm, aux, "readyState", jv_num(4.0))
             js_obj_set(vm, aux, "status", jv_num(f64(x_st)))
@@ -7570,10 +7725,347 @@ fn js_call_native_range_intl(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&bo
         } else if algo_lo == "sha-512" || algo_lo == "sha512" {
             dig_s = sha512.sum512(raw_s)
         } else {
-            js_promise_settle(vm, p, true, js_make_error(vm, "Error", "Unsupported digest algorithm: " + algo))
+            js_promise_settle(vm, p, true, js_make_error(vm, "NotSupportedError", "Unsupported digest algorithm: " + algo))
             << jv_obj(p)
         }
         abv := js_make_ab_obj_bytes(vm, js_raw_str_to_bytes(&dig_s))
+        js_promise_settle(vm, p, false, abv)
+        << jv_obj(p)
+    }
+    if *nm == "crypto.subtle.importKey" {
+        p := js_make_promise(vm)
+        if args.len < 5 {
+            js_promise_settle(vm, p, true, js_make_error(vm, "TypeError", "subtle.importKey requires 5 arguments"))
+            << jv_obj(p)
+        }
+        fmt := hcore.br_to_lower_ascii(&js_to_str(vm, &args[0]))
+        if fmt != "raw" {
+            js_promise_settle(vm, p, true, js_make_error(vm, "NotSupportedError", "Unsupported key format: " + fmt))
+            << jv_obj(p)
+        }
+        key_bytes := js_extract_wasm_bytes(vm, &args[1], 0)
+        $alg_raw := ""
+        $hash_raw := "SHA-256"
+        if args[2].kind == JS_STR {
+            alg_raw = args[2].s + ""
+        } else if args[2].kind == JS_OBJ && args[2].id >= 0 && args[2].id < vm.objs.len {
+            alg_raw = js_get_prop(vm, jv_clone(&args[2]), &"name").s + ""
+            hv := js_get_prop(vm, jv_clone(&args[2]), &"hash")
+            if hv.kind == JS_STR && hv.s.len > 0 { hash_raw = hv.s + "" }
+            else if hv.kind == JS_OBJ {
+                hn := js_get_prop(vm, jv_clone(&hv), &"name").s + ""
+                if hn.len > 0 { hash_raw = hn }
+            }
+        }
+        alg_lo := hcore.br_to_lower_ascii(&alg_raw)
+        extractable := js_to_bool(&args[3])
+        usages_arr := js_new_arr(vm, []JsVal{})
+        if args[4].kind == JS_ARR && args[4].id >= 0 && args[4].id < vm.arrs.len {
+            u_aid := args[4].id
+            for ui in 0:vm.arrs[u_aid].items.len {
+                vm.arrs[usages_arr].items.push(jv_str(js_to_str(vm, &vm.arrs[u_aid].items[ui])))
+            }
+        }
+        if alg_lo == "hmac" {
+            hl := hcore.br_to_lower_ascii(&hash_raw)
+            $canon_h := ""
+            if hl == "sha-256" || hl == "sha256" { canon_h = "SHA-256" }
+            else if hl == "sha-384" || hl == "sha384" { canon_h = "SHA-384" }
+            else if hl == "sha-512" || hl == "sha512" { canon_h = "SHA-512" }
+            else {
+                js_promise_settle(vm, p, true, js_make_error(vm, "NotSupportedError", "Unsupported HMAC hash: " + hash_raw))
+                << jv_obj(p)
+            }
+            if key_bytes.len == 0 {
+                js_promise_settle(vm, p, true, js_make_error(vm, "DataError", "HMAC key cannot be empty"))
+                << jv_obj(p)
+            }
+            kobj := js_new_obj(vm, -1)
+            aobj := js_new_obj(vm, -1)
+            hobj := js_new_obj(vm, -1)
+            js_obj_set(vm, hobj, "name", jv_str(canon_h))
+            js_obj_set(vm, aobj, "name", jv_str("HMAC"))
+            js_obj_set(vm, aobj, "hash", jv_obj(hobj))
+            js_obj_set(vm, aobj, "length", jv_num(f64(key_bytes.len * 8)))
+            js_obj_set(vm, kobj, "__ctor", jv_str("CryptoKey"))
+            js_obj_set(vm, kobj, "__key_raw", jv_str(key_bytes))
+            js_obj_set(vm, kobj, "type", jv_str("secret"))
+            js_obj_set(vm, kobj, "extractable", jv_bool(extractable))
+            js_obj_set(vm, kobj, "algorithm", jv_obj(aobj))
+            js_obj_set(vm, kobj, "usages", jv_arr(usages_arr))
+            js_promise_settle(vm, p, false, jv_obj(kobj))
+            << jv_obj(p)
+        }
+        if alg_lo == "aes-gcm" {
+            if key_bytes.len != 16 && key_bytes.len != 24 && key_bytes.len != 32 {
+                js_promise_settle(vm, p, true, js_make_error(vm, "DataError", "AES-GCM key must be 128, 192, or 256 bits"))
+                << jv_obj(p)
+            }
+            kobj := js_new_obj(vm, -1)
+            aobj := js_new_obj(vm, -1)
+            js_obj_set(vm, aobj, "name", jv_str("AES-GCM"))
+            js_obj_set(vm, aobj, "length", jv_num(f64(key_bytes.len * 8)))
+            js_obj_set(vm, kobj, "__ctor", jv_str("CryptoKey"))
+            js_obj_set(vm, kobj, "__key_raw", jv_str(key_bytes))
+            js_obj_set(vm, kobj, "type", jv_str("secret"))
+            js_obj_set(vm, kobj, "extractable", jv_bool(extractable))
+            js_obj_set(vm, kobj, "algorithm", jv_obj(aobj))
+            js_obj_set(vm, kobj, "usages", jv_arr(usages_arr))
+            js_promise_settle(vm, p, false, jv_obj(kobj))
+            << jv_obj(p)
+        }
+        js_promise_settle(vm, p, true, js_make_error(vm, "NotSupportedError", "Unsupported importKey algorithm: " + alg_raw))
+        << jv_obj(p)
+    }
+    if *nm == "crypto.subtle.exportKey" {
+        p := js_make_promise(vm)
+        if args.len < 2 || args[1].kind != JS_OBJ || js_obj_get(vm, args[1].id, &"__ctor").s != "CryptoKey" {
+            js_promise_settle(vm, p, true, js_make_error(vm, "TypeError", "subtle.exportKey requires format and CryptoKey"))
+            << jv_obj(p)
+        }
+        fmt := hcore.br_to_lower_ascii(&js_to_str(vm, &args[0]))
+        if fmt != "raw" {
+            js_promise_settle(vm, p, true, js_make_error(vm, "NotSupportedError", "Unsupported exportKey format: " + fmt))
+            << jv_obj(p)
+        }
+        koid := args[1].id
+        if !js_obj_get(vm, koid, &"extractable").b {
+            js_promise_settle(vm, p, true, js_make_error(vm, "InvalidAccessError", "Key is not extractable"))
+            << jv_obj(p)
+        }
+        kraw := js_obj_get(vm, koid, &"__key_raw").s
+        abv := js_make_ab_obj_bytes(vm, js_raw_str_to_bytes(&kraw))
+        js_promise_settle(vm, p, false, abv)
+        << jv_obj(p)
+    }
+    if *nm == "crypto.subtle.generateKey" {
+        p := js_make_promise(vm)
+        if args.len < 3 {
+            js_promise_settle(vm, p, true, js_make_error(vm, "TypeError", "subtle.generateKey requires 3 arguments"))
+            << jv_obj(p)
+        }
+        $alg_raw := ""
+        $hash_raw := "SHA-256"
+        $bits := 256
+        if args[0].kind == JS_STR {
+            alg_raw = args[0].s + ""
+        } else if args[0].kind == JS_OBJ && args[0].id >= 0 && args[0].id < vm.objs.len {
+            alg_raw = js_get_prop(vm, jv_clone(&args[0]), &"name").s + ""
+            lv := js_get_prop(vm, jv_clone(&args[0]), &"length")
+            if lv.kind == JS_NUM && lv.n > 0.0 { bits = int(lv.n) }
+            hv := js_get_prop(vm, jv_clone(&args[0]), &"hash")
+            if hv.kind == JS_STR && hv.s.len > 0 { hash_raw = hv.s + "" }
+            else if hv.kind == JS_OBJ {
+                hn := js_get_prop(vm, jv_clone(&hv), &"name").s + ""
+                if hn.len > 0 { hash_raw = hn }
+            }
+        }
+        alg_lo := hcore.br_to_lower_ascii(&alg_raw)
+        extractable := js_to_bool(&args[1])
+        usages_arr := js_new_arr(vm, []JsVal{})
+        if args[2].kind == JS_ARR && args[2].id >= 0 && args[2].id < vm.arrs.len {
+            g_aid := args[2].id
+            for ui in 0:vm.arrs[g_aid].items.len {
+                vm.arrs[usages_arr].items.push(jv_str(js_to_str(vm, &vm.arrs[g_aid].items[ui])))
+            }
+        }
+        if alg_lo == "aes-gcm" {
+            if bits != 128 && bits != 192 && bits != 256 {
+                js_promise_settle(vm, p, true, js_make_error(vm, "OperationError", "Unsupported AES-GCM key length"))
+                << jv_obj(p)
+            }
+            nb := bits / 8
+            kraw := js_try_rand_read(nb)
+            if kraw.len < nb {
+                js_promise_settle(vm, p, true, js_make_error(vm, "OperationError", "CSPRNG unavailable"))
+                << jv_obj(p)
+            }
+            kobj := js_new_obj(vm, -1)
+            aobj := js_new_obj(vm, -1)
+            js_obj_set(vm, aobj, "name", jv_str("AES-GCM"))
+            js_obj_set(vm, aobj, "length", jv_num(f64(bits)))
+            js_obj_set(vm, kobj, "__ctor", jv_str("CryptoKey"))
+            js_obj_set(vm, kobj, "__key_raw", jv_str(kraw))
+            js_obj_set(vm, kobj, "type", jv_str("secret"))
+            js_obj_set(vm, kobj, "extractable", jv_bool(extractable))
+            js_obj_set(vm, kobj, "algorithm", jv_obj(aobj))
+            js_obj_set(vm, kobj, "usages", jv_arr(usages_arr))
+            js_promise_settle(vm, p, false, jv_obj(kobj))
+            << jv_obj(p)
+        }
+        if alg_lo == "hmac" {
+            hl := hcore.br_to_lower_ascii(&hash_raw)
+            $canon_h := ""
+            $def_bits := 256
+            if hl == "sha-256" || hl == "sha256" {
+                canon_h = "SHA-256"
+                def_bits = 256
+            } else if hl == "sha-384" || hl == "sha384" {
+                canon_h = "SHA-384"
+                def_bits = 384
+            } else if hl == "sha-512" || hl == "sha512" {
+                canon_h = "SHA-512"
+                def_bits = 512
+            } else {
+                js_promise_settle(vm, p, true, js_make_error(vm, "NotSupportedError", "Unsupported HMAC hash: " + hash_raw))
+                << jv_obj(p)
+            }
+            $use_bits := def_bits
+            if args[0].kind == JS_OBJ && js_get_prop(vm, jv_clone(&args[0]), &"length").kind == JS_NUM && bits >= 64 {
+                use_bits = bits
+            }
+            nb := use_bits / 8
+            kraw := js_try_rand_read(nb)
+            if kraw.len < nb {
+                js_promise_settle(vm, p, true, js_make_error(vm, "OperationError", "CSPRNG unavailable"))
+                << jv_obj(p)
+            }
+            kobj := js_new_obj(vm, -1)
+            aobj := js_new_obj(vm, -1)
+            hobj := js_new_obj(vm, -1)
+            js_obj_set(vm, hobj, "name", jv_str(canon_h))
+            js_obj_set(vm, aobj, "name", jv_str("HMAC"))
+            js_obj_set(vm, aobj, "hash", jv_obj(hobj))
+            js_obj_set(vm, aobj, "length", jv_num(f64(use_bits)))
+            js_obj_set(vm, kobj, "__ctor", jv_str("CryptoKey"))
+            js_obj_set(vm, kobj, "__key_raw", jv_str(kraw))
+            js_obj_set(vm, kobj, "type", jv_str("secret"))
+            js_obj_set(vm, kobj, "extractable", jv_bool(extractable))
+            js_obj_set(vm, kobj, "algorithm", jv_obj(aobj))
+            js_obj_set(vm, kobj, "usages", jv_arr(usages_arr))
+            js_promise_settle(vm, p, false, jv_obj(kobj))
+            << jv_obj(p)
+        }
+        js_promise_settle(vm, p, true, js_make_error(vm, "NotSupportedError", "Unsupported generateKey algorithm: " + alg_raw))
+        << jv_obj(p)
+    }
+    if *nm == "crypto.subtle.sign" || *nm == "crypto.subtle.verify" {
+        is_verify := *nm == "crypto.subtle.verify"
+        p := js_make_promise(vm)
+        need_args := hcore.aq_sel_i(is_verify, 4, 3)
+        if args.len < need_args || args[1].kind != JS_OBJ || js_obj_get(vm, args[1].id, &"__ctor").s != "CryptoKey" {
+            js_promise_settle(vm, p, true, js_make_error(vm, "TypeError", "Invalid CryptoKey for HMAC operation"))
+            << jv_obj(p)
+        }
+        $alg_raw := ""
+        if args[0].kind == JS_STR { alg_raw = args[0].s + "" }
+        else if args[0].kind == JS_OBJ { alg_raw = js_get_prop(vm, jv_clone(&args[0]), &"name").s + "" }
+        if hcore.br_to_lower_ascii(&alg_raw) != "hmac" {
+            js_promise_settle(vm, p, true, js_make_error(vm, "NotSupportedError", "Unsupported sign/verify algorithm: " + alg_raw))
+            << jv_obj(p)
+        }
+        koid := args[1].id
+        ka_v := js_obj_get(vm, koid, &"algorithm")
+        if ka_v.kind != JS_OBJ || hcore.br_to_lower_ascii(&js_obj_get(vm, ka_v.id, &"name").s) != "hmac" {
+            js_promise_settle(vm, p, true, js_make_error(vm, "InvalidAccessError", "Key algorithm mismatch"))
+            << jv_obj(p)
+        }
+        want_u := hcore.aq_sel_s(is_verify, "verify", "sign")
+        $u_ok := false
+        uv := js_obj_get(vm, koid, &"usages")
+        if uv.kind == JS_ARR && uv.id >= 0 && uv.id < vm.arrs.len {
+            uva := uv.id
+            for ui in 0:vm.arrs[uva].items.len {
+                if hcore.br_to_lower_ascii(&vm.arrs[uva].items[ui].s) == want_u { u_ok = true }
+            }
+        }
+        if !u_ok {
+            js_promise_settle(vm, p, true, js_make_error(vm, "InvalidAccessError", "Key does not support " + want_u))
+            << jv_obj(p)
+        }
+        kh_o := js_obj_get(vm, ka_v.id, &"hash")
+        $kh_name := "sha-256"
+        if kh_o.kind == JS_OBJ { kh_name = hcore.br_to_lower_ascii(&js_obj_get(vm, kh_o.id, &"name").s) }
+        kraw := js_obj_get(vm, koid, &"__key_raw").s
+        $data_s := ""
+        if is_verify {
+            data_s = js_extract_wasm_bytes(vm, &args[3], 0)
+        } else {
+            data_s = js_extract_wasm_bytes(vm, &args[2], 0)
+        }
+        $mac := ""
+        if kh_name == "sha-256" || kh_name == "sha256" {
+            mac = hmac.sum256_bytes(&kraw, &data_s)
+        } else if kh_name == "sha-384" || kh_name == "sha384" {
+            mac = hmac.sum384_bytes(&kraw, &data_s)
+        } else if kh_name == "sha-512" || kh_name == "sha512" {
+            mac = hmac.sum512_bytes(&kraw, &data_s)
+        } else {
+            js_promise_settle(vm, p, true, js_make_error(vm, "NotSupportedError", "Unsupported HMAC hash"))
+            << jv_obj(p)
+        }
+        if is_verify {
+            sig_s := js_extract_wasm_bytes(vm, &args[2], 0)
+            eq := sig_s.len == mac.len && subtle.constant_time_compare(&sig_s, &mac) == 1
+            js_promise_settle(vm, p, false, jv_bool(eq))
+            << jv_obj(p)
+        }
+        abv := js_make_ab_obj_bytes(vm, js_raw_str_to_bytes(&mac))
+        js_promise_settle(vm, p, false, abv)
+        << jv_obj(p)
+    }
+    if *nm == "crypto.subtle.encrypt" || *nm == "crypto.subtle.decrypt" {
+        is_dec := *nm == "crypto.subtle.decrypt"
+        p := js_make_promise(vm)
+        if args.len < 3 || args[0].kind != JS_OBJ || args[1].kind != JS_OBJ || js_obj_get(vm, args[1].id, &"__ctor").s != "CryptoKey" {
+            js_promise_settle(vm, p, true, js_make_error(vm, "TypeError", "Invalid arguments for AES-GCM operation"))
+            << jv_obj(p)
+        }
+        alg_raw := js_get_prop(vm, jv_clone(&args[0]), &"name").s
+        if hcore.br_to_lower_ascii(&alg_raw) != "aes-gcm" {
+            js_promise_settle(vm, p, true, js_make_error(vm, "NotSupportedError", "Unsupported cipher algorithm: " + alg_raw))
+            << jv_obj(p)
+        }
+        koid := args[1].id
+        ka_v := js_obj_get(vm, koid, &"algorithm")
+        if ka_v.kind != JS_OBJ || hcore.br_to_lower_ascii(&js_obj_get(vm, ka_v.id, &"name").s) != "aes-gcm" {
+            js_promise_settle(vm, p, true, js_make_error(vm, "InvalidAccessError", "Key algorithm mismatch"))
+            << jv_obj(p)
+        }
+        want_u := hcore.aq_sel_s(is_dec, "decrypt", "encrypt")
+        $u_ok := false
+        uv := js_obj_get(vm, koid, &"usages")
+        if uv.kind == JS_ARR && uv.id >= 0 && uv.id < vm.arrs.len {
+            uva := uv.id
+            for ui in 0:vm.arrs[uva].items.len {
+                if hcore.br_to_lower_ascii(&vm.arrs[uva].items[ui].s) == want_u { u_ok = true }
+            }
+        }
+        if !u_ok {
+            js_promise_settle(vm, p, true, js_make_error(vm, "InvalidAccessError", "Key does not support " + want_u))
+            << jv_obj(p)
+        }
+        iv_v := js_get_prop(vm, jv_clone(&args[0]), &"iv")
+        iv_s := js_extract_wasm_bytes(vm, &iv_v, 0)
+        if iv_s.len != 12 {
+            js_promise_settle(vm, p, true, js_make_error(vm, "OperationError", "AES-GCM requires a 12-byte IV"))
+            << jv_obj(p)
+        }
+        $aad_s := ""
+        aad_v := js_get_prop(vm, jv_clone(&args[0]), &"additionalData")
+        if aad_v.kind != JS_UNDEF && aad_v.kind != JS_NULL {
+            aad_s = js_extract_wasm_bytes(vm, &aad_v, 0)
+        }
+        kraw := js_obj_get(vm, koid, &"__key_raw").s
+        ciph := aes.new_cipher(&kraw) >>> (err) {
+            js_promise_settle(vm, p, true, js_make_error(vm, "OperationError", "AES key error: " + err.msg()))
+            << jv_obj(p)
+        }
+        in_s := js_extract_wasm_bytes(vm, &args[2], 0)
+        if is_dec {
+            pt := cipher.open_gcm(&ciph, &iv_s, &in_s, &aad_s) >>> (err) {
+                js_promise_settle(vm, p, true, js_make_error(vm, "OperationError", "AES-GCM decryption failed: " + err.msg()))
+                << jv_obj(p)
+            }
+            abv := js_make_ab_obj_bytes(vm, js_raw_str_to_bytes(&pt))
+            js_promise_settle(vm, p, false, abv)
+            << jv_obj(p)
+        }
+        ct := cipher.seal_gcm(&ciph, &iv_s, &in_s, &aad_s) >>> (err) {
+            js_promise_settle(vm, p, true, js_make_error(vm, "OperationError", "AES-GCM encryption failed: " + err.msg()))
+            << jv_obj(p)
+        }
+        abv := js_make_ab_obj_bytes(vm, js_raw_str_to_bytes(&ct))
         js_promise_settle(vm, p, false, abv)
         << jv_obj(p)
     }

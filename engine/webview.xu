@@ -215,7 +215,9 @@ pub fn (v $&WebView) set_cookie(
             val: val + "",
             secure: secure,
             http_only: http_only,
-            host_only: true
+            host_only: true,
+            expires_ms: i64(0),
+            same_site: 0
         })
     }
 }
@@ -457,14 +459,18 @@ fn eng_run_scripts(v $&WebView, base_url &string) {
             src_eff = res_u + ""
             res_low := hcore.br_to_lower_ascii(&res_u)
             if hcore.aq_starts_with(&res_low, "data:") {
-                code = hnet.br_decode_data_uri_asset(&res_u)
+                if hjs.js_vm_csp_allows_url(&v.js_vm, "script-src", &res_u) {
+                    code = hnet.br_decode_data_uri_asset(&res_u)
+                }
             } else {
                 ri := eng_match_route(&v.routes, &res_u)
                 if ri >= 0 {
-                    code = v.routes[ri].body + ""
+                    if hjs.js_vm_csp_allows_url(&v.js_vm, "script-src", &res_u) {
+                        code = v.routes[ri].body + ""
+                    }
                 } else {
                     $sc_hdrs := ""
-                    if !eng_eval_net_policy(&v.net_rules, &res_u, $&sc_hdrs) {
+                    if !hjs.js_vm_csp_allows_url(&v.js_vm, "script-src", &res_u) || !eng_eval_net_policy(&v.net_rules, &res_u, $&sc_hdrs) {
                         if !v.cfg.is_private {
                             hnet.br_push_net_log($&v.net_log, hcore.AqNetLogEntry{
                                 method: "GET", url: hnet.br_strip_url_userinfo(&res_u),
@@ -480,7 +486,9 @@ fn eng_run_scripts(v $&WebView, base_url &string) {
                 }
             }
         } else {
-            code = sc_bodies[i] + ""
+            if hjs.js_vm_csp_allows_inline(&v.js_vm, "script-src") {
+                code = sc_bodies[i] + ""
+            }
         }
         if code.len > 0 {
             if *tp == "module" {
@@ -536,7 +544,7 @@ fn eng_sync_subresources(v $&WebView, base_url &string) {
                 }
             } else if hcore.br_is_remote_url(&res_u) {
                 $cs_hdrs := ""
-                if !eng_eval_net_policy(&v.net_rules, &res_u, $&cs_hdrs) {
+                if !hjs.js_vm_csp_allows_url(&v.js_vm, "style-src", &res_u) || !eng_eval_net_policy(&v.net_rules, &res_u, $&cs_hdrs) {
                     himg.br_cache_store_raw($&v.img_cache, "raw:" + res_u, "")
                     if !v.cfg.is_private {
                         hnet.br_push_net_log($&v.net_log, hcore.AqNetLogEntry{
@@ -562,7 +570,7 @@ fn eng_sync_subresources(v $&WebView, base_url &string) {
                 himg.br_cache_store_raw($&v.img_cache, "raw:" + res_u, v.routes[ri].body + "")
             } else if hcore.br_is_remote_url(&res_u) {
                 $im_hdrs := ""
-                if !eng_eval_net_policy(&v.net_rules, &res_u, $&im_hdrs) {
+                if !hjs.js_vm_csp_allows_url(&v.js_vm, "img-src", &res_u) || !eng_eval_net_policy(&v.net_rules, &res_u, $&im_hdrs) {
                     himg.br_cache_store_raw($&v.img_cache, "raw:" + res_u, "")
                     if !v.cfg.is_private {
                         hnet.br_push_net_log($&v.net_log, hcore.AqNetLogEntry{
@@ -579,14 +587,20 @@ fn eng_sync_subresources(v $&WebView, base_url &string) {
     }
 }
 
-fn eng_load_html_internal(v $&WebView, base_url string, html &string, push_hist bool) {
+fn eng_load_html_internal_meta(v $&WebView, base_url string, html &string, push_hist bool, ct_hdr &string, csp_hdr &string) {
     if v.hist_pos >= 0 && v.hist_pos < v.hist_scrolls.len {
         v.hist_scrolls[v.hist_pos] = v.scroll_y
     }
     hjs.js_vm_release($&v.js_vm)
+    cs := hcore.br_sniff_html_charset(ct_hdr, html)
+    $decoded_h := *html + ""
+    has_bom := html.len >= 3 && ((*html)[0] & 255) == 0xEF && ((*html)[1] & 255) == 0xBB && ((*html)[2] & 255) == 0xBF
+    if cs != "utf-8" || has_bom {
+        decoded_h = hcore.br_decode_bytes_to_utf8(html, &cs, true)
+    }
     v.url = base_url + ""
     v.base_href = base_url + ""
-    v.raw_html = *html + ""
+    v.raw_html = decoded_h + ""
     v.scroll_x = 0
     v.scroll_y = 0
     v.last_err = ""
@@ -594,7 +608,22 @@ fn eng_load_html_internal(v $&WebView, base_url string, html &string, push_hist 
     v.touch_st = engine_touch_state_new()
     v.focused_nid = -1
     v.page_dark = v.cfg.dark_mode
-    v.js_vm = hjs.js_vm_new_ex(base_url + "", html, v.page_dark, v.cfg.is_private)
+    v.js_vm = hjs.js_vm_new_ex(base_url + "", &decoded_h, v.page_dark, v.cfg.is_private)
+    v.js_vm.doc_charset = hcore.br_charset_display_name(&cs)
+    if csp_hdr.len > 0 {
+        hjs.js_vm_add_csp($&v.js_vm, csp_hdr)
+    }
+    $ck_tls := false
+    $ck_host := ""
+    $ck_port := 80
+    $ck_path := "/"
+    if !hcore.br_parse_net_url(&base_url, $&ck_tls, $&ck_host, $&ck_port, $&ck_path) {
+        ck_host = hcore.br_host_from_url(&base_url)
+    }
+    if ck_host.len > 0 {
+        v.js_vm.doc_cookie = hnet.br_cookie_header_for_req(&v.cookies, &ck_host, &ck_path, ck_tls, true)
+        v.js_vm.req_cookie_hdr = hnet.br_cookie_header_for_req(&v.cookies, &ck_host, &ck_path, ck_tls, false)
+    }
     hjs.js_set_viewport_size($&v.js_vm, hcore.aq_max_i(64, v.cfg.viewport_w), hcore.aq_max_i(64, v.cfg.viewport_h))
     eng_sync_subresources(v, &base_url)
     eng_apply_user_styles(v, &base_url)
@@ -604,7 +633,7 @@ fn eng_load_html_internal(v $&WebView, base_url string, html &string, push_hist 
     if v.js_vm.dom.dirty || v.js_vm.scripts_ran > 0 {
         v.dom_html = hdom.js_dom_serialize(&v.js_vm.dom)
     } else {
-        v.dom_html = *html + ""
+        v.dom_html = decoded_h + ""
     }
     v.last_err = v.js_vm.last_err + ""
     if v.js_vm.dom.nodes.len > v.cfg.max_dom_nodes {
@@ -621,6 +650,10 @@ fn eng_load_html_internal(v $&WebView, base_url string, html &string, push_hist 
         eng_push_history(v, base_url)
     }
     v.layout_dirty = true
+}
+
+fn eng_load_html_internal(v $&WebView, base_url string, html &string, push_hist bool) {
+    eng_load_html_internal_meta(v, base_url, html, push_hist, &"", &"")
 }
 
 pub fn (v $&WebView) load_html(base_url string, html &string) {
@@ -757,7 +790,8 @@ fn eng_navigate_internal(v $&WebView, raw_url string, push_hist bool, check_from
         $hops_done := 0
         $total_sc := 0
         $used_auth := false
-        max_hops := hcore.aq_clamp_i(v.cfg.max_nav_redirects, 1, 12)
+        $max_hops := hcore.aq_clamp_i(v.cfg.max_nav_redirects, 1, 12)
+        if max_hops < 10 { max_hops = 10 }
         for hop in 0:max_hops {
             $policy_hdrs := ""
             if !eng_eval_net_policy(&v.net_rules, &cur_u, $&policy_hdrs) {
@@ -796,7 +830,11 @@ fn eng_navigate_internal(v $&WebView, raw_url string, push_hist bool, check_from
                         wh := hwasm.br_render_wasm_inspector_html(&cur_u, &ce.body)
                         eng_load_html_internal(v, final_c, &wh, push_hist)
                     } else {
-                        eng_load_html_internal(v, final_c, &ce.body, push_hist)
+                        $has_cct := false
+                        cct := hnet.br_http_hdr_lookup(&ce.resp_hdrs, &"content-type", $&has_cct)
+                        $has_ccsp := false
+                        ccsp := hnet.br_http_hdr_lookup(&ce.resp_hdrs, &"content-security-policy", $&has_ccsp)
+                        eng_load_html_internal_meta(v, final_c, &ce.body, push_hist, &cct, &ccsp)
                     }
                     << true
                 }
@@ -875,7 +913,11 @@ fn eng_navigate_internal(v $&WebView, raw_url string, push_hist bool, check_from
                     wh := hwasm.br_render_wasm_inspector_html(&cur_u, &body)
                     eng_load_html_internal(v, final_u, &wh, push_hist)
                 } else {
-                    eng_load_html_internal(v, final_u, &body, push_hist)
+                    $has_ct := false
+                    ct_h := hnet.br_http_hdr_lookup(&resp_hdrs, &"content-type", $&has_ct)
+                    $has_csp := false
+                    csp_h := hnet.br_http_hdr_lookup(&resp_hdrs, &"content-security-policy", $&has_csp)
+                    eng_load_html_internal_meta(v, final_u, &body, push_hist, &ct_h, &csp_h)
                 }
                 << true
             }
@@ -939,6 +981,10 @@ pub fn (v $&WebView) eval_js_val(code &string) hjs.JsVal {
     v.last_err = ""
     res := hjs.js_eval_script($&v.js_vm, code)
     eng_collect_host_messages(v)
+    if !v.cfg.is_private {
+        hjs.br_sync_vm_cookies_out($&v.js_vm, &v.url, $&v.cookies)
+        hjs.br_sync_vm_net_logs_out($&v.js_vm, $&v.net_log)
+    }
     v.last_err = v.js_vm.last_err + ""
     if v.last_err.len > 0 {
         _ := eng_health_record_error($&v.health_st, &v.last_err, v.cfg.max_consecutive_errors)

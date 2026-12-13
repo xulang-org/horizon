@@ -9227,8 +9227,8 @@ fn suite_round32_browser_features_batch2(fails $&int) {
     d.br.ctx_menu_open = false
     t_check("round32.back_forward_history_popup", has_bk && bk_ctx_ok && bk_jmp_ok && fw_ctx_ok, fails)
 
-    d.br.cookies.push(hcore.AqHttpCookie{name: "sid", val: "123", domain: "example.com", path: "/", secure: false, http_only: false, host_only: false})
-    d.br.cookies.push(hcore.AqHttpCookie{name: "keep", val: "456", domain: "other.org", path: "/", secure: false, http_only: false, host_only: false})
+    d.br.cookies.push(hcore.AqHttpCookie{name: "sid", val: "123", domain: "example.com", path: "/", secure: false, http_only: false, host_only: false, expires_ms: i64(0), same_site: 0})
+    d.br.cookies.push(hcore.AqHttpCookie{name: "keep", val: "456", domain: "other.org", path: "/", secure: false, http_only: false, host_only: false, expires_ms: i64(0), same_site: 0})
     h_ex := "example.com"
     cleared_c := d.br_clear_host_cookies(&h_ex)
     ck_ok := cleared_c == 1 && d.br.cookies.len == 1
@@ -9511,7 +9511,7 @@ fn suite_round34_browser_features_batch4(fails $&int) {
     ua_ro := hjs.js_eval_script($&d.br.tabs[0].js_vm, &ua_q)
     ua_js_ok := strings.contains(&ua_ro.s, "iPhone") && strings.contains(&ua_ro.s, "|iPhone|5")
     test_rm_file_quiet(ua_p + "")
-    d.br.cookies.push(hcore.AqHttpCookie{name: "c1", val: "v1", domain: "example.com", path: "/", secure: false, http_only: false, host_only: false})
+    d.br.cookies.push(hcore.AqHttpCookie{name: "c1", val: "v1", domain: "example.com", path: "/", secure: false, http_only: false, host_only: false, expires_ms: i64(0), same_site: 0})
     d.browser_navigate("horizon://settings?clear=all", false)
     clear_all_ok := d.br.cookies.len == 0
     d.browser_navigate("horizon://settings?ua=horizon", false)
@@ -10912,7 +10912,9 @@ fn suite_m5_sdk_storage_and_rpc(fails $&int) {
         val: "a=b\tc\nd\\e",
         secure: true,
         http_only: true,
-        host_only: true
+        host_only: true,
+        expires_ms: i64(0),
+        same_site: 0
     })
     ck_p := "/tmp/horizon_m5_cookies.tsv"
     ls_p := "/tmp/horizon_m5_ls.tsv"
@@ -11344,7 +11346,8 @@ fn suite_m8_observability_and_extensions(fails $&int) {
     _ := hplat.platform_set_profile_dir(tmp_prof + "")
     d.br.cookies.push(hcore.AqHttpCookie{
         domain: "persist.m8.test", path: "/", name: "session", val: "tok99",
-        secure: false, http_only: false, host_only: true
+        secure: false, http_only: false, host_only: true,
+        expires_ms: i64(0), same_site: 0
     })
     d.browser_navigate("horizon://settings?cookies=save", true)
     d.br.cookies = []hcore.AqHttpCookie{}
@@ -12264,6 +12267,288 @@ fn suite_m13_unified_pages_and_start_search(fails $&int) {
     _ := hplat.platform_set_profile_dir("")
 }
 
+fn t_m16_patch_srv_one(conn net.Conn) string {
+    $c := conn
+    _ := c.set_deadline(now_ns() + 5 * time.second()) >>> (err) { _ := err }
+    $req := ""
+    for _ in 0:32 {
+        ch := c.read(4096) >>> (err) {
+            _ := err
+            <-
+        }
+        if ch.len <= 0 { <- }
+        req.push_str(ch)
+        if hcore.br_index_of(&req, "\r\n\r\n", 0) >= 0 {
+            if !hcore.aq_starts_with(&req, "PATCH ") || hcore.br_index_of(&req, "patch-payload", 0) >= 0 { <- }
+        }
+    }
+    $ok_req := hcore.aq_starts_with(&req, "PATCH ") && hcore.br_index_of(&req, "patch-payload", 0) >= 0
+    if ok_req {
+        body := "patched-ok"
+        resp := "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: X-Public\r\nX-Public: visible\r\nX-Secret: hidden\r\nContent-Type: text/plain\r\nContent-Length: " + str(body.len) + "\r\nConnection: close\r\n\r\n" + body
+        _ := c.write(resp) >>> (err) {
+            _ := err
+            << ""
+        }
+    } else {
+        // Preflight OPTIONS or unexpected request
+        resp := "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, PATCH\r\nAccess-Control-Allow-Headers: Content-Type, X-Test\r\nConnection: close\r\n\r\n"
+        _ := c.write(resp) >>> (err) {
+            _ := err
+            << ""
+        }
+    }
+    t_ws_srv_close_conn($&c)
+    << req
+}
+
+fn t_m16_patch_srv(ln net.Listener, count int, done_ch chan string) {
+    $lmut := ln
+    $last_req := ""
+    for _ in 0:count {
+        $c := lmut.accept() >>> (err) {
+            _ := err
+            <-
+        }
+        r := t_m16_patch_srv_one(c)
+        if hcore.aq_starts_with(&r, "PATCH ") { last_req = r + "" }
+    }
+    t_ws_srv_close_listener($&lmut)
+    done_ch <- last_req
+}
+
+fn suite_m16_security_net_cookies_and_encoding(fails $&int) {
+    // 1. Real WebCrypto HMAC-SHA256, AES-GCM, non-extractable exportKey, honest rejection, hardened getRandomValues
+    $vm_c := hjs.js_vm_new_ex("https://crypto.example.com/", &"", false, false)
+    sc_crypto := "var r = { hmacOk: false, tamperRej: false, gcmOk: false, gcmTamperRej: false, nonExtRej: false, rsaRej: false, f32Err: '', quotaErr: '' };\n" +
+        "try { crypto.getRandomValues(new Float32Array(2)); } catch (e) { r.f32Err = e.name || ''; }\n" +
+        "try { crypto.getRandomValues(new Int32Array(20000)); } catch (e) { r.quotaErr = e.name || ''; }\n" +
+        "var keyData = new Uint8Array([1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]);\n" +
+        "var msg = new TextEncoder().encode('horizon-m16-hmac');\n" +
+        "crypto.subtle.importKey('raw', keyData, { name: 'HMAC', hash: 'SHA-256' }, true, ['sign', 'verify']).then(function(k) {\n" +
+        "  return crypto.subtle.sign('HMAC', k, msg).then(function(sig) {\n" +
+        "    return crypto.subtle.verify('HMAC', k, sig, msg).then(function(ok1) {\n" +
+        "      var sv = new Uint8Array(sig);\n" +
+        "      var bad = new Uint8Array(sv.length);\n" +
+        "      for (var bi = 0; bi < sv.length; bi++) bad[bi] = sv[bi];\n" +
+        "      bad[0] = bad[0] ^ 255;\n" +
+        "      return crypto.subtle.verify('HMAC', k, bad, msg).then(function(ok2) {\n" +
+        "        r.hmacOk = (ok1 === true && ok2 === false);\n" +
+        "      });\n" +
+        "    });\n" +
+        "  });\n" +
+        "});\n" +
+        "var iv = new Uint8Array([10,11,12,13,14,15,16,17,18,19,20,21]);\n" +
+        "var pt = new TextEncoder().encode('hello-m16-gcm');\n" +
+        "var aad = new TextEncoder().encode('ctx-1');\n" +
+        "crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']).then(function(gk) {\n" +
+        "  crypto.subtle.exportKey('raw', gk).catch(function() { r.nonExtRej = true; });\n" +
+        "  return crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv, additionalData: aad }, gk, pt).then(function(ct) {\n" +
+        "    var cv = new Uint8Array(ct);\n" +
+        "    var ctBad = new Uint8Array(cv.length);\n" +
+        "    for (var ci = 0; ci < cv.length; ci++) ctBad[ci] = cv[ci];\n" +
+        "    ctBad[0] = ctBad[0] ^ 1;\n" +
+        "    crypto.subtle.decrypt({ name: 'AES-GCM', iv: iv, additionalData: aad }, gk, ctBad).catch(function() { r.gcmTamperRej = true; });\n" +
+        "    return crypto.subtle.decrypt({ name: 'AES-GCM', iv: iv, additionalData: aad }, gk, ct).then(function(out) {\n" +
+        "      r.gcmOk = (new TextDecoder().decode(out) === 'hello-m16-gcm');\n" +
+        "    });\n" +
+        "  });\n" +
+        "});\n" +
+        "crypto.subtle.generateKey({ name: 'RSA-OAEP' }, true, ['encrypt']).catch(function() { r.rsaRej = true; });\n"
+    _ := hjs.js_eval_script($&vm_c, &sc_crypto)
+    _ := hjs.js_drain_timers_budget($&vm_c, 100.0, 64)
+    rc_s := hjs.js_to_str(&vm_c, &hjs.js_eval_script($&vm_c, &"(r.hmacOk && r.gcmOk && r.gcmTamperRej && r.nonExtRej && r.rsaRej && r.f32Err === 'TypeMismatchError' && r.quotaErr === 'QuotaExceededError') ? 'OK' : JSON.stringify(r)"))
+    t_check("m16.webcrypto_hmac_aes_gcm_and_rng", rc_s == "OK", fails)
+    hjs.js_vm_release($&vm_c)
+
+    // 2. HttpOnly cookie isolation, Expires deletion, Domain/PSL rejection, SameSite enforcement
+    $jar := []hcore.AqHttpCookie{}
+    hnet.br_cookie_store_header_tls($&jar, &"app.example.com", &"sid=s123; HttpOnly; Secure; SameSite=Strict", true, true)
+    hnet.br_cookie_store_header_tls($&jar, &"app.example.com", &"vis=v456; Max-Age=3600; SameSite=Lax", true, true)
+    hnet.br_cookie_store_header_tls($&jar, &"app.example.com", &"temp=gone; Expires=Wed, 21 Oct 2099 07:28:00 GMT", true, true)
+    // Invalid cross-domain & PSL & IP Domain= must be rejected entirely (not host-only fallback)
+    cnt_before := hnet.br_active_cookie_count(&jar)
+    hnet.br_cookie_store_header_tls($&jar, &"app.example.com", &"bad1=1; Domain=evil.com", true, true)
+    hnet.br_cookie_store_header_tls($&jar, &"my.github.io", &"bad2=1; Domain=github.io", true, true)
+    hnet.br_cookie_store_header_tls($&jar, &"127.0.0.1", &"bad3=1; Domain=127.0.0.1", true, true)
+    cnt_after := hnet.br_active_cookie_count(&jar)
+    js_hdr0 := hnet.br_cookie_header_for_req(&jar, &"app.example.com", &"/", true, true)
+    req_hdr0 := hnet.br_cookie_header_for_req(&jar, &"app.example.com", &"/", true, false)
+    ss_nav := hnet.br_cookie_header_for_req_site(&jar, &"app.example.com", &"/", true, false, false, true)
+    ss_post := hnet.br_cookie_header_for_req_site(&jar, &"app.example.com", &"/", true, false, false, false)
+
+    $vm_ck := hjs.js_vm_new_ex("https://app.example.com/", &"", false, false)
+    vm_ck.doc_cookie = js_hdr0 + ""
+    vm_ck.req_cookie_hdr = req_hdr0 + ""
+    _ := hjs.js_eval_script($&vm_ck, &"document.cookie = 'sid=evil'; document.cookie = 'vis=updated'; document.cookie = 'temp=x; Expires=Wed, 21 Oct 2015 07:28:00 GMT';")
+    hjs.br_sync_vm_cookies_out($&vm_ck, &"https://app.example.com/", $&jar)
+    req_hdr1 := hnet.br_cookie_header_for_req(&jar, &"app.example.com", &"/", true, false)
+    js_hdr1 := hnet.br_cookie_header_for_req(&jar, &"app.example.com", &"/", true, true)
+    ck_ok := cnt_before == 3 && cnt_after == 3 &&
+        hcore.br_index_of(&js_hdr0, "sid=", 0) < 0 && hcore.br_index_of(&js_hdr0, "vis=v456", 0) >= 0 &&
+        hcore.br_index_of(&req_hdr0, "sid=s123", 0) >= 0 &&
+        hcore.br_index_of(&ss_nav, "sid=", 0) < 0 && hcore.br_index_of(&ss_nav, "vis=v456", 0) >= 0 &&
+        hcore.br_index_of(&ss_post, "vis=", 0) < 0 &&
+        hcore.br_index_of(&req_hdr1, "sid=s123", 0) >= 0 && hcore.br_index_of(&req_hdr1, "vis=updated", 0) >= 0 &&
+        hcore.br_index_of(&req_hdr1, "temp=", 0) < 0 && hcore.br_index_of(&js_hdr1, "sid=", 0) < 0
+    t_check("m16.httponly_cookie_isolation_and_expires", ck_ok, fails)
+    hjs.js_vm_release($&vm_ck)
+
+    // 3. localStorage scheme/host/port origin isolation & 512-key / 2MB QuotaExceededError
+    m16_prof := "/tmp/horizon_m16_ls_test"
+    _ := hplat.platform_set_profile_dir(m16_prof + "")
+    hnet.br_ls_clear_all()
+    ok1 := hcore.br_storage_origin_key(&"http://example.com:8080/a")
+    ok2 := hcore.br_storage_origin_key(&"http://example.com:9090/b")
+    ok3 := hcore.br_storage_origin_key(&"https://example.com/c")
+    $vm_ls1 := hjs.js_vm_new_ex("http://example.com:8080/app", &"", false, false)
+    _ := hjs.js_eval_script($&vm_ls1, &"localStorage.setItem('token', 't8080');")
+    $vm_ls2 := hjs.js_vm_new_ex("http://example.com:9090/app", &"", false, false)
+    iso_other := hjs.js_to_str(&vm_ls2, &hjs.js_eval_script($&vm_ls2, &"(localStorage.getItem('token') === null) ? 'OK' : 'LEAK'"))
+    _ := hjs.js_eval_script($&vm_ls2, &"var keyErr = ''; for (var i = 0; i < 513; i++) { try { localStorage.setItem('k' + i, 'v'); } catch (e) { keyErr = e.name || ''; break; } }")
+    key_err := hjs.js_to_str(&vm_ls2, &hjs.js_eval_script($&vm_ls2, &"keyErr"))
+    _ := hjs.js_eval_script($&vm_ls2, &"localStorage.clear(); var bigErr = ''; var big = 'x'.repeat(4096); while (big.length < 2100000) big = big + big; try { localStorage.setItem('b', big); } catch (e) { bigErr = e.name || ''; }")
+    big_err := hjs.js_to_str(&vm_ls2, &hjs.js_eval_script($&vm_ls2, &"bigErr"))
+    $vm_ls1b := hjs.js_vm_new_ex("http://example.com:8080/app2", &"", false, false)
+    persisted_1 := hjs.js_to_str(&vm_ls1b, &hjs.js_eval_script($&vm_ls1b, &"localStorage.getItem('token')"))
+    t_check("m16.localstorage_origin_isolation_and_quota", ok1 != ok2 && ok2 != ok3 && ok1 != ok3 && iso_other == "OK" && persisted_1 == "t8080" && key_err == "QuotaExceededError" && big_err == "QuotaExceededError", fails)
+    hjs.js_vm_release($&vm_ls1)
+    hjs.js_vm_release($&vm_ls2)
+    hjs.js_vm_release($&vm_ls1b)
+    hnet.br_ls_clear_all()
+    _ := hplat.platform_set_profile_dir("")
+
+    // 4. SSRF non-standard IP encodings, CORS preflight & header filter, CSP & <iframe sandbox>
+    ssrf_ok := hcore.br_is_private_or_loopback_host(&"0177.0.0.1") &&
+        hcore.br_is_private_or_loopback_host(&"0x7f000001") &&
+        hcore.br_is_private_or_loopback_host(&"2130706433") &&
+        hcore.br_is_private_or_loopback_host(&"127.1") &&
+        hcore.br_is_private_or_loopback_host(&"::ffff:7f00:1") &&
+        hcore.br_is_private_or_loopback_host(&"[::ffff:a00:1]") &&
+        !hcore.br_is_private_or_loopback_host(&"93.184.216.34")
+    cors_ok := !hnet.br_cors_needs_preflight(&"GET", &"Content-Type: text/plain\r\n") &&
+        hnet.br_cors_needs_preflight(&"PATCH", &"") &&
+        hnet.br_cors_needs_preflight(&"POST", &"X-Custom: 1\r\n")
+    filt_h := hnet.br_cors_filter_resp_hdrs(&"content-type: text/plain\r\nx-secret: s\r\nx-public: pub\r\naccess-control-expose-headers: X-Public\r\n")
+    cors_flt_ok := hcore.br_index_of(&filt_h, "x-secret", 0) < 0 && hcore.br_index_of(&filt_h, "x-public: pub", 0) >= 0
+
+    $wv_csp := hengine.webview_new(hengine.engine_config_default())
+    sc_t := "scr" + "ipt"
+    csp_html := "<html><head><meta http-equiv='Content-Security-Policy' content=\"default-src 'self'; script-src 'none'; connect-src https://api.example.com\"></head><body><" + sc_t + ">window.__cspRan=1;</" + sc_t + "></body></html>"
+    wv_csp.load_html("https://csp.example.com/", &csp_html)
+    csp_ran := wv_csp.eval_js(&"window.__cspRan ? 'RAN' : 'BLOCKED'")
+    _ := wv_csp.eval_js(&"var fErr=''; fetch('https://evil.example.com/').catch(function(){ fErr='CSP_BLOCKED'; });")
+    _ := hjs.js_drain_timers_budget($&wv_csp.js_vm, 50.0, 32)
+    csp_fetch_blk := wv_csp.eval_js(&"fErr")
+
+    $vm_sb := hjs.js_vm_new_ex("https://sb.example.com/", &"<html><body></body></html>", false, false)
+    sb_js := "var f1 = document.createElement('iframe'); f1.setAttribute('sandbox', ''); f1.setAttribute('srcdoc', '<" + sc_t + ">window.__sbBad=1;</" + sc_t + "><p>x</p>'); document.body.appendChild(f1);\n" +
+        "var f2 = document.createElement('iframe'); f2.setAttribute('sandbox', 'allow-scripts allow-same-origin'); f2.setAttribute('srcdoc', '<" + sc_t + ">window.__sbOk=1;</" + sc_t + "><p id=ok>y</p>'); document.body.appendChild(f2);\n"
+    _ := hjs.js_eval_script($&vm_sb, &sb_js)
+    _ := hjs.js_drain_timers_budget($&vm_sb, 50.0, 32)
+    sb_res := hjs.js_to_str(&vm_sb, &hjs.js_eval_script($&vm_sb, &"(!window.__sbBad && window.__sbOk === 1 && f1.contentDocument === null && f2.contentDocument !== null) ? 'OK' : 'FAIL'"))
+    t_check("m16.ssrf_cors_and_csp", ssrf_ok && cors_ok && cors_flt_ok && csp_ran == "BLOCKED" && csp_fetch_blk == "CSP_BLOCKED" && sb_res == "OK", fails)
+    hjs.js_vm_release($&vm_sb)
+
+    // 5. HTTP 1xx skipping, exact header match, multi-stage Content-Encoding, no false gunzip, HTTP date/cache, live PATCH + data: fetch
+    raw_100 := "HTTP/1.1 100 Continue\r\nServer: early\r\n\r\nHTTP/1.1 200 OK\r\nX-Connection: close\r\nContent-Length: 5\r\n\r\nhello"
+    $hp := false
+    $bo := 0
+    $ec := -1
+    $echk := false
+    $cc := false
+    done_100 := hnet.br_http_check_done_ex(&raw_100, $&hp, $&bo, $&ec, $&echk, false, $&cc)
+    $dec_st := 0
+    $dec_loc := ""
+    $dec_cks := []string{}
+    $dec_rh := ""
+    dec_body := hnet.br_http_decode_raw_response(&raw_100, $&dec_st, $&dec_loc, $&dec_cks, $&dec_rh)
+
+    orig_msg := "horizon-multistage-encoding-test-payload-1234567890"
+    enc_ms := t_brotli_comp(&t_zlib_comp(&orig_msg))
+    raw_ms := "HTTP/1.1 200 OK\r\nContent-Encoding: deflate, br\r\nContent-Length: " + str(enc_ms.len) + "\r\n\r\n" + enc_ms
+    dec_ms := hnet.br_http_decode_raw_response(&raw_ms, $&dec_st, $&dec_loc, $&dec_cks, $&dec_rh)
+
+    $gz_magic := ""
+    hwasm.wasm_push_bytes($&gz_magic, &[0x1F, 0x8B, 0x08, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E])
+    raw_bin := "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: " + str(gz_magic.len) + "\r\n\r\n" + gz_magic
+    dec_bin := hnet.br_http_decode_raw_response(&raw_bin, $&dec_st, $&dec_loc, $&dec_cks, $&dec_rh)
+
+    d_imf := hnet.br_parse_http_date_ms(&"Sun, 06 Nov 1994 08:49:37 GMT")
+    d_850 := hnet.br_parse_http_date_ms(&"Sunday, 06-Nov-94 08:49:37 GMT")
+    d_asc := hnet.br_parse_http_date_ms(&"Sun Nov  6 08:49:37 1994")
+    dates_ok := d_imf == i64(784111777000) && d_850 == i64(784111777000) && d_asc == i64(784111777000)
+
+    $hc := hnet.br_http_cache_new(16, 1024 * 1024)
+    $hit := false
+    $et := ""
+    $lm := ""
+    hnet.br_http_cache_store($&hc, &"https://ex.com/vary", 200, &"vary: *\r\ncache-control: max-age=60\r\n", &"v", 1000, false)
+    _ := hnet.br_http_cache_lookup($&hc, &"https://ex.com/vary", 2000, $&hit, $&et, $&lm)
+    vary_rej := !hit
+    hnet.br_http_cache_store($&hc, &"https://ex.com/sc", 200, &"set-cookie: a=1\r\ncache-control: max-age=60\r\n", &"s", 1000, false)
+    _ := hnet.br_http_cache_lookup($&hc, &"https://ex.com/sc", 2000, $&hit, $&et, $&lm)
+    sc_rej := !hit
+    hnet.br_http_cache_store($&hc, &"https://ex.com/pr", 200, &"pragma: no-cache\r\n", &"p", 1000, false)
+    _ := hnet.br_http_cache_lookup($&hc, &"https://ex.com/pr", 2000, $&hit, $&et, $&lm)
+    pr_reval := !hit
+    hnet.br_http_cache_store($&hc, &"https://ex.com/exp0", 200, &"expires: 0\r\n", &"e", 1000, false)
+    _ := hnet.br_http_cache_lookup($&hc, &"https://ex.com/exp0", 2000, $&hit, $&et, $&lm)
+    exp0_reval := !hit
+
+    ln_p := net.listen_on("tcp", "127.0.0.1:0") >>> (err) {
+        _ := err
+        t_check("m16.http_framing_patch_cache_and_h2", false, fails)
+        <<
+    }
+    laddr_p := ln_p.addr()
+    done_p := chan string{cap: 1}
+    xu t_m16_patch_srv(ln_p, 2, done_p)
+    $vm_p := hjs.js_vm_new_ex("http://127.0.0.1/app", &"", false, false)
+    patch_js := "var pRes = { st: 0, txt: '', pubH: '', secH: 'NONE', dataTxt: '' };\n" +
+        "fetch('http://" + laddr_p + "/item', { method: 'PATCH', body: 'patch-payload', headers: { 'Content-Type': 'text/plain', 'X-Test': '1' } }).then(function(r) {\n" +
+        "  pRes.st = r.status;\n" +
+        "  pRes.pubH = r.headers.get('X-Public') || '';\n" +
+        "  if (r.headers.has('X-Secret')) pRes.secH = 'LEAK';\n" +
+        "  return r.text().then(function(t) { pRes.txt = t; });\n" +
+        "});\n" +
+        "fetch('data:text/plain;base64,SGVsbG8=').then(function(r) { return r.text(); }).then(function(t) { pRes.dataTxt = t; });\n"
+    _ := hjs.js_eval_script($&vm_p, &patch_js)
+    _ := hjs.js_drain_timers_budget($&vm_p, 150.0, 64)
+    srv_req := <-done_p
+    p_res_ok := hjs.js_to_str(&vm_p, &hjs.js_eval_script($&vm_p, &"(pRes.st === 200 && pRes.txt === 'patched-ok' && pRes.pubH === 'visible' && pRes.secH === 'NONE' && pRes.dataTxt === 'Hello') ? 'OK' : JSON.stringify(pRes)"))
+    t_check("m16.http_framing_patch_cache_and_h2",
+        done_100 && !cc && dec_st == 200 && dec_body == "hello" &&
+        dec_ms == orig_msg && dec_bin == gz_magic &&
+        dates_ok && vary_rej && sc_rej && pr_reval && exp0_reval &&
+        hcore.aq_starts_with(&srv_req, "PATCH ") && p_res_ok == "OK", fails)
+    hjs.js_vm_release($&vm_p)
+
+    // 6. Charset sniffing, GBK/UTF-16/Win1252 transcoding, document.characterSet, and JS TextDecoder
+    $u8bom := ""
+    hwasm.wasm_push_bytes($&u8bom, &[0xEF, 0xBB, 0xBF])
+    u8bom = u8bom + "hello"
+    u8_ok := hcore.br_decode_bytes_to_utf8(&u8bom, &"utf-8", true) == "hello"
+    $u16le := ""
+    hwasm.wasm_push_bytes($&u16le, &[0xFF, 0xFE, 0x41, 0x00, 0x3D, 0xD8, 0x00, 0xDE])
+    u16_ok := hcore.br_decode_bytes_to_utf8(&u16le, &"utf-16le", true) == "A😀"
+    $w1252 := ""
+    hwasm.wasm_push_bytes($&w1252, &[0x80, 0x93, 0xE9])
+    w_ok := hcore.br_decode_bytes_to_utf8(&w1252, &"windows-1252", false) == "€“é"
+    $gbk_b := ""
+    hwasm.wasm_push_bytes($&gbk_b, &[0xC4, 0xE3, 0xBA, 0xC3, 0xCA, 0xC0, 0xBD, 0xE7])
+    gbk_ok := hcore.br_decode_bytes_to_utf8(&gbk_b, &"gbk", false) == "你好世界"
+
+    $gbk_hi := ""
+    hwasm.wasm_push_bytes($&gbk_hi, &[0xC4, 0xE3, 0xBA, 0xC3])
+    gbk_html := "<html><head><meta charset=\"gbk\"><title>" + gbk_hi + "</title></head><body></body></html>"
+    $wv_cs := hengine.webview_new(hengine.engine_config_default())
+    wv_cs.load_html("https://gbk.example.com/", &gbk_html)
+    cs_res := wv_cs.eval_js(&"(document.characterSet === 'GBK' && document.title === '你好') ? 'OK' : (document.characterSet + ':' + document.title)")
+    td_res := wv_cs.eval_js(&"var d1 = new TextDecoder('gbk').decode(new Uint8Array([0xC4, 0xE3, 0xBA, 0xC3])); var fErr = ''; try { new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array([0xFF])); } catch (e) { fErr = e.name || ''; } (d1 === '你好' && fErr === 'TypeError') ? 'OK' : (d1 + ':' + fErr)")
+    t_check("m16.charset_sniffing_gbk_and_text_decoder", u8_ok && u16_ok && w_ok && gbk_ok && cs_res == "OK" && td_res == "OK", fails)
+}
+
 fn main() int {
     $fails := 0
     suite_security_and_cookies($&fails)
@@ -12350,6 +12635,7 @@ fn main() int {
     suite_m12_horizon_chrome_palette_and_capsule($&fails)
     suite_m13_unified_pages_and_start_search($&fails)
     suite_m15_complete_dual_mode_i18n_and_chrome($&fails)
+    suite_m16_security_net_cookies_and_encoding($&fails)
     println("Total failed assertions: " + str(fails))
     if fails > 0 { << 1 }
     << 0

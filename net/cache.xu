@@ -2,6 +2,7 @@
 
 hcore #"github.com/xulang-org/horizon/core"
 #strings
+#time
 
 pub struct BrHttpCacheEntry {
     pub url string
@@ -187,6 +188,28 @@ pub fn br_http_cache_store(
     $no_cache := false
     $max_age := -1
     br_http_cache_parse_cc(&cc_v, $&no_store, $&no_cache, $&max_age)
+
+    $f_vary := false
+    vary_k := "vary"
+    vary_v := br_http_hdr_lookup(resp_hdrs, &vary_k, $&f_vary)
+    if f_vary && hcore.br_index_of(&vary_v, "*", 0) >= 0 {
+        no_store = true
+    }
+    $f_sc := false
+    sc_k := "set-cookie"
+    _ := br_http_hdr_lookup(resp_hdrs, &sc_k, $&f_sc)
+    if f_sc {
+        no_store = true
+    }
+    if !f_cc {
+        $f_pr := false
+        pr_k := "pragma"
+        pr_v := hcore.br_to_lower_ascii(&br_http_hdr_lookup(resp_hdrs, &pr_k, $&f_pr))
+        if f_pr && hcore.br_index_of(&pr_v, "no-cache", 0) >= 0 {
+            no_cache = true
+        }
+    }
+
     if no_store {
         old_idx := br_http_cache_find_idx(c, url)
         if old_idx >= 0 {
@@ -202,13 +225,30 @@ pub fn br_http_cache_store(
     lm_k := "last-modified"
     last_mod := strings.trim_space(&br_http_hdr_lookup(resp_hdrs, &lm_k, $&f_lm))
 
-    // If neither explicit TTL nor validators exist, use conservative 30s freshness window
+    // If neither explicit TTL nor validators exist, check Expires then fall back to 30s window
     $ttl_ms := 30000
     if max_age >= 0 {
         ttl_ms = max_age * 1000
-    } else if no_cache || etag.len > 0 || last_mod.len > 0 {
-        if no_cache {
-            ttl_ms = 0
+    } else if no_cache {
+        ttl_ms = 0
+    } else {
+        $f_exp := false
+        exp_k := "expires"
+        exp_v := strings.trim_space(&br_http_hdr_lookup(resp_hdrs, &exp_k, $&f_exp))
+        if f_exp && exp_v.len > 0 {
+            exp_ep := br_parse_http_date_ms(&exp_v)
+            if exp_ep < i64(0) {
+                ttl_ms = 0
+            } else {
+                wall_ms := i64(time.now_time().sec) * i64(1000) + i64(time.now_time().nsec / 1000000)
+                if exp_ep <= wall_ms {
+                    ttl_ms = 0
+                } else {
+                    delta := exp_ep - wall_ms
+                    if delta > i64(86400000) { ttl_ms = 86400000 }
+                    else { ttl_ms = int(delta) }
+                }
+            }
         }
     }
     must_reval := no_cache || ttl_ms == 0
