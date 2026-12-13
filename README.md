@@ -29,7 +29,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for full dependency DAG, security boundar
 - `js/` (`value.xu`, `parse.xu`, `stdlib.xu`, `canvas.xu`, `vm.xu`, `builtins.xu`, `webapi.xu`, `eval.xu`, `webrtc.xu`, `websocket.xu`): ES5/ES6+ VM, internal-slot security hardening, Web APIs, WebRTC 1.0 & WebSocket stacks.
 - `engine/` (`config.xu`, `ext.xu`, `manifest.xu`, `health.xu`, `input.xu`, `fonts.xu`, `storage.xu`, `context.xu`, `rpc.xu`, `webview.xu`, `render.xu`): Chrome-free multi-end `WebView` API (`engine_config_mobile`/`tablet`/`headless`/`set_form_factor`), declarative extension bundles (`load_extension_dir`, `manifest.json` with `content_scripts`, `net_rules`, `routes` and path-traversal guards), `EngineContext` multi-tab sessions, atomic TSV cookie/localStorage persistence (`storage.xu`), URL block/header policy engine, `DOC_START`/`DOC_END` user scripts & user styles, opt-in `window.horizon.postMessage` host bridge, unified touch/mouse/wheel/key input, DOM selector actions & observability (`click_selector`, `fill_selector`, `query_selector_all_json`, `wait_for_selector`, `wait_for_js`, `console_logs_json`, `cookies_json`, `local_storage_json`, `screenshot_png_base64`), HAR export, multi-context/multi-page NDJSON stdio RPC daemon ([RPC_PROTOCOL.md](RPC_PROTOCOL.md)), circuit breaker (`OK -> DEGRADED -> TRIPPED -> recover()`), and single-line JSON diagnostics (`diagnostics_json()`).
 - `browser/` (`state.xu`, `pages.xu`, `ui.xu`): Multi-tab browser shell, built-in `horizon://` pages (`horizon://net` cache/policy/tab-health diagnostics & recovery, `horizon://extensions` installed extension bundles, policies, user scripts & user styles management), shared `BrHttpCache`, atomic persistent `cookies.tsv` (`--profile-dir`), top-level & subresource policy enforcement (including `<link rel="stylesheet">` CSS subresources), per-tab JS circuit breaker, chrome UI & rendering.
-- `examples/` (`embed_webview.xu`, `headless_audit.xu`, `rpc_client.py`, `rpc_client.mjs`, `sample_extension/`): Runnable WebView embedding, mobile/policy/host-bridge automation examples, sample declarative extension bundle, and zero-dependency Python & Node.js stdio RPC client SDKs.
+- `examples/` (`embed_webview.xu`, `headless_audit.xu`, `test_extensions.py`, `rpc_client.py`, `rpc_client.mjs`, `sample_extension/`): Runnable WebView embedding, mobile/policy/host-bridge automation examples, end-to-end extension CLI/RPC/browser-shell test suite, sample declarative extension bundle, and zero-dependency Python & Node.js stdio RPC client SDKs.
 - `scripts/` (`check_version.py`, `install_xu_sdk.py`, `package.py`): Version alignment + standalone boundary checker, SHA-256 verified Xu SDK installer, and cross-platform distribution/macOS `.app` packager.
 
 ## Prerequisites
@@ -63,6 +63,7 @@ make build
 # Examples, tests, static cross-checks, standalone verification, and packaging
 make example
 make audit-example
+make ext-test
 make rpc-test
 make rpc-node-test
 make test

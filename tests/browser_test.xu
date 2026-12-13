@@ -11480,9 +11480,243 @@ fn suite_m9_extensions_and_subresources(fails $&int) {
         }
     }
     d.browser_navigate("horizon://extensions?clear=all", true)
-    br_clr_ok := d.br.extensions.len == 0 && d.br.net_rules.len == 0 && d.br.user_scripts.len == 0 && d.br.user_styles.len == 0
+    br_clr_ok := d.br.extensions.len == 0 && d.br.routes.len == 0 && d.br.net_rules.len == 0 && d.br.user_scripts.len == 0 && d.br.user_styles.len == 0
     hbrowser.br_close_all_tabs_rtc($&d)
     t_check("m9.browser_shell_extension_manifest_and_css_block", ext_ui_ok && css_blk_logged && br_clr_ok, fails)
+
+    // 5. Manifest error modes, MIME auto-inference, run_at variants & policy ALLOW override + ADD_HEADER CRLF
+    err_root := "/tmp/horizon_m9_matrix"
+    _ := hplat.platform_ensure_dir(err_root + "")
+    _ := hplat.platform_ensure_dir(err_root + "/sub")
+    f_bad_json := err_root + "/bad_json.json"
+    _ := hplat.atomic_write_file(err_root + "/manifest.json", "{invalid-json")
+    $ok_j := false
+    $er_j := ""
+    _ := hengine.eng_load_extension_bundle(err_root + "", $&ok_j, $&er_j)
+
+    _ := hplat.atomic_write_file(err_root + "/manifest.json", "[1,2,3]")
+    $ok_arr := false
+    $er_arr := ""
+    _ := hengine.eng_load_extension_bundle(err_root + "", $&ok_arr, $&er_arr)
+
+    _ := hplat.atomic_write_file(err_root + "/manifest.json", "{\"version\":\"1.0\"}")
+    $ok_noname := false
+    $er_noname := ""
+    _ := hengine.eng_load_extension_bundle(err_root + "", $&ok_noname, $&er_noname)
+
+    _ := hplat.atomic_write_file(err_root + "/manifest.json", "{\"name\":\"nomatch\",\"content_scripts\":[{\"js\":[\"a.js\"]}]}")
+    $ok_nom := false
+    $er_nom := ""
+    _ := hengine.eng_load_extension_bundle(err_root + "", $&ok_nom, $&er_nom)
+
+    _ := hplat.atomic_write_file(err_root + "/manifest.json", "{\"name\":\"missjs\",\"content_scripts\":[{\"matches\":[\"*\"],\"js\":[\"missing.js\"]}]}")
+    $ok_mjs := false
+    $er_mjs := ""
+    _ := hengine.eng_load_extension_bundle(err_root + "", $&ok_mjs, $&er_mjs)
+
+    _ := hplat.atomic_write_file(err_root + "/manifest.json", "{\"name\":\"travcss\",\"content_scripts\":[{\"matches\":[\"*\"],\"css\":[\"../bad.css\"]}]}")
+    $ok_tcss := false
+    $er_tcss := ""
+    _ := hengine.eng_load_extension_bundle(err_root + "", $&ok_tcss, $&er_tcss)
+
+    _ := hplat.atomic_write_file(err_root + "/manifest.json", "{\"name\":\"travrt\",\"routes\":[{\"prefix\":\"app://x/y\",\"file\":\"/etc/passwd\"}]}")
+    $ok_trt := false
+    $er_trt := ""
+    _ := hengine.eng_load_extension_bundle(err_root + "", $&ok_trt, $&er_trt)
+
+    // Policy precedence: broad BLOCK overridden by specific ALLOW + CRLF header sanitization
+    $pols := []hengine.EngineNetPolicyRule{}
+    pols.push(hengine.EngineNetPolicyRule{pattern: "*://api.m9.test/*", action: hengine.ENG_ACT_BLOCK, hdr_name: "", hdr_val: ""})
+    pols.push(hengine.EngineNetPolicyRule{pattern: "*://api.m9.test/public/*", action: hengine.ENG_ACT_ALLOW, hdr_name: "", hdr_val: ""})
+    pols.push(hengine.EngineNetPolicyRule{pattern: "*://api.m9.test/public/*", action: hengine.ENG_ACT_ADD_HEADER, hdr_name: "X-Ext\r\nBad", hdr_val: "ok\nval"})
+    $ph_blk := ""
+    $ph_allow := ""
+    blk_priv := !hengine.eng_eval_net_policy(&pols, &"https://api.m9.test/private/secret", $&ph_blk)
+    allow_pub := hengine.eng_eval_net_policy(&pols, &"https://api.m9.test/public/data", $&ph_allow) &&
+        strings.contains(&ph_allow, "X-ExtBad: okval\r\n") &&
+        hcore.br_index_of(&ph_allow, "\nX-Ext", 0) < 0
+
+    // Auto MIME inference + run_at document_idle + multi-extension stacking
+    _ := hplat.atomic_write_file(err_root + "/sub/s.js", "window.__m9_seq=(window.__m9_seq||'')+'S';")
+    _ := hplat.atomic_write_file(err_root + "/sub/e.js", "window.__m9_seq=(window.__m9_seq||'')+'I';")
+    _ := hplat.atomic_write_file(err_root + "/sub/c.css", ".auto{color:#38bdf8;}")
+    _ := hplat.atomic_write_file(err_root + "/sub/icon.svg", "<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24'><rect width='24' height='24' fill='#22c55e'/></svg>")
+    _ := hplat.atomic_write_file(err_root + "/manifest.json",
+        "{\"name\":\"ext-two\",\"version\":\"2.1.0\"," +
+        "\"content_scripts\":[" +
+        "{\"matches\":[\"app://multi/*\"],\"js\":[\"sub/s.js\"],\"css\":[\"sub/c.css\"]}," +
+        "{\"matches\":[\"app://multi/*\"],\"js\":[\"sub/e.js\"],\"run_at\":\"document_idle\"}" +
+        "]," +
+        "\"routes\":[" +
+        "{\"prefix\":\"app://multi/style.css\",\"file\":\"sub/c.css\"}," +
+        "{\"prefix\":\"app://multi/icon.svg\",\"file\":\"sub/icon.svg\"}," +
+        "{\"prefix\":\"app://multi/app.js\",\"file\":\"sub/s.js\"}" +
+        "]}"
+    )
+    $ok_two := false
+    $er_two := ""
+    bnd2 := hengine.eng_load_extension_bundle(err_root + "", $&ok_two, $&er_two)
+    mime_ok := ok_two && bnd2.routes.len == 3 &&
+        bnd2.routes[0].mime == "text/css" &&
+        bnd2.routes[1].mime == "image/svg+xml" &&
+        bnd2.routes[2].mime == "application/javascript"
+
+    $wv_m := hengine.webview_new(hengine.engine_config_mobile())
+    $merr1 := ""
+    $merr2 := ""
+    mload := wv_m.load_extension_dir("examples/sample_extension", $&merr1) &&
+        wv_m.load_extension_dir(err_root + "", $&merr2) &&
+        wv_m.extensions.len == 2
+    wv_m.register_route("app://multi/page", "text/html", "<html><body><script>window.__m9_seq=(window.__m9_seq||'')+'P';</script><h1>Multi</h1></body></html>")
+    mnav := wv_m.navigate("app://multi/page")
+    q_seq := "window.__m9_seq"
+    seq_v := wv_m.eval_js(&q_seq)
+    wv_m.close()
+
+    neg_ok := !ok_j && !ok_arr && !ok_noname && !ok_nom && !ok_mjs &&
+        !ok_tcss && strings.contains(&er_tcss, "unsafe extension path") &&
+        !ok_trt && strings.contains(&er_trt, "unsafe extension path")
+    t_check("m9.extension_manifest_error_and_policy_precedence", neg_ok && blk_priv && allow_pub && mime_ok && mload && mnav && seq_v == "SPI", fails)
+
+    // 6. Relative app:// CSS/SVG/JS/link subresources + actual SVG rasterization (imgs >= 1) + host bridge gating + privilege boundary
+    rel_dir := "/tmp/horizon_m9_rel_ext"
+    _ := hplat.platform_ensure_dir(rel_dir + "")
+    _ := hplat.atomic_write_file(rel_dir + "/theme.css", ".card{border:2px solid #a78bfa;padding:8px;}")
+    _ := hplat.atomic_write_file(rel_dir + "/icon.svg", "<svg xmlns='http://www.w3.org/2000/svg' width='32' height='32' viewBox='0 0 32 32'><circle cx='16' cy='16' r='14' fill='#a78bfa'/></svg>")
+    _ := hplat.atomic_write_file(rel_dir + "/app.js", "window.__rel_js = 'ok';")
+    _ := hplat.atomic_write_file(rel_dir + "/start.js", "window.__ord = (window.__ord||'') + 'S';")
+    _ := hplat.atomic_write_file(rel_dir + "/end.js", "window.__ord = (window.__ord||'') + 'E'; if (window.horizon && window.horizon.postMessage) { window.horizon.postMessage('ext', 'booted'); }")
+    _ := hplat.atomic_write_file(rel_dir + "/page2.html", "<html><head><title>RelPage2</title></head><body><h1 id='p2h'>Rel2</h1></body></html>")
+    _ := hplat.atomic_write_file(rel_dir + "/index.html",
+        "<!doctype html><html><head><title>RelExt</title><link rel='stylesheet' href='theme.css'></head><body>" +
+        "<img id='ico' src='icon.svg' width='32' height='32'>" +
+        "<a id='go2' href='page2.html'>Next</a>" +
+        "<script>window.__ord=(window.__ord||'')+'P';</script>" +
+        "<script src='app.js'></script>" +
+        "<script src='https://blocked.rel.test/track.js'></script>" +
+        "</body></html>"
+    )
+    _ := hplat.atomic_write_file(rel_dir + "/manifest.json",
+        "{\"name\":\"rel-ext\",\"version\":\"1.2.0\"," +
+        "\"content_scripts\":[" +
+        "{\"matches\":[\"app://rel-ext/*\"],\"js\":[\"start.js\"],\"run_at\":\"document_start\"}," +
+        "{\"matches\":[\"app://rel-ext/*\"],\"js\":[\"end.js\"],\"run_at\":\"document_end\"}" +
+        "]," +
+        "\"net_rules\":[{\"pattern\":\"*://blocked.rel.test/*\",\"action\":\"block\"}]," +
+        "\"routes\":[" +
+        "{\"prefix\":\"app://rel-ext/index.html\",\"file\":\"index.html\"}," +
+        "{\"prefix\":\"app://rel-ext/page2.html\",\"file\":\"page2.html\"}," +
+        "{\"prefix\":\"app://rel-ext/theme.css\",\"file\":\"theme.css\"}," +
+        "{\"prefix\":\"app://rel-ext/icon.svg\",\"file\":\"icon.svg\"}," +
+        "{\"prefix\":\"app://rel-ext/app.js\",\"file\":\"app.js\"}" +
+        "]}"
+    )
+    // First verify host bridge stays disabled unless explicitly opted in
+    $cfg_nb := hengine.engine_config_mobile()
+    cfg_nb.enable_host_bridge = false
+    $wv_nb := hengine.webview_new(cfg_nb)
+    $nb_err := ""
+    _ := wv_nb.load_extension_dir(rel_dir + "", $&nb_err)
+    _ := wv_nb.navigate("app://rel-ext/index.html")
+    nb_msgs := wv_nb.drain_host_messages().len
+    wv_nb.close()
+
+    $cfg_hb := hengine.engine_config_mobile()
+    cfg_hb.enable_host_bridge = true
+    $wv_rel := hengine.webview_new(cfg_hb)
+    $rel_err := ""
+    rel_load := wv_rel.load_extension_dir(rel_dir + "", $&rel_err)
+    rel_nav := wv_rel.navigate("app://rel-ext/index.html")
+    wv_rel.layout()
+    rel_imgs := wv_rel.imgs.len
+    q_ord := "window.__ord"
+    q_rjs := "window.__rel_js"
+    ord_ok := wv_rel.eval_js(&q_ord) == "SPE" && wv_rel.eval_js(&q_rjs) == "ok"
+    har_s := wv_rel.export_har_json()
+    blk_har := strings.contains(&har_s, "blocked.rel.test/track.js") && strings.contains(&har_s, "\"status\":403")
+    hb_msgs := wv_rel.drain_host_messages()
+    hb_ok := nb_msgs == 0 && hb_msgs.len == 1 && hb_msgs[0].channel == "ext" && hb_msgs[0].payload == "booted"
+    click_p2 := wv_rel.click_selector(&"#go2") && wv_rel.current_url() == "app://rel-ext/page2.html" &&
+        wv_rel.query_selector_text(&"#p2h") == "Rel2"
+    priv_guard := !hcore.br_is_allowed_target_url(&"app://rel-ext/index.html", &"file:///etc/passwd") &&
+        !hcore.br_is_allowed_target_url(&"app://rel-ext/index.html", &"horizon://settings")
+    wv_rel.close()
+    t_check("m9.extension_relative_app_subresources_render_and_host_bridge", rel_load && rel_nav && rel_imgs >= 1 && ord_ok && blk_har && hb_ok && click_p2 && priv_guard, fails)
+
+    // 7. Browser shell virtual app:// route serving, SVG render, privilege isolation & granular ?clear=*
+    _ := hplat.atomic_write_file(err_root + "/wc.js", "window.__wc_ran=true;")
+    _ := hplat.atomic_write_file(err_root + "/wc.css", "body{border:1px solid #22c55e;}")
+    _ := hplat.atomic_write_file(err_root + "/manifest.json",
+        "{\"name\":\"wildcard-ext\",\"version\":\"0.1.0\"," +
+        "\"content_scripts\":[{\"matches\":[\"*\"],\"js\":[\"wc.js\"],\"css\":[\"wc.css\"]}]," +
+        "\"net_rules\":[{\"pattern\":\"*://wc-blocked.test/*\",\"action\":\"block\"}]}"
+    )
+    $d2 := hbrowser.br_host_new_ex(false, "horizon://home", true, 1280, 800)
+    $e1 := ""
+    $e2 := ""
+    l12 := d2.br_load_extension_dir("examples/sample_extension", $&e1) &&
+        d2.br_load_extension_dir(err_root + "", $&e2)
+    d2.browser_open_url("app://ext-demo/index.html", false)
+    d2.browser_ensure_layout()
+    tab0_ok := d2.br.tabs.len >= 1 &&
+        d2.br.tabs[0].status_code == 200 &&
+        d2.br.tabs[0].remote_ip == "app-route" &&
+        d2.br.tabs[0].imgs.len >= 1 &&
+        hdom.js_dom_get_text(&d2.br.tabs[0].js_vm.dom, hdom.js_dom_query_one(&d2.br.tabs[0].js_vm.dom, 0, &"#ext-status")) == "injected-by-horizon-sample-ext"
+
+    // Open virtual route in a second tab cleanly
+    d2.browser_open_url("app://ext-demo/index.html", true)
+    tab1_ok := d2.br.tabs.len == 2 && d2.br.tabs[1].status_code == 200 && d2.br.tabs[1].remote_ip == "app-route"
+
+    // Privileged horizon:// pages must remain isolated from wildcard extension scripts/styles
+    d2.browser_navigate("horizon://settings", true)
+    set_dom_ser := hdom.js_dom_serialize(&d2.br.tabs[1].js_vm.dom)
+    ev_wc := hjs.js_eval_script($&d2.br.tabs[1].js_vm, &"window.__wc_ran === true")
+    iso_set := !strings.contains(&set_dom_ser, "data-horizon-user-style") &&
+        hjs.js_to_str(&d2.br.tabs[1].js_vm, &ev_wc) != "true"
+
+    d2.browser_navigate("horizon://extensions", true)
+    ext_pg_html := d2.br.tabs[1].raw_html + ""
+    ext_pg_ser := hdom.js_dom_serialize(&d2.br.tabs[1].js_vm.dom)
+    iso_ext := strings.contains(&ext_pg_html, "Virtual Routes") &&
+        strings.contains(&ext_pg_html, "app://ext-demo/index.html") &&
+        !strings.contains(&ext_pg_ser, "data-horizon-user-style")
+
+    // Granular ?clear=* controls preserve unrelated lists until ?clear=all
+    d2.browser_navigate("horizon://extensions?clear=routes", true)
+    clr_rt := d2.br.routes.len == 0 && d2.br.net_rules.len > 0 && d2.br.user_scripts.len > 0 && d2.br.user_styles.len > 0
+    d2.browser_navigate("horizon://extensions?clear=policies", true)
+    clr_pol := d2.br.net_rules.len == 0 && d2.br.user_scripts.len > 0 && d2.br.user_styles.len > 0
+    d2.browser_navigate("horizon://extensions?clear=scripts", true)
+    clr_sc := d2.br.user_scripts.len == 0 && d2.br.user_styles.len > 0
+    d2.browser_navigate("horizon://extensions?clear=styles", true)
+    clr_st := d2.br.user_styles.len == 0 && d2.br.extensions.len == 2
+    d2.browser_navigate("horizon://extensions?clear=all", true)
+    clr_all2 := d2.br.extensions.len == 0 && d2.br.routes.len == 0 && d2.br.net_rules.len == 0 && d2.br.user_scripts.len == 0 && d2.br.user_styles.len == 0
+    hbrowser.br_close_all_tabs_rtc($&d2)
+
+    // Cleanup temp extension fixtures
+    _ := m2_rm_quiet(f_bad_json + "")
+    _ := m2_rm_quiet(err_root + "/manifest.json")
+    _ := m2_rm_quiet(err_root + "/wc.js")
+    _ := m2_rm_quiet(err_root + "/wc.css")
+    _ := m2_rm_quiet(err_root + "/sub/s.js")
+    _ := m2_rm_quiet(err_root + "/sub/e.js")
+    _ := m2_rm_quiet(err_root + "/sub/c.css")
+    _ := m2_rm_quiet(err_root + "/sub/icon.svg")
+    _ := m2_rm_quiet(err_root + "/sub")
+    _ := m2_rm_quiet(err_root + "")
+    _ := m2_rm_quiet(rel_dir + "/theme.css")
+    _ := m2_rm_quiet(rel_dir + "/icon.svg")
+    _ := m2_rm_quiet(rel_dir + "/app.js")
+    _ := m2_rm_quiet(rel_dir + "/start.js")
+    _ := m2_rm_quiet(rel_dir + "/end.js")
+    _ := m2_rm_quiet(rel_dir + "/index.html")
+    _ := m2_rm_quiet(rel_dir + "/page2.html")
+    _ := m2_rm_quiet(rel_dir + "/manifest.json")
+    _ := m2_rm_quiet(rel_dir + "")
+
+    t_check("m9.extension_browser_shell_routes_render_and_isolation", l12 && tab0_ok && tab1_ok && iso_set && iso_ext && clr_rt && clr_pol && clr_sc && clr_st && clr_all2, fails)
 }
 
 fn main() int {

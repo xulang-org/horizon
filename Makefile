@@ -25,7 +25,7 @@ APP_SRCS := $(shell find . -maxdepth 3 -name '*.xu' ! -path './tests/*' ! -path 
 URL ?= horizon://home
 OUT ?= build/screenshot.png
 
-.PHONY: all build run smoke screenshot test rpc-test rpc-node-test example audit-example verify-version verify-standalone package package-macos-app check macos-arm64 macos-x64 linux-x64 windows-x64 xuos-x64 xuos-arm64 all-targets clean
+.PHONY: all build run smoke screenshot test ext-test rpc-test rpc-node-test example audit-example verify-version verify-standalone package package-macos-app check macos-arm64 macos-x64 linux-x64 windows-x64 xuos-x64 xuos-arm64 all-targets clean
 
 all: build
 
@@ -46,6 +46,9 @@ screenshot: $(HOST_BIN)
 
 test:
 	$(XU) run tests/browser_test.xu
+
+ext-test: $(HOST_BIN)
+	python3 examples/test_extensions.py --bin $(HOST_BIN)
 
 rpc-test: $(HOST_BIN)
 	python3 examples/rpc_client.py --bin $(HOST_BIN)
