@@ -29,6 +29,7 @@ hbrowser #"github.com/xulang-org/horizon/browser"
 #strings
 #time
 #ui/font
+#unicode/utf8
 
 fn t_check(name string, cond bool, fails $&int) {
     if cond {
@@ -12051,6 +12052,133 @@ fn suite_m12_horizon_chrome_palette_and_capsule(fails $&int) {
     _ := hplat.platform_set_profile_dir("")
 }
 
+fn suite_m15_complete_dual_mode_i18n_and_chrome(fails $&int) {
+    // 1. JS & Wasm Lab / Inspector pages share dual-mode tokens & contain zero legacy accents/names
+    js_h := hjs.aq_default_js_html()
+    wasm_h := hwasm.aq_default_wasm_html()
+    insp_bin := hwasm.wasm_build_demo_fib()
+    insp_h := hwasm.br_render_wasm_inspector_html(&"https://example.com/app.wasm", &insp_bin)
+    js_ok := strings.contains(&js_h, "--hz-surface") &&
+        strings.contains(&js_h, "prefers-color-scheme: light") &&
+        strings.contains(&js_h, "hz-lab") &&
+        strings.contains(&js_h, "id=\"btn-inc\"") &&
+        strings.contains(&js_h, "id=\"btn-run-repl\"") &&
+        !strings.contains(&js_h, "border-left: 4px") &&
+        !strings.contains(&js_h, "Cyber-Oracle") &&
+        !strings.contains(&js_h, "aqua_browser_")
+    wasm_ok := strings.contains(&wasm_h, "--hz-surface") &&
+        strings.contains(&wasm_h, "prefers-color-scheme: light") &&
+        strings.contains(&wasm_h, "hz-lab") &&
+        strings.contains(&wasm_h, "fib.wasm") &&
+        strings.contains(&wasm_h, "wasi_hello.wasm") &&
+        strings.contains(&wasm_h, "hypot_f64.wasm") &&
+        !strings.contains(&wasm_h, "border-left: 4px") &&
+        !strings.contains(&wasm_h, "Cyber-Oracle") &&
+        !strings.contains(&wasm_h, "aqua_browser_")
+    insp_ok := strings.contains(&insp_h, "--hz-surface") &&
+        strings.contains(&insp_h, "prefers-color-scheme: light") &&
+        strings.contains(&insp_h, "hz-lab") &&
+        !strings.contains(&insp_h, "border-left: 4px") &&
+        !strings.contains(&insp_h, "Cyber-Oracle")
+    t_check("m15.js_and_wasm_dual_mode_parity", js_ok && wasm_ok && insp_ok, fails)
+
+    // 2. UTF-8-safe tab title ellipsis
+    $fs_e := font.new_font_stack()
+    _ := fs_e.ensure_builtin_fallback(2) >>> (err) { _ := err }
+    $atl_e := font.new_glyph_atlas(512, 512, 1024, 1024) >>> (err) {
+        _ := err
+        t_check("m15.utf8_tab_title_ellipsis", false, fails)
+        <<
+    }
+    short_s := "Horizon"
+    long_ascii := "Horizon Pure-Xu Multi-Platform Web Browser Architecture Guide"
+    long_cjk := "观澜浏览器的多端抽象架构与曜石宣纸双模视觉系统设计规范"
+    el_short := hbrowser.br_ellipsize_text(&fs_e, $&atl_e, 12.0, &short_s, 140)
+    el_ascii := hbrowser.br_ellipsize_text(&fs_e, $&atl_e, 12.0, &long_ascii, 96)
+    el_cjk := hbrowser.br_ellipsize_text(&fs_e, $&atl_e, 12.0, &long_cjk, 84)
+    $cjk_bytes_valid := true
+    $ci_u := 0
+    while ci_u < el_cjk.len {
+        w_u := utf8.decode_width(&el_cjk, ci_u) >>> (err) {
+            _ := err
+            cjk_bytes_valid = false
+            <-
+        }
+        if w_u <= 0 {
+            cjk_bytes_valid = false
+            <-
+        }
+        ci_u += w_u
+    }
+    el_ok := el_short == short_s &&
+        hcore.aq_ends_with(&el_ascii, "...") &&
+        el_ascii.len < long_ascii.len &&
+        hcore.aq_ends_with(&el_cjk, "...") &&
+        el_cjk.len < long_cjk.len &&
+        cjk_bytes_valid
+    t_check("m15.utf8_tab_title_ellipsis", el_ok, fails)
+
+    // 3. Multi-platform locale switching, persistence, and bilingual Command Palette
+    m15_prof := "/tmp/horizon_test_m15_prof"
+    _ := hplat.platform_ensure_dir(m15_prof + "")
+    _ := m2_rm_quiet(m15_prof + "/horizon_prefs.txt")
+    _ := m2_rm_quiet(m15_prof + "/bookmarks.txt")
+    _ := hplat.platform_set_profile_dir(m15_prof + "")
+    _ := hplat.locale_native_set(&"en-US")
+
+    $d := hbrowser.br_host_new_ex(true, "horizon://home", true, 1280, 800)
+    d.browser_navigate("horizon://settings?locale=zh-CN", true)
+    zh_loc_ok := hplat.locale_native_get() == "zh-CN" && hbrowser.br_pref_locale() == "zh-CN"
+    zh_set_h := d.br.tabs[0].raw_html + ""
+    zh_set_ok := strings.contains(&zh_set_h, "界面语言") &&
+        strings.contains(&zh_set_h, "起始页") &&
+        strings.contains(&zh_set_h, "horizon://settings?theme=light")
+    d.browser_navigate("horizon://home", true)
+    zh_home_h := d.br.tabs[0].raw_html + ""
+    zh_home_ok := strings.contains(&zh_home_h, "命令面板") && strings.contains(&zh_home_h, "观澜 · Horizon")
+
+    items_zh := d.br_palette_items(&"theme")
+    $zh_pal_theme_ok := false
+    for pi in 0:items_zh.len {
+        if items_zh[pi].action_id == hbrowser.HZ_PAL_ACT_THEME && strings.contains(&items_zh[pi].title, "钛纸浅色") {
+            zh_pal_theme_ok = true
+        }
+    }
+    items_off := d.br_palette_items(&"offline")
+    $zh_pal_off_ok := false
+    for pi in 0:items_off.len {
+        if items_off[pi].action_id == hbrowser.HZ_PAL_ACT_OFFLINE && strings.contains(&items_off[pi].title, "离线") {
+            zh_pal_off_ok = true
+        }
+    }
+
+    d.browser_navigate("horizon://settings?locale=ja-JP", true)
+    ja_loc_ok := hplat.locale_native_get() == "ja-JP" && hbrowser.br_pref_locale() == "ja-JP" &&
+        strings.contains(&d.br.tabs[0].raw_html, "表示言語")
+    d.browser_navigate("horizon://settings?locale=en-US", true)
+    en_loc_ok := hplat.locale_native_get() == "en-US" && hbrowser.br_pref_locale() == "en-US"
+    t_check("m15.locale_switching_persistence_and_palette", zh_loc_ok && zh_set_ok && zh_home_ok && zh_pal_theme_ok && zh_pal_off_ok && ja_loc_ok && en_loc_ok, fails)
+
+    // 4. Cmd/Ctrl+Shift+P alias & Command Palette pointer isolation
+    _ := d.browser_on_key(80, hcore.AQ_MOD_CMD, true)
+    plain_p_no_pal := !d.br.cmd_palette_open
+    _ := d.browser_on_key(80, hcore.AQ_MOD_CMD | hcore.AQ_MOD_SHIFT, true)
+    shift_p_open := d.br.cmd_palette_open
+    up_iso := !d.browser_on_mouse_up_ex(300, 300, 1, 0)
+    _ := d.browser_on_mouse_move_ex(640, 140, 0, 0)
+    _ := d.browser_on_key(80, hcore.AQ_MOD_CMD | hcore.AQ_MOD_SHIFT, true)
+    shift_p_close := !d.br.cmd_palette_open
+    t_check("m15.palette_shift_p_and_overlay_isolation", plain_p_no_pal && shift_p_open && up_iso && shift_p_close, fails)
+
+    // Guaranteed cleanup back to default en-US & default profile
+    _ := hplat.locale_native_set(&"en-US")
+    hbrowser.br_close_all_tabs_rtc($&d)
+    _ := m2_rm_quiet(m15_prof + "/horizon_prefs.txt")
+    _ := m2_rm_quiet(m15_prof + "/bookmarks.txt")
+    _ := m2_rm_quiet(m15_prof + "")
+    _ := hplat.platform_set_profile_dir("")
+}
+
 fn suite_m13_unified_pages_and_start_search(fails $&int) {
     m13_prof := "/tmp/horizon_test_m13_prof"
     _ := hplat.platform_ensure_dir(m13_prof + "")
@@ -12221,6 +12349,7 @@ fn main() int {
     suite_m11_ui_architecture_and_theme($&fails)
     suite_m12_horizon_chrome_palette_and_capsule($&fails)
     suite_m13_unified_pages_and_start_search($&fails)
+    suite_m15_complete_dual_mode_i18n_and_chrome($&fails)
     println("Total failed assertions: " + str(fails))
     if fails > 0 { << 1 }
     << 0

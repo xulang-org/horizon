@@ -4,7 +4,7 @@ Horizon balances everyday content-first serenity with a complete pure-Xu browser
 
 ## 1. Visual Identity & Dual-Mode Tokens
 
-Chrome surfaces (`browser/theme.xu` via `br_theme_resolve`) and built-in `horizon://` pages (`browser/page_shell.xu` via `hz_page_base_css` `:root` + `@media (prefers-color-scheme: light)`) share exact hex parity:
+Chrome surfaces (`browser/theme.xu` via `br_theme_resolve`), built-in `horizon://` pages (`browser/page_shell.xu` via `hz_page_base_css`), and JS/Wasm engine labs & inspectors (`core/theme_css.xu` via `hz_design_tokens_css` + `hz_lab_page_css`) share exact hex parity across `:root` and `@media (prefers-color-scheme: light)`:
 
 | Semantic Token | CSS Variable | Obsidian Dark | Warm Titanium Paper Light | Purpose |
 |---|---|---|---|---|
@@ -47,8 +47,10 @@ Implemented across decoupled modules in `browser/`:
    - Calm `24px` icon-only badge during normal browsing; dynamically expands only when surfaceable status is active (`Offline` `64px`, `Guard` `62px`, `Private` `64px`, or active extension count `40px` on non-internal pages).
    - Clicking opens the **Layered Site & Engine Popover** (Layer 1: Connection, Clear Cookies, Zoom `-/100%/+`, Copy URL, Reader Mode; Engine Footer: Extensions, Network, Offline toggle, and contextual Recover Tab JS when tripped).
 3. **Command Palette (`browser/command_palette.xu`)**:
-   - Invoked via `Cmd/Ctrl+K`, toolbar launcher, or More Actions menu; filters browser actions, open tabs, `horizon://` pages, and saved bookmarks from a single keyboard-navigable overlay (`Up`/`Down`/`Enter`/`Esc`).
-4. **Unified `horizon://` Page Shells (`browser/page_shell.xu`)**:
+   - Invoked via `Cmd/Ctrl+K`, `Cmd/Ctrl+Shift+P`, toolbar launcher, or More Actions menu; filters browser actions, open tabs, `horizon://` pages, and saved bookmarks from a single keyboard-navigable overlay (`Up`/`Down`/`Enter`/`Esc`), with locale-aware display labels (`en-US`, `zh-CN`, `ja-JP`) and English keyword matching in every locale.
+4. **Unified `horizon://` Page Shells & Multi-Locale Support (`browser/page_shell.xu`, `core/theme_css.xu`, `i18n/i18n.xu`)**:
    - **Start Shell (`hz_render_start_shell`)**: Centered `horizon://home` Start Page with `?q=` web/URL search bar, pinned destinations, and subtle session/utility footer.
-   - **App Shell (`hz_render_app_shell`)**: `196px` navigation rail + typographic header + main workspace for `settings`, `extensions`, `net`, `bookmarks`, `history`, `downloads`, `docs`, `html5test`, and `webrtc`. Collapses cleanly into a wrapped top bar below `780px` (`@media (max-width: 780px)`).
+   - **App Shell (`hz_render_app_shell`)**: `196px` localized navigation rail + typographic header + main workspace for `settings`, `extensions`, `net`, `bookmarks`, `history`, `downloads`, `docs`, `html5test`, and `webrtc`. Collapses cleanly into a wrapped top bar below `780px` (`@media (max-width: 780px)`).
+   - **Lab CSS (`hz_lab_page_css`)**: Standalone acyclic dual-mode styles in `core/theme_css.xu` powering `horizon://js`, `horizon://wasm`, and `.wasm` binary inspector pages without violating the package DAG.
    - **Notice & Reader Shells (`hz_render_notice_shell`, `hz_render_reader_shell`)**: Consistent dual-mode surfaces for `403`/`404`/`502`/`503` notices and focused reading mode (`Cmd/Ctrl+Shift+E`).
+   - **Localization (`--locale`, `horizon://settings?locale=`)**: Supports persisted `en-US`, `zh-CN`, and `ja-JP` UI/page switching via `platform_host_locale_get/set`.
