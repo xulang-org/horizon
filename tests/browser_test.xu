@@ -11955,6 +11955,102 @@ fn suite_m11_ui_architecture_and_theme(fails $&int) {
     _ := hplat.platform_set_profile_dir("")
 }
 
+fn suite_m12_horizon_chrome_palette_and_capsule(fails $&int) {
+    m12_prof := "/tmp/horizon_test_m12_prof"
+    _ := hplat.platform_ensure_dir(m12_prof + "")
+    _ := m2_rm_quiet(m12_prof + "/horizon_prefs.txt")
+    _ := m2_rm_quiet(m12_prof + "/bookmarks.txt")
+    _ := hplat.platform_set_profile_dir(m12_prof + "")
+
+    $d := hbrowser.br_host_new_ex(true, "horizon://docs", true, 1280, 800)
+
+    // 1. Quiet Horizon Capsule dynamic states & widths
+    $cap_lbl := ""
+    $cap_bw := 0
+    $cap_kind := -1
+    u_int := "horizon://home"
+    u_ext := "https://example.com/"
+    hbrowser.br_capsule_state(false, false, false, 0, &u_int, $&cap_lbl, $&cap_bw, $&cap_kind)
+    c_calm := cap_bw == 24 && cap_kind == 0 && cap_lbl == ""
+    hbrowser.br_capsule_state(true, false, false, 0, &u_ext, $&cap_lbl, $&cap_bw, $&cap_kind)
+    c_off := cap_bw == 64 && cap_kind == 1 && cap_lbl == "Offline"
+    hbrowser.br_capsule_state(false, true, false, 0, &u_ext, $&cap_lbl, $&cap_bw, $&cap_kind)
+    c_guard := cap_bw == 62 && cap_kind == 2 && cap_lbl == "Guard"
+    hbrowser.br_capsule_state(false, false, true, 0, &u_int, $&cap_lbl, $&cap_bw, $&cap_kind)
+    c_priv := cap_bw == 64 && cap_kind == 3 && cap_lbl == "Private"
+    hbrowser.br_capsule_state(false, false, false, 2, &u_ext, $&cap_lbl, $&cap_bw, $&cap_kind)
+    c_ext := cap_bw == 40 && cap_kind == 4 && cap_lbl == "2"
+    hbrowser.br_capsule_state(false, false, false, 2, &u_int, $&cap_lbl, $&cap_bw, $&cap_kind)
+    c_ext_int := cap_bw == 24 && cap_kind == 0 && cap_lbl == ""
+
+    lay_calm := d.br_chrome_layout()
+    d.br_set_offline(true)
+    lay_off := d.br_chrome_layout()
+    d.br_set_offline(false)
+    t_check("m12.quiet_horizon_capsule_states", c_calm && c_off && c_guard && c_priv && c_ext && c_ext_int && lay_calm.badge_w == 24 && lay_off.badge_w == 64, fails)
+
+    // 2. Command Palette (Cmd/Ctrl+K), query filter, overlay isolation & Enter execution
+    _ := d.browser_on_key(75, hcore.AQ_MOD_CMD, true)
+    pal_open := d.br.cmd_palette_open && d.br_point_in_chrome_overlay(200, 200)
+    _ := d.browser_on_wheel_at(300, 300, -4, 0)
+    pal_sc_ok := d.br.tabs[0].scroll_y == 0
+    _ := d.browser_on_text_input(&"settings")
+    pal_q_ok := d.br.cmd_palette_q == "settings"
+    items_q := d.br_palette_items(&d.br.cmd_palette_q)
+    $has_set_item := false
+    for ii in 0:items_q.len {
+        if items_q[ii].payload == "horizon://settings" { has_set_item = true }
+    }
+    _ := d.browser_on_key(13, 0, false)
+    pal_exec_ok := !d.br.cmd_palette_open && d.br.tabs[0].url == "horizon://settings"
+    _ := d.browser_on_key(75, hcore.AQ_MOD_CMD, true)
+    _ := d.browser_on_key(27, 0, false)
+    pal_esc_ok := !d.br.cmd_palette_open
+    t_check("m12.command_palette_filter_and_exec", pal_open && pal_sc_ok && pal_q_ok && has_set_item && pal_exec_ok && pal_esc_ok, fails)
+
+    // 3. Layered Site & Engine Popover + Guard Recovery + Grouped Chrome Menu
+    d.browser_navigate("horizon://docs", true)
+    d.br.tabs[0].health.status = hengine.ENG_HEALTH_TRIPPED
+    lay_trip := d.br_chrome_layout()
+    // Click badge capsule to open Site & Engine Popover
+    _ := d.browser_on_mouse_down_btn(lay_trip.badge_x0 + 8, lay_trip.ub_y + 10, false, 0, 0, 1)
+    _ := d.browser_on_mouse_up_ex(lay_trip.badge_x0 + 8, lay_trip.ub_y + 10, 1, 0)
+    si_x := d.wins[5].x + 134
+    si_y := d.wins[5].y + 70
+    si_hov_ok := d.br.site_info_open &&
+        d.browser_hover_id(si_x + 200, si_y + 138) == 705 &&
+        d.browser_hover_id(si_x + 40, si_y + 190) == 706 &&
+        d.browser_hover_id(si_x + 150, si_y + 190) == 707 &&
+        d.browser_hover_id(si_x + 250, si_y + 190) == 708 &&
+        d.browser_hover_id(si_x + 120, si_y + 224) == 709
+
+    // Click Recover Tab JS (709)
+    _ := d.browser_on_mouse_down_btn(si_x + 120, si_y + 224, false, 0, 0, 1)
+    _ := d.browser_on_mouse_up_ex(si_x + 120, si_y + 224, 1, 0)
+    rec_ok := !d.br.site_info_open && d.br.tabs[0].health.status == hengine.ENG_HEALTH_OK
+
+    // Open Site Popover again and click Extensions (706)
+    _ := d.browser_on_mouse_down_btn(lay_calm.badge_x0 + 8, lay_calm.ub_y + 10, false, 0, 0, 1)
+    _ := d.browser_on_mouse_down_btn(si_x + 40, si_y + 190, false, 0, 0, 1)
+    ext_nav_ok := d.br.tabs[0].url == "horizon://extensions" && !d.br.site_info_open
+
+    // Grouped Chrome Menu slot 5 opens Command Palette
+    d.br.chrome_menu_open = true
+    cm_x := d.wins[5].x + d.wins[5].w - 250
+    cm_y := d.wins[5].y + 70
+    _ := d.browser_on_mouse_down_btn(cm_x + 40, cm_y + 6 + 5 * 26 + 10, false, 0, 0, 1)
+    cm_pal_ok := !d.br.chrome_menu_open && d.br.cmd_palette_open
+    _ := d.browser_on_key(27, 0, false)
+
+    t_check("m12.site_engine_popover_and_chrome_menu", lay_trip.badge_w == 62 && si_hov_ok && rec_ok && ext_nav_ok && cm_pal_ok, fails)
+
+    hbrowser.br_close_all_tabs_rtc($&d)
+    _ := m2_rm_quiet(m12_prof + "/horizon_prefs.txt")
+    _ := m2_rm_quiet(m12_prof + "/bookmarks.txt")
+    _ := m2_rm_quiet(m12_prof + "")
+    _ := hplat.platform_set_profile_dir("")
+}
+
 fn main() int {
     $fails := 0
     suite_security_and_cookies($&fails)
@@ -12038,6 +12134,7 @@ fn main() int {
     suite_m9_extensions_and_subresources($&fails)
     suite_m10_extension_lifecycle_and_shell_parity($&fails)
     suite_m11_ui_architecture_and_theme($&fails)
+    suite_m12_horizon_chrome_palette_and_capsule($&fails)
     println("Total failed assertions: " + str(fails))
     if fails > 0 { << 1 }
     << 0
