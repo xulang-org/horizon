@@ -167,6 +167,58 @@ pub fn (v $&WebView) clear_routes() {
     v.routes = []EngineRouteRule{}
 }
 
+pub fn (v $&WebView) register_route_file(url_prefix string, local_path string) bool {
+    if url_prefix.len == 0 || local_path.len == 0 { << false }
+    if hcore.br_index_of(&local_path, "..", 0) >= 0 { << false }
+    body := hplat.try_read(local_path + "", "__MISSING__")
+    if body == "__MISSING__" { << false }
+    mime := eng_mime_for_path(&local_path)
+    v.register_route(url_prefix + "", mime, body)
+    << true
+}
+
+pub fn (v $&WebView) set_cookie(
+    domain string,
+    path string,
+    name string,
+    val string,
+    secure bool,
+    http_only bool
+) {
+    if domain.len == 0 || name.len == 0 { << }
+    $pth := path + ""
+    if pth.len == 0 { pth = "/" }
+    dom_l := hcore.br_to_lower_ascii(&domain)
+    for i in 0:v.cookies.len {
+        c := $&v.cookies[i]
+        if c.domain == dom_l && c.path == pth && c.name == name {
+            c.val = val + ""
+            c.secure = secure
+            c.http_only = http_only
+            <<
+        }
+    }
+    if v.cookies.len < 256 {
+        v.cookies.push(hcore.AqHttpCookie{
+            domain: dom_l,
+            path: pth,
+            name: name + "",
+            val: val + "",
+            secure: secure,
+            http_only: http_only,
+            host_only: true
+        })
+    }
+}
+
+pub fn (v &WebView) cookie_count() int {
+    << v.cookies.len
+}
+
+pub fn (v $&WebView) clear_cookies() {
+    v.cookies = []hcore.AqHttpCookie{}
+}
+
 pub fn (v $&WebView) add_net_policy(pattern string, action int, hdr_name string, hdr_val string) {
     if pattern.len == 0 { << }
     v.net_rules.push(EngineNetPolicyRule{
@@ -1241,4 +1293,73 @@ pub fn (v $&WebView) click(vx int, vy int) bool {
         }
     }
     << nid >= 0
+}
+
+fn eng_dom_root_id(v &WebView) int {
+    if v.js_vm.dom.nodes.len == 0 { << -1 }
+    if v.js_vm.dom.doc_id >= 0 { << v.js_vm.dom.doc_id }
+    if v.js_vm.dom.html_id >= 0 { << v.js_vm.dom.html_id }
+    << 0
+}
+
+pub fn (v &WebView) query_selector_nid(sel &string) int {
+    if sel.len == 0 { << -1 }
+    root_id := eng_dom_root_id(v)
+    if root_id < 0 { << -1 }
+    << hdom.js_dom_query_one(&v.js_vm.dom, root_id, sel)
+}
+
+pub fn (v &WebView) query_selector_exists(sel &string) bool {
+    << v.query_selector_nid(sel) >= 0
+}
+
+pub fn (v &WebView) query_selector_text(sel &string) string {
+    nid := v.query_selector_nid(sel)
+    if nid < 0 || nid >= v.js_vm.dom.nodes.len { << "" }
+    << hdom.js_dom_get_text(&v.js_vm.dom, nid)
+}
+
+pub fn (v &WebView) query_selector_attr(sel &string, attr &string) string {
+    nid := v.query_selector_nid(sel)
+    if nid < 0 || nid >= v.js_vm.dom.nodes.len || attr.len == 0 { << "" }
+    << hdom.js_dom_get_attr(&v.js_vm.dom, nid, *attr + "")
+}
+
+pub fn (v &WebView) query_selector_count(sel &string) int {
+    if sel.len == 0 { << 0 }
+    root_id := eng_dom_root_id(v)
+    if root_id < 0 { << 0 }
+    hits := hdom.js_dom_query_all(&v.js_vm.dom, root_id, sel)
+    << hits.len
+}
+
+pub fn (v $&WebView) wait_for_selector(sel &string, max_ticks int, step_ms int) bool {
+    if v.query_selector_exists(sel) { << true }
+    $limit := max_ticks
+    if limit <= 0 { limit = 1 }
+    if limit > 500 { limit = 500 }
+    $dt := step_ms
+    if dt <= 0 { dt = 16 }
+    for _ in 0:limit {
+        _ := v.tick(dt)
+        if v.query_selector_exists(sel) { << true }
+    }
+    << false
+}
+
+pub fn (v &WebView) export_har_json() string {
+    $entries := ""
+    for i in 0:v.net_log.len {
+        e := &v.net_log[i]
+        if i > 0 { entries.push_str(",") }
+        entries = entries + "{\"request\":{\"method\":\"" + eng_json_escape(&e.method) + "\"," +
+            "\"url\":\"" + eng_json_escape(&e.url) + "\"}," +
+            "\"response\":{\"status\":" + str(e.status) + "," +
+            "\"bodySize\":" + str(e.bytes) + "}," +
+            "\"serverIPAddress\":\"" + eng_json_escape(&e.remote_ip) + "\"," +
+            "\"_hops\":" + str(e.hops) + "," +
+            "\"_setCookieCount\":" + str(e.set_ck_cnt) + "," +
+            "\"_tlsVerified\":" + hcore.aq_sel_s(e.tls_verified, "true", "false") + "}"
+    }
+    << "{\"log\":{\"version\":\"1.2\",\"creator\":{\"name\":\"Horizon\",\"version\":\"0.2.0\"},\"entries\":[" + entries + "]}}"
 }

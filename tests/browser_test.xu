@@ -10901,6 +10901,125 @@ fn suite_m3_multiplatform_and_multiend(fails $&int) {
     t_check("m3.engine_keyboard_dispatch_and_scroll", (k_hit || got_k == "Enter") && got_k == "Enter" && pg_ok && sy_k > 0, fails)
 }
 
+fn suite_m5_sdk_storage_and_rpc(fails $&int) {
+    // 1. Cookies & localStorage TSV atomic persistence roundtrip
+    $cks := []hcore.AqHttpCookie{}
+    cks.push(hcore.AqHttpCookie{
+        domain: "example.com",
+        path: "/app",
+        name: "sid",
+        val: "a=b\tc\nd\\e",
+        secure: true,
+        http_only: true,
+        host_only: true
+    })
+    ck_p := "/tmp/horizon_m5_cookies.tsv"
+    ls_p := "/tmp/horizon_m5_ls.tsv"
+    ck_saved := hengine.eng_cookies_save(ck_p + "", &cks)
+    cks2 := hengine.eng_cookies_load(ck_p + "")
+    k_in := ["theme", "note"]
+    v_in := ["dark", "line1\nline2\tok\\"]
+    ls_saved := hengine.eng_local_storage_save(ls_p + "", &k_in, &v_in)
+    $k_out := []string{}
+    $v_out := []string{}
+    ls_cnt := hengine.eng_local_storage_load(ls_p + "", $&k_out, $&v_out)
+    _ := m2_rm_quiet(ck_p + "")
+    _ := m2_rm_quiet(ls_p + "")
+    st_ok := ck_saved && cks2.len == 1 && cks2[0].domain == "example.com" &&
+        cks2[0].val == "a=b\tc\nd\\e" && cks2[0].secure && cks2[0].http_only &&
+        ls_saved && ls_cnt == 2 && k_out[1] == "note" && v_out[1] == "line1\nline2\tok\\"
+    t_check("m5.engine_storage_cookie_and_ls_roundtrip", st_ok, fails)
+
+    // 2. EngineContext multi-view spawning, persistence, and private isolation
+    ctx_dir := "/tmp/horizon_m5_ctx_test"
+    ctx_ck_file := ctx_dir + "/cookies.tsv"
+    $ctx := hengine.engine_context_new(ctx_dir + "", false)
+    ctx.set_cookie("app.example", "/", "tok", "v1", true, true)
+    ctx.register_route("app://ctx", "text/html", "<html><head><title>Ctx</title></head><body><h1>Shared</h1></body></html>")
+    _ := ctx.save_state()
+    $wv_c1 := ctx.spawn_webview(hengine.engine_config_default())
+    _ := wv_c1.navigate("app://ctx")
+    c1_cnt := wv_c1.cookie_count()
+    wv_c1.close()
+
+    $ctx_reloaded := hengine.engine_context_new(ctx_dir + "", false)
+    reloaded_ok := ctx_reloaded.cookies.len == 1 && ctx_reloaded.cookies[0].val == "v1"
+
+    $ctx_priv := hengine.engine_context_new(ctx_dir + "", true)
+    priv_cnt_init := ctx_priv.cookies.len
+    ctx_priv.set_cookie("priv.example", "/", "secret", "x", false, false)
+    $wv_priv := ctx_priv.spawn_webview(hengine.engine_config_default())
+    priv_inherited := wv_priv.cfg.is_private
+    wv_priv.close()
+    _ := m2_rm_quiet(ctx_ck_file + "")
+    _ := m2_rm_quiet(ctx_dir + "")
+    t_check("m5.engine_context_multi_view_and_privacy", c1_cnt == 1 && reloaded_ok && priv_cnt_init == 0 && priv_inherited, fails)
+
+    // 3. Typed DOM queries, wait_for_selector, and HAR 1.2 export
+    $wv_q := hengine.webview_new(hengine.engine_config_default())
+    html_q := "<html><body><h1 id='h' data-role='hero'>Initial</h1><ul class='list'><li>One</li><li>Two</li></ul>" +
+        "<script>setTimeout(function(){ var d = document.createElement('div'); d.id = 'late'; d.textContent = 'ReadyNow'; document.body.appendChild(d); }, 10);</script></body></html>"
+    wv_q.load_html("app://dom", &html_q)
+    found_late := wv_q.wait_for_selector(&"#late", 10, 15)
+    q_cnt := wv_q.query_selector_count(&"li")
+    q_txt := wv_q.query_selector_text(&"#late")
+    q_attr := wv_q.query_selector_attr(&"#h", &"data-role")
+    hnet.br_push_net_log($&wv_q.net_log, hcore.AqNetLogEntry{
+        method: "GET", url: "https://example.test/api", status: 200,
+        remote_ip: "93.184.216.34", bytes: 42, hops: 1, set_ck_cnt: 0,
+        has_auth: false, tls_verified: true
+    })
+    har := wv_q.export_har_json()
+    wv_q.close()
+    har_ok := strings.contains(&har, "\"version\":\"1.2\"") &&
+        strings.contains(&har, "\"url\":\"https://example.test/api\"") &&
+        strings.contains(&har, "\"status\":200")
+    t_check("m5.engine_dom_query_wait_and_har", found_late && q_cnt == 2 && q_txt == "ReadyNow" && q_attr == "hero" && har_ok, fails)
+
+    // 4. NDJSON stdio RPC dispatcher line protocol
+    $wv_r := hengine.webview_new(hengine.engine_config_mobile())
+    $ef_r := hengine.engine_fonts_empty() >>> (err) {
+        _ := err
+        t_check("m5.engine_rpc_dispatch_protocol", false, fails)
+        wv_r.close()
+        <<
+    }
+    $ef_loaded := false
+    $do_quit := false
+    r_ping := hengine.engine_rpc_dispatch_line($&wv_r, $&ef_r, $&ef_loaded, &"{\"id\":1,\"method\":\"ping\"}", $&do_quit)
+    r_load := hengine.engine_rpc_dispatch_line($&wv_r, $&ef_r, $&ef_loaded, &"{\"id\":2,\"method\":\"load_html\",\"params\":{\"url\":\"app://rpc\",\"html\":\"<html><body><p id='msg'>HiRPC</p></body></html>\"}}", $&do_quit)
+    r_q := hengine.engine_rpc_dispatch_line($&wv_r, $&ef_r, $&ef_loaded, &"{\"id\":3,\"method\":\"query\",\"params\":{\"selector\":\"#msg\"}}", $&do_quit)
+    r_diag := hengine.engine_rpc_dispatch_line($&wv_r, $&ef_r, $&ef_loaded, &"{\"id\":4,\"method\":\"diagnostics\"}", $&do_quit)
+    r_bad := hengine.engine_rpc_dispatch_line($&wv_r, $&ef_r, $&ef_loaded, &"{bad json", $&do_quit)
+    r_quit := hengine.engine_rpc_dispatch_line($&wv_r, $&ef_r, $&ef_loaded, &"{\"id\":5,\"method\":\"quit\"}", $&do_quit)
+    wv_r.close()
+    rpc_ok := strings.contains(&r_ping, "\"pong\":true") &&
+        strings.contains(&r_load, "\"ok\":true") &&
+        strings.contains(&r_q, "\"text\":\"HiRPC\"") &&
+        strings.contains(&r_diag, "\"form_factor\":\"mobile\"") &&
+        strings.contains(&r_bad, "\"ok\":false") &&
+        strings.contains(&r_quit, "\"bye\":true") &&
+        do_quit
+    t_check("m5.engine_rpc_dispatch_protocol", rpc_ok, fails)
+
+    // 5. register_route_file MIME mapping & cookie setter API
+    rf_p := "/tmp/horizon_m5_asset.json"
+    _ := hplat.atomic_write_file(rf_p + "", "{\"hello\":\"horizon\"}")
+    $wv_f := hengine.webview_new(hengine.engine_config_default())
+    rf_ok := wv_f.register_route_file("app://asset.json", rf_p + "")
+    trav_blocked := !wv_f.register_route_file("app://bad", "/tmp/../etc/passwd")
+    _ := wv_f.navigate("app://asset.json")
+    wv_f.set_cookie("Example.COM", "", "a", "1", false, true)
+    wv_f.set_cookie("example.com", "/", "a", "2", true, true)
+    ck_ok := wv_f.cookie_count() == 1 && wv_f.cookies[0].val == "2"
+    wv_f.clear_cookies()
+    ck_clr := wv_f.cookie_count() == 0
+    _ := m2_rm_quiet(rf_p + "")
+    tc_f := wv_f.text_content()
+    t_check("m5.engine_route_file_and_cookies_api", rf_ok && trav_blocked && strings.contains(&tc_f, "horizon") && ck_ok && ck_clr, fails)
+    wv_f.close()
+}
+
 fn main() int {
     $fails := 0
     suite_security_and_cookies($&fails)
@@ -10977,6 +11096,7 @@ fn main() int {
     suite_m1_engine_and_platform($&fails)
     suite_m2_extensibility_and_ha($&fails)
     suite_m3_multiplatform_and_multiend($&fails)
+    suite_m5_sdk_storage_and_rpc($&fails)
     println("Total failed assertions: " + str(fails))
     if fails > 0 { << 1 }
     << 0

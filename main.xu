@@ -378,6 +378,16 @@ fn main() int {
     $block_patterns := []string{}
     $cli_form_factor := hengine.ENG_FORM_DESKTOP
     $cli_ua := ""
+    $serve_stdio := false
+    $eval_js_expr := ""
+    $wait_selector := ""
+    $dump_dom := false
+    $dump_text := false
+    $dump_har := false
+    $cli_offline := false
+    $cli_host_bridge := false
+    $user_script_paths := []string{}
+    $user_style_paths := []string{}
 
     if is_xuos {
         mode_str := hplat.try_read("/proc/mode", "interactive\n")
@@ -410,6 +420,16 @@ fn main() int {
                 println("  --tablet                Use tablet preset viewport (820x1180, 2x DPR, touch)")
                 println("  --profile-dir <dir>     Override OS-native browser profile/data directory")
                 println("  --user-agent <ua>       Override HTTP/Engine User-Agent in viewport mode")
+                println("  --serve-stdio           Run NDJSON stdio RPC server over stdin/stdout")
+                println("  --eval-js <expr>        Evaluate JS after load in viewport mode")
+                println("  --wait-selector <css>   Wait for CSS selector across ticks in viewport mode")
+                println("  --dump-dom              Print serialized DOM HTML in viewport mode")
+                println("  --dump-text             Print page text content in viewport mode")
+                println("  --dump-har              Print HAR 1.2 network log JSON in viewport mode")
+                println("  --user-script <file>    Inject JS user script on DOC_START (repeatable)")
+                println("  --user-style <file>     Inject CSS user stylesheet (repeatable)")
+                println("  --offline               Disable network requests in viewport/RPC mode")
+                println("  --host-bridge           Enable window.horizon.postMessage bridge in viewport/RPC")
                 << 0
             } else if arg == "--version" {
                 println("Horizon 0.2.0")
@@ -461,6 +481,31 @@ fn main() int {
             } else if arg == "--user-agent" && ai + 1 < argv.len {
                 ai += 1
                 cli_ua = argv[ai] + ""
+            } else if arg == "--serve-stdio" {
+                serve_stdio = true
+                is_headless = true
+            } else if arg == "--eval-js" && ai + 1 < argv.len {
+                ai += 1
+                eval_js_expr = argv[ai] + ""
+            } else if arg == "--wait-selector" && ai + 1 < argv.len {
+                ai += 1
+                wait_selector = argv[ai] + ""
+            } else if arg == "--dump-dom" {
+                dump_dom = true
+            } else if arg == "--dump-text" {
+                dump_text = true
+            } else if arg == "--dump-har" {
+                dump_har = true
+            } else if arg == "--offline" {
+                cli_offline = true
+            } else if arg == "--host-bridge" {
+                cli_host_bridge = true
+            } else if arg == "--user-script" && ai + 1 < argv.len {
+                ai += 1
+                if argv[ai].len > 0 { user_script_paths.push(argv[ai] + "") }
+            } else if arg == "--user-style" && ai + 1 < argv.len {
+                ai += 1
+                if argv[ai].len > 0 { user_style_paths.push(argv[ai] + "") }
             } else if arg == "--width" && ai + 1 < argv.len {
                 ai += 1
                 win_w = hcore.aq_clamp_i(hcore.aq_parse_int(&argv[ai]), 320, 3840)
@@ -485,6 +530,44 @@ fn main() int {
             }
             ai += 1
         }
+    }
+
+    if !is_xuos && serve_stdio {
+        $ka_rpc := hnet.br_ka_pool_new()
+        hnet.br_ka_pool_bind($&ka_rpc)
+        $ecfg_r := hengine.engine_config_default()
+        if cli_form_factor == hengine.ENG_FORM_MOBILE {
+            ecfg_r = hengine.engine_config_mobile()
+        } else if cli_form_factor == hengine.ENG_FORM_TABLET {
+            ecfg_r = hengine.engine_config_tablet()
+        }
+        ecfg_r.viewport_w = win_w
+        ecfg_r.viewport_h = win_h
+        ecfg_r.dpr = hcore.aq_clamp_i(cli_dpr, 1, 2)
+        ecfg_r.dark_mode = boot_dark
+        ecfg_r.enable_net = !cli_offline
+        ecfg_r.enable_host_bridge = cli_host_bridge
+        if cli_ua.len > 0 { ecfg_r.user_agent = cli_ua + "" }
+        $wv_r := hengine.webview_new(ecfg_r)
+        for bi in 0:block_patterns.len {
+            wv_r.add_net_policy(block_patterns[bi] + "", hengine.ENG_ACT_BLOCK, "", "")
+        }
+        for si in 0:user_script_paths.len {
+            sc_code := hplat.try_read(user_script_paths[si] + "", "")
+            if sc_code.len > 0 {
+                wv_r.add_user_script("*", sc_code, hengine.ENG_RUN_DOC_START)
+            }
+        }
+        for ci in 0:user_style_paths.len {
+            cs_code := hplat.try_read(user_style_paths[ci] + "", "")
+            if cs_code.len > 0 {
+                wv_r.add_user_style("*", cs_code)
+            }
+        }
+        rpc_rc := hengine.engine_rpc_serve_stdio($&wv_r)
+        wv_r.close()
+        hnet.br_ka_pool_unbind()
+        << rpc_rc
     }
 
     $fb_files := []os.File{}
@@ -556,6 +639,8 @@ fn main() int {
         ecfg.viewport_h = win_h
         ecfg.dpr = eff_init_dpr
         ecfg.dark_mode = boot_dark
+        ecfg.enable_net = !cli_offline
+        ecfg.enable_host_bridge = cli_host_bridge
         if cli_ua.len > 0 {
             ecfg.user_agent = cli_ua + ""
         }
@@ -563,9 +648,28 @@ fn main() int {
         for bi in 0:block_patterns.len {
             wv.add_net_policy(block_patterns[bi] + "", hengine.ENG_ACT_BLOCK, "", "")
         }
+        for si in 0:user_script_paths.len {
+            sc_code := hplat.try_read(user_script_paths[si] + "", "")
+            if sc_code.len > 0 {
+                wv.add_user_script("*", sc_code, hengine.ENG_RUN_DOC_START)
+            }
+        }
+        for ci in 0:user_style_paths.len {
+            cs_code := hplat.try_read(user_style_paths[ci] + "", "")
+            if cs_code.len > 0 {
+                wv.add_user_style("*", cs_code)
+            }
+        }
         _ := wv.navigate(start_url + "")
-        for _ in 0:shot_ticks {
-            _ := wv.tick(30)
+        if wait_selector.len > 0 {
+            _ := wv.wait_for_selector(&wait_selector, shot_ticks, 30)
+        } else {
+            for _ in 0:shot_ticks {
+                _ := wv.tick(30)
+            }
+        }
+        if eval_js_expr.len > 0 {
+            println(wv.eval_js(&eval_js_expr))
         }
         wv.layout()
         if dump_diag {
@@ -575,6 +679,15 @@ fn main() int {
         }
         if dump_diag_json {
             println(wv.diagnostics_json())
+        }
+        if dump_dom {
+            println(wv.html())
+        }
+        if dump_text {
+            println(wv.text_content())
+        }
+        if dump_har {
+            println(wv.export_har_json())
         }
         if shot_path.len > 0 {
             if !wv.save_screenshot_png(&shot_path, &fstack, $&fatlas, &mfstack, $&matlas) {
