@@ -1,0 +1,148 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: horizon-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUTF8: "1"
+
+jobs:
+  check-and-cross:
+    name: Version, Standalone & 6-Target Cross Check
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify version metadata and standalone boundary
+        run: python3 scripts/check_version.py
+
+      - name: Cache Xu SDK
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/xu-sdk
+          key: horizon-xu-sdk-linux-x64-${{ hashFiles('xu.xun') }}
+
+      - name: Install pinned Xu SDK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/install_xu_sdk.py --target linux-x64 --dest "${{ runner.temp }}/xu-sdk" --github-env
+
+      - name: Cross-check all 6 targets
+        run: |
+          for target in macos-arm64 macos-x64 linux-x64 windows-x64 xuos-x64 xuos-arm64; do
+            echo "=== check ${target} ==="
+            "$XU" check --target="$target" .
+          done
+
+      - name: Cross-build XUOS images (x64 & arm64)
+        run: |
+          mkdir -p build
+          "$XU" build --target=xuos-x64 . -o build/horizon.xex
+          "$XU" build --target=xuos-arm64 . -o build/horizon-arm64.xex
+          python3 scripts/package.py --target xuos-x64 --bin build/horizon.xex --archive
+          python3 scripts/package.py --target xuos-arm64 --bin build/horizon-arm64.xex --archive
+
+  build-and-test:
+    name: Build, Test & Package (${{ matrix.target }})
+    needs: check-and-cross
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: macos-arm64
+            os: macos-latest
+            ext: ""
+          - target: macos-x64
+            os: macos-15-intel
+            ext: ""
+          - target: linux-x64
+            os: ubuntu-24.04
+            ext: ""
+          - target: windows-x64
+            os: windows-2022
+            ext: ".exe"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: ${{ endsWith(matrix.target, '-arm64') && 'arm64' || 'x64' }}
+
+      - name: Python3 & MinGW toolchain setup [Windows]
+        if: runner.os == 'Windows'
+        run: |
+          if ! command -v python3 >/dev/null 2>&1; then
+            PY_BIN="$(command -v python)"
+            cp "$PY_BIN" "$(dirname "$PY_BIN")/python3.exe"
+          fi
+          for cand in "/c/msys64/mingw64/bin" "/c/ProgramData/mingw64/mingw64/bin"; do
+            if [ -x "$cand/gcc.exe" ]; then
+              echo "$cand" >> "$GITHUB_PATH"
+              break
+            fi
+          done
+
+      - name: Cache Xu SDK
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/xu-sdk
+          key: horizon-xu-sdk-${{ matrix.target }}-${{ hashFiles('xu.xun') }}
+
+      - name: Install pinned Xu SDK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/install_xu_sdk.py --target "${{ matrix.target }}" --dest "${{ runner.temp }}/xu-sdk" --github-env
+
+      - name: Build native Horizon binary
+        run: |
+          mkdir -p build
+          "$XU" build . -o "build/horizon${{ matrix.ext }}"
+          if [ "$(uname -s)" = "Darwin" ]; then
+            codesign --force --sign - "./build/horizon"
+          fi
+
+      - name: Run CLI, headless, mobile & policy smoke checks
+        run: |
+          "./build/horizon${{ matrix.ext }}" --version
+          "./build/horizon${{ matrix.ext }}" --caps
+          "./build/horizon${{ matrix.ext }}" --smoke
+          "./build/horizon${{ matrix.ext }}" --headless --viewport-only --mobile --dump-diag-json "data:text/html,<h1>CI</h1>"
+          "./build/horizon${{ matrix.ext }}" --headless --viewport-only --block-url "*://blocked.test/*" --dump-diag-json "https://blocked.test/ad"
+
+      - name: Run examples and full test suite
+        run: |
+          "$XU" run examples/embed_webview.xu
+          "$XU" run examples/headless_audit.xu
+          "$XU" run tests/browser_test.xu
+
+      - name: Stage release package archive
+        run: |
+          if [ "$(uname -s)" = "Darwin" ]; then
+            python3 scripts/package.py --target "${{ matrix.target }}" --bin "build/horizon" --archive --macos-app
+          else
+            python3 scripts/package.py --target "${{ matrix.target }}" --bin "build/horizon${{ matrix.ext }}" --archive
+          fi

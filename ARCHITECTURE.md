@@ -1,0 +1,61 @@
+# Horizon Architecture
+
+Horizon is structured as a standalone, strictly acyclic pure-Xu codebase (`github.com/xulang-org/horizon`) designed for both full desktop/OS browser shells and chrome-free embedded headless/mobile WebViews.
+
+## 1. Layering & Acyclic Package DAG
+
+Packages strictly depend downward with zero cycles and zero external sibling checkout assumptions:
+
+```
+                       main.xu (CLI / event loops)
+                          |
+                       browser (tabs, horizon:// pages, window chrome)
+                          |
+                       engine (WebView, presets, policies, user scripts/styles, HA, unified input)
+                     /    |     \
+                   js   style   fonts/render
+                  /  \   /   \
+               dom   net   img  media  wasm
+                      |     |     |     |
+                      +-----+--+--+-----+
+                               |
+                      gfx   platform   i18n
+                       \       |       /
+                        +------+------+
+                               |
+                             core
+```
+
+- **Chrome vs Engine Separation**: `engine/` (`WebView`, `EngineConfig`, `EngineFonts`, `render_to_raster`, `save_screenshot_png`) contains zero browser chrome dependencies (`browser/` imports `engine/` or lower layers, never the reverse).
+- **Standalone Boundary**: `platform/xuos_abi.xu` and `platform/xuos.xu` embed the Ring-3 XuRing & VFS/net/audio syscall ABI directly in-repo. `scripts/check_version.py` enforces zero `../xuos` references.
+
+## 2. Multi-Platform Abstraction (`platform/`)
+
+- **Capabilities (`platform/caps.xu`)**: `platform_caps()` exposes OS identity (`PLAT_MACOS`, `PLAT_LINUX`, `PLAT_WINDOWS`, `PLAT_XUOS`), window control side, HiDPI support, Wasm AArch64 baseline JIT availability, keyboard modifier label (`platform_mod_label()` -> `Cmd` vs `Ctrl`), and asset discovery (`platform_find_asset()` with `HORIZON_ASSETS`, executable-relative `assets/`, and OS system TTF fallbacks).
+- **Native Paths (`platform/paths.xu`)**: `platform_resolve_data_dir`, `platform_resolve_cache_dir`, and `platform_resolve_downloads_dir` map persistent state to native OS directories (`~/Library/...` on macOS, XDG dirs on Linux, `%LOCALAPPDATA%` / `%APPDATA%` / `%USERPROFILE%\Downloads` on Windows, `/tmp` on XUOS), with runtime override via `--profile-dir` / `HORIZON_PROFILE_DIR`.
+- **Desktop & OS Backends**:
+  - `platform/desktop.xu`: `#window` + `#audio/stream` + SDL3 dynamic symbol lookup across macOS (`libSDL3.dylib`), multi-distro Linux (`libSDL3.so.0` / Debian/Fedora/Arch paths), and Windows (`SDL3.dll`).
+  - `platform/cancel.xu`: Crash-safe `atomic_write_file` (`.tmp` write + atomic rename on hosted systems) and cancellation polling.
+
+## 3. Networking, Security & Resilience (`net/`, `core/`, `js/`, `wasm/`)
+
+- **Security Redlines**:
+  - Strict origin/cookie isolation (Domain anti-public-suffix matching, Path prefix matching, Secure & HttpOnly enforcement, CORS origin verification).
+  - HTTP header CRLF sanitization (`br_sanitize_hdr_part`), SSRF prevention on redirect chains, restricted `file://` path traversal checks, and URL userinfo stripping from diagnostics logs.
+  - Hardened Wasm 1.0 structural/type validator (`wasm/vm.xu`) prior to execution and isolated HJS internal slots (`js_is_internal_non_sym_key`).
+- **Proxy, Retries & Caching**:
+  - `net/resilience.xu`: Resolves `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY` wildcard/suffix rules, performing HTTP forward requests or TLS `CONNECT` tunnels plus bounded idempotent (`GET`/`HEAD`/`OPTIONS`) retry with exponential backoff (`150ms`..`1200ms`).
+  - `net/cache.xu`: Bounded LRU HTTP cache supporting `Cache-Control` (`no-store`, `no-cache`, `must-revalidate`, `max-age`), `ETag` (`If-None-Match`), `Last-Modified` (`If-Modified-Since`), HTTP `304` revalidation, and private-session opt-out.
+
+## 4. Extensibility, Multi-End Input & High Availability (`engine/`)
+
+- **Extensibility (`engine/ext.xu`, `engine/webview.xu`)**:
+  - Network policy engine (`add_net_policy` with `ENG_ACT_BLOCK` and `ENG_ACT_ADD_HEADER`, evaluated across top-level navigations, redirects, and external scripts).
+  - `add_user_script` (`ENG_RUN_DOC_START` / `ENG_RUN_DOC_END`) and `add_user_style` matched against wildcard URL patterns.
+  - Opt-in sandboxed bidirectional host bridge (`enable_host_bridge`): injects `window.horizon.postMessage(ch, payload)` into JS, drained via `drain_host_messages()`, and `emit_host_event(name, json)` dispatches `CustomEvent` back to page listeners. Disabled by default.
+- **Multi-End Presets & Input (`engine/config.xu`, `engine/input.xu`)**:
+  - `engine_config_default()`, `engine_config_mobile()` (`390x844@2x`, touch), `engine_config_tablet()` (`820x1180@2x`, touch), `engine_config_headless()`.
+  - Unified `send_touch` (gesture move/swipe scrolling + tap-to-click), `send_mouse` (hover/focus/click), `send_wheel`, `send_key` (DOM `keydown` dispatch + scroll key fallbacks), `set_dark_mode`, and `set_zoom`.
+- **High Availability (`engine/health.xu`)**:
+  - Consecutive JS/DOM-budget error tracker transitions `ENG_HEALTH_OK -> ENG_HEALTH_DEGRADED -> ENG_HEALTH_TRIPPED`, short-circuiting runaway scripts until explicit host recovery (`wv.recover()`).
+  - `wv.diagnostics_json()` emits single-line escaped JSON telemetry (`url`, `status_code`, `form_factor`, `touch_enabled`, `dom_nodes`, `health`, `trip_count`, `cache_hits`, `cache_misses`, `last_err`).

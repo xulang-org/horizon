@@ -25,7 +25,7 @@ APP_SRCS := $(shell find . -maxdepth 3 -name '*.xu' ! -path './tests/*' ! -path 
 URL ?= horizon://home
 OUT ?= build/screenshot.png
 
-.PHONY: all build run smoke screenshot test example check macos-arm64 macos-x64 linux-x64 windows-x64 xuos-x64 xuos-arm64 all-targets clean
+.PHONY: all build run smoke screenshot test example audit-example verify-version verify-standalone package package-macos-app check macos-arm64 macos-x64 linux-x64 windows-x64 xuos-x64 xuos-arm64 all-targets clean
 
 all: build
 
@@ -49,6 +49,29 @@ test:
 
 example:
 	$(XU) run examples/embed_webview.xu
+
+audit-example:
+	$(XU) run examples/headless_audit.xu
+
+verify-version:
+	python3 scripts/check_version.py
+
+package: $(HOST_BIN)
+	python3 scripts/package.py --target host --bin $(HOST_BIN) --archive
+
+package-macos-app: $(HOST_BIN)
+	python3 scripts/package.py --target host --bin $(HOST_BIN) --macos-app
+
+verify-standalone:
+	@rm -rf /tmp/horizon_standalone_verify && mkdir -p /tmp/horizon_standalone_verify
+	@rsync -a --exclude='.git' --exclude='build' . /tmp/horizon_standalone_verify/
+	@cd /tmp/horizon_standalone_verify && \
+	for t in macos-arm64 macos-x64 linux-x64 windows-x64 xuos-x64 xuos-arm64; do \
+		echo "=== standalone $$t ==="; \
+		$(XU) check --target=$$t . || { rm -rf /tmp/horizon_standalone_verify; exit 1; }; \
+	done
+	@rm -rf /tmp/horizon_standalone_verify
+	@echo "PASS: standalone 6-target check clean"
 
 check:
 	$(XU) check --target=macos-arm64 .

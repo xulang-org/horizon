@@ -1,0 +1,60 @@
+@main
+
+hengine #"github.com/xulang-org/horizon/engine"
+#strings
+
+fn main() int {
+    $cfg := hengine.engine_config_mobile()
+    cfg.enable_host_bridge = true
+    cfg.max_consecutive_errors = 4
+
+    $wv := hengine.webview_new(cfg)
+    wv.add_net_policy("*://tracker.test/*", hengine.ENG_ACT_BLOCK, "", "")
+    wv.add_net_policy("*://api.test/*", hengine.ENG_ACT_ADD_HEADER, "X-Audit", "1")
+    wv.add_user_script("app://audit*", "window.auditSeq = 'S';", hengine.ENG_RUN_DOC_START)
+    wv.add_user_script("app://audit*", "window.auditSeq = (window.auditSeq || '') + 'E';", hengine.ENG_RUN_DOC_END)
+    wv.add_user_style("app://audit*", "#panel { height: 220px; }")
+    wv.register_route(
+        "app://audit",
+        "text/html",
+        "<!doctype html><html><head><title>Headless Audit</title></head><body>" +
+        "<div id='panel'><h1>Mobile Audit</h1></div>" +
+        "<div style='height:1800px;'>Spacer</div>" +
+        "<script>" +
+        "window.auditSeq = (window.auditSeq || '') + 'P';" +
+        "document.body.addEventListener('keydown', function(e){ window.auditKey = e.key; });" +
+        "window.horizon.postMessage('audit', 'loaded');" +
+        "</script></body></html>"
+    )
+
+    $hdrs := ""
+    blk_ok := !hengine.eng_eval_net_policy(&wv.net_rules, &"https://tracker.test/pixel.js", $&hdrs)
+    hdr_ok := hengine.eng_eval_net_policy(&wv.net_rules, &"https://api.test/v1/info", $&hdrs) &&
+        strings.contains(&hdrs, "X-Audit: 1")
+
+    nav_ok := wv.navigate("app://audit")
+    _ := wv.tick(16)
+    wv.layout()
+
+    _ := wv.send_touch(hengine.ENG_TOUCH_START, 1, 180, 600)
+    _ := wv.send_touch(hengine.ENG_TOUCH_MOVE, 1, 180, 400)
+    _ := wv.send_touch(hengine.ENG_TOUCH_END, 1, 180, 400)
+    key_ok := wv.send_key("Enter", 0)
+    got_key := wv.eval_js(&"window.auditKey")
+    got_seq := wv.eval_js(&"window.auditSeq")
+    msgs := wv.drain_host_messages()
+    json_diag := wv.diagnostics_json()
+
+    ok := blk_ok && hdr_ok && nav_ok && (key_ok || got_key == "Enter") &&
+        got_key == "Enter" &&
+        got_seq == "SPE" &&
+        msgs.len == 1 && msgs[0].channel == "audit" && msgs[0].payload == "loaded" &&
+        wv.scroll_y > 0 &&
+        wv.content_h >= 220
+
+    println("[AUDIT] ok=" + str(ok) + " seq=" + got_seq + " scroll_y=" + str(wv.scroll_y) + " key=" + got_key + " msgs=" + str(msgs.len))
+    println(json_diag)
+    wv.close()
+    if !ok { << 1 }
+    << 0
+}

@@ -1,65 +1,71 @@
 # Horizon Browser & Web Engine
 
-Standalone pure-Xu web browser and embeddable WebView engine (`github.com/xulang-org/horizon`) with zero external repository dependencies and cross-platform support for **macOS** (`arm64` / `x64`), **Windows** (`x64`), **Linux** (`x64`), and **XUOS** (`xuos-x64` / `xuos-arm64`).
+Standalone pure-Xu web browser and embeddable WebView engine (`github.com/xulang-org/horizon`) with zero external repository dependencies and multi-platform support across **macOS** (`arm64` / `x64`), **Linux** (`x64`), **Windows** (`x64`), **XUOS** (`xuos-x64` / `xuos-arm64`), and chrome-free **Headless / Mobile / Embedded WebView** targets.
 
-## Features
+## Multi-Platform & Multi-End Matrix
 
-- **Embeddable `engine` Package**: Chrome-free `WebView` API with isolated cookies/storage/history, virtual `app://` routes, `load_html`/`navigate`/`eval_js`/`tick`/`layout`/`click`, and offscreen software/PNG rendering (`render_to_raster` / `save_screenshot_png`).
-- **HTML5 & CSS3 Engine**: Flexbox, CSS Grid, cascades/variables, `@media`/`@supports`/`@container`/`@font-face`, WOFF1/TTF fonts, CJK rendering, animations & transitions.
-- **JavaScript & DOM**: ES5/ES6+ VM, `Promise`/`async`/`await`, `fetch`/XHR, `CanvasRenderingContext2D`, WebGL/WASM 1.0 (with AArch64 baseline JIT on macOS arm64), MSE & HTML5 `<audio>`/`<video>`.
-- **Networking & WebRTC 1.0**: Pure-Xu TLS 1.3/1.2, HTTP/1.1 keep-alive, gzip/brotli/zstd/deflate, UDP/STUN/ICE, DTLS 1.2 (ECDSA P-256 + AES-128-GCM), SCTP/DCEP `RTCDataChannel`, SRTP/SRTCP media transport, `<canvas>.captureStream` -> `<video>.srcObject`.
+| Target / Form Factor | Window / Display | Audio | Profile / Cache Paths | Modifier Keys | Verification Status |
+|---|---|---|---|---|---|
+| `macos-arm64` / `macos-x64` | `#window` + SDL3 dylib (`libSDL3.dylib`) | `#audio/stream` | `~/Library/Application Support/Horizon`, `~/Library/Caches/Horizon` | `Cmd` | Compiled, unit-tested, native GUI/headless smoke + `.app` bundle |
+| `linux-x64` | `#window` + multi-distro `libSDL3.so.0` / headless | `#audio/stream` | `$XDG_DATA_HOME/horizon` / `~/.local/share/horizon` | `Ctrl` | 6-target cross-checked, `horizon.desktop` packaging, CI verified |
+| `windows-x64` | `#window` + `SDL3.dll` / headless | `#audio/stream` | `%LOCALAPPDATA%\Horizon`, `%USERPROFILE%\Downloads` | `Ctrl` | 6-target cross-checked, `.zip` packaging, CI verified |
+| `xuos-x64` / `xuos-arm64` | Ring-3 `XuosRingHeader` + framebuffer VMO | `SYS_SOUND_PLAY` ABI | `/tmp` + VFS `/etc/*.ttf` | `Ctrl` | Compiled to `.xex`, zero external `../xuos` dependency |
+| Headless / Mobile / Tablet / Embedded | Software rasterizer + PNG export (`--viewport-only`) | Optional (`--no-audio`) | Default or `--profile-dir <dir>` | Unified mouse/touch/key | Full automated tests + runnable `examples/*.xu` |
 
-## Layered Architecture
+## Layered Architecture (13 Acyclic Packages)
 
-Horizon is organized into 13 strictly acyclic Xu packages (`@"github.com/xulang-org/horizon/<pkg>"`), runnable examples, and test suite:
+See [ARCHITECTURE.md](ARCHITECTURE.md) for full dependency DAG, security boundaries, HA design, and subsystem internals.
 
 - `core/` (`primitives.xu`, `util.xu`): Shared constants, structs, URL/SOP/color/CSS utilities.
 - `i18n/` (`i18n.xu`): UI localization dictionary (`en-US` / `zh-CN` / `ja-JP`).
-- `platform/` (`caps.xu`, `desktop.xu`, `framebuffer.xu`, `cancel.xu`, `macos_arm64.xu`, `macos_x64.xu`, `linux.xu`, `windows.xu`, `xuos.xu`, `xuos_abi.xu`): Unified platform capability detection (`PlatformCaps`), native OS windows/input/audio via `#window` + `#audio/stream` (`$hosted`), and self-contained XUOS Ring-3/XuRing ABI (`$xuos`).
+- `platform/` (`caps.xu`, `paths.xu`, `desktop.xu`, `framebuffer.xu`, `cancel.xu`, `macos_arm64.xu`, `macos_x64.xu`, `linux.xu`, `windows.xu`, `xuos.xu`, `xuos_abi.xu`): Unified `PlatformCaps`, OS-native profile/cache/downloads directories, crash-safe atomic file writes (`atomic_write_file`), OS-adaptive shortcuts & system font fallbacks, SDL3 + audio (`$hosted`), self-contained XUOS Ring-3/XuRing ABI (`$xuos`).
 - `gfx/` (`canvas2d.xu`): Software 2D rasterizer, gradients, shadows, vector primitives, TTF/CJK typography.
 - `dom/` (`dom.xu`): Live DOM tree and selector matching (`querySelector` / `matches`).
 - `img/` (`img.xu`): PNG/JPEG/GIF/WebP/BMP/SVG decoder and rasterizer.
 - `media/` (`media.xu`): HTML5 `<audio>`/`<video>` & WebAudio player state and honest `#media/xumbridge` codec reporting.
 - `wasm/` (`vm.xu`, `jit.xu`): Wasm 1.0 validator, interpreter, and AArch64 baseline JIT.
-- `net/` (`net.xu`): Pure-Xu TLS 1.3/1.2, HTTP/1.1 keep-alive, CORS/SSRF/cookie guards, compression, asset/webfont fetching.
+- `net/` (`net.xu`, `resilience.xu`, `cache.xu`): Pure-Xu TLS 1.3/1.2, HTTP/1.1 keep-alive, HTTP/HTTPS proxy (`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` + `CONNECT`), idempotent retry backoff, bounded `ETag`/`Last-Modified`/`Cache-Control` 304 cache, cookie/CORS/SSRF guards, gzip/brotli/zstd/deflate.
 - `style/` (`types.xu`, `css.xu`, `anim.xu`, `layout.xu`): CSS3 cascade/variables/media/container, animations, Flexbox/Grid/Float/Table/Block layout.
-- `js/` (`value.xu`, `parse.xu`, `stdlib.xu`, `canvas.xu`, `vm.xu`, `builtins.xu`, `webapi.xu`, `eval.xu`, `webrtc.xu`, `websocket.xu`): ES5/ES6+ VM, Web APIs, WebRTC 1.0 & WebSocket stacks.
-- `engine/` (`config.xu`, `fonts.xu`, `webview.xu`, `render.xu`): Chrome-free embeddable `WebView` engine API.
-- `browser/` (`state.xu`, `pages.xu`, `ui.xu`): Browser shell state, tabs/bookmarks/history, built-in `horizon://` pages, chrome UI & rendering.
-- `main.xu`: Native CLI & desktop/XUOS event-loop entrypoint.
-- `examples/embed_webview.xu`: Minimal standalone `engine.WebView` embedder example.
-- `tests/browser_test.xu`: Full browser & engine verification suite.
+- `js/` (`value.xu`, `parse.xu`, `stdlib.xu`, `canvas.xu`, `vm.xu`, `builtins.xu`, `webapi.xu`, `eval.xu`, `webrtc.xu`, `websocket.xu`): ES5/ES6+ VM, internal-slot security hardening, Web APIs, WebRTC 1.0 & WebSocket stacks.
+- `engine/` (`config.xu`, `ext.xu`, `health.xu`, `input.xu`, `fonts.xu`, `webview.xu`, `render.xu`): Chrome-free multi-end `WebView` API (`engine_config_mobile`/`tablet`/`headless`), URL block/header policy engine, `DOC_START`/`DOC_END` user scripts & user styles, opt-in `window.horizon.postMessage` host bridge, unified touch/mouse/wheel/key input, circuit breaker (`OK -> DEGRADED -> TRIPPED -> recover()`), and single-line JSON diagnostics (`diagnostics_json()`).
+- `browser/` (`state.xu`, `pages.xu`, `ui.xu`): Multi-tab browser shell, built-in `horizon://` pages, chrome UI & rendering.
+- `examples/` (`embed_webview.xu`, `headless_audit.xu`): Runnable WebView embedding and mobile/policy/host-bridge automation examples.
+- `scripts/` (`check_version.py`, `install_xu_sdk.py`, `package.py`): Version alignment + standalone boundary checker, SHA-256 verified Xu SDK installer, and cross-platform distribution/macOS `.app` packager.
 
 ## Prerequisites
 
-- **Xu Toolchain** (`../xu/bin/xu` or `xu` in `PATH`).
+- **Xu Toolchain** (`../xu/bin/xu` or `xu` in `PATH`, pinned to `xu.xun`).
 - **SDL3** runtime library at launch time for interactive desktop GUI windows on macOS, Linux, and Windows (`--smoke`, `--headless`, `--viewport-only`, `--screenshot`, `--caps`, and `--version` work without opening a window).
 
-## Quick Start
+## Quick Start & CLI Options
 
 ```bash
-# Build native binary for this machine and launch Horizon
+# Build native binary and inspect capabilities
 make build
-./build/horizon
 ./build/horizon --version
 ./build/horizon --caps
-
-# Open a specific page or built-in Horizon page
-./build/horizon horizon://webrtc
-./build/horizon https://xulang.org/
-
-# Headless smoke test, full browser screenshot, or chrome-free WebView screenshot
 ./build/horizon --smoke
-./build/horizon --headless --screenshot out.png horizon://webrtc
-./build/horizon --headless --viewport-only --screenshot viewport.png "data:text/html,<h1>Hello</h1>"
 
-# Run full test suite or embeddable WebView example
-make test
+# Launch GUI (desktop) or built-in WebRTC demo
+./build/horizon
+./build/horizon horizon://webrtc
+
+# Headless / Multi-End WebView & JSON Diagnostics
+./build/horizon --headless --viewport-only --mobile --dump-diag-json "data:text/html,<h1>Mobile</h1>"
+./build/horizon --headless --viewport-only --block-url "*://tracker.test/*" --dump-diag-json "https://tracker.test/ad"
+./build/horizon --headless --viewport-only --tablet --user-agent "CustomApp/1.0" --screenshot build/tablet.png "https://xulang.org/"
+./build/horizon --headless --profile-dir /tmp/my-profile horizon://settings
+
+# Examples, tests, static cross-checks, standalone verification, and packaging
 make example
-
-# Typecheck and cross-compile all 6 targets (macOS arm64/x64, Linux x64, Windows x64, XUOS x64/arm64)
+make audit-example
+make test
 make check
-make all-targets
+make verify-version
+make verify-standalone
+make xuos-x64 xuos-arm64
+make package
+make package-macos-app   # on macOS
 ```
 
 ## Embedding `horizon/engine`
@@ -73,9 +79,18 @@ hengine #"github.com/xulang-org/horizon/engine"
 fn main() int {
     $fonts := hengine.engine_fonts_load(false) >>> (err) { << 1 }
     hengine.engine_fonts_bind_svg($&fonts)
-    $wv := hengine.webview_new(hengine.engine_config_default())
-    _ := wv.navigate("data:text/html,<h1>Hello Horizon</h1>")
-    _ := wv.save_screenshot_png(&"out.png", &fonts.fstack, $&fonts.fatlas, &fonts.mfstack, $&fonts.matlas)
+
+    $cfg := hengine.engine_config_mobile()
+    cfg.enable_host_bridge = true
+    $wv := hengine.webview_new(cfg)
+    wv.add_net_policy("*://ads.example/*", hengine.ENG_ACT_BLOCK, "", "")
+    wv.add_user_script("app://*", "window.horizon.postMessage('boot', 'ok');", hengine.ENG_RUN_DOC_START)
+    wv.register_route("app://home", "text/html", "<html><body><h1>Hello Horizon</h1></body></html>")
+
+    _ := wv.navigate("app://home")
+    _ := wv.send_touch(hengine.ENG_TOUCH_START, 1, 120, 400)
+    _ := wv.send_touch(hengine.ENG_TOUCH_END, 1, 120, 400)
+    println(wv.diagnostics_json())
     wv.close()
     << 0
 }
