@@ -2,6 +2,7 @@
 
 hcore #"github.com/xulang-org/horizon/core"
 hplat #"github.com/xulang-org/horizon/platform"
+himg #"github.com/xulang-org/horizon/img"
 hnet #"github.com/xulang-org/horizon/net"
 
 pub struct EngineContext {
@@ -23,7 +24,7 @@ pub fn engine_context_new(profile_dir string, is_private bool) EngineContext {
         ck_p := eng_join_path(&profile_dir, "cookies.tsv")
         cks = eng_cookies_load(ck_p + "")
     }
-    << EngineContext{
+    $ctx := EngineContext{
         profile_dir: profile_dir + "",
         is_private: is_private,
         cookies: cks,
@@ -35,6 +36,21 @@ pub fn engine_context_new(profile_dir string, is_private bool) EngineContext {
         extensions: []EngineExtensionInfo{},
         views_spawned: 0
     }
+    if !is_private && profile_dir.len > 0 {
+        ext_p := eng_join_path(&profile_dir, "extensions.tsv")
+        pers := eng_extensions_load(ext_p + "")
+        for pei in 0:pers.len {
+            $ign := ""
+            if ctx.load_extension_dir(pers[pei].root_dir + "", $&ign) {
+                if !pers[pei].enabled && ctx.extensions.len > 0 {
+                    last_i := ctx.extensions.len - 1
+                    nm := ctx.extensions[last_i].name + ""
+                    _ := ctx.set_extension_enabled(nm, false, $&ign)
+                }
+            }
+        }
+    }
+    << ctx
 }
 
 pub fn (ctx $&EngineContext) add_net_policy(pattern string, action int, hdr_name string, hdr_val string) {
@@ -43,7 +59,8 @@ pub fn (ctx $&EngineContext) add_net_policy(pattern string, action int, hdr_name
         pattern: pattern + "",
         action: action,
         hdr_name: hdr_name + "",
-        hdr_val: hdr_val + ""
+        hdr_val: hdr_val + "",
+        owner: ""
     })
 }
 
@@ -52,7 +69,8 @@ pub fn (ctx $&EngineContext) add_user_script(pattern string, code string, run_at
     ctx.user_scripts.push(EngineUserScript{
         pattern: pattern + "",
         code: code + "",
-        run_at: run_at
+        run_at: run_at,
+        owner: ""
     })
 }
 
@@ -60,7 +78,8 @@ pub fn (ctx $&EngineContext) add_user_style(pattern string, css string) {
     if pattern.len == 0 || css.len == 0 { << }
     ctx.user_styles.push(EngineUserStyle{
         pattern: pattern + "",
-        css: css + ""
+        css: css + "",
+        owner: ""
     })
 }
 
@@ -70,10 +89,11 @@ pub fn (ctx $&EngineContext) register_route(prefix string, mime string, body str
         if ctx.routes[i].prefix == prefix {
             ctx.routes[i].mime = mime + ""
             ctx.routes[i].body = body + ""
+            ctx.routes[i].owner = ""
             <<
         }
     }
-    ctx.routes.push(EngineRouteRule{prefix: prefix + "", mime: mime + "", body: body + ""})
+    ctx.routes.push(EngineRouteRule{prefix: prefix + "", mime: mime + "", body: body + "", owner: ""})
 }
 
 pub fn (ctx $&EngineContext) set_cookie(
@@ -122,19 +142,42 @@ pub fn (ctx $&EngineContext) spawn_webview(base_cfg EngineConfig) WebView {
     $wv := webview_new(cfg)
     for ri in 0:ctx.routes.len {
         r := &ctx.routes[ri]
-        wv.register_route(r.prefix + "", r.mime + "", r.body + "")
+        wv.routes.push(EngineRouteRule{
+            prefix: r.prefix + "",
+            mime: r.mime + "",
+            body: r.body + "",
+            owner: r.owner + ""
+        })
+        if r.prefix.len > 0 {
+            himg.br_cache_store_raw($&wv.img_cache, "raw:" + r.prefix, r.body + "")
+        }
     }
     for pi in 0:ctx.net_rules.len {
         p := &ctx.net_rules[pi]
-        wv.add_net_policy(p.pattern + "", p.action, p.hdr_name + "", p.hdr_val + "")
+        wv.net_rules.push(EngineNetPolicyRule{
+            pattern: p.pattern + "",
+            action: p.action,
+            hdr_name: p.hdr_name + "",
+            hdr_val: p.hdr_val + "",
+            owner: p.owner + ""
+        })
     }
     for si in 0:ctx.user_scripts.len {
         s := &ctx.user_scripts[si]
-        wv.add_user_script(s.pattern + "", s.code + "", s.run_at)
+        wv.user_scripts.push(EngineUserScript{
+            pattern: s.pattern + "",
+            code: s.code + "",
+            run_at: s.run_at,
+            owner: s.owner + ""
+        })
     }
     for ui in 0:ctx.user_styles.len {
         u := &ctx.user_styles[ui]
-        wv.add_user_style(u.pattern + "", u.css + "")
+        wv.user_styles.push(EngineUserStyle{
+            pattern: u.pattern + "",
+            css: u.css + "",
+            owner: u.owner + ""
+        })
     }
     for ci in 0:ctx.cookies.len {
         c := &ctx.cookies[ci]
@@ -142,42 +185,177 @@ pub fn (ctx $&EngineContext) spawn_webview(base_cfg EngineConfig) WebView {
     }
     for ei in 0:ctx.extensions.len {
         e := &ctx.extensions[ei]
-        wv.extensions.push(EngineExtensionInfo{
-            name: e.name + "",
-            version: e.version + "",
-            description: e.description + "",
-            root_dir: e.root_dir + "",
-            policy_count: e.policy_count,
-            script_count: e.script_count,
-            style_count: e.style_count,
-            route_count: e.route_count
-        })
+        wv.extensions.push(eng_clone_ext_info(e))
     }
     ctx.views_spawned += 1
     << wv
+}
+
+fn eng_strip_ext_owned_from_ctx(ctx $&EngineContext, name &string) {
+    if name.len == 0 { << }
+    ctx.net_rules = eng_strip_net_rules_by_owner(&ctx.net_rules, name)
+    ctx.user_scripts = eng_strip_user_scripts_by_owner(&ctx.user_scripts, name)
+    ctx.user_styles = eng_strip_user_styles_by_owner(&ctx.user_styles, name)
+    if name.len > 0 {
+        $out_r := []EngineRouteRule{}
+        for i in 0:ctx.routes.len {
+            rt := &ctx.routes[i]
+            if rt.owner != *name {
+                out_r.push(EngineRouteRule{
+                    prefix: rt.prefix + "",
+                    mime: rt.mime + "",
+                    body: rt.body + "",
+                    owner: rt.owner + ""
+                })
+            }
+        }
+        ctx.routes = out_r
+    }
+}
+
+fn eng_apply_bundle_to_ctx(ctx $&EngineContext, bundle &EngineExtensionBundle) {
+    owner := bundle.info.name + ""
+    for ri in 0:bundle.net_rules.len {
+        r := &bundle.net_rules[ri]
+        ctx.net_rules.push(EngineNetPolicyRule{
+            pattern: r.pattern + "",
+            action: r.action,
+            hdr_name: r.hdr_name + "",
+            hdr_val: r.hdr_val + "",
+            owner: owner + ""
+        })
+    }
+    for si in 0:bundle.user_scripts.len {
+        s := &bundle.user_scripts[si]
+        ctx.user_scripts.push(EngineUserScript{
+            pattern: s.pattern + "",
+            code: s.code + "",
+            run_at: s.run_at,
+            owner: owner + ""
+        })
+    }
+    for ui in 0:bundle.user_styles.len {
+        u := &bundle.user_styles[ui]
+        ctx.user_styles.push(EngineUserStyle{
+            pattern: u.pattern + "",
+            css: u.css + "",
+            owner: owner + ""
+        })
+    }
+    for rti in 0:bundle.routes.len {
+        rt := &bundle.routes[rti]
+        if rt.prefix.len == 0 { -> }
+        ctx.routes.push(EngineRouteRule{
+            prefix: rt.prefix + "",
+            mime: rt.mime + "",
+            body: rt.body + "",
+            owner: owner + ""
+        })
+    }
 }
 
 pub fn (ctx $&EngineContext) load_extension_dir(dir string, out_err $&string) bool {
     $ok := false
     bundle := eng_load_extension_bundle(dir + "", $&ok, out_err)
     if !ok { << false }
-    for ri in 0:bundle.net_rules.len {
-        r := &bundle.net_rules[ri]
-        ctx.add_net_policy(r.pattern + "", r.action, r.hdr_name + "", r.hdr_val + "")
+    eng_strip_ext_owned_from_ctx(ctx, &bundle.info.name)
+    eng_apply_bundle_to_ctx(ctx, &bundle)
+    $replaced := false
+    for i in 0:ctx.extensions.len {
+        if ctx.extensions[i].name == bundle.info.name {
+            ctx.extensions[i] = eng_clone_ext_info(&bundle.info)
+            replaced = true
+            <-
+        }
     }
-    for si in 0:bundle.user_scripts.len {
-        s := &bundle.user_scripts[si]
-        ctx.add_user_script(s.pattern + "", s.code + "", s.run_at)
+    if !replaced {
+        ctx.extensions.push(eng_clone_ext_info(&bundle.info))
     }
-    for ui in 0:bundle.user_styles.len {
-        u := &bundle.user_styles[ui]
-        ctx.add_user_style(u.pattern + "", u.css + "")
+    << true
+}
+
+pub fn (ctx $&EngineContext) unload_extension(name string) bool {
+    if name.len == 0 { << false }
+    $idx := -1
+    for i in 0:ctx.extensions.len {
+        if ctx.extensions[i].name == name {
+            idx = i
+            <-
+        }
     }
-    for rti in 0:bundle.routes.len {
-        rt := &bundle.routes[rti]
-        ctx.register_route(rt.prefix + "", rt.mime + "", rt.body + "")
+    if idx < 0 { << false }
+    eng_strip_ext_owned_from_ctx(ctx, &name)
+    $next := []EngineExtensionInfo{}
+    for i in 0:ctx.extensions.len {
+        if i != idx {
+            next.push(eng_clone_ext_info(&ctx.extensions[i]))
+        }
     }
-    ctx.extensions.push(eng_clone_ext_info(&bundle.info))
+    ctx.extensions = next
+    << true
+}
+
+pub fn (ctx $&EngineContext) set_extension_enabled(name string, enabled bool, out_err $&string) bool {
+    *out_err = ""
+    if name.len == 0 {
+        *out_err = "missing extension name"
+        << false
+    }
+    $idx := -1
+    for i in 0:ctx.extensions.len {
+        if ctx.extensions[i].name == name {
+            idx = i
+            <-
+        }
+    }
+    if idx < 0 {
+        *out_err = "extension not found"
+        << false
+    }
+    if !enabled {
+        eng_strip_ext_owned_from_ctx(ctx, &name)
+        ctx.extensions[idx].enabled = false
+        << true
+    }
+    $ok := false
+    rdir := ctx.extensions[idx].root_dir + ""
+    bundle := eng_load_extension_bundle(rdir, $&ok, out_err)
+    if !ok { << false }
+    eng_strip_ext_owned_from_ctx(ctx, &name)
+    eng_apply_bundle_to_ctx(ctx, &bundle)
+    ctx.extensions[idx] = eng_clone_ext_info(&bundle.info)
+    ctx.extensions[idx].enabled = true
+    << true
+}
+
+pub fn (ctx $&EngineContext) reload_extension(name string, out_err $&string) bool {
+    *out_err = ""
+    if name.len == 0 {
+        *out_err = "missing extension name"
+        << false
+    }
+    $idx := -1
+    for i in 0:ctx.extensions.len {
+        if ctx.extensions[i].name == name {
+            idx = i
+            <-
+        }
+    }
+    if idx < 0 {
+        *out_err = "extension not found"
+        << false
+    }
+    was_enabled := ctx.extensions[idx].enabled
+    rdir := ctx.extensions[idx].root_dir + ""
+    $ok := false
+    bundle := eng_load_extension_bundle(rdir, $&ok, out_err)
+    if !ok { << false }
+    eng_strip_ext_owned_from_ctx(ctx, &name)
+    if was_enabled {
+        eng_apply_bundle_to_ctx(ctx, &bundle)
+    }
+    ctx.extensions[idx] = eng_clone_ext_info(&bundle.info)
+    ctx.extensions[idx].enabled = was_enabled
     << true
 }
 
@@ -198,7 +376,10 @@ pub fn (ctx &EngineContext) save_state() bool {
         << false
     }
     ck_p := eng_join_path(&ctx.profile_dir, "cookies.tsv")
-    << eng_cookies_save(ck_p + "", &ctx.cookies)
+    ok_ck := eng_cookies_save(ck_p + "", &ctx.cookies)
+    ext_p := eng_join_path(&ctx.profile_dir, "extensions.tsv")
+    ok_ext := eng_extensions_save(ext_p + "", &ctx.extensions)
+    << ok_ck && ok_ext
 }
 
 pub fn (ctx &EngineContext) diagnostics_json() string {

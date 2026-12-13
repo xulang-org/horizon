@@ -194,6 +194,16 @@ def main() -> int:
         assert cli.call("query", {"selector": "#ext-status"})["text"] == "injected-by-horizon-sample-ext"
         blk = cli.call("navigate", {"url": "https://blocked.ext.test/ad"})
         assert blk["status_code"] == 403
+        # M10 extension lifecycle: toggle disabled/enabled, hot-reload, unload
+        dis = cli.call("set_extension_enabled", {"name": "horizon-sample-ext", "enabled": False})
+        assert dis["extension"]["enabled"] is False
+        en = cli.call("set_extension_enabled", {"name": "horizon-sample-ext", "enabled": True})
+        assert en["extension"]["enabled"] is True
+        rl = cli.call("reload_extension", {"name": "horizon-sample-ext"})
+        assert rl["reloaded"] is True
+        unl = cli.call("unload_extension", {"name": "horizon-sample-ext"})
+        assert unl["unloaded"] is True
+        assert cli.call("list_extensions")["extensions"] == []
     finally:
         rc = cli.close()
 

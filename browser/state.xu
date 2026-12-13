@@ -178,6 +178,8 @@ pub struct AqBrowserState {
     pub user_styles []hengine.EngineUserStyle
     pub extensions []hengine.EngineExtensionInfo
     pub routes []hengine.EngineRouteRule
+    pub offline_mode bool
+    pub custom_ua string
     pub devtools_open bool
     pub devtools_input string
     pub devtools_focused bool
@@ -345,7 +347,8 @@ pub fn (d $&AqDesktop) br_add_net_policy(pattern string, action int, hdr_name st
         pattern: pattern + "",
         action: action,
         hdr_name: hdr_name + "",
-        hdr_val: hdr_val + ""
+        hdr_val: hdr_val + "",
+        owner: ""
     })
 }
 
@@ -378,7 +381,8 @@ pub fn (d $&AqDesktop) br_add_user_script(pattern string, code string, run_at in
     d.br.user_scripts.push(hengine.EngineUserScript{
         pattern: pattern + "",
         code: code + "",
-        run_at: run_at
+        run_at: run_at,
+        owner: ""
     })
 }
 
@@ -390,7 +394,8 @@ pub fn (d $&AqDesktop) br_add_user_style(pattern string, css string) {
     if pattern.len == 0 || css.len == 0 { << }
     d.br.user_styles.push(hengine.EngineUserStyle{
         pattern: pattern + "",
-        css: css + ""
+        css: css + "",
+        owner: ""
     })
 }
 
@@ -408,28 +413,188 @@ pub fn (d $&AqDesktop) browser_load_cookies() int {
     << d.br.cookies.len
 }
 
+fn br_strip_ext_owned_from_shell(d $&AqDesktop, owner &string) {
+    if owner.len == 0 { << }
+    d.br.net_rules = hengine.eng_strip_net_rules_by_owner(&d.br.net_rules, owner)
+    d.br.user_scripts = hengine.eng_strip_user_scripts_by_owner(&d.br.user_scripts, owner)
+    d.br.user_styles = hengine.eng_strip_user_styles_by_owner(&d.br.user_styles, owner)
+    d.br.routes = hengine.eng_strip_routes_by_owner(&d.br.routes, $&d.br.img_cache, owner)
+}
+
+fn br_apply_bundle_to_shell(d $&AqDesktop, bundle &hengine.EngineExtensionBundle) {
+    owner := bundle.info.name + ""
+    for ri in 0:bundle.net_rules.len {
+        r := &bundle.net_rules[ri]
+        d.br.net_rules.push(hengine.EngineNetPolicyRule{
+            pattern: r.pattern + "",
+            action: r.action,
+            hdr_name: r.hdr_name + "",
+            hdr_val: r.hdr_val + "",
+            owner: owner + ""
+        })
+    }
+    for si in 0:bundle.user_scripts.len {
+        s := &bundle.user_scripts[si]
+        d.br.user_scripts.push(hengine.EngineUserScript{
+            pattern: s.pattern + "",
+            code: s.code + "",
+            run_at: s.run_at,
+            owner: owner + ""
+        })
+    }
+    for ui in 0:bundle.user_styles.len {
+        u := &bundle.user_styles[ui]
+        d.br.user_styles.push(hengine.EngineUserStyle{
+            pattern: u.pattern + "",
+            css: u.css + "",
+            owner: owner + ""
+        })
+    }
+    for rti in 0:bundle.routes.len {
+        rt := &bundle.routes[rti]
+        if rt.prefix.len == 0 { -> }
+        d.br.routes.push(hengine.EngineRouteRule{
+            prefix: rt.prefix + "",
+            mime: rt.mime + "",
+            body: rt.body + "",
+            owner: owner + ""
+        })
+        himg.br_cache_store_raw($&d.br.img_cache, "raw:" + rt.prefix, rt.body + "")
+    }
+}
+
 pub fn (d $&AqDesktop) br_load_extension_dir(dir string, out_err $&string) bool {
     $ok := false
     bundle := hengine.eng_load_extension_bundle(dir + "", $&ok, out_err)
     if !ok { << false }
-    for ri in 0:bundle.net_rules.len {
-        r := &bundle.net_rules[ri]
-        d.br_add_net_policy(r.pattern + "", r.action, r.hdr_name + "", r.hdr_val + "")
+    br_strip_ext_owned_from_shell(d, &bundle.info.name)
+    br_apply_bundle_to_shell(d, &bundle)
+    $replaced := false
+    for i in 0:d.br.extensions.len {
+        if d.br.extensions[i].name == bundle.info.name {
+            d.br.extensions[i] = hengine.eng_clone_ext_info(&bundle.info)
+            replaced = true
+            <-
+        }
     }
-    for si in 0:bundle.user_scripts.len {
-        s := &bundle.user_scripts[si]
-        d.br_add_user_script(s.pattern + "", s.code + "", s.run_at)
+    if !replaced {
+        d.br.extensions.push(hengine.eng_clone_ext_info(&bundle.info))
     }
-    for ui in 0:bundle.user_styles.len {
-        u := &bundle.user_styles[ui]
-        d.br_add_user_style(u.pattern + "", u.css + "")
-    }
-    for rti in 0:bundle.routes.len {
-        rt := &bundle.routes[rti]
-        d.br_register_route(rt.prefix + "", rt.mime + "", rt.body + "")
-    }
-    d.br.extensions.push(hengine.eng_clone_ext_info(&bundle.info))
     << true
+}
+
+pub fn (d $&AqDesktop) br_unload_extension(name string) bool {
+    if name.len == 0 { << false }
+    $idx := -1
+    for i in 0:d.br.extensions.len {
+        if d.br.extensions[i].name == name {
+            idx = i
+            <-
+        }
+    }
+    if idx < 0 { << false }
+    br_strip_ext_owned_from_shell(d, &name)
+    $next := []hengine.EngineExtensionInfo{}
+    for i in 0:d.br.extensions.len {
+        if i != idx {
+            next.push(hengine.eng_clone_ext_info(&d.br.extensions[i]))
+        }
+    }
+    d.br.extensions = next
+    << true
+}
+
+pub fn (d $&AqDesktop) br_set_extension_enabled(name string, enabled bool, out_err $&string) bool {
+    *out_err = ""
+    if name.len == 0 {
+        *out_err = "missing extension name"
+        << false
+    }
+    $idx := -1
+    for i in 0:d.br.extensions.len {
+        if d.br.extensions[i].name == name {
+            idx = i
+            <-
+        }
+    }
+    if idx < 0 {
+        *out_err = "extension not found"
+        << false
+    }
+    if !enabled {
+        br_strip_ext_owned_from_shell(d, &name)
+        d.br.extensions[idx].enabled = false
+        << true
+    }
+    $ok := false
+    rdir := d.br.extensions[idx].root_dir + ""
+    bundle := hengine.eng_load_extension_bundle(rdir, $&ok, out_err)
+    if !ok { << false }
+    br_strip_ext_owned_from_shell(d, &name)
+    br_apply_bundle_to_shell(d, &bundle)
+    d.br.extensions[idx] = hengine.eng_clone_ext_info(&bundle.info)
+    d.br.extensions[idx].enabled = true
+    << true
+}
+
+pub fn (d $&AqDesktop) br_reload_extension(name string, out_err $&string) bool {
+    *out_err = ""
+    if name.len == 0 {
+        *out_err = "missing extension name"
+        << false
+    }
+    $idx := -1
+    for i in 0:d.br.extensions.len {
+        if d.br.extensions[i].name == name {
+            idx = i
+            <-
+        }
+    }
+    if idx < 0 {
+        *out_err = "extension not found"
+        << false
+    }
+    was_enabled := d.br.extensions[idx].enabled
+    rdir := d.br.extensions[idx].root_dir + ""
+    $ok := false
+    bundle := hengine.eng_load_extension_bundle(rdir, $&ok, out_err)
+    if !ok { << false }
+    br_strip_ext_owned_from_shell(d, &name)
+    if was_enabled {
+        br_apply_bundle_to_shell(d, &bundle)
+    }
+    d.br.extensions[idx] = hengine.eng_clone_ext_info(&bundle.info)
+    d.br.extensions[idx].enabled = was_enabled
+    << true
+}
+
+pub fn (d &AqDesktop) browser_save_extensions() bool {
+    << hengine.eng_extensions_save(hnet.br_tmp_path("extensions.tsv"), &d.br.extensions)
+}
+
+pub fn (d $&AqDesktop) browser_load_extensions() int {
+    pers := hengine.eng_extensions_load(hnet.br_tmp_path("extensions.tsv"))
+    $loaded := 0
+    for i in 0:pers.len {
+        $ign := ""
+        if d.br_load_extension_dir(pers[i].root_dir + "", $&ign) {
+            if !pers[i].enabled && d.br.extensions.len > 0 {
+                last_i := d.br.extensions.len - 1
+                nm := d.br.extensions[last_i].name + ""
+                _ := d.br_set_extension_enabled(nm, false, $&ign)
+            }
+            loaded += 1
+        }
+    }
+    << loaded
+}
+
+pub fn (d $&AqDesktop) br_set_offline(offline bool) {
+    d.br.offline_mode = offline
+}
+
+pub fn (d $&AqDesktop) br_set_custom_ua(ua string) {
+    d.br.custom_ua = ua + ""
 }
 
 pub fn (d $&AqDesktop) br_register_route(prefix string, mime string, body string) {
@@ -440,6 +605,7 @@ pub fn (d $&AqDesktop) br_register_route(prefix string, mime string, body string
         if d.br.routes[i].prefix == prefix {
             d.br.routes[i].mime = eff_mime + ""
             d.br.routes[i].body = body + ""
+            d.br.routes[i].owner = ""
             himg.br_cache_store_raw($&d.br.img_cache, "raw:" + prefix, body + "")
             <<
         }
@@ -447,7 +613,8 @@ pub fn (d $&AqDesktop) br_register_route(prefix string, mime string, body string
     d.br.routes.push(hengine.EngineRouteRule{
         prefix: prefix + "",
         mime: eff_mime + "",
-        body: body + ""
+        body: body + "",
+        owner: ""
     })
     himg.br_cache_store_raw($&d.br.img_cache, "raw:" + prefix, body + "")
 }

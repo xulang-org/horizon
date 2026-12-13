@@ -11526,9 +11526,9 @@ fn suite_m9_extensions_and_subresources(fails $&int) {
 
     // Policy precedence: broad BLOCK overridden by specific ALLOW + CRLF header sanitization
     $pols := []hengine.EngineNetPolicyRule{}
-    pols.push(hengine.EngineNetPolicyRule{pattern: "*://api.m9.test/*", action: hengine.ENG_ACT_BLOCK, hdr_name: "", hdr_val: ""})
-    pols.push(hengine.EngineNetPolicyRule{pattern: "*://api.m9.test/public/*", action: hengine.ENG_ACT_ALLOW, hdr_name: "", hdr_val: ""})
-    pols.push(hengine.EngineNetPolicyRule{pattern: "*://api.m9.test/public/*", action: hengine.ENG_ACT_ADD_HEADER, hdr_name: "X-Ext\r\nBad", hdr_val: "ok\nval"})
+    pols.push(hengine.EngineNetPolicyRule{pattern: "*://api.m9.test/*", action: hengine.ENG_ACT_BLOCK, hdr_name: "", hdr_val: "", owner: ""})
+    pols.push(hengine.EngineNetPolicyRule{pattern: "*://api.m9.test/public/*", action: hengine.ENG_ACT_ALLOW, hdr_name: "", hdr_val: "", owner: ""})
+    pols.push(hengine.EngineNetPolicyRule{pattern: "*://api.m9.test/public/*", action: hengine.ENG_ACT_ADD_HEADER, hdr_name: "X-Ext\r\nBad", hdr_val: "ok\nval", owner: ""})
     $ph_blk := ""
     $ph_allow := ""
     blk_priv := !hengine.eng_eval_net_policy(&pols, &"https://api.m9.test/private/secret", $&ph_blk)
@@ -11719,6 +11719,162 @@ fn suite_m9_extensions_and_subresources(fails $&int) {
     t_check("m9.extension_browser_shell_routes_render_and_isolation", l12 && tab0_ok && tab1_ok && iso_set && iso_ext && clr_rt && clr_pol && clr_sc && clr_st && clr_all2, fails)
 }
 
+fn suite_m10_extension_lifecycle_and_shell_parity(fails $&int) {
+    // 1. WebView extension disable / enable / hot-reload / unload with manual rule preservation
+    ext_d := "/tmp/horizon_m10_wv_ext"
+    _ := hplat.platform_ensure_dir(ext_d + "")
+    _ := hplat.atomic_write_file(ext_d + "/content.js", "window.__m10_ver = 'v1';")
+    _ := hplat.atomic_write_file(ext_d + "/style.css", ".m10{color:#38bdf8;}")
+    _ := hplat.atomic_write_file(ext_d + "/index.html", "<html><head><title>M10</title><link rel='stylesheet' href='style.css'></head><body><h1>M10</h1></body></html>")
+    _ := hplat.atomic_write_file(ext_d + "/manifest.json",
+        "{\"name\":\"m10-wv-ext\",\"version\":\"1.0.0\"," +
+        "\"content_scripts\":[{\"matches\":[\"app://m10/*\"],\"js\":[\"content.js\"],\"css\":[\"style.css\"]}]," +
+        "\"net_rules\":[{\"pattern\":\"*://ext-blk.m10.test/*\",\"action\":\"block\"}]," +
+        "\"routes\":[{\"prefix\":\"app://m10/index.html\",\"file\":\"index.html\"},{\"prefix\":\"app://m10/style.css\",\"file\":\"style.css\"}]}"
+    )
+
+    $cfg := hengine.engine_config_mobile()
+    cfg.enable_net = false
+    $wv := hengine.webview_new(cfg)
+    wv.add_net_policy("*://manual.m10.test/*", hengine.ENG_ACT_BLOCK, "", "")
+    $err := ""
+    loaded1 := wv.load_extension_dir(ext_d + "", $&err)
+    nav1 := wv.navigate("app://m10/index.html")
+    q_ver := "window.__m10_ver"
+    v1_ok := wv.eval_js(&q_ver) == "v1" && !wv.navigate("https://ext-blk.m10.test/x") && wv.status_code == 403
+
+    // Disable extension: owned route/policy/script stripped while manual rule stays intact
+    dis_ok := wv.set_extension_enabled("m10-wv-ext", false, $&err) &&
+        wv.extensions.len == 1 && !wv.extensions[0].enabled &&
+        strings.contains(&wv.extensions_json(), "\"enabled\":false") &&
+        !wv.navigate("app://m10/index.html") &&
+        !wv.navigate("https://manual.m10.test/keep") && wv.status_code == 403
+
+    // Hot-reload while disabled keeps disabled state, then re-enabling picks up updated v2 content.js
+    _ := hplat.atomic_write_file(ext_d + "/content.js", "window.__m10_ver = 'v2';")
+    rel_while_dis := wv.reload_extension("m10-wv-ext", $&err) && !wv.extensions[0].enabled && !wv.navigate("app://m10/index.html")
+    en_ok := wv.set_extension_enabled("m10-wv-ext", true, $&err) && wv.extensions[0].enabled &&
+        wv.navigate("app://m10/index.html") && wv.eval_js(&q_ver) == "v2"
+
+    // Hot-reload active extension v2 -> v3
+    _ := hplat.atomic_write_file(ext_d + "/content.js", "window.__m10_ver = 'v3';")
+    rel_active := wv.reload_extension("m10-wv-ext", $&err) && wv.navigate("app://m10/index.html") && wv.eval_js(&q_ver) == "v3"
+
+    // Unload removes extension + raw route cache, preserves manual rule
+    unl_ok := wv.unload_extension("m10-wv-ext") && wv.extensions.len == 0 && !wv.unload_extension("m10-wv-ext") &&
+        himg.br_cache_find(&wv.img_cache, &"raw:app://m10/style.css") < 0 &&
+        !wv.navigate("https://manual.m10.test/still") && wv.status_code == 403
+    wv.close()
+    t_check("m10.webview_extension_toggle_hot_reload_and_unload", loaded1 && nav1 && v1_ok && dis_ok && rel_while_dis && en_ok && rel_active && unl_ok, fails)
+
+    // 2. EngineContext + RPC extension lifecycle & atomic extensions.tsv profile persistence
+    ctx_prof := "/tmp/horizon_m10_ctx_prof"
+    _ := hplat.platform_ensure_dir(ctx_prof + "")
+    ext_gone := "/tmp/horizon_m10_gone_ext"
+    _ := hplat.platform_ensure_dir(ext_gone + "")
+    _ := hplat.atomic_write_file(ext_gone + "/manifest.json", "{\"name\":\"m10-gone\",\"version\":\"0.1.0\"}")
+
+    $ctx := hengine.engine_context_new(ctx_prof + "", false)
+    ctx_l := ctx.load_extension_dir(ext_d + "", $&err) && ctx.load_extension_dir(ext_gone + "", $&err)
+    ctx_dis := ctx.set_extension_enabled("m10-wv-ext", false, $&err)
+    saved_st := ctx.save_state()
+
+    // Remove the deleted extension folder to confirm HA resilience on reload
+    _ := m2_rm_quiet(ext_gone + "/manifest.json")
+    _ := m2_rm_quiet(ext_gone + "")
+
+    $ctx2 := hengine.engine_context_new(ctx_prof + "", false)
+    reloaded_ctx := ctx2.extensions.len == 1 && ctx2.extensions[0].name == "m10-wv-ext" && !ctx2.extensions[0].enabled
+    $cwv := ctx2.spawn_webview(hengine.engine_config_mobile())
+    child_dis := cwv.extensions.len == 1 && !cwv.extensions[0].enabled && !cwv.navigate("app://m10/index.html")
+    cwv.close()
+
+    $sess := hengine.engine_rpc_session_new(hengine.engine_config_mobile(), ctx_prof + "", false) >>> (err) {
+        _ := err
+        t_check("m10.context_and_rpc_extension_lifecycle_and_persistence", false, fails)
+        <<
+    }
+    $dq := false
+    o_ls := sess.dispatch_line(&"{\"id\":1,\"method\":\"list_extensions\"}", $&dq)
+    o_en := sess.dispatch_line(&"{\"id\":2,\"method\":\"set_extension_enabled\",\"params\":{\"name\":\"m10-wv-ext\",\"enabled\":true}}", $&dq)
+    o_nv := sess.dispatch_line(&"{\"id\":3,\"method\":\"navigate\",\"params\":{\"url\":\"app://m10/index.html\"}}", $&dq)
+    _ := hplat.atomic_write_file(ext_d + "/content.js", "window.__m10_ver = 'v4';")
+    o_rl := sess.dispatch_line(&"{\"id\":4,\"method\":\"reload_extension\",\"params\":{\"name\":\"m10-wv-ext\"}}", $&dq)
+    _ := sess.dispatch_line(&"{\"id\":5,\"method\":\"navigate\",\"params\":{\"url\":\"app://m10/index.html\"}}", $&dq)
+    o_ev := sess.dispatch_line(&"{\"id\":6,\"method\":\"eval_js\",\"params\":{\"code\":\"window.__m10_ver\"}}", $&dq)
+    o_sy := sess.dispatch_line(&"{\"id\":7,\"method\":\"sync_context\"}", $&dq)
+    o_un := sess.dispatch_line(&"{\"id\":8,\"method\":\"unload_extension\",\"params\":{\"name\":\"m10-wv-ext\"}}", $&dq)
+    sess.close_all()
+    pers_after_un := hengine.eng_extensions_load(ctx_prof + "/extensions.tsv").len == 0
+    rpc_ok := strings.contains(&o_ls, "\"enabled\":false") &&
+        strings.contains(&o_en, "\"enabled\":true") &&
+        strings.contains(&o_nv, "\"status_code\":200") &&
+        strings.contains(&o_rl, "\"reloaded\":true") &&
+        strings.contains(&o_ev, "\"result\":\"v4\"") &&
+        strings.contains(&o_sy, "\"ok\":true") &&
+        strings.contains(&o_un, "\"unloaded\":true") &&
+        pers_after_un
+    t_check("m10.context_and_rpc_extension_lifecycle_and_persistence", ctx_l && ctx_dis && saved_st && reloaded_ctx && child_dis && rpc_ok, fails)
+
+    // 3. Browser shell horizon://extensions toggle / reload / save / load / remove UI actions
+    br_prof := "/tmp/horizon_m10_br_prof"
+    _ := hplat.platform_set_profile_dir(br_prof + "")
+    $d := hbrowser.br_host_new_ex(false, "horizon://home", true, 1280, 800)
+    bl := d.br_load_extension_dir(ext_d + "", $&err) && d.br_load_extension_dir("examples/sample_extension", $&err)
+    d.browser_navigate("horizon://extensions?toggle=0", true)
+    tog0 := !d.br.extensions[0].enabled && strings.contains(&d.br.tabs[0].raw_html, "Disabled") && strings.contains(&d.br.tabs[0].raw_html, "?toggle=0")
+    d.browser_navigate("horizon://extensions?reload=0", true)
+    rel0 := !d.br.extensions[0].enabled
+    d.browser_navigate("horizon://extensions?save=1", true)
+    hbrowser.br_close_all_tabs_rtc($&d)
+
+    $d_re := hbrowser.br_host_new_ex(false, "horizon://home", true, 1280, 800)
+    d_re.browser_navigate("horizon://extensions?load=1", true)
+    reloaded_br := d_re.br.extensions.len == 2 && !d_re.br.extensions[0].enabled && d_re.br.extensions[1].enabled
+    d_re.browser_navigate("horizon://extensions?toggle=0", true)
+    d_re.browser_open_url("app://m10/index.html", false)
+    reen_br := d_re.br.tabs[0].status_code == 200 && d_re.br.tabs[0].remote_ip == "app-route"
+    d_re.browser_navigate("horizon://extensions?remove=0", true)
+    rem_br := d_re.br.extensions.len == 1 && d_re.br.extensions[0].name == "horizon-sample-ext"
+    hbrowser.br_close_all_tabs_rtc($&d_re)
+    _ := hplat.platform_set_profile_dir("")
+    t_check("m10.browser_shell_extension_actions_and_persistence", bl && tog0 && rel0 && reloaded_br && reen_br && rem_br, fails)
+
+    // 4. Browser shell --offline parity (403 policy, 200 cache hit, 503 miss), toggle & custom UA header override
+    $d_off := hbrowser.br_host_new_ex(false, "horizon://home", true, 1280, 800)
+    d_off.br_set_offline(true)
+    d_off.br_set_custom_ua("HorizonM10Agent/9.0")
+    d_off.br_add_net_policy("*://blk.m10.test/*", hengine.ENG_ACT_BLOCK, "", "")
+    hnet.br_http_cache_store($&d_off.br.http_cache, &"https://cached.m10.test/doc", 200, &"cache-control: max-age=120\r\n", &"<html><head><title>Cached</title></head><body><h1>CachedOffline</h1></body></html>", int(time.now() / 1000000), false)
+
+    d_off.browser_open_url("https://blk.m10.test/ad", false)
+    blk_off := d_off.br.tabs[0].status_code == 403 && d_off.br.tabs[0].remote_ip == "policy-blocked"
+    d_off.browser_open_url("https://cached.m10.test/doc", false)
+    hit_off := d_off.br.tabs[0].status_code == 200 && d_off.br.tabs[0].remote_ip == "cache" && strings.contains(&d_off.br.tabs[0].raw_html, "CachedOffline")
+    d_off.browser_open_url("https://uncached.m10.test/miss", false)
+    miss_off := d_off.br.tabs[0].status_code == 503 && d_off.br.tabs[0].remote_ip == "offline-mode" && strings.contains(&d_off.br.tabs[0].raw_html, "Offline Mode")
+
+    d_off.browser_navigate("horizon://net", true)
+    net_ui_off := strings.contains(&d_off.br.tabs[0].raw_html, "horizon://net?offline=0")
+    d_off.browser_navigate("horizon://net?offline=0", true)
+    toggled_online := !d_off.br.offline_mode && strings.contains(&d_off.br.tabs[0].raw_html, "horizon://net?offline=1")
+    hbrowser.br_close_all_tabs_rtc($&d_off)
+    t_check("m10.browser_shell_offline_cache_and_custom_ua", blk_off && hit_off && miss_off && net_ui_off && toggled_online, fails)
+
+    // Cleanup temp files
+    _ := m2_rm_quiet(ext_d + "/content.js")
+    _ := m2_rm_quiet(ext_d + "/style.css")
+    _ := m2_rm_quiet(ext_d + "/index.html")
+    _ := m2_rm_quiet(ext_d + "/manifest.json")
+    _ := m2_rm_quiet(ext_d + "")
+    _ := m2_rm_quiet(ctx_prof + "/cookies.tsv")
+    _ := m2_rm_quiet(ctx_prof + "/extensions.tsv")
+    _ := m2_rm_quiet(ctx_prof + "")
+    _ := m2_rm_quiet(br_prof + "/extensions.tsv")
+    _ := m2_rm_quiet(br_prof + "/cookies.tsv")
+    _ := m2_rm_quiet(br_prof + "")
+}
+
 fn main() int {
     $fails := 0
     suite_security_and_cookies($&fails)
@@ -11800,6 +11956,7 @@ fn main() int {
     suite_m7_multi_context_rpc_and_actions($&fails)
     suite_m8_observability_and_extensions($&fails)
     suite_m9_extensions_and_subresources($&fails)
+    suite_m10_extension_lifecycle_and_shell_parity($&fails)
     println("Total failed assertions: " + str(fails))
     if fails > 0 { << 1 }
     << 0

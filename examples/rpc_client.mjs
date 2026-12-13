@@ -169,6 +169,16 @@ async function main() {
     assert.equal((await cli.call("query", { selector: "#ext-status" })).text, "injected-by-horizon-sample-ext");
     const blk = await cli.call("navigate", { url: "https://blocked.ext.test/ad" });
     assert.equal(blk.status_code, 403);
+    // M10 extension lifecycle: toggle disabled/enabled, hot-reload, unload
+    const dis = await cli.call("set_extension_enabled", { name: "horizon-sample-ext", enabled: false });
+    assert.equal(dis.extension.enabled, false);
+    const en = await cli.call("set_extension_enabled", { name: "horizon-sample-ext", enabled: true });
+    assert.equal(en.extension.enabled, true);
+    const rl = await cli.call("reload_extension", { name: "horizon-sample-ext" });
+    assert.equal(rl.reloaded, true);
+    const unl = await cli.call("unload_extension", { name: "horizon-sample-ext" });
+    assert.equal(unl.unloaded, true);
+    assert.equal((await cli.call("list_extensions")).extensions.length, 0);
   } finally {
     rc = await cli.close();
   }

@@ -135,6 +135,7 @@ pub fn (v $&WebView) close() {
     v.net_rules = []EngineNetPolicyRule{}
     v.user_scripts = []EngineUserScript{}
     v.user_styles = []EngineUserStyle{}
+    v.extensions = []EngineExtensionInfo{}
     v.host_inbox = []EngineHostMessage{}
     v.host_log_cursor = 0
     v.health_st = engine_health_new()
@@ -163,7 +164,7 @@ pub fn (v $&WebView) register_route(prefix string, mime string, body string) {
             <<
         }
     }
-    v.routes.push(EngineRouteRule{prefix: prefix + "", mime: mime + "", body: body + ""})
+    v.routes.push(EngineRouteRule{prefix: prefix + "", mime: mime + "", body: body + "", owner: ""})
     himg.br_cache_store_raw($&v.img_cache, "raw:" + prefix, body + "")
 }
 
@@ -233,7 +234,8 @@ pub fn (v $&WebView) add_net_policy(pattern string, action int, hdr_name string,
         pattern: pattern + "",
         action: action,
         hdr_name: hdr_name + "",
-        hdr_val: hdr_val + ""
+        hdr_val: hdr_val + "",
+        owner: ""
     })
 }
 
@@ -246,7 +248,8 @@ pub fn (v $&WebView) add_user_script(pattern string, code string, run_at int) {
     v.user_scripts.push(EngineUserScript{
         pattern: pattern + "",
         code: code + "",
-        run_at: run_at
+        run_at: run_at,
+        owner: ""
     })
 }
 
@@ -258,7 +261,8 @@ pub fn (v $&WebView) add_user_style(pattern string, css string) {
     if pattern.len == 0 || css.len == 0 { << }
     v.user_styles.push(EngineUserStyle{
         pattern: pattern + "",
-        css: css + ""
+        css: css + "",
+        owner: ""
     })
 }
 
@@ -803,6 +807,12 @@ fn eng_navigate_internal(v $&WebView, raw_url string, push_hist bool, check_from
                 used_auth = true
             }
             $extra_req := policy_hdrs + ""
+            if v.cfg.user_agent.len > 0 && hcore.br_index_of_ci(&extra_req, "user-agent:", 0) < 0 {
+                san_ua := hcore.br_sanitize_hdr_part(&v.cfg.user_agent)
+                if san_ua.len > 0 {
+                    extra_req = "User-Agent: " + san_ua + "\r\n" + extra_req
+                }
+            }
             if cond_etag.len > 0 {
                 extra_req = extra_req + "If-None-Match: " + cond_etag + "\r\n"
             }
@@ -1750,27 +1760,190 @@ pub fn (v $&WebView) wait_for_js(expr &string, max_ticks int, step_ms int) bool 
     << false
 }
 
+pub fn eng_strip_routes_by_owner(
+    routes &[]EngineRouteRule,
+    img_cache $&[]himg.AqImgCacheEntry,
+    owner &string
+) []EngineRouteRule {
+    $out := []EngineRouteRule{}
+    for i in 0:routes.len {
+        rt := &routes[i]
+        if owner.len > 0 && rt.owner == *owner {
+            rkey := "raw:" + rt.prefix
+            hit := himg.br_cache_find(img_cache, &rkey)
+            if hit >= 0 {
+                img_cache[hit].key = ""
+                img_cache[hit].w = 0
+                img_cache[hit].h = 0
+                img_cache[hit].ok = false
+                img_cache[hit].is_opaque = false
+                img_cache[hit].pixels = []u32{}
+                img_cache[hit].raw_body = ""
+            }
+        } else {
+            out.push(EngineRouteRule{
+                prefix: rt.prefix + "",
+                mime: rt.mime + "",
+                body: rt.body + "",
+                owner: rt.owner + ""
+            })
+        }
+    }
+    << out
+}
+
+fn eng_strip_ext_owned_from_webview(v $&WebView, name &string) {
+    if name.len == 0 { << }
+    v.net_rules = eng_strip_net_rules_by_owner(&v.net_rules, name)
+    v.user_scripts = eng_strip_user_scripts_by_owner(&v.user_scripts, name)
+    v.user_styles = eng_strip_user_styles_by_owner(&v.user_styles, name)
+    v.routes = eng_strip_routes_by_owner(&v.routes, $&v.img_cache, name)
+}
+
+fn eng_apply_bundle_to_webview(v $&WebView, bundle &EngineExtensionBundle) {
+    owner := bundle.info.name + ""
+    for ri in 0:bundle.net_rules.len {
+        r := &bundle.net_rules[ri]
+        v.net_rules.push(EngineNetPolicyRule{
+            pattern: r.pattern + "",
+            action: r.action,
+            hdr_name: r.hdr_name + "",
+            hdr_val: r.hdr_val + "",
+            owner: owner + ""
+        })
+    }
+    for si in 0:bundle.user_scripts.len {
+        s := &bundle.user_scripts[si]
+        v.user_scripts.push(EngineUserScript{
+            pattern: s.pattern + "",
+            code: s.code + "",
+            run_at: s.run_at,
+            owner: owner + ""
+        })
+    }
+    for ui in 0:bundle.user_styles.len {
+        u := &bundle.user_styles[ui]
+        v.user_styles.push(EngineUserStyle{
+            pattern: u.pattern + "",
+            css: u.css + "",
+            owner: owner + ""
+        })
+    }
+    for rti in 0:bundle.routes.len {
+        rt := &bundle.routes[rti]
+        if rt.prefix.len == 0 { -> }
+        v.routes.push(EngineRouteRule{
+            prefix: rt.prefix + "",
+            mime: rt.mime + "",
+            body: rt.body + "",
+            owner: owner + ""
+        })
+        himg.br_cache_store_raw($&v.img_cache, "raw:" + rt.prefix, rt.body + "")
+    }
+}
+
 pub fn (v $&WebView) load_extension_dir(dir string, out_err $&string) bool {
     $ok := false
     bundle := eng_load_extension_bundle(dir + "", $&ok, out_err)
     if !ok { << false }
-    for ri in 0:bundle.net_rules.len {
-        r := &bundle.net_rules[ri]
-        v.add_net_policy(r.pattern + "", r.action, r.hdr_name + "", r.hdr_val + "")
+    eng_strip_ext_owned_from_webview(v, &bundle.info.name)
+    eng_apply_bundle_to_webview(v, &bundle)
+    $replaced := false
+    for i in 0:v.extensions.len {
+        if v.extensions[i].name == bundle.info.name {
+            v.extensions[i] = eng_clone_ext_info(&bundle.info)
+            replaced = true
+            <-
+        }
     }
-    for si in 0:bundle.user_scripts.len {
-        s := &bundle.user_scripts[si]
-        v.add_user_script(s.pattern + "", s.code + "", s.run_at)
+    if !replaced {
+        v.extensions.push(eng_clone_ext_info(&bundle.info))
     }
-    for ui in 0:bundle.user_styles.len {
-        u := &bundle.user_styles[ui]
-        v.add_user_style(u.pattern + "", u.css + "")
+    << true
+}
+
+pub fn (v $&WebView) unload_extension(name string) bool {
+    if name.len == 0 { << false }
+    $idx := -1
+    for i in 0:v.extensions.len {
+        if v.extensions[i].name == name {
+            idx = i
+            <-
+        }
     }
-    for rti in 0:bundle.routes.len {
-        rt := &bundle.routes[rti]
-        v.register_route(rt.prefix + "", rt.mime + "", rt.body + "")
+    if idx < 0 { << false }
+    eng_strip_ext_owned_from_webview(v, &name)
+    $next := []EngineExtensionInfo{}
+    for i in 0:v.extensions.len {
+        if i != idx {
+            next.push(eng_clone_ext_info(&v.extensions[i]))
+        }
     }
-    v.extensions.push(eng_clone_ext_info(&bundle.info))
+    v.extensions = next
+    << true
+}
+
+pub fn (v $&WebView) set_extension_enabled(name string, enabled bool, out_err $&string) bool {
+    *out_err = ""
+    if name.len == 0 {
+        *out_err = "missing extension name"
+        << false
+    }
+    $idx := -1
+    for i in 0:v.extensions.len {
+        if v.extensions[i].name == name {
+            idx = i
+            <-
+        }
+    }
+    if idx < 0 {
+        *out_err = "extension not found"
+        << false
+    }
+    if !enabled {
+        eng_strip_ext_owned_from_webview(v, &name)
+        v.extensions[idx].enabled = false
+        << true
+    }
+    $ok := false
+    rdir := v.extensions[idx].root_dir + ""
+    bundle := eng_load_extension_bundle(rdir, $&ok, out_err)
+    if !ok { << false }
+    eng_strip_ext_owned_from_webview(v, &name)
+    eng_apply_bundle_to_webview(v, &bundle)
+    v.extensions[idx] = eng_clone_ext_info(&bundle.info)
+    v.extensions[idx].enabled = true
+    << true
+}
+
+pub fn (v $&WebView) reload_extension(name string, out_err $&string) bool {
+    *out_err = ""
+    if name.len == 0 {
+        *out_err = "missing extension name"
+        << false
+    }
+    $idx := -1
+    for i in 0:v.extensions.len {
+        if v.extensions[i].name == name {
+            idx = i
+            <-
+        }
+    }
+    if idx < 0 {
+        *out_err = "extension not found"
+        << false
+    }
+    was_enabled := v.extensions[idx].enabled
+    rdir := v.extensions[idx].root_dir + ""
+    $ok := false
+    bundle := eng_load_extension_bundle(rdir, $&ok, out_err)
+    if !ok { << false }
+    eng_strip_ext_owned_from_webview(v, &name)
+    if was_enabled {
+        eng_apply_bundle_to_webview(v, &bundle)
+    }
+    v.extensions[idx] = eng_clone_ext_info(&bundle.info)
+    v.extensions[idx].enabled = was_enabled
     << true
 }
 

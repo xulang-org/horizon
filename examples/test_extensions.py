@@ -271,6 +271,45 @@ def verify_browser_shell_mode(binary: str, sample_ext: Path, tmp: Path) -> None:
     )
     assert bad.returncode != 0, "Expected non-zero exit for invalid extension in browser shell"
 
+    # Full browser shell --offline parity (app:// route 200, policy block 403, uncached remote 503)
+    off_app = run_cli(
+        binary,
+        ["--headless", "--offline", "--load-extension", str(sample_ext), "--dump-diag-json", "app://ext-demo/index.html"],
+    )
+    assert off_app.returncode == 0, off_app.stderr
+    assert parse_last_json_line(off_app.stdout)["status_code"] == 200
+
+    off_blk = run_cli(
+        binary,
+        ["--headless", "--offline", "--load-extension", str(sample_ext), "--dump-diag-json", "https://blocked.ext.test/ad"],
+    )
+    assert off_blk.returncode == 0, off_blk.stderr
+    assert parse_last_json_line(off_blk.stdout)["status_code"] == 403
+
+    off_miss = run_cli(
+        binary,
+        ["--headless", "--offline", "--dump-diag-json", "https://uncached.offline.test/page"],
+    )
+    assert off_miss.returncode == 0, off_miss.stderr
+    miss_diag = parse_last_json_line(off_miss.stdout)
+    assert miss_diag["status_code"] == 503 and miss_diag["remote_ip"] == "offline-mode", miss_diag
+
+    # Full browser shell --profile-dir persistence across two launches
+    sh_prof = tmp / "shell_prof"
+    sh_prof.mkdir()
+    run1 = run_cli(
+        binary,
+        ["--headless", "--profile-dir", str(sh_prof), "--load-extension", str(sample_ext), "horizon://home"],
+    )
+    assert run1.returncode == 0, run1.stderr
+    assert (sh_prof / "extensions.tsv").is_file()
+    run2 = run_cli(
+        binary,
+        ["--headless", "--profile-dir", str(sh_prof), "--dump-diag-json", "app://ext-demo/index.html"],
+    )
+    assert run2.returncode == 0, run2.stderr
+    assert parse_last_json_line(run2.stdout)["status_code"] == 200
+
 
 def verify_stdio_rpc_mode(binary: str, sample_ext: Path, ext2: Path, tmp: Path) -> None:
     # Failing startup extension must fail cleanly without printing non-JSON noise on stdout
@@ -325,10 +364,51 @@ def verify_stdio_rpc_mode(binary: str, sample_ext: Path, ext2: Path, tmp: Path) 
         # Dynamic load of invalid extension returns ok=false without crashing the daemon
         err_resp = cli.call("load_extension", {"page_id": priv_pid, "dir": str(tmp / "nope")}, expect_ok=False)
         assert "error" in err_resp
+
+        # M10 lifecycle RPC: set_extension_enabled (disable/re-enable), reload_extension (hot-reload), unload_extension
+        dis = cli.call("set_extension_enabled", {"page_id": priv_pid, "name": "horizon-rel-ext", "enabled": False})
+        assert dis["updated"] is True and dis["extension"]["enabled"] is False
+        dis_nav = cli.call("navigate", {"page_id": priv_pid, "url": "app://rel-test/index.html"})
+        assert dis_nav["status_code"] == 400
+
+        (ext2 / "end.js").write_text("window.__ext_seq = (window.__ext_seq || '') + 'E2';", encoding="utf-8")
+        en = cli.call("set_extension_enabled", {"page_id": priv_pid, "name": "horizon-rel-ext", "enabled": True})
+        assert en["updated"] is True and en["extension"]["enabled"] is True
+        cli.call("navigate", {"page_id": priv_pid, "url": "app://rel-test/index.html"})
+        assert cli.call("eval_js", {"page_id": priv_pid, "code": "window.__ext_seq"})["result"] == "SPE2"
+
+        (ext2 / "end.js").write_text("window.__ext_seq = (window.__ext_seq || '') + 'E3';", encoding="utf-8")
+        rl = cli.call("reload_extension", {"page_id": priv_pid, "name": "horizon-rel-ext"})
+        assert rl["reloaded"] is True and rl["extension"]["enabled"] is True
+        cli.call("navigate", {"page_id": priv_pid, "url": "app://rel-test/index.html"})
+        assert cli.call("eval_js", {"page_id": priv_pid, "code": "window.__ext_seq"})["result"] == "SPE3"
+
+        unl = cli.call("unload_extension", {"page_id": priv_pid, "name": "horizon-rel-ext"})
+        assert unl["unloaded"] is True
+        assert cli.call("list_extensions", {"page_id": priv_pid})["extensions"] == []
         assert cli.call("ping")["pong"] is True
     finally:
         rc = cli.close()
     assert rc == 0, f"RPC daemon exited with {rc}"
+
+    # M10 RPC profile persistence across two --serve-stdio sessions
+    rpc_prof = tmp / "rpc_prof"
+    rpc_prof.mkdir()
+    c_save = RpcClient(binary, extra_args=["--profile-dir", str(rpc_prof)])
+    try:
+        c_save.call("load_extension", {"dir": str(sample_ext)})
+        c_save.call("sync_context")
+    finally:
+        assert c_save.close() == 0
+    assert (rpc_prof / "extensions.tsv").is_file()
+
+    c_re = RpcClient(binary, extra_args=["--profile-dir", str(rpc_prof)])
+    try:
+        exts_re = c_re.call("list_extensions")["extensions"]
+        assert any(e["name"] == "horizon-sample-ext" and e["enabled"] is True for e in exts_re), exts_re
+        assert c_re.call("navigate", {"url": "app://ext-demo/index.html"})["status_code"] == 200
+    finally:
+        assert c_re.close() == 0
 
 
 def main() -> int:
