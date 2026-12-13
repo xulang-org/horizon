@@ -20,14 +20,12 @@ else
 HOST_BIN := build/horizon
 endif
 
-APP_SRCS := $(shell find . -maxdepth 3 -name '*.xu' ! -path './tests/*' ! -name '*_test.xu') xu.xun
-HOST_XUOS_ROOT ?= $(abspath ../xuos)
-XUOS_SYS_SRCS := $(wildcard $(HOST_XUOS_ROOT)/sys/*.xu)
+APP_SRCS := $(shell find . -maxdepth 3 -name '*.xu' ! -path './tests/*' ! -path './examples/*' ! -name '*_test.xu') xu.xun
 
 URL ?= horizon://home
 OUT ?= build/screenshot.png
 
-.PHONY: all build run smoke screenshot test check macos-arm64 macos-x64 linux-x64 windows-x64 xuos-x64 xuos-arm64 all-targets clean
+.PHONY: all build run smoke screenshot test example check macos-arm64 macos-x64 linux-x64 windows-x64 xuos-x64 xuos-arm64 all-targets clean
 
 all: build
 
@@ -48,6 +46,9 @@ screenshot: $(HOST_BIN)
 
 test:
 	$(XU) run tests/browser_test.xu
+
+example:
+	$(XU) run examples/embed_webview.xu
 
 check:
 	$(XU) check --target=macos-arm64 .
@@ -78,12 +79,12 @@ build/horizon-windows-x64.exe: $(APP_SRCS)
 	$(XU) build --target=windows-x64 . -o $@
 
 xuos-x64: build/horizon.xex
-build/horizon.xex: $(APP_SRCS) $(XUOS_SYS_SRCS)
+build/horizon.xex: $(APP_SRCS)
 	@mkdir -p build
 	$(XU) build --target=xuos-x64 . -o $@
 
 xuos-arm64: build/horizon-arm64.xex
-build/horizon-arm64.xex: $(APP_SRCS) $(XUOS_SYS_SRCS)
+build/horizon-arm64.xex: $(APP_SRCS)
 	@mkdir -p build
 	$(XU) build --target=xuos-arm64 . -o $@
 

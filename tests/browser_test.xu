@@ -10,6 +10,7 @@ hwasm #"github.com/xulang-org/horizon/wasm"
 hnet #"github.com/xulang-org/horizon/net"
 hstyle #"github.com/xulang-org/horizon/style"
 hjs #"github.com/xulang-org/horizon/js"
+hengine #"github.com/xulang-org/horizon/engine"
 hbrowser #"github.com/xulang-org/horizon/browser"
 #compress/brotli
 #compress/flate
@@ -10586,6 +10587,105 @@ fn suite_m0_security_and_hardening(fails $&int) {
     t_check("m0.webrtc_dtls_srtp_ice_and_cap", dtls_ok && srtp_ok && rtc_v.kind == hjs.JS_STR && rtc_v.s == "true|true", fails)
 }
 
+fn suite_m1_engine_and_platform(fails $&int) {
+    // 1. Platform caps contract
+    caps := hplat.platform_caps()
+    caps_ok := caps.os_name.len > 0 && caps.os_name != "unknown" &&
+        (caps.is_hosted != caps.is_xuos) &&
+        caps.default_max_atlas >= 2048 && caps.default_img_cache_slots >= 128 &&
+        (caps.has_left_window_controls == hplat.platform_has_left_controls())
+    t_check("m1.platform_caps_contract", caps_ok, fails)
+
+    // 2. Embeddable WebView load_html, JS eval, text_content, diagnostics, and close
+    $cfg := hengine.engine_config_default()
+    cfg.viewport_w = 640
+    cfg.viewport_h = 360
+    cfg.dark_mode = false
+    $wv := hengine.webview_new(cfg)
+    wv.load_html("app://m1-doc", &(
+        "<!doctype html><html><head><title>Initial</title></head><body>" +
+        "<div id='box'>Alpha</div>" +
+        "<script>document.getElementById('box').textContent = 'Beta'; document.title = 'Updated';</script>" +
+        "</body></html>"
+    ))
+    ev_out := wv.eval_js(&"document.getElementById('box').textContent = 'Gamma'; document.getElementById('box').textContent;")
+    wv.layout()
+    diag := wv.diagnostics()
+    txt := wv.text_content()
+    diag_ok := ev_out == "Gamma" && diag.url == "app://m1-doc" && diag.dom_nodes > 0 && diag.scripts_ran > 0 && diag.lines > 0 && hcore.br_index_of(&txt, "Gamma", 0) >= 0
+    wv.close()
+    t_check("m1.engine_webview_load_js_and_diag", diag_ok, fails)
+
+    // 3. Virtual routes and history back/forward
+    $wv_rt := hengine.webview_new(hengine.engine_config_default())
+    wv_rt.register_route("app://home", "text/html", "<html><head><title>HomeRoute</title></head><body><h1>Home</h1></body></html>")
+    wv_rt.register_route("app://about", "text/html", "<html><head><title>AboutRoute</title></head><body><h1>About</h1></body></html>")
+    nav1 := wv_rt.navigate("app://home")
+    nav2 := wv_rt.navigate("app://about")
+    bk1 := wv_rt.can_go_back() && !wv_rt.can_go_forward() && wv_rt.go_back() && wv_rt.current_url() == "app://home"
+    fw1 := wv_rt.can_go_forward() && wv_rt.go_forward() && wv_rt.current_url() == "app://about"
+    wv_rt.close()
+    t_check("m1.engine_virtual_routes_and_history", nav1 && nav2 && bk1 && fw1, fails)
+
+    // 4. Private isolation, offline policy, and file:// traversal block in WebView
+    $cfg_priv := hengine.engine_config_default()
+    cfg_priv.is_private = true
+    cfg_priv.enable_net = false
+    $wv_priv := hengine.webview_new(cfg_priv)
+    wv_priv.load_html("https://m1-priv.example/", &"<html><body></body></html>")
+    _ := wv_priv.eval_js(&"localStorage.setItem('m1k', 'secret');")
+    p1 := wv_priv.eval_js(&"localStorage.getItem('m1k') === 'secret';")
+    net_blocked := !wv_priv.navigate("https://example.com/") && wv_priv.last_err == "network disabled"
+    trav_blocked := !wv_priv.navigate("file:///etc/../passwd") && wv_priv.status_code == 403
+    wv_priv.close()
+
+    $wv_pub := hengine.webview_new(hengine.engine_config_default())
+    wv_pub.load_html("https://m1-priv.example/", &"<html><body></body></html>")
+    p2 := wv_pub.eval_js(&"localStorage.getItem('m1k') === null;")
+    wv_pub.close()
+    t_check("m1.engine_private_and_offline_policy", p1 == "true" && p2 == "true" && net_blocked && trav_blocked, fails)
+
+    // 5. Layout, hit_test_href, click navigation, and chrome-free render_to_raster
+    $fonts := hengine.engine_fonts_load(false) >>> (err) {
+        _ := err
+        t_check("m1.engine_layout_hittest_click_and_render", false, fails)
+        <<
+    }
+    hengine.engine_fonts_bind_svg($&fonts)
+    $cfg_ui := hengine.engine_config_default()
+    cfg_ui.viewport_w = 640
+    cfg_ui.viewport_h = 360
+    cfg_ui.dark_mode = true
+    $wv_ui := hengine.webview_new(cfg_ui)
+    wv_ui.register_route("app://start", "text/html",
+        "<!doctype html><html><head><title>Start</title><style>body{margin:16px;background:#10141f;color:#f8fafc;}" +
+        ".card{padding:12px;background:#1e293b;border:1px solid #334155;}a{color:#38bdf8;}</style></head><body>" +
+        "<div class='card'><h1>Card</h1><p><a href='app://next'>Go Next</a></p></div></body></html>"
+    )
+    wv_ui.register_route("app://next", "text/html", "<!doctype html><html><head><title>Next</title></head><body><h1>Arrived</h1></body></html>")
+    _ := wv_ui.navigate("app://start")
+    wv_ui.layout()
+
+    $raster := hplat.sw_raster_new(wv_ui.cfg.viewport_w, wv_ui.cfg.viewport_h)
+    wv_ui.render_to_raster($&raster, &fonts.fstack, $&fonts.fatlas, &fonts.mfstack, $&fonts.matlas)
+    pix_hash := raster.pixel_sample_hash()
+
+    $hx := -1
+    $hy := -1
+    for li in 0:wv_ui.lines.len {
+        if wv_ui.lines[li].links.len > 0 && wv_ui.lines[li].links[0].href == "app://next" {
+            hx = wv_ui.lines[li].x + wv_ui.lines[li].x_pad + 8
+            hy = wv_ui.lines[li].y + wv_ui.lines[li].h / 2
+            <-
+        }
+    }
+    got_href := wv_ui.hit_test_href(hx, hy)
+    clicked := wv_ui.click(hx, hy)
+    arrived := wv_ui.current_url() == "app://next" && wv_ui.page_title() == "Next"
+    wv_ui.close()
+    t_check("m1.engine_layout_hittest_click_and_render", pix_hash != 0 && got_href == "app://next" && clicked && arrived, fails)
+}
+
 fn main() int {
     $fails := 0
     suite_security_and_cookies($&fails)
@@ -10659,6 +10759,7 @@ fn main() int {
     suite_round40_css_grid_calc_logical_and_table_svg($&fails)
     suite_round41_github_profile_svg_borders_and_img_pct($&fails)
     suite_m0_security_and_hardening($&fails)
+    suite_m1_engine_and_platform($&fails)
     println("Total failed assertions: " + str(fails))
     if fails > 0 { << 1 }
     << 0

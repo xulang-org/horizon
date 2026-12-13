@@ -7,8 +7,10 @@ hgfx #"github.com/xulang-org/horizon/gfx"
 hdom #"github.com/xulang-org/horizon/dom"
 hnet #"github.com/xulang-org/horizon/net"
 himg #"github.com/xulang-org/horizon/img"
+hmedia #"github.com/xulang-org/horizon/media"
 hstyle #"github.com/xulang-org/horizon/style"
 hjs #"github.com/xulang-org/horizon/js"
+hengine #"github.com/xulang-org/horizon/engine"
 hbrowser #"github.com/xulang-org/horizon/browser"
 #os
 #strings
@@ -219,39 +221,7 @@ fn br_path_parent(p &string) string {
 }
 
 fn br_find_asset_path(name string) string {
-    h_dir := os.getenv("HORIZON_ASSETS")
-    if h_dir.len > 0 {
-        ch := br_join_path(&h_dir, &name)
-        if hplat.try_read(ch + "", "").len > 1000 { << ch }
-    }
-    env_dir := os.getenv("XUBROWSER_ASSETS")
-    if env_dir.len > 0 {
-        c := br_join_path(&env_dir, &name)
-        if hplat.try_read(c + "", "").len > 1000 { << c }
-    }
-    args := os.args()
-    if args.len > 0 && args[0].len > 0 {
-        exe_dir := br_path_parent(&args[0])
-        if exe_dir.len > 0 {
-            c1 := br_join_path(&exe_dir, &("assets/" + name))
-            if hplat.try_read(c1 + "", "").len > 1000 { << c1 }
-            up_dir := br_path_parent(&exe_dir)
-            if up_dir.len > 0 {
-                c2 := br_join_path(&up_dir, &("assets/" + name))
-                if hplat.try_read(c2 + "", "").len > 1000 { << c2 }
-            }
-        }
-    }
-    cands := [
-        "assets/" + name,
-        "../assets/" + name,
-        "../xuos/assets/" + name,
-        "/etc/" + name
-    ]
-    for ci in 0:cands.len {
-        if hplat.try_read(cands[ci] + "", "").len > 1000 { << cands[ci] + "" }
-    }
-    << "assets/" + name
+    << hplat.platform_find_asset(name)
 }
 
 fn try_write_tmp_denied() bool {
@@ -403,6 +373,7 @@ fn main() int {
     $win_h := hplat.SW_HEIGHT
     $cli_dpr := 1
     $dump_diag := false
+    $viewport_only := false
 
     if is_xuos {
         mode_str := hplat.try_read("/proc/mode", "interactive\n")
@@ -413,10 +384,13 @@ fn main() int {
         while ai < argv.len {
             arg := argv[ai] + ""
             if arg == "--help" || arg == "-h" {
-                println("Horizon — Multi-Platform Pure-Xu Web Browser")
+                println("Horizon — Multi-Platform Pure-Xu Web Browser & Engine")
                 println("Usage: horizon [options] [url]")
+                println("  --version               Print Horizon version and exit")
+                println("  --caps                  Print platform & media capabilities and exit")
                 println("  --smoke                 Verify initial render and exit")
                 println("  --headless              Run without opening a native window")
+                println("  --viewport-only         Render document via engine.WebView without browser chrome")
                 println("  --screenshot <path.png> Render URL headless and write PNG")
                 println("  --ticks <N>             Async/timer/WebRTC frames before screenshot (default 25)")
                 println("  --auto-close-ms <ms>    Automatically close native GUI window after ms")
@@ -427,10 +401,24 @@ fn main() int {
                 println("  --no-audio              Disable desktop audio stream")
                 println("  --dump-diag             Print DOM/CSS/JS/Media diagnostics in headless mode")
                 << 0
+            } else if arg == "--version" {
+                println("Horizon 0.2.0")
+                << 0
+            } else if arg == "--caps" {
+                pc := hplat.platform_caps()
+                println("os=" + pc.os_name + " hosted=" + hcore.aq_sel_s(pc.is_hosted, "1", "0") +
+                    " wasm_jit=" + hcore.aq_sel_s(pc.has_wasm_jit, "1", "0") +
+                    " win_ctrl=" + hcore.aq_sel_s(pc.has_left_window_controls, "left", "right") +
+                    " video_caps=" + str(hmedia.br_media_video_caps()) +
+                    " h264=" + hcore.aq_sel_s(hmedia.br_media_has_h264(), "1", "0") +
+                    " audio_bridge=" + hcore.aq_sel_s(hmedia.br_media_has_audio_bridge(), "1", "0"))
+                << 0
             } else if arg == "--smoke" {
                 is_smoke = true
             } else if arg == "--headless" {
                 is_headless = true
+            } else if arg == "--viewport-only" || arg == "--content-only" {
+                viewport_only = true
             } else if arg == "--light" {
                 boot_dark = false
             } else if arg == "--dark" {
@@ -521,6 +509,37 @@ fn main() int {
     hplat.aq_set_fb_size(win_w, win_h)
     eff_init_dpr := hcore.aq_sel_i(!is_xuos && (is_headless || shot_path.len > 0), cli_dpr, 1)
     hplat.aq_set_fb_dpr(eff_init_dpr)
+    if !is_xuos && viewport_only && (is_headless || shot_path.len > 0) {
+        $ka_vp := hnet.br_ka_pool_new()
+        hnet.br_ka_pool_bind($&ka_vp)
+        $ecfg := hengine.engine_config_default()
+        ecfg.viewport_w = win_w
+        ecfg.viewport_h = win_h
+        ecfg.dpr = eff_init_dpr
+        ecfg.dark_mode = boot_dark
+        $wv := hengine.webview_new(ecfg)
+        _ := wv.navigate(start_url + "")
+        for _ in 0:shot_ticks {
+            _ := wv.tick(30)
+        }
+        wv.layout()
+        if dump_diag {
+            ds := wv.diagnostics()
+            println("[DIAG] url=" + ds.url + " status=" + str(ds.status_code) + " ip=" + ds.remote_ip + " title=" + ds.title)
+            println("[DIAG] dom_nodes=" + str(ds.dom_nodes) + " scripts_ran=" + str(ds.scripts_ran) + " boxes=" + str(ds.boxes) + " lines=" + str(ds.lines) + " content_h=" + str(ds.content_h))
+        }
+        if shot_path.len > 0 {
+            if !wv.save_screenshot_png(&shot_path, &fstack, $&fatlas, &mfstack, $&matlas) {
+                wv.close()
+                hnet.br_ka_pool_unbind()
+                << 10
+            }
+            println("[HORIZON] saved viewport screenshot -> " + shot_path)
+        }
+        wv.close()
+        hnet.br_ka_pool_unbind()
+        << 0
+    }
     $raster := hplat.sw_raster_new(win_w * eff_init_dpr, win_h * eff_init_dpr)
     $d := hbrowser.br_host_new_ex(defer_init, start_url + "", !is_xuos, win_w, win_h)
     d.dark_mode = boot_dark

@@ -1,0 +1,348 @@
+@"github.com/xulang-org/horizon/engine"
+
+hcore #"github.com/xulang-org/horizon/core"
+hplat #"github.com/xulang-org/horizon/platform"
+hgfx #"github.com/xulang-org/horizon/gfx"
+himg #"github.com/xulang-org/horizon/img"
+hstyle #"github.com/xulang-org/horizon/style"
+#math
+#ui/font
+
+fn eng_draw_text_auto(
+    base *raw u32,
+    fstack &font.FontStack,
+    atl $&font.GlyphAtlas,
+    mfstack &font.FontStack,
+    matl $&font.GlyphAtlas,
+    use_mono bool,
+    tx f64,
+    ty f64,
+    sz f64,
+    fg int,
+    alpha int,
+    bold bool,
+    txt &string,
+    cx0 int,
+    cy0 int,
+    cx1 int,
+    cy1 int
+) f64 {
+    if use_mono {
+        << hgfx.aq_draw_text_span_clipped(base, mfstack, matl, tx, ty, sz, fg, alpha, bold, txt, cx0, cy0, cx1, cy1)
+    }
+    << hgfx.aq_draw_text_span_clipped(base, fstack, atl, tx, ty, sz, fg, alpha, bold, txt, cx0, cy0, cx1, cy1)
+}
+
+fn eng_text_width_auto(
+    fstack &font.FontStack,
+    atl $&font.GlyphAtlas,
+    mfstack &font.FontStack,
+    matl $&font.GlyphAtlas,
+    use_mono bool,
+    sz f64,
+    txt &string
+) f64 {
+    if use_mono { << hgfx.aq_text_width(mfstack, matl, sz, txt) }
+    << hgfx.aq_text_width(fstack, atl, sz, txt)
+}
+
+fn eng_render_line(
+    base *raw u32,
+    fstack &font.FontStack,
+    atl $&font.GlyphAtlas,
+    mfstack &font.FontStack,
+    matl $&font.GlyphAtlas,
+    ln $&hstyle.AqDomLine,
+    scroll_y int,
+    page_dark bool,
+    page_fg int,
+    page_bdr int,
+    page_link int,
+    vw int,
+    vh int
+) {
+    sy := ln.y - scroll_y
+    if sy + ln.h < 0 || sy >= vh { << }
+    $cx0 := 0
+    $cy0 := 0
+    $cx1 := vw
+    $cy1 := vh
+    if ln.has_clip {
+        cx0 = hcore.aq_max_i(cx0, ln.clip_x0)
+        cx1 = hcore.aq_min_i(cx1, ln.clip_x1)
+        cy0 = hcore.aq_max_i(cy0, ln.clip_y0 - scroll_y)
+        cy1 = hcore.aq_min_i(cy1, ln.clip_y1 - scroll_y)
+    }
+    if cx1 <= cx0 || cy1 <= cy0 { << }
+
+    if ln.box_pos > 0 && ln.has_bg {
+        rad := hstyle.br_sel_f(ln.box_pos == 1, f64(ln.radius), 0.0)
+        hgfx.aq_fill_rrect_clipped(base, f64(ln.x), f64(sy), f64(ln.w), f64(ln.h), rad, ln.box_bg, 245, cx0, cy0, cx1, cy1)
+        if ln.has_border && ln.box_pos == 1 {
+            hgfx.aq_stroke_rrect_clipped(base, f64(ln.x), f64(sy), f64(ln.w), f64(ln.h), f64(ln.radius), 1.0, ln.box_border, 220, cx0, cy0, cx1, cy1)
+        }
+    }
+
+    if ln.kind == hcore.BR_LINE_HR {
+        hy := sy + ln.h / 2
+        if hy >= cy0 && hy < cy1 {
+            hgfx.aq_fill_rrect_clipped(base, f64(ln.x), f64(hy), f64(ln.w), 1.0, 0.0, page_bdr, 220, cx0, cy0, cx1, cy1)
+        }
+        <<
+    }
+
+    txt := &ln.text
+    if txt.len == 0 { << }
+
+    is_mono := ln.kind == hcore.BR_LINE_CODE || ((ln.text_deco & 16) != 0)
+    $tx_line := ln.x + ln.x_pad
+    if ln.align == 1 || ln.align == 2 {
+        tw := int(eng_text_width_auto(fstack, atl, mfstack, matl, is_mono, ln.font_sz, txt) + 0.5)
+        avail := ln.w - ln.x_pad - ln.r_pad
+        if ln.align == 1 {
+            tx_line = ln.x + ln.x_pad + hcore.aq_max_i(0, (avail - tw) / 2)
+        } else {
+            tx_line = ln.x + ln.x_pad + hcore.aq_max_i(0, avail - tw)
+        }
+    }
+
+    $txt_fg := page_fg
+    if ln.has_fg { txt_fg = ln.fg }
+    else if ln.kind == hcore.BR_LINE_H1 { txt_fg = hcore.aq_sel_i(page_dark, 0xFFFFFF, 0x09090B) }
+    else if ln.kind == hcore.BR_LINE_H2 { txt_fg = hcore.aq_sel_i(page_dark, hcore.XU_SKY, 0x0F172A) }
+    else if ln.kind == hcore.BR_LINE_CODE { txt_fg = hcore.aq_sel_i(page_dark, hcore.XU_MINT, 0x0F172A) }
+
+    ty := f64(sy + (ln.h - int(ln.font_sz * 1.25)) / 2)
+    $cur_x := f64(tx_line)
+
+    if ln.spans.len == 0 && ln.links.len == 0 {
+        _ := eng_draw_text_auto(base, fstack, atl, mfstack, matl, is_mono, cur_x, ty, ln.font_sz, txt_fg, 255, ln.bold, txt, cx0, cy0, cx1, cy1)
+        <<
+    }
+
+    $pos := 0
+    $si := 0
+    $ki := 0
+    while pos < txt.len {
+        while si < ln.spans.len && ln.spans[si].x1 <= pos { si += 1 }
+        while ki < ln.links.len && ln.links[ki].x1 <= pos { ki += 1 }
+        $next := txt.len
+        $seg_fg := txt_fg
+        $seg_bold := ln.bold
+        $seg_mono := is_mono
+        $seg_bg := 0
+        $seg_has_bg := false
+        $is_link := false
+        $link_idx := -1
+        if si < ln.spans.len {
+            sp := &ln.spans[si]
+            if pos < sp.x0 {
+                if sp.x0 < next { next = sp.x0 }
+            } else {
+                if sp.x1 < next { next = sp.x1 }
+                if sp.has_fg { seg_fg = sp.fg }
+                if sp.bold { seg_bold = true }
+                if sp.is_mono { seg_mono = true }
+                if sp.has_bg {
+                    seg_bg = sp.bg
+                    seg_has_bg = true
+                }
+            }
+        }
+        if ki < ln.links.len {
+            lk := &ln.links[ki]
+            if pos < lk.x0 {
+                if lk.x0 < next { next = lk.x0 }
+            } else {
+                if lk.x1 < next { next = lk.x1 }
+                is_link = true
+                link_idx = ki
+                if !seg_has_bg { seg_fg = page_link }
+            }
+        }
+        if next <= pos { next = txt.len }
+        sub := (*txt)[pos:next]
+        $draw_w := 0.0
+        if seg_has_bg {
+            w0 := eng_text_width_auto(fstack, atl, mfstack, matl, seg_mono, ln.font_sz, &sub)
+            hgfx.aq_fill_rrect_clipped(base, cur_x, ty - 2.0, w0 + 4.0, ln.font_sz + 4.0, 4.0, seg_bg, 238, cx0, cy0, cx1, cy1)
+            cur_x += 2.0
+            draw_w = eng_draw_text_auto(base, fstack, atl, mfstack, matl, seg_mono, cur_x, ty, ln.font_sz, seg_fg, 255, seg_bold, &sub, cx0, cy0, cx1, cy1)
+            cur_x += 2.0
+        } else {
+            draw_w = eng_draw_text_auto(base, fstack, atl, mfstack, matl, seg_mono, cur_x, ty, ln.font_sz, seg_fg, 255, seg_bold, &sub, cx0, cy0, cx1, cy1)
+        }
+        if is_link {
+            hgfx.aq_fill_rrect_clipped(base, cur_x, ty + ln.font_sz + 1.0, math.max(1.0, draw_w), 1.0, 0.0, seg_fg, 210, cx0, cy0, cx1, cy1)
+            if link_idx >= 0 && link_idx < ln.links.len {
+                ln.links[link_idx].px0 = int(cur_x) - tx_line
+                ln.links[link_idx].px1 = int(cur_x + draw_w) - tx_line
+            }
+        }
+        cur_x += draw_w
+        pos = next
+    }
+}
+
+pub fn (v $&WebView) render_to_buffer(
+    base *raw u32,
+    fstack &font.FontStack,
+    atl $&font.GlyphAtlas,
+    mfstack &font.FontStack,
+    matl $&font.GlyphAtlas
+) {
+    v.layout()
+    vw := hcore.aq_max_i(64, v.cfg.viewport_w)
+    vh := hcore.aq_max_i(64, v.cfg.viewport_h)
+    prev_w := hplat.aq_fb_w()
+    prev_h := hplat.aq_fb_h()
+    prev_dpr := hplat.aq_fb_dpr()
+    hplat.aq_set_fb_size(vw, vh)
+    hplat.aq_set_fb_dpr(v.cfg.dpr)
+
+    $page_dark := v.page_dark
+    if v.page_bg_rgb >= 0 {
+        pr := (v.page_bg_rgb >> 16) & 255
+        pg := (v.page_bg_rgb >> 8) & 255
+        pb := v.page_bg_rgb & 255
+        page_dark = (pr * 299 + pg * 587 + pb * 114) < 128000
+    }
+    page_bg := hcore.aq_sel_i(v.page_bg_rgb >= 0, v.page_bg_rgb, hcore.aq_sel_i(page_dark, 0x0A090E, 0xFFFFFF))
+    page_fg := hcore.aq_sel_i(page_dark, hcore.XU_DARK_TEXT, 0x1E293B)
+    page_bdr := hcore.aq_sel_i(page_dark, hcore.XU_DARK_BORDER, 0xCBD5E1)
+    page_link := hcore.aq_sel_i(page_dark, 0x60A5FA, 0x2563EB)
+
+    hgfx.aq_fill_rrect(base, 0.0, 0.0, f64(vw), f64(vh), 0.0, page_bg, 255)
+
+    for bi in 0:v.boxes.len {
+        bx := &v.boxes[bi]
+        if bx.w <= 0 || bx.h <= 0 || bx.alpha <= 0 { -> }
+        sy := bx.y - v.scroll_y
+        if sy + bx.h < -32 || sy >= vh + 32 || bx.x + bx.w < 0 || bx.x >= vw { -> }
+        $cx0 := 0
+        $cy0 := 0
+        $cx1 := vw
+        $cy1 := vh
+        if bx.has_clip {
+            cx0 = hcore.aq_max_i(cx0, bx.clip_x0)
+            cx1 = hcore.aq_min_i(cx1, bx.clip_x1)
+            cy0 = hcore.aq_max_i(cy0, bx.clip_y0 - v.scroll_y)
+            cy1 = hcore.aq_min_i(cy1, bx.clip_y1 - v.scroll_y)
+        }
+        if cx1 <= cx0 || cy1 <= cy0 { -> }
+        if bx.has_shadow && bx.sh_alpha > 0 {
+            hgfx.aq_box_shadow_clipped(
+                base, f64(bx.x), f64(sy), f64(bx.w), f64(bx.h),
+                f64(bx.radius), bx.sh_dx, bx.sh_dy,
+                hcore.aq_clamp_i(bx.sh_blur, 0, 64), bx.sh_spread,
+                bx.sh_rgb, hcore.aq_clamp_i(bx.sh_alpha, 0, 220),
+                bx.alpha, bx.has_bg && bx.alpha >= 255, cx0, cy0, cx1, cy1
+            )
+        }
+        if bx.has_bg {
+            if bx.has_grad2 {
+                hgfx.aq_fill_rrect_grad_ex_clipped(
+                    base, f64(bx.x), f64(sy), f64(bx.w), f64(bx.h),
+                    f64(bx.radius), bx.bg, bx.bg_grad2, bx.bg_grad3, bx.has_grad3,
+                    bx.grad_angle, bx.alpha, cx0, cy0, cx1, cy1
+                )
+            } else {
+                hgfx.aq_fill_rrect_clipped(base, f64(bx.x), f64(sy), f64(bx.w), f64(bx.h), f64(bx.radius), bx.bg, bx.alpha, cx0, cy0, cx1, cy1)
+            }
+        }
+        if bx.bg_img_cidx >= 0 && bx.bg_img_cidx < v.img_cache.len && bx.bg_img_w > 0 && bx.bg_img_h > 0 {
+            bgi := bx.bg_img_cidx
+            c := &v.img_cache[bgi]
+            if c.ok {
+                bg_y := bx.bg_img_y - v.scroll_y
+                himg.aq_blit_rgba_sprite_transformed_clipped_ex(
+                    base, &c.pixels, c.w, c.h,
+                    f64(bx.bg_img_x) + f64(bx.bg_img_w) * 0.5,
+                    f64(bg_y) + f64(bx.bg_img_h) * 0.5,
+                    f64(bx.bg_img_w), f64(bx.bg_img_h),
+                    0.0, bx.alpha,
+                    hcore.aq_max_i(cx0, bx.x), hcore.aq_max_i(cy0, sy),
+                    hcore.aq_min_i(cx1, bx.x + bx.w), hcore.aq_min_i(cy1, sy + bx.h),
+                    bx.radius, c.is_opaque
+                )
+            }
+        }
+        if bx.has_border {
+            bw_t := hcore.aq_sel_i((bx.border_widths & 15) > 0, bx.border_widths & 15, 1)
+            hgfx.aq_stroke_rrect_clipped(base, f64(bx.x), f64(sy), f64(bx.w), f64(bx.h), f64(bx.radius), f64(bw_t), bx.border, hcore.aq_clamp_i(bx.alpha, 16, 255), cx0, cy0, cx1, cy1)
+        }
+    }
+
+    for bri in 0:v.bars.len {
+        br := &v.bars[bri]
+        sy := br.y - v.scroll_y
+        if sy + br.h < 0 || sy >= vh || br.w <= 0 || br.h <= 0 { -> }
+        hgfx.aq_fill_rrect_clipped(base, f64(br.x), f64(sy), f64(br.w), f64(br.h), f64(br.h) * 0.5, br.track_rgb, 255, 0, 0, vw, vh)
+        fw := int(f64(br.w) * math.max(0.0, math.min(1.0, br.pct / 100.0)))
+        if fw > 0 {
+            hgfx.aq_fill_rrect_clipped(base, f64(br.x), f64(sy), f64(fw), f64(br.h), f64(br.h) * 0.5, br.fill_rgb, 255, 0, 0, vw, vh)
+        }
+    }
+
+    for ii in 0:v.imgs.len {
+        im := &v.imgs[ii]
+        sy := im.y - v.scroll_y
+        cidx := im.cache_idx
+        if cidx < 0 || cidx >= v.img_cache.len || !v.img_cache[cidx].ok { -> }
+        c := &v.img_cache[cidx]
+        dw := hcore.aq_sel_i(im.w > 0, im.w, c.w)
+        dh := hcore.aq_sel_i(im.h > 0, im.h, c.h)
+        if dw <= 0 || dh <= 0 || sy + dh < 0 || sy >= vh { -> }
+        $cx0 := 0
+        $cy0 := 0
+        $cx1 := vw
+        $cy1 := vh
+        if im.has_clip {
+            cx0 = hcore.aq_max_i(cx0, im.clip_x0)
+            cx1 = hcore.aq_min_i(cx1, im.clip_x1)
+            cy0 = hcore.aq_max_i(cy0, im.clip_y0 - v.scroll_y)
+            cy1 = hcore.aq_min_i(cy1, im.clip_y1 - v.scroll_y)
+        }
+        if cx1 > cx0 && cy1 > cy0 {
+            himg.aq_blit_rgba_sprite_transformed_clipped_ex(
+                base, &c.pixels, c.w, c.h,
+                f64(im.x) + f64(dw) * 0.5, f64(sy) + f64(dh) * 0.5,
+                f64(dw), f64(dh), 0.0, 255,
+                cx0, cy0, cx1, cy1, im.radius, c.is_opaque
+            )
+        }
+    }
+
+    for li in 0:v.lines.len {
+        eng_render_line(base, fstack, atl, mfstack, matl, $&v.lines[li], v.scroll_y, page_dark, page_fg, page_bdr, page_link, vw, vh)
+    }
+
+    hplat.aq_set_fb_size(prev_w, prev_h)
+    hplat.aq_set_fb_dpr(prev_dpr)
+}
+
+pub fn (v $&WebView) render_to_raster(
+    raster $&hplat.SwRaster,
+    fstack &font.FontStack,
+    atl $&font.GlyphAtlas,
+    mfstack &font.FontStack,
+    matl $&font.GlyphAtlas
+) {
+    base := raster.pix_ptr()
+    v.render_to_buffer(base, fstack, atl, mfstack, matl)
+}
+
+pub fn (v $&WebView) save_screenshot_png(
+    path &string,
+    fstack &font.FontStack,
+    atl $&font.GlyphAtlas,
+    mfstack &font.FontStack,
+    matl $&font.GlyphAtlas
+) bool {
+    v.layout()
+    pw := hcore.aq_max_i(64, v.cfg.viewport_w) * hcore.aq_clamp_i(v.cfg.dpr, 1, 2)
+    ph := hcore.aq_max_i(64, v.cfg.viewport_h) * hcore.aq_clamp_i(v.cfg.dpr, 1, 2)
+    $raster := hplat.sw_raster_new(pw, ph)
+    v.render_to_raster($&raster, fstack, atl, mfstack, matl)
+    << hplat.host_desktop_save_png($&raster, path)
+}
