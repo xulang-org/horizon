@@ -512,13 +512,94 @@ fn eng_run_scripts(v $&WebView, base_url &string) {
     hjs.br_sync_vm_imgs_out($&v.js_vm, $&v.img_cache)
 }
 
+fn eng_push_ext_css(v $&WebView, css &string) {
+    if css.len == 0 { << }
+    for ci in 0:v.js_vm.ext_css_texts.len {
+        if v.js_vm.ext_css_texts[ci] == *css { << }
+    }
+    v.js_vm.ext_css_texts.push(*css + "")
+}
+
+fn eng_sync_css_imports(v $&WebView, css &string, sheet_url &string, visited $&[]string, depth int) {
+    if depth >= 4 || css.len == 0 || hcore.br_index_of_ci(css, "@import", 0) < 0 { << }
+    imps := hstyle.br_css_extract_imports(css)
+    vw := hcore.aq_max_i(64, v.cfg.viewport_w)
+    vh := hcore.aq_max_i(64, v.cfg.viewport_h)
+    for ii in 0:imps.len {
+        imp := &imps[ii]
+        if imp.supports.len > 0 && !hstyle.br_eval_supports_cond(&imp.supports, 0) { -> }
+        if imp.media.len > 0 && !hstyle.br_eval_media_query_vh(&imp.media, v.page_dark, vw, vh) { -> }
+        u_low := hcore.br_to_lower_ascii(&imp.url)
+        if hcore.aq_starts_with(&u_low, "data:") {
+            if hjs.js_vm_csp_allows_url(&v.js_vm, "style-src", &imp.url) {
+                sub := hnet.br_decode_data_uri_asset(&imp.url)
+                if sub.len > 0 {
+                    eng_sync_css_imports(v, &sub, sheet_url, visited, depth + 1)
+                }
+            }
+            ->
+        }
+        $res_u := hcore.br_resolve_url(sheet_url, &imp.url)
+        if res_u.len == 0 && eng_match_route(&v.routes, &imp.url) >= 0 {
+            res_u = imp.url + ""
+        }
+        if res_u.len == 0 { -> }
+        $seen := false
+        for vi in 0:visited.len {
+            if visited[vi] == res_u {
+                seen = true
+                <-
+            }
+        }
+        if seen { -> }
+        visited.push(res_u + "")
+        ri := eng_match_route(&v.routes, &res_u)
+        if ri >= 0 {
+            sub := v.routes[ri].body + ""
+            himg.br_cache_store_raw($&v.img_cache, "raw:" + res_u, sub + "")
+            if sub.len > 0 {
+                eng_sync_css_imports(v, &sub, &res_u, visited, depth + 1)
+                $wrapped := sub + ""
+                if imp.layer.len > 0 {
+                    if imp.layer == "__anon" { wrapped = "@layer {\n" + wrapped + "\n}" }
+                    else { wrapped = "@layer " + imp.layer + " {\n" + wrapped + "\n}" }
+                }
+                if imp.media.len > 0 {
+                    wrapped = "@media " + imp.media + " {\n" + wrapped + "\n}"
+                }
+                eng_push_ext_css(v, &wrapped)
+            }
+        } else if hcore.br_is_remote_url(&res_u) {
+            $cs_hdrs := ""
+            if !hjs.js_vm_csp_allows_url(&v.js_vm, "style-src", &res_u) || !eng_eval_net_policy(&v.net_rules, &res_u, $&cs_hdrs) {
+                himg.br_cache_store_raw($&v.img_cache, "raw:" + res_u, "")
+                if !v.cfg.is_private {
+                    hnet.br_push_net_log($&v.net_log, hcore.AqNetLogEntry{
+                        method: "GET", url: hnet.br_strip_url_userinfo(&res_u),
+                        status: 403, remote_ip: "policy-blocked", bytes: 0,
+                        hops: 0, set_ck_cnt: 0, has_auth: false, tls_verified: false
+                    })
+                }
+            } else if !v.cfg.enable_net {
+                himg.br_cache_store_raw($&v.img_cache, "raw:" + res_u, "")
+            }
+        }
+    }
+}
+
 fn eng_sync_subresources(v $&WebView, base_url &string) {
     for ri in 0:v.routes.len {
         himg.br_cache_store_raw($&v.img_cache, "raw:" + v.routes[ri].prefix, v.routes[ri].body + "")
     }
+    $css_vis := []string{}
     for ni in 0:v.js_vm.dom.nodes.len {
         tag_l := hcore.br_to_lower_ascii(&v.js_vm.dom.nodes[ni].tag)
-        if tag_l == "link" {
+        if tag_l == "style" {
+            stxt := hdom.js_dom_get_text(&v.js_vm.dom, ni)
+            if stxt.len > 0 && hcore.br_index_of_ci(&stxt, "@import", 0) >= 0 {
+                eng_sync_css_imports(v, &stxt, base_url, $&css_vis, 0)
+            }
+        } else if tag_l == "link" {
             lrel := hcore.br_to_lower_ascii(&hdom.js_dom_get_attr(&v.js_vm.dom, ni, "rel"))
             if hcore.br_index_of(&lrel, "stylesheet", 0) < 0 { -> }
             href := strings.trim_space(&hdom.js_dom_get_attr(&v.js_vm.dom, ni, "href"))
@@ -533,14 +614,8 @@ fn eng_sync_subresources(v $&WebView, base_url &string) {
                 sheet := v.routes[ri].body + ""
                 himg.br_cache_store_raw($&v.img_cache, "raw:" + res_u, sheet + "")
                 if sheet.len > 0 {
-                    $dup_c := false
-                    for ci in 0:v.js_vm.ext_css_texts.len {
-                        if v.js_vm.ext_css_texts[ci] == sheet {
-                            dup_c = true
-                            <-
-                        }
-                    }
-                    if !dup_c { v.js_vm.ext_css_texts.push(sheet + "") }
+                    eng_sync_css_imports(v, &sheet, &res_u, $&css_vis, 0)
+                    eng_push_ext_css(v, &sheet)
                 }
             } else if hcore.br_is_remote_url(&res_u) {
                 $cs_hdrs := ""
@@ -1334,6 +1409,7 @@ pub fn (v $&WebView) tick(dt_ms int) bool {
 pub fn (v $&WebView) layout() {
     if !v.layout_dirty { << }
     vw := hcore.aq_max_i(64, v.cfg.viewport_w)
+    vh := hcore.aq_max_i(64, v.cfg.viewport_h)
     zp := hcore.aq_clamp_i(v.cfg.zoom_pct, 50, 200)
     $out_ttl := v.title + ""
     $out_base := v.base_href + ""
@@ -1346,11 +1422,12 @@ pub fn (v $&WebView) layout() {
     v.anchor_ys = []int{}
     v.keyframes = []hstyle.BrKeyframeRule{}
     v.motions = []hstyle.BrMotionNode{}
-    ch := hstyle.br_layout_live_dom_ex(
+    ch := hstyle.br_layout_live_dom_vh(
         $&v.js_vm.dom,
         &v.url,
         v.url + "",
         vw,
+        vh,
         v.page_dark,
         zp,
         $&v.img_cache,

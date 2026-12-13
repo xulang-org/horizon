@@ -1791,7 +1791,12 @@ fn js_cs_parse_css_block_into(css &string, cur_mqs &[]string, sh $&JsCsParsedShe
                     sh.has_media = true
                 }
                 js_cs_parse_css_block_into(&blk_s, &next_mqs, sh, depth + 1)
-            } else if hcore.aq_starts_with(&sel_l, "@supports") || hcore.aq_starts_with(&sel_l, "@layer") {
+            } else if hcore.aq_starts_with(&sel_l, "@supports") {
+                sq := strings.trim_space(&sel_s[9:sel_s.len])
+                if sq.len == 0 || hstyle.br_eval_supports_cond(&sq, 0) {
+                    js_cs_parse_css_block_into(&blk_s, cur_mqs, sh, depth + 1)
+                }
+            } else if hcore.aq_starts_with(&sel_l, "@layer") {
                 js_cs_parse_css_block_into(&blk_s, cur_mqs, sh, depth + 1)
             }
             ->
@@ -1833,6 +1838,38 @@ fn js_cs_parse_css_block_into(css &string, cur_mqs &[]string, sh $&JsCsParsedShe
     }
 }
 
+fn js_cs_expand_data_imports(css &string, depth int) string {
+    if depth >= 4 || css.len == 0 || hcore.br_index_of_ci(css, "@import", 0) < 0 {
+        << *css + ""
+    }
+    imps := hstyle.br_css_extract_imports(css)
+    if imps.len == 0 { << *css + "" }
+    $prefix := ""
+    for ii in 0:imps.len {
+        imp := &imps[ii]
+        if imp.supports.len > 0 && !hstyle.br_eval_supports_cond(&imp.supports, 0) { -> }
+        u_low := hcore.br_to_lower_ascii(&imp.url)
+        if !hcore.aq_starts_with(&u_low, "data:") { -> }
+        sub := hnet.br_decode_data_uri_asset(&imp.url)
+        if sub.len == 0 { -> }
+        $expanded := js_cs_expand_data_imports(&sub, depth + 1)
+        if imp.layer.len > 0 {
+            if imp.layer == "__anon" {
+                expanded = "@layer {\n" + expanded + "\n}"
+            } else {
+                expanded = "@layer " + imp.layer + " {\n" + expanded + "\n}"
+            }
+        }
+        if imp.media.len > 0 {
+            expanded = "@media " + imp.media + " {\n" + expanded + "\n}"
+        }
+        prefix = prefix + "\n" + expanded
+    }
+    if prefix.len == 0 { << *css + "" }
+    stripped := hstyle.br_css_strip_leading_imports(css)
+    << prefix + "\n" + stripped
+}
+
 fn js_cs_get_or_parse_sheet(vm $&JsVm, css &string) int {
     if css.len == 0 { << -1 }
     h := hcore.br_fnv1a_hash(css)
@@ -1860,7 +1897,8 @@ fn js_cs_get_or_parse_sheet(vm $&JsVm, css &string) int {
         prop_imps: [][]bool{}
     }
     $no_mqs := []string{}
-    js_cs_parse_css_block_into(css, &no_mqs, $&sh, 0)
+    expanded := js_cs_expand_data_imports(css, 0)
+    js_cs_parse_css_block_into(&expanded, &no_mqs, $&sh, 0)
     if sh.prop_keys.len > 0 && sh.prop_ht.len == 0 && sh.prop_keys.len >= 6 {
         sh.prop_ht = js_ht_rebuild_for(&sh.prop_keys)
     }
@@ -1970,6 +2008,12 @@ fn js_cs_eval_sheet(vm $&JsVm, sh_idx int, doc_root int, nid int, prop_kebab &st
     need_iframe_vp := vm.cs_sheets[sh_idx].has_media && doc_root > 0
     $eff_vw := 1280
     $eff_vh := 720
+    if vm.cs_sheets[sh_idx].has_media && doc_root == 0 && vm.window_obj >= 0 && vm.window_obj < vm.objs.len {
+        iw_v := js_obj_get(vm, vm.window_obj, &"innerWidth")
+        ih_v := js_obj_get(vm, vm.window_obj, &"innerHeight")
+        if iw_v.kind == JS_NUM && iw_v.n > 0.0 { eff_vw = int(iw_v.n) }
+        if ih_v.kind == JS_NUM && ih_v.n > 0.0 { eff_vh = int(ih_v.n) }
+    }
     if need_iframe_vp {
         $deoid := js_dom_find_exp(vm, doc_root)
         if deoid >= 0 {
@@ -2008,7 +2052,7 @@ fn js_cs_eval_sheet(vm $&JsVm, sh_idx int, doc_root int, nid int, prop_kebab &st
         if *found && *best_imp == imp && r.max_spec < *best_spec { -> }
         $mq_ok := true
         for mi in 0:r.mqs.len {
-            if !hstyle.br_eval_media_query_vh(&r.mqs[mi], false, eff_vw, eff_vh) {
+            if !hstyle.br_eval_media_query_vh(&r.mqs[mi], vm.page_dark, eff_vw, eff_vh) {
                 mq_ok = false
                 <-
             }
