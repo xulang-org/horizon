@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import readline from "node:readline";
+import { fileURLToPath } from "node:url";
 
 export class HorizonClient {
   constructor(binary = "./build/horizon", extraArgs = []) {
@@ -154,6 +155,20 @@ async function main() {
     assert.equal(shot.mime, "image/png");
     const pngHdr = Buffer.from(shot.base64, "base64").subarray(0, 8);
     assert.deepEqual([...pngHdr], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+    // M9 declarative extension manifest bundle, virtual subresources & policy block
+    const extDir = fileURLToPath(new URL("./sample_extension", import.meta.url));
+    const loaded = await cli.call("load_extension", { dir: extDir });
+    assert.equal(loaded.extension.name, "horizon-sample-ext");
+    assert.equal(loaded.extension.route_count, 3);
+    const exts = await cli.call("list_extensions");
+    assert.equal(exts.extensions.some((e) => e.name === "horizon-sample-ext" && e.version === "1.0.0"), true);
+    const navExt = await cli.call("navigate", { url: "app://ext-demo/index.html" });
+    assert.equal(navExt.status_code, 200);
+    assert.equal((await cli.call("eval_js", { code: "window.__ext_loaded === true" })).result, "true");
+    assert.equal((await cli.call("query", { selector: "#ext-status" })).text, "injected-by-horizon-sample-ext");
+    const blk = await cli.call("navigate", { url: "https://blocked.ext.test/ad" });
+    assert.equal(blk.status_code, 403);
   } finally {
     rc = await cli.close();
   }

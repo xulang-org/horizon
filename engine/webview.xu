@@ -43,6 +43,7 @@ pub struct WebView {
     pub net_rules []EngineNetPolicyRule
     pub user_scripts []EngineUserScript
     pub user_styles []EngineUserStyle
+    pub extensions []EngineExtensionInfo
     pub host_inbox []EngineHostMessage
     pub host_log_cursor int
     pub health_st EngineHealthState
@@ -107,6 +108,7 @@ pub fn webview_new(in_cfg EngineConfig) WebView {
         net_rules: []EngineNetPolicyRule{},
         user_scripts: []EngineUserScript{},
         user_styles: []EngineUserStyle{},
+        extensions: []EngineExtensionInfo{},
         host_inbox: []EngineHostMessage{},
         host_log_cursor: 0,
         health_st: engine_health_new(),
@@ -157,10 +159,16 @@ pub fn (v $&WebView) register_route(prefix string, mime string, body string) {
         if v.routes[i].prefix == prefix {
             v.routes[i].mime = mime + ""
             v.routes[i].body = body + ""
+            himg.br_cache_store_raw($&v.img_cache, "raw:" + prefix, body + "")
             <<
         }
     }
     v.routes.push(EngineRouteRule{prefix: prefix + "", mime: mime + "", body: body + ""})
+    himg.br_cache_store_raw($&v.img_cache, "raw:" + prefix, body + "")
+}
+
+pub fn (v $&WebView) register_route_with_cache(prefix string, mime string, body string) {
+    v.register_route(prefix, mime, body)
 }
 
 pub fn (v $&WebView) clear_routes() {
@@ -484,6 +492,81 @@ fn eng_run_scripts(v $&WebView, base_url &string) {
     hjs.br_sync_vm_imgs_out($&v.js_vm, $&v.img_cache)
 }
 
+fn eng_sync_subresources(v $&WebView, base_url &string) {
+    for ri in 0:v.routes.len {
+        himg.br_cache_store_raw($&v.img_cache, "raw:" + v.routes[ri].prefix, v.routes[ri].body + "")
+    }
+    for ni in 0:v.js_vm.dom.nodes.len {
+        tag_l := hcore.br_to_lower_ascii(&v.js_vm.dom.nodes[ni].tag)
+        if tag_l == "link" {
+            lrel := hcore.br_to_lower_ascii(&hdom.js_dom_get_attr(&v.js_vm.dom, ni, "rel"))
+            if hcore.br_index_of(&lrel, "stylesheet", 0) < 0 { -> }
+            href := strings.trim_space(&hdom.js_dom_get_attr(&v.js_vm.dom, ni, "href"))
+            if href.len == 0 { -> }
+            $res_u := hcore.br_resolve_url(base_url, &href)
+            if res_u.len == 0 && eng_match_route(&v.routes, &href) >= 0 {
+                res_u = href + ""
+            }
+            if res_u.len == 0 { -> }
+            ri := eng_match_route(&v.routes, &res_u)
+            if ri >= 0 {
+                sheet := v.routes[ri].body + ""
+                himg.br_cache_store_raw($&v.img_cache, "raw:" + res_u, sheet + "")
+                if sheet.len > 0 {
+                    $dup_c := false
+                    for ci in 0:v.js_vm.ext_css_texts.len {
+                        if v.js_vm.ext_css_texts[ci] == sheet {
+                            dup_c = true
+                            <-
+                        }
+                    }
+                    if !dup_c { v.js_vm.ext_css_texts.push(sheet + "") }
+                }
+            } else if hcore.br_is_remote_url(&res_u) {
+                $cs_hdrs := ""
+                if !eng_eval_net_policy(&v.net_rules, &res_u, $&cs_hdrs) {
+                    himg.br_cache_store_raw($&v.img_cache, "raw:" + res_u, "")
+                    if !v.cfg.is_private {
+                        hnet.br_push_net_log($&v.net_log, hcore.AqNetLogEntry{
+                            method: "GET", url: hnet.br_strip_url_userinfo(&res_u),
+                            status: 403, remote_ip: "policy-blocked", bytes: 0,
+                            hops: 0, set_ck_cnt: 0, has_auth: false, tls_verified: false
+                        })
+                    }
+                } else if !v.cfg.enable_net {
+                    himg.br_cache_store_raw($&v.img_cache, "raw:" + res_u, "")
+                }
+            }
+        } else if tag_l == "img" {
+            src := strings.trim_space(&hdom.js_dom_get_attr(&v.js_vm.dom, ni, "src"))
+            if src.len == 0 { -> }
+            $res_u := hcore.br_resolve_url(base_url, &src)
+            if res_u.len == 0 && eng_match_route(&v.routes, &src) >= 0 {
+                res_u = src + ""
+            }
+            if res_u.len == 0 { -> }
+            ri := eng_match_route(&v.routes, &res_u)
+            if ri >= 0 {
+                himg.br_cache_store_raw($&v.img_cache, "raw:" + res_u, v.routes[ri].body + "")
+            } else if hcore.br_is_remote_url(&res_u) {
+                $im_hdrs := ""
+                if !eng_eval_net_policy(&v.net_rules, &res_u, $&im_hdrs) {
+                    himg.br_cache_store_raw($&v.img_cache, "raw:" + res_u, "")
+                    if !v.cfg.is_private {
+                        hnet.br_push_net_log($&v.net_log, hcore.AqNetLogEntry{
+                            method: "GET", url: hnet.br_strip_url_userinfo(&res_u),
+                            status: 403, remote_ip: "policy-blocked", bytes: 0,
+                            hops: 0, set_ck_cnt: 0, has_auth: false, tls_verified: false
+                        })
+                    }
+                } else if !v.cfg.enable_net {
+                    himg.br_cache_store_raw($&v.img_cache, "raw:" + res_u, "")
+                }
+            }
+        }
+    }
+}
+
 fn eng_load_html_internal(v $&WebView, base_url string, html &string, push_hist bool) {
     if v.hist_pos >= 0 && v.hist_pos < v.hist_scrolls.len {
         v.hist_scrolls[v.hist_pos] = v.scroll_y
@@ -501,6 +584,7 @@ fn eng_load_html_internal(v $&WebView, base_url string, html &string, push_hist 
     v.page_dark = v.cfg.dark_mode
     v.js_vm = hjs.js_vm_new_ex(base_url + "", html, v.page_dark, v.cfg.is_private)
     hjs.js_set_viewport_size($&v.js_vm, hcore.aq_max_i(64, v.cfg.viewport_w), hcore.aq_max_i(64, v.cfg.viewport_h))
+    eng_sync_subresources(v, &base_url)
     eng_apply_user_styles(v, &base_url)
     if v.cfg.enable_js && v.health_st.status != ENG_HEALTH_TRIPPED {
         eng_run_scripts(v, &base_url)
@@ -637,6 +721,14 @@ fn eng_navigate_internal(v $&WebView, raw_url string, push_hist bool, check_from
     hs := hcore.br_http_scheme()
     hss := hcore.br_https_scheme()
     if hcore.aq_starts_with(&low_u, hs + "") || hcore.aq_starts_with(&low_u, hss + "") {
+        $pre_pol_hdrs := ""
+        if !eng_eval_net_policy(&v.net_rules, &clean_u, $&pre_pol_hdrs) {
+            v.status_code = 403
+            v.remote_ip = "policy-blocked"
+            v.tls_verified = false
+            v.last_err = "blocked_by_policy"
+            << false
+        }
         if !v.cfg.enable_net {
             v.status_code = 0
             v.last_err = "network disabled"
@@ -1648,4 +1740,37 @@ pub fn (v $&WebView) wait_for_js(expr &string, max_ticks int, step_ms int) bool 
         }
     }
     << false
+}
+
+pub fn (v $&WebView) load_extension_dir(dir string, out_err $&string) bool {
+    $ok := false
+    bundle := eng_load_extension_bundle(dir + "", $&ok, out_err)
+    if !ok { << false }
+    for ri in 0:bundle.net_rules.len {
+        r := &bundle.net_rules[ri]
+        v.add_net_policy(r.pattern + "", r.action, r.hdr_name + "", r.hdr_val + "")
+    }
+    for si in 0:bundle.user_scripts.len {
+        s := &bundle.user_scripts[si]
+        v.add_user_script(s.pattern + "", s.code + "", s.run_at)
+    }
+    for ui in 0:bundle.user_styles.len {
+        u := &bundle.user_styles[ui]
+        v.add_user_style(u.pattern + "", u.css + "")
+    }
+    for rti in 0:bundle.routes.len {
+        rt := &bundle.routes[rti]
+        v.register_route(rt.prefix + "", rt.mime + "", rt.body + "")
+    }
+    v.extensions.push(eng_clone_ext_info(&bundle.info))
+    << true
+}
+
+pub fn (v &WebView) extensions_json() string {
+    $arr := ""
+    for i in 0:v.extensions.len {
+        if i > 0 { arr.push_str(",") }
+        arr = arr + eng_ext_info_json(&v.extensions[i])
+    }
+    << "[" + arr + "]"
 }

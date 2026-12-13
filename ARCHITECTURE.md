@@ -49,8 +49,9 @@ Packages strictly depend downward with zero cycles and zero external sibling che
 
 ## 4. Extensibility, Multi-End Input & High Availability (`engine/`)
 
-- **Extensibility (`engine/ext.xu`, `engine/webview.xu`)**:
-  - Network policy engine (`add_net_policy` with `ENG_ACT_BLOCK` and `ENG_ACT_ADD_HEADER`, evaluated across top-level navigations, redirects, and external scripts).
+- **Extensibility (`engine/ext.xu`, `engine/manifest.xu`, `engine/webview.xu`)**:
+  - Network policy engine (`add_net_policy` with `ENG_ACT_BLOCK` and `ENG_ACT_ADD_HEADER`, evaluated across top-level navigations, redirects, external scripts, and CSS/image subresources).
+  - Declarative extension bundles (`manifest.xu`, `--load-extension <dir>`, `load_extension_dir`) loading `content_scripts` (`js`/`css`/`run_at`), `net_rules`, and `routes` (virtual `app://` assets resolved as cached stylesheets/images with strict path-traversal rejection).
   - `add_user_script` (`ENG_RUN_DOC_START` / `ENG_RUN_DOC_END`) and `add_user_style` matched against wildcard URL patterns.
   - Opt-in sandboxed bidirectional host bridge (`enable_host_bridge`): injects `window.horizon.postMessage(ch, payload)` into JS, drained via `drain_host_messages()`, and `emit_host_event(name, json)` dispatches `CustomEvent` back to page listeners. Disabled by default.
 - **Multi-End Presets & Input (`engine/config.xu`, `engine/input.xu`)**:
@@ -67,7 +68,7 @@ Packages strictly depend downward with zero cycles and zero external sibling che
 
 ## 5. Browser Shell HA Parity (`browser/`)
 
-- `AqBrowserState` shares a bounded LRU `BrHttpCache`, `EngineNetPolicyRule` rules (enforced across navigations and external subresource scripts), `EngineUserScript` (`DOC_START`/`DOC_END`), and `EngineUserStyle` rules (`--block-url`, `--user-script`, `--user-style`).
+- `AqBrowserState` shares a bounded LRU `BrHttpCache`, `EngineNetPolicyRule` rules (enforced across navigations, external scripts, and `<link rel="stylesheet">` CSS subresources), `EngineUserScript` (`DOC_START`/`DOC_END`), `EngineUserStyle`, and `EngineExtensionInfo` bundles (`--block-url`, `--user-script`, `--user-style`, `--load-extension`).
 - Persistent cookies (`cookies.tsv`) load/save atomically per `--profile-dir` via `horizon://settings?cookies=save|load` and startup/shutdown hooks.
 - Each `AqBrowserTab` tracks an independent `EngineHealthState` circuit breaker across deferred scripts, timers, and RAF frames, short-circuiting tripped tabs without affecting sibling tabs.
-- `horizon://net` surfaces live `HTTP Cache`, `Policy Rules`, and `Tab Health` tables with one-click `horizon://net?recover=<idx>` recovery; `horizon://extensions` surfaces active policy rules, user scripts, and user styles with clear controls.
+- `horizon://net` surfaces live `HTTP Cache`, `Policy Rules`, and `Tab Health` tables with one-click `horizon://net?recover=<idx>` recovery; `horizon://extensions` surfaces loaded extension bundles, active policy rules, user scripts, and user styles with clear controls.

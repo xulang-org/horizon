@@ -321,6 +321,7 @@ fn br_run_user_scripts_on_vm(vm $&hjs.JsVm, url &string, user_scripts &[]hengine
 }
 
 fn aq_default_extensions_html(
+    extensions &[]hengine.EngineExtensionInfo,
     net_rules &[]hengine.EngineNetPolicyRule,
     user_scripts &[]hengine.EngineUserScript,
     user_styles &[]hengine.EngineUserStyle
@@ -336,7 +337,40 @@ fn aq_default_extensions_html(
         hcore.br_link("horizon://extensions?clear=styles", "Clear Styles") + " · " +
         hcore.br_link("horizon://extensions?clear=all", "Clear All")
     )
-    hero := hcore.br_tag_cls("div", "hero", hcore.br_tag("h1", "Extensions & Policies (horizon://extensions)") + hcore.br_tag("p", "Active top-level & subresource network policies, DOC_START/DOC_END user scripts, and injected user styles.") + nav)
+    hero := hcore.br_tag_cls("div", "hero", hcore.br_tag("h1", "Extensions & Policies (horizon://extensions)") + hcore.br_tag("p", "Active extension bundles, top-level & subresource network policies, DOC_START/DOC_END user scripts, and injected user styles.") + nav)
+    $ext_rows := hcore.br_tag("tr",
+        hcore.br_tag("th", "Name") +
+        hcore.br_tag("th", "Version") +
+        hcore.br_tag("th", "Rules") +
+        hcore.br_tag("th", "Scripts") +
+        hcore.br_tag("th", "Styles") +
+        hcore.br_tag("th", "Routes") +
+        hcore.br_tag("th", "Path")
+    )
+    if extensions.len == 0 {
+        ext_rows = ext_rows + hcore.br_tag("tr",
+            hcore.br_tag("td", "-") +
+            hcore.br_tag("td", "-") +
+            hcore.br_tag("td", "0") +
+            hcore.br_tag("td", "0") +
+            hcore.br_tag("td", "0") +
+            hcore.br_tag("td", "0") +
+            hcore.br_tag("td", "No extensions loaded (--load-extension <dir>)")
+        )
+    } else {
+        for i in 0:extensions.len {
+            ex := &extensions[i]
+            ext_rows = ext_rows + hcore.br_tag("tr",
+                hcore.br_tag("td", hcore.br_html_escape(&ex.name)) +
+                hcore.br_tag("td", hcore.br_html_escape(&ex.version)) +
+                hcore.br_tag("td", str(ex.policy_count)) +
+                hcore.br_tag("td", str(ex.script_count)) +
+                hcore.br_tag("td", str(ex.style_count)) +
+                hcore.br_tag("td", str(ex.route_count)) +
+                hcore.br_tag("td", hcore.br_html_escape(&ex.root_dir))
+            )
+        }
+    }
     $pol_rows := hcore.br_tag("tr", hcore.br_tag("th", "#") + hcore.br_tag("th", "Pattern") + hcore.br_tag("th", "Action") + hcore.br_tag("th", "Header"))
     if net_rules.len == 0 {
         pol_rows = pol_rows + hcore.br_tag("tr", hcore.br_tag("td", "-") + hcore.br_tag("td", "No active network policy rules") + hcore.br_tag("td", "-") + hcore.br_tag("td", "-"))
@@ -369,6 +403,7 @@ fn aq_default_extensions_html(
     }
     body := hcore.br_tag("body",
         hero + "\n" +
+        hcore.br_tag("h2", "Installed Extensions") + "\n" + hcore.br_tag("table", ext_rows) + "\n" +
         hcore.br_tag("h2", "Network Policy Rules") + "\n" + hcore.br_tag("table", pol_rows) + "\n" +
         hcore.br_tag("h2", "User Scripts") + "\n" + hcore.br_tag("table", sc_rows) + "\n" +
         hcore.br_tag("h2", "User Styles") + "\n" + hcore.br_tag("table", st_rows)
@@ -710,9 +745,10 @@ fn br_fetch_url_content_cookies_ha(
         *out_status = 200
         *out_ip = "xuos-internal"
         *out_title = "Extensions & Policies"
+        empty_exts := []hengine.EngineExtensionInfo{}
         empty_us := []hengine.EngineUserScript{}
         empty_ust := []hengine.EngineUserStyle{}
-        << aq_default_extensions_html(net_rules, &empty_us, &empty_ust)
+        << aq_default_extensions_html(&empty_exts, net_rules, &empty_us, &empty_ust)
     }
     if base_in == "horizon://settings" {
         raw_sloc := hplat.locale_native_get()
@@ -1405,6 +1441,12 @@ pub fn br_init_page_js_priv_ha(
             } else {
                 css_u := hcore.br_resolve_url(url, &lhref)
                 if css_u.len == 0 || !hcore.br_is_allowed_target_url(url, &css_u) { -> }
+                $cs_pol_hdrs := ""
+                if !hengine.eng_eval_net_policy(net_rules, &css_u, $&cs_pol_hdrs) {
+                    hnet.br_push_net_log(net_log, hcore.AqNetLogEntry{method: "GET", url: hnet.br_strip_url_userinfo(&css_u), status: 403, remote_ip: "policy-blocked", bytes: 0, hops: 0, set_ck_cnt: 0, has_auth: false, tls_verified: false})
+                    himg.br_cache_store_raw(img_cache, "raw:" + css_u, "")
+                    ->
+                }
                 $dup_u := false
                 for su in 0:css_seen_u.len {
                     if css_seen_u[su] == css_u {
@@ -2631,6 +2673,7 @@ pub fn aq_browser_state_new_loading(init_url string) AqBrowserState {
         net_rules: []hengine.EngineNetPolicyRule{},
         user_scripts: []hengine.EngineUserScript{},
         user_styles: []hengine.EngineUserStyle{},
+        extensions: []hengine.EngineExtensionInfo{},
         devtools_open: false,
         devtools_input: "",
         devtools_focused: false,
@@ -2719,6 +2762,7 @@ pub fn aq_browser_state_new(is_macos bool) AqBrowserState {
         net_rules: []hengine.EngineNetPolicyRule{},
         user_scripts: []hengine.EngineUserScript{},
         user_styles: []hengine.EngineUserStyle{},
+        extensions: []hengine.EngineExtensionInfo{},
         devtools_open: false,
         devtools_input: "",
         devtools_focused: false,
@@ -3534,6 +3578,7 @@ pub fn (d $&AqDesktop) browser_navigate_ex(raw_url string, push_hist bool, use_c
         url = "horizon://extensions"
         use_cache_eff = false
     } else if url == "horizon://extensions?clear=all" {
+        d.br_clear_extensions()
         d.br_clear_net_policies()
         d.br_clear_user_scripts()
         d.br_clear_user_styles()
@@ -3789,7 +3834,7 @@ pub fn (d $&AqDesktop) browser_navigate_ex(raw_url string, push_hist bool, use_c
             if base_nav == "horizon://net" {
                 net_override = aq_default_net_html_ex(&d.br.net_log, &d.br.cookies, d.br.img_cache.len, &d.br.http_cache, d.br.net_rules.len, &d.br.tabs)
             } else if base_nav == "horizon://extensions" {
-                ext_override = aq_default_extensions_html(&d.br.net_rules, &d.br.user_scripts, &d.br.user_styles)
+                ext_override = aq_default_extensions_html(&d.br.extensions, &d.br.net_rules, &d.br.user_scripts, &d.br.user_styles)
             }
             is_s := d.br.tabs[ti].is_source
             next_host := hcore.br_host_from_url(&url)

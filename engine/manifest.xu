@@ -1,0 +1,307 @@
+@"github.com/xulang-org/horizon/engine"
+
+hcore #"github.com/xulang-org/horizon/core"
+hplat #"github.com/xulang-org/horizon/platform"
+#encoding/json
+#strings
+
+pub const ENG_EXT_MAX_RULES = 64
+pub const ENG_EXT_MAX_SCRIPTS = 64
+pub const ENG_EXT_MAX_STYLES = 64
+pub const ENG_EXT_MAX_ROUTES = 64
+
+pub struct EngineExtensionInfo {
+    pub name string
+    pub version string
+    pub description string
+    pub root_dir string
+    pub policy_count int
+    pub script_count int
+    pub style_count int
+    pub route_count int
+}
+
+pub struct EngineExtensionBundle {
+    pub info EngineExtensionInfo
+    pub net_rules []EngineNetPolicyRule
+    pub user_scripts []EngineUserScript
+    pub user_styles []EngineUserStyle
+    pub routes []EngineRouteRule
+}
+
+pub fn eng_safe_ext_rel_path(rel &string) bool {
+    tr := strings.trim_space(rel)
+    if tr.len == 0 { << false }
+    c0 := tr[0] & 255
+    if c0 == 47 || c0 == 92 { << false }
+    if tr.len >= 2 && (tr[1] & 255) == 58 { << false }
+    if hcore.br_index_of(&tr, "..", 0) >= 0 { << false }
+    << true
+}
+
+pub fn eng_clone_ext_info(info &EngineExtensionInfo) EngineExtensionInfo {
+    << EngineExtensionInfo{
+        name: info.name + "",
+        version: info.version + "",
+        description: info.description + "",
+        root_dir: info.root_dir + "",
+        policy_count: info.policy_count,
+        script_count: info.script_count,
+        style_count: info.style_count,
+        route_count: info.route_count
+    }
+}
+
+pub fn eng_ext_info_json(info &EngineExtensionInfo) string {
+    << "{\"name\":\"" + eng_json_escape(&info.name) + "\"," +
+        "\"version\":\"" + eng_json_escape(&info.version) + "\"," +
+        "\"description\":\"" + eng_json_escape(&info.description) + "\"," +
+        "\"root_dir\":\"" + eng_json_escape(&info.root_dir) + "\"," +
+        "\"policy_count\":" + str(info.policy_count) + "," +
+        "\"script_count\":" + str(info.script_count) + "," +
+        "\"style_count\":" + str(info.style_count) + "," +
+        "\"route_count\":" + str(info.route_count) + "}"
+}
+
+fn eng_manifest_node_str(doc &json.Doc, n int, def string) string {
+    if n < 0 || !doc.is_string(n) { << def + "" }
+    << doc.as_string(n) >>> (err) {
+        _ := err
+        << def + ""
+    }
+}
+
+fn eng_manifest_node_int(doc &json.Doc, n int, def int) int {
+    if n < 0 || !doc.is_number(n) { << def }
+    << doc.as_int(n) >>> (err) {
+        _ := err
+        << def
+    }
+}
+
+fn eng_manifest_str(doc &json.Doc, obj int, key string, def string) string {
+    n := doc.get(obj, key)
+    if n < 0 || !doc.is_string(n) { << def + "" }
+    << doc.as_string(n) >>> (err) {
+        _ := err
+        << def + ""
+    }
+}
+
+fn eng_manifest_empty_bundle(dir string) EngineExtensionBundle {
+    << EngineExtensionBundle{
+        info: EngineExtensionInfo{
+            name: "",
+            version: "",
+            description: "",
+            root_dir: dir + "",
+            policy_count: 0,
+            script_count: 0,
+            style_count: 0,
+            route_count: 0
+        },
+        net_rules: []EngineNetPolicyRule{},
+        user_scripts: []EngineUserScript{},
+        user_styles: []EngineUserStyle{},
+        routes: []EngineRouteRule{}
+    }
+}
+
+pub fn eng_load_extension_bundle(
+    dir string,
+    out_ok $&bool,
+    out_err $&string
+) EngineExtensionBundle {
+    *out_ok = false
+    *out_err = ""
+    $bundle := eng_manifest_empty_bundle(dir + "")
+    tr_dir := strings.trim_space(&dir)
+    if tr_dir.len == 0 || hcore.br_index_of(&tr_dir, "..", 0) >= 0 {
+        *out_err = "invalid extension directory"
+        << bundle
+    }
+    manifest_p := eng_join_path(&tr_dir, "manifest.json")
+    raw := hplat.try_read(manifest_p + "", "__MISSING__")
+    if raw == "__MISSING__" {
+        *out_err = "manifest.json not found"
+        << bundle
+    }
+    doc := json.parse_max(&raw, 1048576)
+    if !doc.ok() {
+        *out_err = "invalid manifest.json: " + doc.error()
+        << bundle
+    }
+    root := doc.root()
+    if !doc.is_dict(root) {
+        *out_err = "manifest root must be object"
+        << bundle
+    }
+    name := strings.trim_space(&eng_manifest_str(&doc, root, "name", ""))
+    if name.len == 0 {
+        *out_err = "manifest missing name"
+        << bundle
+    }
+    ver := strings.trim_space(&eng_manifest_str(&doc, root, "version", "0.0.0"))
+    desc := eng_manifest_str(&doc, root, "description", "")
+    bundle.info.name = name + ""
+    bundle.info.version = hcore.aq_sel_s(ver.len > 0, ver + "", "0.0.0")
+    bundle.info.description = desc + ""
+    bundle.info.root_dir = tr_dir + ""
+
+    cs_arr := doc.get(root, "content_scripts")
+    if cs_arr >= 0 && doc.is_list(cs_arr) {
+        cs_n := doc.count(cs_arr)
+        for ci in 0:cs_n {
+            cs_obj := doc.at(cs_arr, ci)
+            if cs_obj < 0 || !doc.is_dict(cs_obj) { -> }
+            m_arr := doc.get(cs_obj, "matches")
+            $matches := []string{}
+            if m_arr >= 0 && doc.is_list(m_arr) {
+                mn := doc.count(m_arr)
+                for mi in 0:mn {
+                    me := doc.at(m_arr, mi)
+                    if me >= 0 && doc.is_string(me) {
+                        ms := eng_manifest_node_str(&doc, me, "")
+                        mtr := strings.trim_space(&ms)
+                        if mtr.len > 0 { matches.push(mtr + "") }
+                    }
+                }
+            }
+            if matches.len == 0 {
+                *out_err = "content_scripts entry missing matches"
+                << eng_manifest_empty_bundle(dir + "")
+            }
+            ra_raw := eng_manifest_str(&doc, cs_obj, "run_at", "document_start")
+            ra_low := hcore.br_to_lower_ascii(&strings.trim_space(&ra_raw))
+            ra_val := hcore.aq_sel_i(ra_low == "document_end" || ra_low == "document_idle", ENG_RUN_DOC_END, ENG_RUN_DOC_START)
+
+            js_arr := doc.get(cs_obj, "js")
+            if js_arr >= 0 && doc.is_list(js_arr) {
+                jn := doc.count(js_arr)
+                for ji in 0:jn {
+                    je := doc.at(js_arr, ji)
+                    if je < 0 || !doc.is_string(je) { -> }
+                    rel := eng_manifest_node_str(&doc, je, "")
+                    if !eng_safe_ext_rel_path(&rel) {
+                        *out_err = "unsafe extension path: " + rel
+                        << eng_manifest_empty_bundle(dir + "")
+                    }
+                    fp := eng_join_path(&tr_dir, strings.trim_space(&rel))
+                    body := hplat.try_read(fp + "", "__MISSING__")
+                    if body == "__MISSING__" {
+                        *out_err = "missing content script file: " + rel
+                        << eng_manifest_empty_bundle(dir + "")
+                    }
+                    for mi in 0:matches.len {
+                        if bundle.user_scripts.len < ENG_EXT_MAX_SCRIPTS {
+                            bundle.user_scripts.push(EngineUserScript{
+                                pattern: matches[mi] + "",
+                                code: body + "",
+                                run_at: ra_val
+                            })
+                        }
+                    }
+                }
+            }
+
+            css_arr := doc.get(cs_obj, "css")
+            if css_arr >= 0 && doc.is_list(css_arr) {
+                cn := doc.count(css_arr)
+                for csi in 0:cn {
+                    ce := doc.at(css_arr, csi)
+                    if ce < 0 || !doc.is_string(ce) { -> }
+                    rel := eng_manifest_node_str(&doc, ce, "")
+                    if !eng_safe_ext_rel_path(&rel) {
+                        *out_err = "unsafe extension path: " + rel
+                        << eng_manifest_empty_bundle(dir + "")
+                    }
+                    fp := eng_join_path(&tr_dir, strings.trim_space(&rel))
+                    body := hplat.try_read(fp + "", "__MISSING__")
+                    if body == "__MISSING__" {
+                        *out_err = "missing content style file: " + rel
+                        << eng_manifest_empty_bundle(dir + "")
+                    }
+                    for mi in 0:matches.len {
+                        if bundle.user_styles.len < ENG_EXT_MAX_STYLES {
+                            bundle.user_styles.push(EngineUserStyle{
+                                pattern: matches[mi] + "",
+                                css: body + ""
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    nr_arr := doc.get(root, "net_rules")
+    if nr_arr >= 0 && doc.is_list(nr_arr) {
+        nr_n := doc.count(nr_arr)
+        for ri in 0:nr_n {
+            if bundle.net_rules.len >= ENG_EXT_MAX_RULES { <- }
+            ro := doc.at(nr_arr, ri)
+            if ro < 0 || !doc.is_dict(ro) { -> }
+            pat := strings.trim_space(&eng_manifest_str(&doc, ro, "pattern", ""))
+            if pat.len == 0 { -> }
+            $act_v := ENG_ACT_BLOCK
+            act_node := doc.get(ro, "action")
+            if act_node >= 0 && doc.is_string(act_node) {
+                as_raw := eng_manifest_node_str(&doc, act_node, "block")
+                as_low := hcore.br_to_lower_ascii(&strings.trim_space(&as_raw))
+                if as_low == "allow" { act_v = ENG_ACT_ALLOW }
+                else if as_low == "add_header" { act_v = ENG_ACT_ADD_HEADER }
+                else { act_v = ENG_ACT_BLOCK }
+            } else if act_node >= 0 && doc.is_number(act_node) {
+                av := eng_manifest_node_int(&doc, act_node, ENG_ACT_BLOCK)
+                if av == ENG_ACT_ALLOW || av == ENG_ACT_ADD_HEADER { act_v = av }
+            }
+            hn := eng_manifest_str(&doc, ro, "hdr_name", "")
+            hv := eng_manifest_str(&doc, ro, "hdr_val", "")
+            bundle.net_rules.push(EngineNetPolicyRule{
+                pattern: pat + "",
+                action: act_v,
+                hdr_name: hn + "",
+                hdr_val: hv + ""
+            })
+        }
+    }
+
+    rt_arr := doc.get(root, "routes")
+    if rt_arr >= 0 && doc.is_list(rt_arr) {
+        rt_n := doc.count(rt_arr)
+        for rti in 0:rt_n {
+            if bundle.routes.len >= ENG_EXT_MAX_ROUTES { <- }
+            ro := doc.at(rt_arr, rti)
+            if ro < 0 || !doc.is_dict(ro) { -> }
+            pfx := strings.trim_space(&eng_manifest_str(&doc, ro, "prefix", ""))
+            rel := strings.trim_space(&eng_manifest_str(&doc, ro, "file", ""))
+            $mime := strings.trim_space(&eng_manifest_str(&doc, ro, "mime", ""))
+            if pfx.len == 0 || rel.len == 0 { -> }
+            if !eng_safe_ext_rel_path(&rel) {
+                *out_err = "unsafe extension path: " + rel
+                << eng_manifest_empty_bundle(dir + "")
+            }
+            fp := eng_join_path(&tr_dir, rel + "")
+            body := hplat.try_read(fp + "", "__MISSING__")
+            if body == "__MISSING__" {
+                *out_err = "missing route file: " + rel
+                << eng_manifest_empty_bundle(dir + "")
+            }
+            if mime.len == 0 {
+                mime = eng_mime_for_path(&rel)
+            }
+            bundle.routes.push(EngineRouteRule{
+                prefix: pfx + "",
+                mime: mime + "",
+                body: body + ""
+            })
+        }
+    }
+
+    bundle.info.policy_count = bundle.net_rules.len
+    bundle.info.script_count = bundle.user_scripts.len
+    bundle.info.style_count = bundle.user_styles.len
+    bundle.info.route_count = bundle.routes.len
+    *out_ok = true
+    << bundle
+}

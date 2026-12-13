@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+from pathlib import Path
 import subprocess
 import sys
 
@@ -179,6 +180,20 @@ def main() -> int:
         assert shot["mime"] == "image/png" and shot["width"] > 0 and shot["height"] > 0
         raw_png = base64.b64decode(shot["base64"])
         assert raw_png[:8] == b"\x89PNG\r\n\x1a\n"
+
+        # M9 declarative extension manifest bundle, virtual subresources & policy block
+        ext_dir = str(Path(__file__).resolve().parent / "sample_extension")
+        loaded = cli.call("load_extension", {"dir": ext_dir})
+        assert loaded["extension"]["name"] == "horizon-sample-ext"
+        assert loaded["extension"]["route_count"] == 3
+        exts = cli.call("list_extensions")["extensions"]
+        assert any(e["name"] == "horizon-sample-ext" and e["version"] == "1.0.0" for e in exts)
+        nav_ext = cli.call("navigate", {"url": "app://ext-demo/index.html"})
+        assert nav_ext["status_code"] == 200
+        assert cli.call("eval_js", {"code": "window.__ext_loaded === true"})["result"] == "true"
+        assert cli.call("query", {"selector": "#ext-status"})["text"] == "injected-by-horizon-sample-ext"
+        blk = cli.call("navigate", {"url": "https://blocked.ext.test/ad"})
+        assert blk["status_code"] == 403
     finally:
         rc = cli.close()
 

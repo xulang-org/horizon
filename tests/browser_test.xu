@@ -11358,6 +11358,133 @@ fn suite_m8_observability_and_extensions(fails $&int) {
     t_check("m8.browser_shell_persistent_cookies_roundtrip", loaded_ok && cleared_ck, fails)
 }
 
+fn suite_m9_extensions_and_subresources(fails $&int) {
+    // 1. Declarative extension manifest bundle loader + path traversal guard
+    p_ok1 := "content.js"
+    p_ok2 := "sub/style.css"
+    p_bad1 := "../secret.js"
+    p_bad2 := "/etc/passwd"
+    p_bad3 := "C:\\win.ini"
+    p_bad4 := ""
+    guard_ok := hengine.eng_safe_ext_rel_path(&p_ok1) &&
+        hengine.eng_safe_ext_rel_path(&p_ok2) &&
+        !hengine.eng_safe_ext_rel_path(&p_bad1) &&
+        !hengine.eng_safe_ext_rel_path(&p_bad2) &&
+        !hengine.eng_safe_ext_rel_path(&p_bad3) &&
+        !hengine.eng_safe_ext_rel_path(&p_bad4)
+
+    $ok_miss := false
+    $err_miss := ""
+    _ := hengine.eng_load_extension_bundle("../bad", $&ok_miss, $&err_miss)
+
+    bad_dir := "/tmp/horizon_m9_bad_ext"
+    bad_man := bad_dir + "/manifest.json"
+    _ := hplat.platform_ensure_dir(bad_dir + "")
+    _ := hplat.atomic_write_file(bad_man + "", "{\"name\":\"bad\",\"content_scripts\":[{\"matches\":[\"*\"],\"js\":[\"../escape.js\"]}]}")
+    $ok_trav := false
+    $err_trav := ""
+    _ := hengine.eng_load_extension_bundle(bad_dir + "", $&ok_trav, $&err_trav)
+    _ := m2_rm_quiet(bad_man + "")
+    _ := m2_rm_quiet(bad_dir + "")
+
+    $ok_sample := false
+    $err_sample := ""
+    bnd := hengine.eng_load_extension_bundle("examples/sample_extension", $&ok_sample, $&err_sample)
+    sample_ok := ok_sample &&
+        bnd.info.name == "horizon-sample-ext" &&
+        bnd.info.version == "1.0.0" &&
+        bnd.info.policy_count == 1 &&
+        bnd.info.script_count == 1 &&
+        bnd.info.style_count == 1 &&
+        bnd.info.route_count == 3
+    t_check("m9.extension_manifest_load_and_traversal_guard", guard_ok && !ok_miss && !ok_trav && strings.contains(&err_trav, "unsafe extension path") && sample_ok, fails)
+
+    // 2. WebView extension bundle + virtual app:// CSS/SVG subresource resolution & offline guard
+    $cfg := hengine.engine_config_mobile()
+    cfg.enable_net = false
+    $wv := hengine.webview_new(cfg)
+    $lerr := ""
+    ext_loaded := wv.load_extension_dir("examples/sample_extension", $&lerr)
+    nav_ext := wv.navigate("app://ext-demo/index.html")
+    sel_st := "#ext-status"
+    status_txt := wv.query_selector_text(&sel_st)
+    js_chk := "window.__ext_loaded === true"
+    js_ok := wv.eval_js(&js_chk) == "true"
+    css_hit := himg.br_cache_find(&wv.img_cache, &"raw:app://ext-demo/style.css")
+    svg_hit := himg.br_cache_find(&wv.img_cache, &"raw:app://ext-demo/badge.svg")
+    subres_ok := css_hit >= 0 && strings.contains(&wv.img_cache[css_hit].raw_body, ".ext-card") &&
+        svg_hit >= 0 && strings.contains(&wv.img_cache[svg_hit].raw_body, "<svg")
+
+    off_html := "<html><head><link rel='stylesheet' href='https://off.m9.test/app.css'></head><body><h1>Off</h1></body></html>"
+    wv.load_html("https://off.m9.test/page", &off_html)
+    off_hit := himg.br_cache_find(&wv.img_cache, &"raw:https://off.m9.test/app.css")
+    off_guard_ok := off_hit >= 0 && wv.img_cache[off_hit].raw_body.len == 0
+
+    blk_nav := wv.navigate("https://blocked.ext.test/ad")
+    blk_st := wv.status_code
+    wv.close()
+    t_check("m9.webview_virtual_route_css_svg_and_offline_block", ext_loaded && nav_ext && status_txt == "injected-by-horizon-sample-ext" && js_ok && subres_ok && off_guard_ok && !blk_nav && blk_st == 403, fails)
+
+    // 3. EngineContext & EngineRpcSession extension inheritance + RPC load/list_extensions
+    $ctx := hengine.engine_context_new("", false)
+    $cerr := ""
+    ctx_ok := ctx.load_extension_dir("examples/sample_extension", $&cerr)
+    $cwv := ctx.spawn_webview(hengine.engine_config_mobile())
+    ctx_inh := cwv.extensions.len == 1 && cwv.navigate("app://ext-demo/index.html") &&
+        cwv.query_selector_text(&sel_st) == "injected-by-horizon-sample-ext" &&
+        strings.contains(&cwv.extensions_json(), "horizon-sample-ext")
+    cwv.close()
+
+    $sess := hengine.engine_rpc_session_new(hengine.engine_config_mobile(), "", false) >>> (err) {
+        _ := err
+        t_check("m9.context_and_rpc_extension_inheritance", false, fails)
+        <<
+    }
+    $serr := ""
+    _ := sess.add_default_extension_dir("examples/sample_extension", $&serr)
+    $dq := false
+    r_le := "{\"id\":1,\"method\":\"list_extensions\"}"
+    o_le := sess.dispatch_line(&r_le, $&dq)
+    r_bad := "{\"id\":2,\"method\":\"load_extension\",\"params\":{\"dir\":\"/tmp/missing_m9_dir\"}}"
+    o_bad := sess.dispatch_line(&r_bad, $&dq)
+    r_np := "{\"id\":3,\"method\":\"new_page\",\"params\":{\"url\":\"app://ext-demo/index.html\",\"activate\":true}}"
+    o_np := sess.dispatch_line(&r_np, $&dq)
+    r_ev := "{\"id\":4,\"method\":\"eval_js\",\"params\":{\"code\":\"document.getElementById('ext-status').textContent\"}}"
+    o_ev := sess.dispatch_line(&r_ev, $&dq)
+    sess.close_all()
+    rpc_ext_ok := strings.contains(&o_le, "horizon-sample-ext") &&
+        strings.contains(&o_bad, "\"ok\":false") &&
+        strings.contains(&o_np, "\"ok\":true") &&
+        strings.contains(&o_ev, "injected-by-horizon-sample-ext")
+    t_check("m9.context_and_rpc_extension_inheritance", ctx_ok && ctx_inh && rpc_ext_ok, fails)
+
+    // 4. Browser shell extension bundle UI + CSS subresource net_rules block
+    $d := hbrowser.br_host_new_ex(false, "horizon://home", true, 1280, 800)
+    $berr := ""
+    br_loaded := d.br_load_extension_dir("examples/sample_extension", $&berr)
+    d.browser_navigate("horizon://extensions", true)
+    ext_html := d.br.tabs[0].raw_html + ""
+    ext_ui_ok := br_loaded && d.br.extensions.len == 1 &&
+        strings.contains(&ext_html, "Installed Extensions") &&
+        strings.contains(&ext_html, "horizon-sample-ext") &&
+        strings.contains(&ext_html, "examples/sample_extension")
+
+    d.br_add_net_policy("*://blocked.css.m9.test/*", hengine.ENG_ACT_BLOCK, "", "")
+    d.browser_navigate("data:text/html,<html><head><link rel='stylesheet' href='https://blocked.css.m9.test/app.css'></head><body><h1>CSS</h1></body></html>", true)
+    $css_blk_logged := false
+    for ni in 0:d.br.net_log.len {
+        ne := &d.br.net_log[ni]
+        if ne.status == 403 && ne.remote_ip == "policy-blocked" && strings.contains(&ne.url, "blocked.css.m9.test/app.css") {
+            css_blk_logged = true
+            <-
+        }
+    }
+    d.browser_navigate("horizon://extensions?clear=all", true)
+    br_clr_ok := d.br.extensions.len == 0 && d.br.net_rules.len == 0 && d.br.user_scripts.len == 0 && d.br.user_styles.len == 0
+    hbrowser.br_close_all_tabs_rtc($&d)
+    t_check("m9.browser_shell_extension_manifest_and_css_block", ext_ui_ok && css_blk_logged && br_clr_ok, fails)
+}
+
 fn main() int {
     $fails := 0
     suite_security_and_cookies($&fails)
@@ -11438,6 +11565,7 @@ fn main() int {
     suite_m6_browser_shell_ha($&fails)
     suite_m7_multi_context_rpc_and_actions($&fails)
     suite_m8_observability_and_extensions($&fails)
+    suite_m9_extensions_and_subresources($&fails)
     println("Total failed assertions: " + str(fails))
     if fails > 0 { << 1 }
     << 0
