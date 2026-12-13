@@ -1,0 +1,188 @@
+@"github.com/xulang-org/horizon/net"
+
+hcore #"github.com/xulang-org/horizon/core"
+#os
+#strings
+
+pub struct BrProxyTarget {
+    pub enabled bool
+    pub scheme string
+    pub host string
+    pub port int
+    pub auth_hdr string
+}
+
+pub fn br_proxy_none() BrProxyTarget {
+    << BrProxyTarget{
+        enabled: false,
+        scheme: "",
+        host: "",
+        port: 0,
+        auth_hdr: ""
+    }
+}
+
+pub fn br_no_proxy_matches(host &string, no_proxy &string) bool {
+    if no_proxy.len == 0 || host.len == 0 { << false }
+    h_low := hcore.br_to_lower_ascii(&strings.trim_space(host))
+    if h_low.len == 0 { << false }
+    parts := strings.split(no_proxy, ",")
+    for pi in 0:parts.len {
+        raw_p := parts[pi]
+        p := hcore.br_to_lower_ascii(&strings.trim_space(&raw_p))
+        if p.len == 0 { -> }
+        if p == "*" { << true }
+        $pat := p + ""
+        col := hcore.br_index_of(&pat, ":", 0)
+        if col > 0 {
+            pat = pat[0:col]
+        }
+        $dom := pat + ""
+        if hcore.aq_starts_with(&dom, ".") && dom.len > 1 {
+            dom = dom[1 : dom.len]
+        }
+        if h_low == dom || hcore.aq_ends_with(&h_low, "." + dom) {
+            << true
+        }
+    }
+    << false
+}
+
+pub fn br_parse_proxy_url(raw_url &string) BrProxyTarget {
+    t := strings.trim_space(raw_url)
+    if t.len == 0 { << br_proxy_none() }
+    t_low := hcore.br_to_lower_ascii(&t)
+    $scheme := "http"
+    $rest := t + ""
+    $def_port := 8080
+    if hcore.aq_starts_with(&t_low, "https://") {
+        scheme = "https"
+        rest = t[8 : t.len]
+        def_port = 443
+    } else if hcore.aq_starts_with(&t_low, "http://") {
+        scheme = "http"
+        rest = t[7 : t.len]
+        def_port = 8080
+    } else if hcore.br_index_of(&t_low, "://", 0) >= 0 {
+        // Unsupported proxy scheme (e.g. socks) - ignore cleanly
+        << br_proxy_none()
+    }
+    sl := hcore.br_index_of(&rest, "/", 0)
+    if sl >= 0 {
+        rest = rest[0:sl]
+    }
+    if rest.len == 0 { << br_proxy_none() }
+    $auth_hdr := ""
+    at := hcore.aq_last_index_of_ch(&rest, 64)
+    if at > 0 {
+        ui := rest[0:at]
+        auth_hdr = "Basic " + hcore.js_btoa(&ui)
+        rest = rest[at + 1 : rest.len]
+    }
+    if rest.len == 0 { << br_proxy_none() }
+    $host := rest + ""
+    $port := def_port
+    if hcore.aq_starts_with(&rest, "[") {
+        rb := hcore.br_index_of(&rest, "]", 0)
+        if rb > 1 {
+            host = rest[1:rb]
+            if rb + 2 <= rest.len && (rest[rb + 1] & 255) == 58 {
+                p_s := rest[rb + 2 : rest.len]
+                pv := hcore.aq_parse_int(&p_s)
+                if pv > 0 && pv <= 65535 { port = pv }
+            }
+        }
+    } else {
+        col := hcore.aq_last_index_of_ch(&rest, 58)
+        if col > 0 && col + 1 < rest.len {
+            p_s := rest[col + 1 : rest.len]
+            pv := hcore.aq_parse_int(&p_s)
+            if pv > 0 && pv <= 65535 {
+                host = rest[0:col]
+                port = pv
+            }
+        }
+    }
+    clean_host := hcore.br_sanitize_hdr_part(&host)
+    if clean_host.len == 0 { << br_proxy_none() }
+    << BrProxyTarget{
+        enabled: true,
+        scheme: scheme,
+        host: clean_host,
+        port: port,
+        auth_hdr: auth_hdr
+    }
+}
+
+pub fn br_resolve_proxy_from_env(
+    is_tls bool,
+    host &string,
+    https_proxy &string,
+    http_proxy &string,
+    all_proxy &string,
+    no_proxy &string
+) BrProxyTarget {
+    if br_no_proxy_matches(host, no_proxy) {
+        << br_proxy_none()
+    }
+    $chosen := ""
+    if is_tls && https_proxy.len > 0 {
+        chosen = *https_proxy + ""
+    } else if !is_tls && http_proxy.len > 0 {
+        chosen = *http_proxy + ""
+    } else if all_proxy.len > 0 {
+        chosen = *all_proxy + ""
+    } else if is_tls && http_proxy.len > 0 {
+        // Common fallback when only HTTP_PROXY is set in CI/dev shells
+        chosen = *http_proxy + ""
+    }
+    if chosen.len == 0 { << br_proxy_none() }
+    << br_parse_proxy_url(&chosen)
+}
+
+fn br_getenv_pair(upper string, lower string) string {
+    v := os.getenv(upper)
+    if v.len > 0 { << v }
+    << os.getenv(lower)
+}
+
+pub fn br_resolve_proxy_for(is_tls bool, host &string) BrProxyTarget {
+    if xu_target_os() == 6 {
+        << br_proxy_none()
+    }
+    no_p := br_getenv_pair("NO_PROXY", "no_proxy")
+    https_p := br_getenv_pair("HTTPS_PROXY", "https_proxy")
+    http_p := br_getenv_pair("HTTP_PROXY", "http_proxy")
+    all_p := br_getenv_pair("ALL_PROXY", "all_proxy")
+    << br_resolve_proxy_from_env(is_tls, host, &https_p, &http_p, &all_p, &no_p)
+}
+
+pub fn br_is_retryable_net_error(method &string, status int, err &string) bool {
+    m_low := hcore.br_to_lower_ascii(method)
+    if m_low != "get" && m_low != "head" && m_low != "options" {
+        << false
+    }
+    if status == 429 || status == 502 || status == 503 || status == 504 {
+        << true
+    }
+    if status == 0 && err.len > 0 {
+        if *err == "-4" || *err == "empty_response" || *err == "proxy_eof" || *err == "proxy_write" {
+            << true
+        }
+        e_low := hcore.br_to_lower_ascii(err)
+        if hcore.br_index_of(&e_low, "reset", 0) >= 0 ||
+            hcore.br_index_of(&e_low, "eof", 0) >= 0 ||
+            hcore.br_index_of(&e_low, "timeout", 0) >= 0 ||
+            hcore.br_index_of(&e_low, "tcp_write:", 0) >= 0 {
+            << true
+        }
+    }
+    << false
+}
+
+pub fn br_retry_backoff_ms(attempt int) int {
+    if attempt <= 0 { << 150 }
+    if attempt == 1 { << 300 }
+    if attempt == 2 { << 600 }
+    << 1200
+}

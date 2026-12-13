@@ -1313,6 +1313,53 @@ pub fn br_tcp_request_single(
     << br_tcp_request_ex(method, is_tls, host, port, path_q, post_body, cookie_hdr, auth_hdr, &empty_eh, out_set_cookies, $&drop_rh, out_status, out_ip, out_location, out_err, out_tls_verified)
 }
 
+fn br_proxy_connect_tunnel(
+    nc $&net.Conn,
+    target_host &string,
+    target_port int,
+    proxy &BrProxyTarget,
+    out_err $&string
+) bool {
+    _ := nc.set_deadline(now_ns() + 10 * time.second()) >>> (err) { _ := err }
+    hp := *target_host + ":" + str(target_port)
+    $auth_line := ""
+    if proxy.auth_hdr.len > 0 {
+        auth_line = "Proxy-Authorization: " + proxy.auth_hdr + "\r\n"
+    }
+    creq := "CONNECT " + hp + " HTTP/1.1\r\nHost: " + hp + "\r\n" + auth_line + "Proxy-Connection: keep-alive\r\n\r\n"
+    $w_err := ""
+    if !br_tcp_write_ok(nc, &creq, $&w_err) {
+        *out_err = "proxy_write:" + w_err
+        << false
+    }
+    $raw := ""
+    for _ in 0:128 {
+        chunk := nc.read(4096) >>> (err) {
+            _ := err
+            <-
+        }
+        if chunk.len <= 0 { <- }
+        raw.push_str(chunk)
+        if hcore.br_index_of(&raw, "\r\n\r\n", 0) >= 0 || hcore.br_index_of(&raw, "\n\n", 0) >= 0 { <- }
+        if raw.len >= 32768 { <- }
+    }
+    if raw.len == 0 {
+        *out_err = "proxy_eof"
+        << false
+    }
+    sp1 := hcore.br_index_of(&raw, " ", 0)
+    $code := 0
+    if sp1 > 0 && sp1 + 4 <= raw.len {
+        code_s := raw[sp1 + 1 : sp1 + 4]
+        code = hcore.aq_parse_int(&code_s)
+    }
+    if code < 200 || code >= 300 {
+        *out_err = "proxy_connect_" + str(code)
+        << false
+    }
+    << true
+}
+
 fn br_tcp_request_with_pool_orig(
     pool_va u64,
     method string,
@@ -1343,9 +1390,11 @@ fn br_tcp_request_with_pool_orig(
     $clean_pq := hcore.br_sanitize_hdr_part(path_q)
     if clean_pq.len == 0 { clean_pq = "/" }
     target := clean_host + ":" + str(port)
+    proxy := br_resolve_proxy_for(is_tls, &clean_host)
+    use_proxy := proxy.enabled && xu_target_os() != 6
     has_pool := pool_va != u64(0)
     is_idemp := method == "GET" || method == "HEAD"
-    use_ka := has_pool && is_idemp
+    use_ka := has_pool && is_idemp && !use_proxy
     is_head_req := method == "HEAD"
 
     $host_hdr := clean_host + ""
@@ -1385,14 +1434,24 @@ fn br_tcp_request_with_pool_orig(
         orig_hdr_line = "Origin: " + clean_orig + "\r\n"
     }
     has_body_out := method == "POST" || method == "PUT" || (method == "DELETE" && post_body.len > 0)
+    $req_target := clean_pq + ""
+    $proxy_hdrs := ""
+    if use_proxy && !is_tls {
+        req_target = "http://" + host_hdr + clean_pq
+        if proxy.auth_hdr.len > 0 {
+            proxy_hdrs = "Proxy-Authorization: " + proxy.auth_hdr + "\r\n"
+        }
+        proxy_hdrs = proxy_hdrs + "Proxy-Connection: close\r\n"
+    }
     conn_hdr_line := hcore.aq_sel_s(use_ka, "Connection: keep-alive\r\n\r\n", "Connection: close\r\n\r\n")
-    req := method + " " + clean_pq + " HTTP/1.1\r\n" +
+    req := method + " " + req_target + " HTTP/1.1\r\n" +
         "Host: " + host_hdr + "\r\n" +
         "User-Agent: " + br_ua_active_string() + "\r\n" +
         accept_lang +
         orig_hdr_line +
         ck_hdr_line +
         auth_hdr_line +
+        proxy_hdrs +
         san_extra +
         post_hdrs +
         "Accept: text/html,application/xhtml+xml,image/png,image/jpeg,image/svg+xml,image/*,*/*\r\n" +
@@ -1611,6 +1670,34 @@ fn br_tcp_request_with_pool_orig(
                     << ""
                 }
             }
+        } else if use_proxy {
+            proxy_target := proxy.host + ":" + str(proxy.port)
+            *out_ip = proxy.host + ""
+            if is_tls {
+                $dc_p := net.dial_timeout("tcp", proxy_target, 10 * time.second()) >>> (err) {
+                    _ := err
+                    *out_ip = "0.0.0.0"
+                    *out_err = "-4"
+                    << ""
+                }
+                if !br_proxy_connect_tunnel($&dc_p, &clean_host, port, &proxy, out_err) {
+                    br_close_tcp($&dc_p)
+                    << ""
+                }
+                if !br_tls_fetch_fresh(dc_p, &clean_host, &clean_host_low, port, &req, max_resp, is_head_req, false, u64(0), false, out_ip, $&raw, out_tls_verified, out_err) {
+                    << ""
+                }
+            } else {
+                $dc_r := net.dial_timeout("tcp", proxy_target, 10 * time.second()) >>> (err) {
+                    _ := err
+                    *out_ip = "0.0.0.0"
+                    *out_err = "-4"
+                    << ""
+                }
+                if !br_raw_tcp_fetch_fresh(dc_r, &clean_host_low, port, &req, max_resp, is_head_req, u64(0), false, out_ip, $&raw, out_err) {
+                    << ""
+                }
+            }
         } else {
             *out_ip = hcore.aq_sel_s(clean_host == "127.0.0.1" || clean_host == "localhost", "127.0.0.1", clean_host + "")
             if is_tls {
@@ -1669,7 +1756,7 @@ fn br_tcp_request_with_pool(
     << br_tcp_request_with_pool_orig(pool_va, method, is_tls, host, port, path_q, post_body, cookie_hdr, auth_hdr, extra_req_hdrs, &empty_o, out_set_cookies, out_resp_hdrs, out_status, out_ip, out_location, out_err, out_tls_verified)
 }
 
-fn br_tcp_request_ex(
+pub fn br_tcp_request_ex(
     method string,
     is_tls bool,
     host &string,
@@ -1687,7 +1774,18 @@ fn br_tcp_request_ex(
     out_err $&string,
     out_tls_verified $&bool
 ) string {
-    << br_tcp_request_with_pool(hplat.br_ka_pool_va_get(), method, is_tls, host, port, path_q, post_body, cookie_hdr, auth_hdr, extra_req_hdrs, out_set_cookies, out_resp_hdrs, out_status, out_ip, out_location, out_err, out_tls_verified)
+    pool_va := hplat.br_ka_pool_va_get()
+    for att in 0:2 {
+        body := br_tcp_request_with_pool(pool_va, method, is_tls, host, port, path_q, post_body, cookie_hdr, auth_hdr, extra_req_hdrs, out_set_cookies, out_resp_hdrs, out_status, out_ip, out_location, out_err, out_tls_verified)
+        if att == 0 && br_is_retryable_net_error(&method, *out_status, out_err) {
+            if xu_target_os() != 6 {
+                time.sleep(br_retry_backoff_ms(0) * 1000000)
+            }
+            ->
+        }
+        << body
+    }
+    << ""
 }
 
 pub fn br_http_decode_raw_response(

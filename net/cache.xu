@@ -1,0 +1,289 @@
+@"github.com/xulang-org/horizon/net"
+
+hcore #"github.com/xulang-org/horizon/core"
+#strings
+
+pub struct BrHttpCacheEntry {
+    pub url string
+    pub body string
+    pub status int
+    pub resp_hdrs string
+    pub etag string
+    pub last_mod string
+    pub expires_ms int
+    pub must_reval bool
+    pub last_used_seq int
+}
+
+pub struct BrHttpCache {
+    pub max_entries int
+    pub max_bytes int
+    pub total_bytes int
+    pub seq int
+    pub hits int
+    pub misses int
+    pub revals int
+    pub evictions int
+    pub entries []BrHttpCacheEntry
+}
+
+pub fn br_http_cache_new(max_entries int, max_bytes int) BrHttpCache {
+    $me := max_entries
+    if me <= 0 { me = 64 }
+    $mb := max_bytes
+    if mb <= 0 { mb = 8388608 }
+    << BrHttpCache{
+        max_entries: me,
+        max_bytes: mb,
+        total_bytes: 0,
+        seq: 0,
+        hits: 0,
+        misses: 0,
+        revals: 0,
+        evictions: 0,
+        entries: []BrHttpCacheEntry{}
+    }
+}
+
+pub fn br_http_cache_clear(c $&BrHttpCache) {
+    c.entries = []BrHttpCacheEntry{}
+    c.total_bytes = 0
+}
+
+pub fn br_http_cache_parse_cc(
+    cc &string,
+    out_no_store $&bool,
+    out_no_cache $&bool,
+    out_max_age $&int
+) {
+    *out_no_store = false
+    *out_no_cache = false
+    *out_max_age = -1
+    if cc.len == 0 { << }
+    parts := strings.split(cc, ",")
+    for pi in 0:parts.len {
+        raw_tok := parts[pi]
+        tok := hcore.br_to_lower_ascii(&strings.trim_space(&raw_tok))
+        if tok == "no-store" {
+            *out_no_store = true
+        } else if tok == "no-cache" || tok == "must-revalidate" {
+            *out_no_cache = true
+        } else if hcore.aq_starts_with(&tok, "max-age=") && tok.len > 8 {
+            $v_s := tok[8 : tok.len]
+            if v_s.len >= 2 && (v_s[0] & 255) == 34 && (v_s[v_s.len - 1] & 255) == 34 {
+                v_s = v_s[1 : v_s.len - 1]
+            }
+            v := hcore.aq_parse_int(&v_s)
+            if v >= 0 {
+                *out_max_age = v
+            }
+        }
+    }
+}
+
+fn br_http_cache_find_idx(c &BrHttpCache, url &string) int {
+    for i in 0:c.entries.len {
+        if c.entries[i].url == *url {
+            << i
+        }
+    }
+    << -1
+}
+
+fn br_http_cache_remove_at(c $&BrHttpCache, idx int) {
+    if idx < 0 || idx >= c.entries.len { << }
+    rem := c.entries[idx].body.len
+    c.total_bytes -= rem
+    if c.total_bytes < 0 { c.total_bytes = 0 }
+    $next := []BrHttpCacheEntry{}
+    for i in 0:c.entries.len {
+        if i != idx {
+            next.push(c.entries[i])
+        }
+    }
+    c.entries = next
+}
+
+fn br_http_cache_evict_lru(c $&BrHttpCache) bool {
+    if c.entries.len == 0 { << false }
+    $best_i := 0
+    $best_seq := c.entries[0].last_used_seq
+    for i in 1:c.entries.len {
+        if c.entries[i].last_used_seq < best_seq {
+            best_seq = c.entries[i].last_used_seq
+            best_i = i
+        }
+    }
+    br_http_cache_remove_at(c, best_i)
+    c.evictions += 1
+    << true
+}
+
+fn br_http_cache_clone_entry(e &BrHttpCacheEntry) BrHttpCacheEntry {
+    << BrHttpCacheEntry{
+        url: e.url + "",
+        body: e.body + "",
+        status: e.status,
+        resp_hdrs: e.resp_hdrs + "",
+        etag: e.etag + "",
+        last_mod: e.last_mod + "",
+        expires_ms: e.expires_ms,
+        must_reval: e.must_reval,
+        last_used_seq: e.last_used_seq
+    }
+}
+
+pub fn br_http_cache_lookup(
+    c $&BrHttpCache,
+    url &string,
+    now_ms int,
+    out_hit $&bool,
+    out_etag $&string,
+    out_lm $&string
+) BrHttpCacheEntry {
+    *out_hit = false
+    *out_etag = ""
+    *out_lm = ""
+    idx := br_http_cache_find_idx(c, url)
+    if idx < 0 {
+        c.misses += 1
+        << BrHttpCacheEntry{
+            url: "", body: "", status: 0, resp_hdrs: "",
+            etag: "", last_mod: "", expires_ms: 0, must_reval: false, last_used_seq: 0
+        }
+    }
+    c.seq += 1
+    e := $&c.entries[idx]
+    e.last_used_seq = c.seq
+    fresh := !e.must_reval && e.expires_ms > now_ms
+    if fresh {
+        *out_hit = true
+        c.hits += 1
+        << br_http_cache_clone_entry(e)
+    }
+    c.misses += 1
+    *out_etag = e.etag + ""
+    *out_lm = e.last_mod + ""
+    << br_http_cache_clone_entry(e)
+}
+
+pub fn br_http_cache_store(
+    c $&BrHttpCache,
+    url &string,
+    status int,
+    resp_hdrs &string,
+    body &string,
+    now_ms int,
+    is_private bool
+) {
+    if is_private || url.len == 0 || status != 200 { << }
+    // Cap individual entry at 1 MB so media/huge blobs don't blow cache
+    if body.len > 1048576 || body.len > c.max_bytes { << }
+
+    $f_cc := false
+    cc_k := "cache-control"
+    cc_v := br_http_hdr_lookup(resp_hdrs, &cc_k, $&f_cc)
+    $no_store := false
+    $no_cache := false
+    $max_age := -1
+    br_http_cache_parse_cc(&cc_v, $&no_store, $&no_cache, $&max_age)
+    if no_store {
+        old_idx := br_http_cache_find_idx(c, url)
+        if old_idx >= 0 {
+            br_http_cache_remove_at(c, old_idx)
+        }
+        <<
+    }
+
+    $f_et := false
+    et_k := "etag"
+    etag := strings.trim_space(&br_http_hdr_lookup(resp_hdrs, &et_k, $&f_et))
+    $f_lm := false
+    lm_k := "last-modified"
+    last_mod := strings.trim_space(&br_http_hdr_lookup(resp_hdrs, &lm_k, $&f_lm))
+
+    // If neither explicit TTL nor validators exist, use conservative 30s freshness window
+    $ttl_ms := 30000
+    if max_age >= 0 {
+        ttl_ms = max_age * 1000
+    } else if no_cache || etag.len > 0 || last_mod.len > 0 {
+        if no_cache {
+            ttl_ms = 0
+        }
+    }
+    must_reval := no_cache || ttl_ms == 0
+
+    old_idx := br_http_cache_find_idx(c, url)
+    if old_idx >= 0 {
+        br_http_cache_remove_at(c, old_idx)
+    }
+
+    while c.entries.len >= c.max_entries || c.total_bytes + body.len > c.max_bytes {
+        if !br_http_cache_evict_lru(c) { <- }
+    }
+
+    c.seq += 1
+    c.entries.push(BrHttpCacheEntry{
+        url: *url + "",
+        body: *body + "",
+        status: status,
+        resp_hdrs: *resp_hdrs + "",
+        etag: etag,
+        last_mod: last_mod,
+        expires_ms: now_ms + ttl_ms,
+        must_reval: must_reval,
+        last_used_seq: c.seq
+    })
+    c.total_bytes += body.len
+}
+
+pub fn br_http_cache_revalidate(
+    c $&BrHttpCache,
+    url &string,
+    new_hdrs &string,
+    now_ms int
+) BrHttpCacheEntry {
+    idx := br_http_cache_find_idx(c, url)
+    if idx < 0 {
+        << BrHttpCacheEntry{
+            url: "", body: "", status: 0, resp_hdrs: "",
+            etag: "", last_mod: "", expires_ms: 0, must_reval: false, last_used_seq: 0
+        }
+    }
+    $f_cc := false
+    cc_k := "cache-control"
+    cc_v := br_http_hdr_lookup(new_hdrs, &cc_k, $&f_cc)
+    $no_store := false
+    $no_cache := false
+    $max_age := -1
+    br_http_cache_parse_cc(&cc_v, $&no_store, $&no_cache, $&max_age)
+    if no_store {
+        out := c.entries[idx]
+        br_http_cache_remove_at(c, idx)
+        c.revals += 1
+        << out
+    }
+
+    c.seq += 1
+    e := $&c.entries[idx]
+    e.last_used_seq = c.seq
+    $f_et := false
+    et_k := "etag"
+    new_et := strings.trim_space(&br_http_hdr_lookup(new_hdrs, &et_k, $&f_et))
+    if new_et.len > 0 { e.etag = new_et }
+    $f_lm := false
+    lm_k := "last-modified"
+    new_lm := strings.trim_space(&br_http_hdr_lookup(new_hdrs, &lm_k, $&f_lm))
+    if new_lm.len > 0 { e.last_mod = new_lm }
+
+    $ttl_ms := 30000
+    if max_age >= 0 {
+        ttl_ms = max_age * 1000
+    } else if no_cache {
+        ttl_ms = 0
+    }
+    e.must_reval = no_cache || ttl_ms == 0
+    e.expires_ms = now_ms + ttl_ms
+    c.revals += 1
+    << br_http_cache_clone_entry(e)
+}

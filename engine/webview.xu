@@ -10,6 +10,7 @@ hnet #"github.com/xulang-org/horizon/net"
 hstyle #"github.com/xulang-org/horizon/style"
 hjs #"github.com/xulang-org/horizon/js"
 #strings
+#time
 
 pub struct WebView {
     pub cfg EngineConfig
@@ -38,6 +39,13 @@ pub struct WebView {
     pub cookies []hcore.AqHttpCookie
     pub net_log []hcore.AqNetLogEntry
     pub routes []EngineRouteRule
+    pub http_cache hnet.BrHttpCache
+    pub net_rules []EngineNetPolicyRule
+    pub user_scripts []EngineUserScript
+    pub user_styles []EngineUserStyle
+    pub host_inbox []EngineHostMessage
+    pub host_log_cursor int
+    pub health_st EngineHealthState
     pub hist []string
     pub hist_scrolls []int
     pub hist_pos int
@@ -54,6 +62,10 @@ fn eng_norm_cfg(in_cfg EngineConfig) EngineConfig {
     c.dpr = hcore.aq_clamp_i(c.dpr, 1, 2)
     c.zoom_pct = hcore.aq_clamp_i(c.zoom_pct, 50, 200)
     if c.user_agent.len == 0 { c.user_agent = "Horizon/0.2" }
+    if c.max_dom_nodes <= 0 { c.max_dom_nodes = 20000 }
+    if c.max_consecutive_errors <= 0 { c.max_consecutive_errors = 8 }
+    if c.max_nav_redirects <= 0 { c.max_nav_redirects = 6 }
+    c.max_nav_redirects = hcore.aq_clamp_i(c.max_nav_redirects, 1, 12)
     << c
 }
 
@@ -89,6 +101,13 @@ pub fn webview_new(in_cfg EngineConfig) WebView {
         cookies: []hcore.AqHttpCookie{},
         net_log: []hcore.AqNetLogEntry{},
         routes: []EngineRouteRule{},
+        http_cache: hnet.br_http_cache_new(64, 8388608),
+        net_rules: []EngineNetPolicyRule{},
+        user_scripts: []EngineUserScript{},
+        user_styles: []EngineUserStyle{},
+        host_inbox: []EngineHostMessage{},
+        host_log_cursor: 0,
+        health_st: engine_health_new(),
         hist: []string{},
         hist_scrolls: []int{},
         hist_pos: -1,
@@ -106,6 +125,13 @@ pub fn (v $&WebView) close() {
     v.cookies = []hcore.AqHttpCookie{}
     v.net_log = []hcore.AqNetLogEntry{}
     v.routes = []EngineRouteRule{}
+    hnet.br_http_cache_clear($&v.http_cache)
+    v.net_rules = []EngineNetPolicyRule{}
+    v.user_scripts = []EngineUserScript{}
+    v.user_styles = []EngineUserStyle{}
+    v.host_inbox = []EngineHostMessage{}
+    v.host_log_cursor = 0
+    v.health_st = engine_health_new()
     v.hist = []string{}
     v.hist_scrolls = []int{}
     v.hist_pos = -1
@@ -133,6 +159,150 @@ pub fn (v $&WebView) register_route(prefix string, mime string, body string) {
 
 pub fn (v $&WebView) clear_routes() {
     v.routes = []EngineRouteRule{}
+}
+
+pub fn (v $&WebView) add_net_policy(pattern string, action int, hdr_name string, hdr_val string) {
+    if pattern.len == 0 { << }
+    v.net_rules.push(EngineNetPolicyRule{
+        pattern: pattern + "",
+        action: action,
+        hdr_name: hdr_name + "",
+        hdr_val: hdr_val + ""
+    })
+}
+
+pub fn (v $&WebView) clear_net_policies() {
+    v.net_rules = []EngineNetPolicyRule{}
+}
+
+pub fn (v $&WebView) add_user_script(pattern string, code string, run_at int) {
+    if pattern.len == 0 || code.len == 0 { << }
+    v.user_scripts.push(EngineUserScript{
+        pattern: pattern + "",
+        code: code + "",
+        run_at: run_at
+    })
+}
+
+pub fn (v $&WebView) clear_user_scripts() {
+    v.user_scripts = []EngineUserScript{}
+}
+
+pub fn (v $&WebView) add_user_style(pattern string, css string) {
+    if pattern.len == 0 || css.len == 0 { << }
+    v.user_styles.push(EngineUserStyle{
+        pattern: pattern + "",
+        css: css + ""
+    })
+}
+
+pub fn (v $&WebView) clear_user_styles() {
+    v.user_styles = []EngineUserStyle{}
+}
+
+pub fn (v $&WebView) drain_host_messages() []EngineHostMessage {
+    $out := []EngineHostMessage{}
+    for i in 0:v.host_inbox.len {
+        m := &v.host_inbox[i]
+        out.push(EngineHostMessage{
+            channel: m.channel + "",
+            payload: m.payload + "",
+            origin: m.origin + ""
+        })
+    }
+    v.host_inbox = []EngineHostMessage{}
+    << out
+}
+
+pub fn (v $&WebView) emit_host_event(event_name string, payload_json string) {
+    if !v.cfg.enable_host_bridge || !v.cfg.enable_js { << }
+    if v.health_st.status == ENG_HEALTH_TRIPPED { << }
+    ev_q := eng_js_quote(&event_name)
+    pl_q := eng_js_quote(&payload_json)
+    js_code := "try { window.dispatchEvent(new CustomEvent(\"" + ev_q + "\", { detail: \"" + pl_q + "\" })); } catch (e) {}"
+    _ := v.eval_js_val(&js_code)
+}
+
+pub fn (v &WebView) health() EngineHealthState {
+    << EngineHealthState{
+        status: v.health_st.status,
+        consecutive_errors: v.health_st.consecutive_errors,
+        total_errors: v.health_st.total_errors,
+        trip_count: v.health_st.trip_count,
+        last_trip_reason: v.health_st.last_trip_reason + ""
+    }
+}
+
+pub fn (v $&WebView) recover() bool {
+    eng_health_recover($&v.health_st)
+    v.last_err = ""
+    v.js_vm.last_err = ""
+    << true
+}
+
+fn eng_inject_host_bridge(v $&WebView) {
+    if !v.cfg.enable_host_bridge || !v.cfg.enable_js { << }
+    shim := "var horizon = { postMessage: function(ch, data) { var c = (ch === undefined || ch === null) ? \"\" : String(ch); var d = (data === undefined || data === null) ? \"\" : String(data); console.log(\"__HORIZON_HOST__:\" + c.length + \":\" + c + \":\" + d); } }; window.horizon = horizon;"
+    _ := hjs.js_eval_script($&v.js_vm, &shim)
+}
+
+fn eng_collect_host_messages(v $&WebView) {
+    if !v.cfg.enable_host_bridge {
+        v.host_log_cursor = v.js_vm.console_logs.len
+        <<
+    }
+    pfx := "__HORIZON_HOST__:"
+    while v.host_log_cursor < v.js_vm.console_logs.len {
+        line := v.js_vm.console_logs[v.host_log_cursor]
+        v.host_log_cursor += 1
+        if hcore.aq_starts_with(&line, pfx) {
+            rest := line[pfx.len : line.len]
+            c1 := hcore.br_index_of(&rest, ":", 0)
+            if c1 > 0 {
+                len_s := rest[0:c1]
+                ch_len := hcore.aq_parse_int(&len_s)
+                ch_start := c1 + 1
+                ch_end := ch_start + ch_len
+                if ch_len >= 0 && ch_end + 1 <= rest.len {
+                    ch := rest[ch_start:ch_end]
+                    payload := rest[ch_end + 1 : rest.len]
+                    if v.host_inbox.len < 256 {
+                        v.host_inbox.push(EngineHostMessage{
+                            channel: ch,
+                            payload: payload,
+                            origin: v.url + ""
+                        })
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn eng_apply_user_styles(v $&WebView, base_url &string) {
+    $parent := v.js_vm.dom.head_id
+    if parent < 0 { parent = v.js_vm.dom.body_id }
+    if parent < 0 { parent = v.js_vm.dom.html_id }
+    if parent < 0 { << }
+    for si in 0:v.user_styles.len {
+        us := &v.user_styles[si]
+        if eng_url_matches_pattern(&us.pattern, base_url) && us.css.len > 0 {
+            st_id := hdom.js_dom_create_elem($&v.js_vm.dom, "style")
+            tx_id := hdom.js_dom_create_text($&v.js_vm.dom, us.css + "")
+            _ := hdom.js_dom_append_child($&v.js_vm.dom, st_id, tx_id)
+            _ := hdom.js_dom_append_child($&v.js_vm.dom, parent, st_id)
+            v.js_vm.dom.dirty = true
+        }
+    }
+}
+
+fn eng_run_matched_user_scripts(v $&WebView, base_url &string, phase int) {
+    for ui in 0:v.user_scripts.len {
+        sc := &v.user_scripts[ui]
+        if sc.run_at == phase && eng_url_matches_pattern(&sc.pattern, base_url) && sc.code.len > 0 {
+            _ := hjs.js_eval_script($&v.js_vm, &sc.code)
+        }
+    }
 }
 
 fn eng_match_route(routes &[]EngineRouteRule, clean_u &string) int {
@@ -198,6 +368,8 @@ fn eng_run_scripts(v $&WebView, base_url &string) {
     v.js_vm.dom.scripts = []hdom.JsScriptItem{}
     v.js_vm.in_initial_load = true
     v.js_vm.ready_state = 0
+    eng_inject_host_bridge(v)
+    eng_run_matched_user_scripts(v, base_url, ENG_RUN_DOC_START)
     for i in 0:sc_srcs.len {
         if i < sc_nids.len && hdom.js_dom_has_attr(&v.js_vm.dom, sc_nids[i], "nomodule") { -> }
         tp := &sc_typs[i]
@@ -220,10 +392,13 @@ fn eng_run_scripts(v $&WebView, base_url &string) {
                 ri := eng_match_route(&v.routes, &res_u)
                 if ri >= 0 {
                     code = v.routes[ri].body + ""
-                } else if v.cfg.enable_net && hcore.br_is_allowed_target_url(base_url, &res_u) {
-                    $sc_st := 0
-                    $sc_err := ""
-                    code = hnet.br_fetch_binary_asset_for(base_url, &res_u, $&sc_st, $&sc_err)
+                } else {
+                    $sc_hdrs := ""
+                    if eng_eval_net_policy(&v.net_rules, &res_u, $&sc_hdrs) && v.cfg.enable_net && hcore.br_is_allowed_target_url(base_url, &res_u) {
+                        $sc_st := 0
+                        $sc_err := ""
+                        code = hnet.br_fetch_binary_asset_for(base_url, &res_u, $&sc_st, $&sc_err)
+                    }
                 }
             }
         } else {
@@ -238,10 +413,12 @@ fn eng_run_scripts(v $&WebView, base_url &string) {
         }
         v.js_vm.cur_script_nid = -1
     }
+    eng_run_matched_user_scripts(v, base_url, ENG_RUN_DOC_END)
     hjs.js_fire_dom_ready($&v.js_vm)
     hjs.js_tick_raf($&v.js_vm, 2)
     v.js_vm.ready_state = 2
     v.js_vm.in_initial_load = false
+    eng_collect_host_messages(v)
     if !v.cfg.is_private {
         hjs.br_sync_vm_cookies_out($&v.js_vm, base_url, $&v.cookies)
         hjs.br_sync_vm_net_logs_out($&v.js_vm, $&v.net_log)
@@ -260,10 +437,12 @@ fn eng_load_html_internal(v $&WebView, base_url string, html &string, push_hist 
     v.scroll_x = 0
     v.scroll_y = 0
     v.last_err = ""
+    v.host_log_cursor = 0
     v.page_dark = v.cfg.dark_mode
     v.js_vm = hjs.js_vm_new_ex(base_url + "", html, v.page_dark, v.cfg.is_private)
     hjs.js_set_viewport_size($&v.js_vm, hcore.aq_max_i(64, v.cfg.viewport_w), hcore.aq_max_i(64, v.cfg.viewport_h))
-    if v.cfg.enable_js {
+    eng_apply_user_styles(v, &base_url)
+    if v.cfg.enable_js && v.health_st.status != ENG_HEALTH_TRIPPED {
         eng_run_scripts(v, &base_url)
     }
     if v.js_vm.dom.dirty || v.js_vm.scripts_ran > 0 {
@@ -272,6 +451,14 @@ fn eng_load_html_internal(v $&WebView, base_url string, html &string, push_hist 
         v.dom_html = *html + ""
     }
     v.last_err = v.js_vm.last_err + ""
+    if v.js_vm.dom.nodes.len > v.cfg.max_dom_nodes {
+        v.last_err = "dom_node_budget_exceeded"
+        _ := eng_health_record_error($&v.health_st, &v.last_err, v.cfg.max_consecutive_errors)
+    } else if v.last_err.len > 0 {
+        _ := eng_health_record_error($&v.health_st, &v.last_err, v.cfg.max_consecutive_errors)
+    } else {
+        eng_health_record_ok($&v.health_st)
+    }
     v.title = ""
     eng_sync_title(v)
     if push_hist {
@@ -406,7 +593,16 @@ fn eng_navigate_internal(v $&WebView, raw_url string, push_hist bool, check_from
         $hops_done := 0
         $total_sc := 0
         $used_auth := false
-        for hop in 0:6 {
+        max_hops := hcore.aq_clamp_i(v.cfg.max_nav_redirects, 1, 12)
+        for hop in 0:max_hops {
+            $policy_hdrs := ""
+            if !eng_eval_net_policy(&v.net_rules, &cur_u, $&policy_hdrs) {
+                v.status_code = 403
+                v.remote_ip = "policy-blocked"
+                v.tls_verified = false
+                v.last_err = "blocked_by_policy"
+                << false
+            }
             $is_tls := false
             $host := ""
             $port := 80
@@ -421,20 +617,48 @@ fn eng_navigate_internal(v $&WebView, raw_url string, push_hist bool, check_from
                 init_tls = is_tls
                 init_port = port
             }
+            now_ms := int(time.now() / 1000000)
+            $cond_etag := ""
+            $cond_lm := ""
+            if v.cfg.enable_http_cache && !v.cfg.is_private {
+                $cache_hit := false
+                ce := hnet.br_http_cache_lookup($&v.http_cache, &cur_u, now_ms, $&cache_hit, $&cond_etag, $&cond_lm)
+                if cache_hit {
+                    v.status_code = ce.status
+                    v.remote_ip = "cache"
+                    v.tls_verified = is_tls
+                    final_c := hcore.aq_sel_s(frag.len > 0, cur_u + "#" + frag, cur_u + "")
+                    if hwasm.wasm_is_binary(&ce.body) {
+                        wh := hwasm.br_render_wasm_inspector_html(&cur_u, &ce.body)
+                        eng_load_html_internal(v, final_c, &wh, push_hist)
+                    } else {
+                        eng_load_html_internal(v, final_c, &ce.body, push_hist)
+                    }
+                    << true
+                }
+            }
             $use_auth := ""
             if init_auth.len > 0 && host_low == init_host && port == init_port && !(init_tls && !is_tls) {
                 use_auth = init_auth + ""
                 used_auth = true
+            }
+            $extra_req := policy_hdrs + ""
+            if cond_etag.len > 0 {
+                extra_req = extra_req + "If-None-Match: " + cond_etag + "\r\n"
+            }
+            if cond_lm.len > 0 {
+                extra_req = extra_req + "If-Modified-Since: " + cond_lm + "\r\n"
             }
             $st := 0
             $ip_s := "0.0.0.0"
             $loc := ""
             $err_s := ""
             $tls_v := false
+            $resp_hdrs := ""
             ck_hdr := hnet.br_cookie_header_for_req(&v.cookies, &host, &path_q, is_tls, false)
             $set_cks := []string{}
             empty_post := ""
-            body := hnet.br_tcp_request_single("GET", is_tls, &host, port, &path_q, &empty_post, &ck_hdr, &use_auth, $&set_cks, $&st, $&ip_s, $&loc, $&err_s, $&tls_v)
+            $body := hnet.br_tcp_request_ex("GET", is_tls, &host, port, &path_q, &empty_post, &ck_hdr, &use_auth, &extra_req, $&set_cks, $&resp_hdrs, $&st, $&ip_s, $&loc, $&err_s, $&tls_v)
             last_tv = tls_v
             last_ip = ip_s + ""
             hops_done += 1
@@ -442,6 +666,14 @@ fn eng_navigate_internal(v $&WebView, raw_url string, push_hist bool, check_from
             if !v.cfg.is_private {
                 for sci in 0:set_cks.len {
                     hnet.br_cookie_store_header_tls($&v.cookies, &host, &set_cks[sci], true, is_tls)
+                }
+            }
+            if st == 304 && v.cfg.enable_http_cache && !v.cfg.is_private && (cond_etag.len > 0 || cond_lm.len > 0) {
+                ce_r := hnet.br_http_cache_revalidate($&v.http_cache, &cur_u, &resp_hdrs, now_ms)
+                if ce_r.body.len > 0 {
+                    st = 200
+                    body = ce_r.body + ""
+                    ip_s = "cache-304"
                 }
             }
             if (st == 301 || st == 302 || st == 303 || st == 307 || st == 308) && loc.len > 0 {
@@ -454,6 +686,9 @@ fn eng_navigate_internal(v $&WebView, raw_url string, push_hist bool, check_from
                 ->
             }
             if st > 0 && (body.len > 0 || st == 204) {
+                if v.cfg.enable_http_cache && !v.cfg.is_private && st == 200 && ip_s != "cache-304" {
+                    hnet.br_http_cache_store($&v.http_cache, &cur_u, st, &resp_hdrs, &body, now_ms, v.cfg.is_private)
+                }
                 if !v.cfg.is_private {
                     hnet.br_push_net_log($&v.net_log, hcore.AqNetLogEntry{
                         method: "GET", url: hnet.br_strip_url_userinfo(&cur_u),
@@ -527,8 +762,22 @@ pub fn (v $&WebView) eval_js_val(code &string) hjs.JsVal {
     if !v.cfg.enable_js {
         << hjs.JsVal{kind: hjs.JS_UNDEF, b: false, n: 0.0, s: "", extra: "", id: 0, aux: 0}
     }
+    if v.health_st.status == ENG_HEALTH_TRIPPED {
+        v.last_err = "circuit_breaker_tripped"
+        << hjs.JsVal{kind: hjs.JS_UNDEF, b: false, n: 0.0, s: "", extra: "", id: 0, aux: 0}
+    }
+    v.last_err = ""
     res := hjs.js_eval_script($&v.js_vm, code)
+    eng_collect_host_messages(v)
     v.last_err = v.js_vm.last_err + ""
+    if v.last_err.len > 0 {
+        _ := eng_health_record_error($&v.health_st, &v.last_err, v.cfg.max_consecutive_errors)
+    } else if v.js_vm.dom.nodes.len > v.cfg.max_dom_nodes {
+        v.last_err = "dom_node_budget_exceeded"
+        _ := eng_health_record_error($&v.health_st, &v.last_err, v.cfg.max_consecutive_errors)
+    } else {
+        eng_health_record_ok($&v.health_st)
+    }
     if v.js_vm.dom.dirty {
         v.dom_html = hdom.js_dom_serialize(&v.js_vm.dom)
         v.js_vm.dom.dirty = false
@@ -583,6 +832,35 @@ pub fn (v &WebView) diagnostics() EngineDiagSnapshot {
     }
 }
 
+pub fn (v &WebView) diagnostics_json() string {
+    u_q := eng_json_escape(&v.url)
+    t_q := eng_json_escape(&v.title)
+    ip_q := eng_json_escape(&v.remote_ip)
+    err_q := eng_json_escape(&v.last_err)
+    h_name := engine_health_name(v.health_st.status)
+    tv_s := hcore.aq_sel_s(v.tls_verified, "true", "false")
+    << "{\"url\":\"" + u_q + "\"," +
+        "\"title\":\"" + t_q + "\"," +
+        "\"status_code\":" + str(v.status_code) + "," +
+        "\"remote_ip\":\"" + ip_q + "\"," +
+        "\"tls_verified\":" + tv_s + "," +
+        "\"dom_nodes\":" + str(v.js_vm.dom.nodes.len) + "," +
+        "\"scripts_ran\":" + str(v.js_vm.scripts_ran) + "," +
+        "\"boxes\":" + str(v.boxes.len) + "," +
+        "\"lines\":" + str(v.lines.len) + "," +
+        "\"imgs\":" + str(v.imgs.len) + "," +
+        "\"content_h\":" + str(v.content_h) + "," +
+        "\"health\":\"" + h_name + "\"," +
+        "\"consecutive_errors\":" + str(v.health_st.consecutive_errors) + "," +
+        "\"total_errors\":" + str(v.health_st.total_errors) + "," +
+        "\"trip_count\":" + str(v.health_st.trip_count) + "," +
+        "\"cache_hits\":" + str(v.http_cache.hits) + "," +
+        "\"cache_misses\":" + str(v.http_cache.misses) + "," +
+        "\"cache_revals\":" + str(v.http_cache.revals) + "," +
+        "\"cache_entries\":" + str(v.http_cache.entries.len) + "," +
+        "\"last_err\":\"" + err_q + "\"}"
+}
+
 pub fn (v $&WebView) resize(w int, h int, dpr int) {
     nw := hcore.aq_max_i(64, w)
     nh := hcore.aq_max_i(64, h)
@@ -607,11 +885,16 @@ pub fn (v $&WebView) scroll_by(dy int) {
 pub fn (v $&WebView) tick(dt_ms int) bool {
     $changed := false
     step_ms := hcore.aq_max_i(1, dt_ms)
-    if v.cfg.enable_js {
+    if v.cfg.enable_js && v.health_st.status != ENG_HEALTH_TRIPPED {
         if hjs.js_drain_timers_budget($&v.js_vm, f64(step_ms), 16) { changed = true }
         if hjs.js_rtc_tick($&v.js_vm, step_ms) { changed = true }
         if hjs.js_ws_tick($&v.js_vm) { changed = true }
         hjs.js_tick_raf($&v.js_vm, step_ms)
+        eng_collect_host_messages(v)
+        if v.js_vm.last_err.len > 0 {
+            v.last_err = v.js_vm.last_err + ""
+            _ := eng_health_record_error($&v.health_st, &v.last_err, v.cfg.max_consecutive_errors)
+        }
     }
     for mi in 0:v.js_vm.media_players.len {
         ev := hmedia.br_media_tick($&v.js_vm.media_players[mi], step_ms)

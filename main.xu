@@ -373,7 +373,9 @@ fn main() int {
     $win_h := hplat.SW_HEIGHT
     $cli_dpr := 1
     $dump_diag := false
+    $dump_diag_json := false
     $viewport_only := false
+    $block_patterns := []string{}
 
     if is_xuos {
         mode_str := hplat.try_read("/proc/mode", "interactive\n")
@@ -400,6 +402,8 @@ fn main() int {
                 println("  --light / --dark        Initial browser theme (default dark)")
                 println("  --no-audio              Disable desktop audio stream")
                 println("  --dump-diag             Print DOM/CSS/JS/Media diagnostics in headless mode")
+                println("  --dump-diag-json        Print machine-readable JSON diagnostics in headless mode")
+                println("  --block-url <pattern>   Block matching URLs in viewport engine policy (repeatable)")
                 << 0
             } else if arg == "--version" {
                 println("Horizon 0.2.0")
@@ -427,6 +431,13 @@ fn main() int {
                 no_audio = true
             } else if arg == "--dump-diag" {
                 dump_diag = true
+            } else if arg == "--dump-diag-json" {
+                dump_diag_json = true
+            } else if arg == "--block-url" && ai + 1 < argv.len {
+                ai += 1
+                if argv[ai].len > 0 {
+                    block_patterns.push(argv[ai] + "")
+                }
             } else if arg == "--width" && ai + 1 < argv.len {
                 ai += 1
                 win_w = hcore.aq_clamp_i(hcore.aq_parse_int(&argv[ai]), 640, 3840)
@@ -518,6 +529,9 @@ fn main() int {
         ecfg.dpr = eff_init_dpr
         ecfg.dark_mode = boot_dark
         $wv := hengine.webview_new(ecfg)
+        for bi in 0:block_patterns.len {
+            wv.add_net_policy(block_patterns[bi] + "", hengine.ENG_ACT_BLOCK, "", "")
+        }
         _ := wv.navigate(start_url + "")
         for _ in 0:shot_ticks {
             _ := wv.tick(30)
@@ -527,6 +541,9 @@ fn main() int {
             ds := wv.diagnostics()
             println("[DIAG] url=" + ds.url + " status=" + str(ds.status_code) + " ip=" + ds.remote_ip + " title=" + ds.title)
             println("[DIAG] dom_nodes=" + str(ds.dom_nodes) + " scripts_ran=" + str(ds.scripts_ran) + " boxes=" + str(ds.boxes) + " lines=" + str(ds.lines) + " content_h=" + str(ds.content_h))
+        }
+        if dump_diag_json {
+            println(wv.diagnostics_json())
         }
         if shot_path.len > 0 {
             if !wv.save_screenshot_png(&shot_path, &fstack, $&fatlas, &mfstack, $&matlas) {
@@ -714,6 +731,20 @@ fn main() int {
                 mp := &td.js_vm.media_players[mi]
                 println("[DIAG-MEDIA] src=" + mp.src + " rs=" + str(mp.ready_state) + " paused=" + hcore.aq_sel_s(mp.paused, "1", "0") + " v=" + str(mp.video_width) + "x" + str(mp.video_height) + " err=" + str(mp.error_code))
             }
+        }
+        if dump_diag_json && d.br.tabs.len > 0 {
+            ti_j := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
+            tj := &d.br.tabs[ti_j]
+            println("{\"url\":\"" + hengine.eng_json_escape(&tj.url) + "\"," +
+                "\"title\":\"" + hengine.eng_json_escape(&tj.title) + "\"," +
+                "\"status_code\":" + str(tj.status_code) + "," +
+                "\"remote_ip\":\"" + hengine.eng_json_escape(&tj.remote_ip) + "\"," +
+                "\"dom_nodes\":" + str(tj.js_vm.dom.nodes.len) + "," +
+                "\"scripts_ran\":" + str(tj.js_vm.scripts_ran) + "," +
+                "\"boxes\":" + str(tj.boxes.len) + "," +
+                "\"lines\":" + str(tj.lines.len) + "," +
+                "\"content_h\":" + str(tj.content_h) + "," +
+                "\"last_err\":\"" + hengine.eng_json_escape(&tj.js_vm.last_err) + "\"}")
         }
         base_s := raster.pix_ptr()
         hgfx.aq_fill_rrect(base_s, 0.0, 0.0, f64(win_w), f64(win_h), 0.0, hcore.XU_DARK_VOID, 255)

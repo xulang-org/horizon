@@ -10686,6 +10686,122 @@ fn suite_m1_engine_and_platform(fails $&int) {
     t_check("m1.engine_layout_hittest_click_and_render", pix_hash != 0 && got_href == "app://next" && clicked && arrived, fails)
 }
 
+fn m2_rm_quiet(p string) bool {
+    _ := os.remove(p + "") >>> (err) {
+        _ := err
+        << false
+    }
+    << true
+}
+
+fn suite_m2_extensibility_and_ha(fails $&int) {
+    // 1. Proxy resolution, NO_PROXY bypass, and idempotent retry classification
+    p_hit := hnet.br_resolve_proxy_from_env(true, &"api.example.com", &"http://u:p@proxy.corp:8443", &"", &"", &"localhost,.internal")
+    p_byp := hnet.br_resolve_proxy_from_env(false, &"svc.corp.internal", &"", &"http://proxy.corp:8080", &"", &"localhost,.internal")
+    proxy_ok := p_hit.enabled && p_hit.host == "proxy.corp" && p_hit.port == 8443 &&
+        p_hit.auth_hdr == ("Basic " + hcore.js_btoa(&"u:p")) && !p_byp.enabled
+    retry_ok := hnet.br_is_retryable_net_error(&"GET", 503, &"") &&
+        !hnet.br_is_retryable_net_error(&"POST", 503, &"") &&
+        !hnet.br_is_retryable_net_error(&"GET", 404, &"") &&
+        hnet.br_is_retryable_net_error(&"GET", 0, &"empty_response") &&
+        hnet.br_retry_backoff_ms(0) == 150
+    t_check("m2.net_proxy_no_proxy_and_retry", proxy_ok && retry_ok, fails)
+
+    // 2. HTTP cache ETag/304 revalidation, no-store, and LRU eviction
+    $hc := hnet.br_http_cache_new(2, 1024)
+    $c_hit := false
+    $c_et := ""
+    $c_lm := ""
+    h_et := "etag: \"v1\"\r\ncache-control: max-age=0\r\n"
+    hnet.br_http_cache_store($&hc, &"https://a.test/1", 200, &h_et, &"body-one", 1000, false)
+    _ := hnet.br_http_cache_lookup($&hc, &"https://a.test/1", 1000, $&c_hit, $&c_et, $&c_lm)
+    stale_ok := !c_hit && c_et == "\"v1\""
+    h_reval := "cache-control: max-age=120\r\n"
+    rv_e := hnet.br_http_cache_revalidate($&hc, &"https://a.test/1", &h_reval, 1000)
+    h_fresh := "cache-control: max-age=60\r\n"
+    hnet.br_http_cache_store($&hc, &"https://a.test/2", 200, &h_fresh, &"body-two", 1000, false)
+    _ := hnet.br_http_cache_lookup($&hc, &"https://a.test/2", 1050, $&c_hit, $&c_et, $&c_lm)
+    fresh_ok := c_hit
+    h_ns := "cache-control: no-store\r\n"
+    hnet.br_http_cache_store($&hc, &"https://a.test/3", 200, &h_ns, &"body-three", 1000, false)
+    _ := hnet.br_http_cache_lookup($&hc, &"https://a.test/3", 1000, $&c_hit, $&c_et, $&c_lm)
+    nostore_ok := !c_hit
+    hnet.br_http_cache_store($&hc, &"https://a.test/4", 200, &h_fresh, &"body-four", 1100, false)
+    lru_ok := hc.entries.len == 2 && hc.evictions >= 1 && rv_e.body == "body-one" && hc.revals == 1
+    t_check("m2.net_http_cache_etag_304_and_eviction", stale_ok && fresh_ok && nostore_ok && lru_ok, fails)
+
+    // 3. Crash-safe atomic write roundtrip & cleanup
+    ap := "/tmp/horizon_m2_atomic_test.txt"
+    w1 := hplat.atomic_write_file(ap + "", "alpha-v1")
+    r1 := hplat.try_read(ap + "", "")
+    w2 := hplat.atomic_write_file(ap + "", "beta-v2")
+    r2 := hplat.try_read(ap + "", "")
+    tmp_gone := hplat.try_read(ap + ".tmp", "__GONE__") == "__GONE__"
+    rm_ok := m2_rm_quiet(ap + "")
+    t_check("m2.platform_atomic_write_roundtrip", w1 && r1 == "alpha-v1" && w2 && r2 == "beta-v2" && tmp_gone && rm_ok, fails)
+
+    // 4. Engine network policy, DOC_START/DOC_END user scripts, and user styles
+    $wv_ext := hengine.webview_new(hengine.engine_config_default())
+    wv_ext.add_net_policy("*://ads.example.com/*", hengine.ENG_ACT_BLOCK, "", "")
+    wv_ext.add_net_policy("*://api.example.com/*", hengine.ENG_ACT_ADD_HEADER, "X-Horizon-Test", "1")
+    $ex_hdr := ""
+    blk_ok := !hengine.eng_eval_net_policy(&wv_ext.net_rules, &"https://ads.example.com/banner.js", $&ex_hdr)
+    allow_ok := hengine.eng_eval_net_policy(&wv_ext.net_rules, &"https://api.example.com/data", $&ex_hdr) &&
+        strings.contains(&ex_hdr, "X-Horizon-Test: 1")
+    wv_ext.add_user_script("*://app.example/*", "window.__m2_seq = 'S';", hengine.ENG_RUN_DOC_START)
+    wv_ext.add_user_script("*://app.example/*", "window.__m2_seq = (window.__m2_seq || '') + 'E';", hengine.ENG_RUN_DOC_END)
+    wv_ext.add_user_style("*://app.example/*", "#m2box { height: 140px; }")
+    wv_ext.register_route("https://app.example/home", "text/html",
+        "<html><head><title>Ext</title></head><body><script>window.__m2_seq = (window.__m2_seq || '') + 'P';</script><div id='m2box'>Hi</div></body></html>")
+    _ := wv_ext.navigate("https://app.example/home")
+    wv_ext.layout()
+    seq_v := wv_ext.eval_js(&"window.__m2_seq")
+    style_ok := wv_ext.content_h >= 140
+    wv_ext.close()
+    t_check("m2.engine_net_policy_and_user_scripts_styles", blk_ok && allow_ok && seq_v == "SPE" && style_ok, fails)
+
+    // 5. Bidirectional host bridge and default isolation
+    $wv_iso := hengine.webview_new(hengine.engine_config_default())
+    wv_iso.load_html("https://untrusted.example/", &"<html><body><p>Iso</p></body></html>")
+    iso_hidden := wv_iso.eval_js(&"typeof window.horizon") == "undefined"
+    wv_iso.close()
+
+    $cfg_br := hengine.engine_config_default()
+    cfg_br.enable_host_bridge = true
+    $wv_br := hengine.webview_new(cfg_br)
+    wv_br.load_html("https://bridge.example/",
+        &"<html><body><script>window.addEventListener('ping', function(e){ window.m2HostEv = e.detail; }); window.horizon.postMessage('nav', 'ready');</script></body></html>")
+    msgs1 := wv_br.drain_host_messages()
+    msgs2 := wv_br.drain_host_messages()
+    wv_br.emit_host_event("ping", "pong-payload")
+    ev_v := wv_br.eval_js(&"window.m2HostEv")
+    wv_br.close()
+    t_check("m2.engine_host_bridge_and_isolation", iso_hidden && msgs1.len == 1 && msgs1[0].channel == "nav" && msgs1[0].payload == "ready" && msgs2.len == 0 && ev_v == "pong-payload", fails)
+
+    // 6. Engine circuit breaker, recover(), and diagnostics_json()
+    $cfg_cb := hengine.engine_config_default()
+    cfg_cb.max_consecutive_errors = 3
+    $wv_cb := hengine.webview_new(cfg_cb)
+    wv_cb.load_html("https://cb.example/", &"<html><head><title>CB</title></head><body><h1>CB</h1></body></html>")
+    wv_cb.layout()
+    _ := wv_cb.eval_js(&"throw new Error('boom1');")
+    _ := wv_cb.eval_js(&"throw new Error('boom2');")
+    _ := wv_cb.eval_js(&"throw new Error('boom3');")
+    h_trip := wv_cb.health()
+    _ := wv_cb.eval_js(&"1 + 2")
+    sc_tripped := wv_cb.last_err == "circuit_breaker_tripped"
+    rec_ok := wv_cb.recover()
+    h_ok := wv_cb.health()
+    eval_after := wv_cb.eval_js(&"1 + 2")
+    dj := wv_cb.diagnostics_json()
+    wv_cb.close()
+    json_ok := strings.contains(&dj, "\"health\":\"ok\"") &&
+        strings.contains(&dj, "\"trip_count\":1") &&
+        strings.contains(&dj, "\"dom_nodes\":") &&
+        strings.contains(&dj, "\"cache_hits\":")
+    t_check("m2.engine_circuit_breaker_recovery_and_json_diag", h_trip.status == hengine.ENG_HEALTH_TRIPPED && h_trip.trip_count == 1 && sc_tripped && rec_ok && h_ok.status == hengine.ENG_HEALTH_OK && eval_after == "3" && json_ok, fails)
+}
+
 fn main() int {
     $fails := 0
     suite_security_and_cookies($&fails)
@@ -10760,6 +10876,7 @@ fn main() int {
     suite_round41_github_profile_svg_borders_and_img_pct($&fails)
     suite_m0_security_and_hardening($&fails)
     suite_m1_engine_and_platform($&fails)
+    suite_m2_extensibility_and_ha($&fails)
     println("Total failed assertions: " + str(fails))
     if fails > 0 { << 1 }
     << 0
