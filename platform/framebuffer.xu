@@ -1,0 +1,101 @@
+@"github.com/xulang-org/horizon/platform"
+
+hcore #"github.com/xulang-org/horizon/core"
+#os
+#strings
+
+pub const SW_WIDTH = 1280
+
+pub const SW_HEIGHT = 800
+
+pub const SW_BYTES = 4096000
+
+pub struct SwRaster {
+    pub width int
+    pub height int
+    pub pixels string
+    pub fb_va u64
+    pub dirty_x0 int
+    pub dirty_y0 int
+    pub dirty_x1 int
+    pub dirty_y1 int
+}
+
+pub fn sw_raster_new(w int, h int) SwRaster {
+    zc_va := fb_zerocopy_map()
+    $pixels := ""
+    if zc_va == u64(0) {
+        zero_ch := " "
+        pixels = strings.repeat(&zero_ch, w * h * 4)
+    }
+    << SwRaster{
+        width: w,
+        height: h,
+        pixels: pixels,
+        fb_va: zc_va,
+        dirty_x0: 0,
+        dirty_y0: 0,
+        dirty_x1: w,
+        dirty_y1: h
+    }
+}
+
+pub fn (r $&SwRaster) pix_ptr() *raw u32 {
+    if r.fb_va != u64(0) {
+        unsafe {
+            << r.fb_va as *raw u32
+        }
+    }
+    unsafe {
+        desc := ($&r.pixels) as *raw u64
+        << (*desc) as *raw u32
+    }
+}
+
+pub fn (r $&SwRaster) present_rows_native(y0 int, y1 int) {
+    cy0 := hcore.aq_clamp_i(y0, 0, r.height)
+    cy1 := hcore.aq_clamp_i(y1, 0, r.height)
+    if cy0 < cy1 {
+        _ := fb_zerocopy_present(cy0, cy1)
+    }
+}
+
+pub fn (r $&SwRaster) present_rows(f &os.File, y0 int, y1 int) {
+    cy0 := hcore.aq_clamp_i(y0, 0, r.height)
+    cy1 := hcore.aq_clamp_i(y1, 0, r.height)
+    if cy0 >= cy1 { << }
+    if r.fb_va != u64(0) {
+        _ := fb_zerocopy_present(cy0, cy1)
+        <<
+    }
+    if cy0 == 0 && cy1 == r.height {
+        _ := f.write_at(0, &r.pixels) >>> (err) {
+            _ := err
+            <<
+        }
+        <<
+    }
+    byte_off := cy0 * r.width * 4
+    byte_len := (cy1 - cy0) * r.width * 4
+    if byte_off < 0 || byte_len <= 0 || byte_off + byte_len > r.pixels.len { << }
+    row_slice := r.pixels[byte_off : byte_off + byte_len]
+    _ := f.write_at(byte_off, &row_slice) >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+pub fn (r $&SwRaster) pixel_sample_hash() int {
+    base := r.pix_ptr()
+    $acc := 0
+    unsafe {
+        $i := 0
+        total := r.width * r.height
+        while i < total {
+            p := ((base as usize) + usize(i * 4)) as *raw u32
+            acc = (acc * 31 + int(*p)) & 0x7FFFFFFF
+            i += 257
+        }
+    }
+    << acc
+}

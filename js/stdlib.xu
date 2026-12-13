@@ -1,0 +1,2722 @@
+@"github.com/xulang-org/horizon/js"
+
+hcore #"github.com/xulang-org/horizon/core"
+#crypto/rand
+#encoding/base64
+#math
+#net/url
+#regexp
+#strings
+#unicode/utf8
+
+fn js_utf8_byte_to_utf16(s &string, bpos int) int {
+    if bpos <= 0 { << 0 }
+    lim := hcore.aq_min_i(bpos, s.len)
+    $i := 0
+    while i < lim && ((*s)[i] & 255) < 128 { i += 1 }
+    if i == lim { << lim }
+    $u16 := i
+    while i < lim {
+        b := (*s)[i] & 255
+        if b < 0x80 {
+            i += 1
+            u16 += 1
+        } else if (b & 0xE0) == 0xC0 {
+            i += 2
+            u16 += 1
+        } else if (b & 0xF0) == 0xE0 {
+            i += 3
+            u16 += 1
+        } else if (b & 0xF8) == 0xF0 {
+            i += 4
+            u16 += 2
+        } else {
+            i += 1
+            u16 += 1
+        }
+    }
+    << u16
+}
+
+fn js_utf16_to_utf8_byte(s &string, u16_pos int) int {
+    if u16_pos <= 0 { << 0 }
+    $i := 0
+    $u16 := 0
+    while i < s.len && u16 < u16_pos {
+        b := (*s)[i] & 255
+        if b < 0x80 {
+            i += 1
+            u16 += 1
+        } else if (b & 0xE0) == 0xC0 {
+            i += 2
+            u16 += 1
+        } else if (b & 0xF0) == 0xE0 {
+            i += 3
+            u16 += 1
+        } else if (b & 0xF8) == 0xF0 {
+            if u16 + 2 > u16_pos { << i + 4 }
+            i += 4
+            u16 += 2
+        } else {
+            i += 1
+            u16 += 1
+        }
+    }
+    << i
+}
+
+fn js_re_validate_flags(fl &string) bool {
+    $seen := []int{}
+    for i in 0:fl.len {
+        c := (*fl)[i] & 255
+        if c != 103 && c != 105 && c != 109 && c != 115 && c != 117 && c != 121 && c != 100 && c != 118 {
+            << false
+        }
+        for si in 0:seen.len {
+            if seen[si] == c { << false }
+        }
+        seen.push(c)
+    }
+    << true
+}
+
+fn js_re_needs_backtrack(pat &string) bool {
+    $in_cls := false
+    $i := 0
+    while i < pat.len {
+        c := (*pat)[i] & 255
+        if c == 92 {
+            if i + 1 < pat.len {
+                ec := (*pat)[i + 1] & 255
+                if ec == 48 { << true }
+                if !in_cls {
+                    if ec >= 49 && ec <= 57 { << true }
+                    if ec == 107 && i + 2 < pat.len && ((*pat)[i + 2] & 255) == 60 { << true }
+                }
+            }
+            i += 2
+            ->
+        }
+        if c == 91 {
+            in_cls = true
+        } else if c == 93 {
+            in_cls = false
+        } else if !in_cls && c == 40 && i + 2 < pat.len && ((*pat)[i + 1] & 255) == 63 {
+            c2 := (*pat)[i + 2] & 255
+            if c2 == 61 || c2 == 33 { << true }
+            if c2 == 60 && i + 3 < pat.len {
+                c3 := (*pat)[i + 3] & 255
+                if c3 == 61 || c3 == 33 { << true }
+            }
+        }
+        i += 1
+    }
+    << false
+}
+
+fn js_re_std_hex(c int) int {
+    if c >= 48 && c <= 57 { << c - 48 }
+    if c >= 65 && c <= 70 { << c - 55 }
+    if c >= 97 && c <= 102 { << c - 87 }
+    << -1
+}
+
+fn js_re_push_rune_escaped(dst $&string, cp int, in_cls bool) {
+    if cp >= 0 && cp < 128 {
+        is_meta := (!in_cls && (cp == 92 || cp == 46 || cp == 43 || cp == 42 || cp == 63 || cp == 40 || cp == 41 || cp == 91 || cp == 93 || cp == 123 || cp == 125 || cp == 94 || cp == 36 || cp == 124 || cp == 47)) ||
+                   (in_cls && (cp == 92 || cp == 93 || cp == 94 || cp == 45))
+        if is_meta { dst.push_byte(92) }
+        dst.push_byte(cp)
+        <<
+    }
+    if cp < 0x800 {
+        dst.push_byte(0xC0 | ((cp >> 6) & 0x1F))
+        dst.push_byte(0x80 | (cp & 0x3F))
+    } else if cp < 0x10000 {
+        dst.push_byte(0xE0 | ((cp >> 12) & 0x0F))
+        dst.push_byte(0x80 | ((cp >> 6) & 0x3F))
+        dst.push_byte(0x80 | (cp & 0x3F))
+    } else if cp <= 0x10FFFF {
+        dst.push_byte(0xF0 | ((cp >> 18) & 0x07))
+        dst.push_byte(0x80 | ((cp >> 12) & 0x3F))
+        dst.push_byte(0x80 | ((cp >> 6) & 0x3F))
+        dst.push_byte(0x80 | (cp & 0x3F))
+    }
+}
+
+fn js_re_normalize_std_pat(pat &string) string {
+    $out := ""
+    $i := 0
+    $in_cls := false
+    while i < pat.len {
+        c := (*pat)[i] & 255
+        if c == 91 {
+            in_cls = true
+            out.push_byte(c)
+            i += 1
+            ->
+        }
+        if c == 93 {
+            in_cls = false
+            out.push_byte(c)
+            i += 1
+            ->
+        }
+        if c == 92 && i + 1 < pat.len {
+            ec := (*pat)[i + 1] & 255
+            if (ec == 112 || ec == 80) && i + 2 < pat.len && ((*pat)[i + 2] & 255) == 123 {
+                cb := hcore.br_index_of(pat, "}", i + 3)
+                if cb > i + 3 {
+                    prop_s := (*pat)[i + 3 : cb]
+                    eq := hcore.br_index_of(&prop_s, "=", 0)
+                    $clean_p := prop_s + ""
+                    if eq >= 0 {
+                        key_p := prop_s[0:eq]
+                        val_p := prop_s[eq + 1 : prop_s.len]
+                        if key_p == "Script" || key_p == "sc" || key_p == "scx" || key_p == "General_Category" || key_p == "gc" {
+                            clean_p = val_p
+                        }
+                    }
+                    out.push_byte(92)
+                    out.push_byte(ec)
+                    out.push_byte(123)
+                    out.push_str(clean_p)
+                    out.push_byte(125)
+                    i = cb + 1
+                    ->
+                }
+            }
+            if ec == 117 && i + 2 < pat.len {
+                if ((*pat)[i + 2] & 255) == 123 {
+                    cb := hcore.br_index_of(pat, "}", i + 3)
+                    if cb > i + 3 {
+                        $cp := 0
+                        $ok_h := true
+                        for k in (i + 3):cb {
+                            hv := js_re_std_hex((*pat)[k] & 255)
+                            if hv < 0 { ok_h = false
+                                <- }
+                            cp = (cp << 4) | hv
+                        }
+                        if ok_h && cp <= 0x10FFFF {
+                            js_re_push_rune_escaped($&out, cp, in_cls)
+                            i = cb + 1
+                            ->
+                        }
+                    }
+                } else if i + 5 < pat.len {
+                    h0 := js_re_std_hex((*pat)[i + 2] & 255)
+                    h1 := js_re_std_hex((*pat)[i + 3] & 255)
+                    h2 := js_re_std_hex((*pat)[i + 4] & 255)
+                    h3 := js_re_std_hex((*pat)[i + 5] & 255)
+                    if h0 >= 0 && h1 >= 0 && h2 >= 0 && h3 >= 0 {
+                        $cp := (h0 << 12) | (h1 << 8) | (h2 << 4) | h3
+                        $adv := 6
+                        if cp >= 0xD800 && cp <= 0xDBFF && i + 11 < pat.len && ((*pat)[i + 6] & 255) == 92 && ((*pat)[i + 7] & 255) == 117 {
+                            l0 := js_re_std_hex((*pat)[i + 8] & 255)
+                            l1 := js_re_std_hex((*pat)[i + 9] & 255)
+                            l2 := js_re_std_hex((*pat)[i + 10] & 255)
+                            l3 := js_re_std_hex((*pat)[i + 11] & 255)
+                            if l0 >= 0 && l1 >= 0 && l2 >= 0 && l3 >= 0 {
+                                lo := (l0 << 12) | (l1 << 8) | (l2 << 4) | l3
+                                if lo >= 0xDC00 && lo <= 0xDFFF {
+                                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+                                    adv = 12
+                                }
+                            }
+                        }
+                        js_re_push_rune_escaped($&out, cp, in_cls)
+                        i += adv
+                        ->
+                    }
+                }
+            }
+            if ec == 48 && (i + 2 >= pat.len || ((*pat)[i + 2] & 255) < 48 || ((*pat)[i + 2] & 255) > 55) {
+                out.push_str("\\x00")
+                i += 2
+                ->
+            }
+            out.push_byte(92)
+            out.push_byte(ec)
+            i += 2
+            ->
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    << out
+}
+
+fn js_re_compile_std_expr(pat &string, flags &string) string {
+    norm := js_re_normalize_std_pat(pat)
+    $fl := ""
+    if hcore.br_index_of(flags, "i", 0) >= 0 { fl.push_byte(105) }
+    if hcore.br_index_of(flags, "m", 0) >= 0 { fl.push_byte(109) }
+    if hcore.br_index_of(flags, "s", 0) >= 0 { fl.push_byte(115) }
+    if fl.len > 0 { << "(?" + fl + ":" + norm + ")" }
+    << norm
+}
+
+fn js_push_std_re(std_res $&[]regexp.Regexp, expr string) bool {
+    re := regexp.compile(expr) >>> (err) {
+        << false
+    }
+    std_res.push(re)
+    << true
+}
+
+fn js_intern_std_re(vm $&JsVm, expr string) int {
+    elen := expr.len
+    if elen == 0 {
+        for i in 0:vm.std_re_exprs.len {
+            if vm.std_re_exprs[i].len == 0 { << i }
+        }
+    } else {
+        e0 := expr[0] & 255
+        for i in 0:vm.std_re_exprs.len {
+            ex := &vm.std_re_exprs[i]
+            if ex.len == elen && ((*ex)[0] & 255) == e0 && *ex == expr { << i }
+        }
+    }
+    if js_push_std_re($&vm.std_res, expr + "") {
+        vm.std_re_exprs.push(expr)
+        << vm.std_res.len - 1
+    }
+    << -1
+}
+
+fn js_re_match_from_std(re &regexp.Regexp, sticky bool, txt &string, start_pos int) JsReMatch {
+    $pos := hcore.aq_max_i(0, start_pos)
+    if pos > txt.len { pos = txt.len }
+    $idxs := []regexp.Index{}
+    if pos == 0 {
+        idxs = re.find_submatch_index(txt)
+    } else {
+        sub := (*txt)[pos : txt.len]
+        raw_idxs := re.find_submatch_index(&sub)
+        for ii in 0:raw_idxs.len {
+            if raw_idxs[ii].start >= 0 {
+                idxs.push(regexp.Index{start: raw_idxs[ii].start + pos, end: raw_idxs[ii].end + pos})
+            } else {
+                idxs.push(regexp.Index{start: -1, end: -1})
+            }
+        }
+    }
+    if sticky && (idxs.len == 0 || idxs[0].start != pos) {
+        idxs = []regexp.Index{}
+    }
+    if idxs.len == 0 || idxs[0].start < 0 {
+        << JsReMatch{matched: false, start: -1, end: -1, cap_s: []int{}, cap_e: []int{}, cap_names: []string{}, total_caps: 0}
+    }
+    n_caps := re.num_subexp()
+    raw_names := re.subexp_names()
+    $cap_names := []string{}
+    for gi in 1:(n_caps + 1) {
+        if gi < raw_names.len { cap_names.push(raw_names[gi] + "") }
+        else { cap_names.push("") }
+    }
+    $cap_s := []int{}
+    $cap_e := []int{}
+    for gi in 0:(n_caps + 1) {
+        if gi < idxs.len {
+            cap_s.push(idxs[gi].start)
+            cap_e.push(idxs[gi].end)
+        } else {
+            cap_s.push(-1)
+            cap_e.push(-1)
+        }
+    }
+    << JsReMatch{matched: true, start: idxs[0].start, end: idxs[0].end, cap_s: cap_s, cap_e: cap_e, cap_names: cap_names, total_caps: n_caps}
+}
+
+fn js_re_validate_syntax(pat &string) bool {
+    $paren := 0
+    $in_cls := false
+    $i := 0
+    n := pat.len
+    while i < n {
+        c := (*pat)[i] & 255
+        if c == 92 {
+            if i + 1 >= n { << false }
+            i += 2
+            ->
+        }
+        if in_cls {
+            if c == 93 { in_cls = false }
+        } else {
+            if c == 91 { in_cls = true }
+            else if c == 40 { paren += 1 }
+            else if c == 41 {
+                if paren <= 0 { << false }
+                paren -= 1
+            }
+        }
+        i += 1
+    }
+    << !in_cls && paren == 0
+}
+
+fn js_new_regex(vm $&JsVm, pat string, flags string) JsVal {
+    if !js_re_validate_flags(&flags) {
+        << js_throw_error(vm, "SyntaxError", "Invalid flags supplied to RegExp constructor")
+    }
+    if !js_re_validate_syntax(&pat) {
+        << js_throw_error(vm, "SyntaxError", "Invalid regular expression")
+    }
+    $sidx := -1
+    if !js_re_needs_backtrack(&pat) {
+        expr := js_re_compile_std_expr(&pat, &flags)
+        sidx = js_intern_std_re(vm, expr)
+    }
+    rid := vm.regexes.len
+    vm.regexes.push(JsRegexObj{pattern: pat + "", flags: flags + "", last_index: 0, std_idx: sidx})
+    << JsVal{kind: JS_REGEX, b: false, n: 0.0, s: pat, extra: flags, id: rid, aux: 0}
+}
+
+fn js_re_char_match(ch int, pat &string, p int, ci bool, dot_all bool) bool {
+    pc := (*pat)[p] & 255
+    if pc == 46 {
+        if dot_all { << true }
+        << ch != 10 && ch != 13
+    }
+    if ci {
+        $a := ch
+        $b := pc
+        if a >= 65 && a <= 90 { a += 32 }
+        if b >= 65 && b <= 90 { b += 32 }
+        << a == b
+    }
+    << ch == pc
+}
+
+fn js_re_hex_val(ch int) int {
+    if ch >= 48 && ch <= 57 { << ch - 48 }
+    if ch >= 65 && ch <= 70 { << ch - 55 }
+    if ch >= 97 && ch <= 102 { << ch - 87 }
+    << -1
+}
+
+fn js_is_re_word(ch int) bool {
+    << (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch == 95
+}
+
+fn js_re_esc_match(ch int, ec int) bool {
+    if ec == 100 { << ch >= 48 && ch <= 57 } // \d
+    if ec == 68 { << !(ch >= 48 && ch <= 57) } // \D
+    if ec == 115 { << ch == 32 || ch == 9 || ch == 10 || ch == 13 || ch == 12 || ch == 11 } // \s
+    if ec == 83 { << !(ch == 32 || ch == 9 || ch == 10 || ch == 13 || ch == 12 || ch == 11) } // \S
+    if ec == 119 { << js_is_re_word(ch) } // \w
+    if ec == 87 { << !js_is_re_word(ch) } // \W
+    if ec == 110 { << ch == 10 }
+    if ec == 114 { << ch == 13 }
+    if ec == 116 { << ch == 9 }
+    if ec == 102 { << ch == 12 }
+    if ec == 118 { << ch == 11 }
+    if ec == 48 { << ch == 0 }
+    << ch == ec
+}
+
+fn js_re_class_match(ch int, pat &string, p0 int, p1 int, ci bool) bool {
+    if p0 >= p1 { << false }
+    $i := p0
+    $neg := false
+    if ((*pat)[i] & 255) == 94 {
+        neg = true
+        i += 1
+    }
+    $hit := false
+    $tc := ch
+    if ci && tc >= 65 && tc <= 90 { tc += 32 }
+    while i < p1 {
+        c := (*pat)[i] & 255
+        if c == 92 && i + 1 < p1 {
+            ec := (*pat)[i + 1] & 255
+            if ec == 120 && i + 3 < p1 {
+                h1 := js_re_hex_val((*pat)[i + 2] & 255)
+                h2 := js_re_hex_val((*pat)[i + 3] & 255)
+                if h1 >= 0 && h2 >= 0 {
+                    $hv := (h1 << 4) | h2
+                    if ci && hv >= 65 && hv <= 90 { hv += 32 }
+                    if tc == hv { hit = true }
+                    i += 4
+                    ->
+                }
+            }
+            if js_re_esc_match(ch, ec) { hit = true }
+            i += 2
+            ->
+        }
+        if i + 2 < p1 && ((*pat)[i + 1] & 255) == 45 {
+            $lo := c
+            $hi := (*pat)[i + 2] & 255
+            if ci {
+                if lo >= 65 && lo <= 90 { lo += 32 }
+                if hi >= 65 && hi <= 90 { hi += 32 }
+            }
+            if tc >= lo && tc <= hi { hit = true }
+            i += 3
+            ->
+        }
+        $mc := c
+        if ci && mc >= 65 && mc <= 90 { mc += 32 }
+        if tc == mc { hit = true }
+        i += 1
+    }
+    if neg { << !hit }
+    << hit
+}
+
+fn js_re_find_group_end(pat &string, p0 int, pend int) int {
+    $d := 1
+    $i := p0
+    $in_cls := false
+    while i < pend {
+        c := (*pat)[i] & 255
+        if c == 92 { i += 2
+            -> }
+        if c == 91 { in_cls = true }
+        else if c == 93 { in_cls = false }
+        else if !in_cls && c == 40 { d += 1 }
+        else if !in_cls && c == 41 {
+            d -= 1
+            if d == 0 { << i }
+        }
+        i += 1
+    }
+    << pend
+}
+
+fn js_re_scan_groups(pat &string) JsReMeta {
+    $open_pos := []int{}
+    $cap_idx := []int{}
+    $cap_names := []string{}
+    for k in 0:16 { cap_names.push("") }
+    $total := 0
+    $in_cls := false
+    $i := 0
+    while i < pat.len {
+        c := (*pat)[i] & 255
+        if c == 92 { i += 2
+            -> }
+        if c == 91 {
+            in_cls = true
+            i += 1
+            ->
+        }
+        if c == 93 {
+            in_cls = false
+            i += 1
+            ->
+        }
+        if !in_cls && c == 40 {
+            $gid := -1
+            if i + 1 < pat.len && ((*pat)[i + 1] & 255) == 63 {
+                if i + 2 < pat.len && ((*pat)[i + 2] & 255) == 60 {
+                    $nx := -1
+                    if i + 3 < pat.len { nx = (*pat)[i + 3] & 255 }
+                    if nx != 61 && nx != 33 {
+                        gt := hcore.br_index_of(pat, ">", i + 3)
+                        if gt > i + 3 && total < 16 {
+                            total += 1
+                            gid = total
+                            idx_n := gid - 1
+                            cap_names[idx_n] = (*pat)[i + 3 : gt]
+                        }
+                    }
+                }
+            } else if total < 16 {
+                total += 1
+                gid = total
+            }
+            open_pos.push(i)
+            cap_idx.push(gid)
+        }
+        i += 1
+    }
+    << JsReMeta{open_pos: open_pos, cap_idx: cap_idx, cap_names: cap_names, total_caps: total}
+}
+
+fn js_re_group_idx_at(meta &JsReMeta, pos int) int {
+    for i in 0:meta.open_pos.len {
+        if meta.open_pos[i] == pos { << meta.cap_idx[i] }
+    }
+    << -1
+}
+
+fn js_re_save_caps_n(caps &[]int, n_in int) []int {
+    n := hcore.aq_min_i(caps.len, n_in)
+    if n <= 0 { << []int{} }
+    $out := []int{}
+    out.reserve(n)
+    for i in 0:n { out.push(caps[i]) }
+    << out
+}
+
+fn js_re_rest_caps_n(dst $&[]int, src &[]int, n_in int) {
+    n := hcore.aq_min_i(hcore.aq_min_i(src.len, dst.len), n_in)
+    for i in 0:n { dst[i] = src[i] }
+}
+
+fn js_re_atom_match_byte(atom_kind int, atom_a int, atom_b int, ch int, pat &string, ci bool, dot_all bool) bool {
+    if atom_kind == 0 { << js_re_char_match(ch, pat, atom_a, ci, dot_all) }
+    if atom_kind == 1 { << js_re_esc_match(ch, atom_a) }
+    if atom_kind == 2 { << js_re_class_match(ch, pat, atom_a, hcore.aq_max_i(atom_a, atom_b - 1), ci) }
+    if atom_kind == 5 {
+        if ci {
+            $a := ch
+            $b := atom_a
+            if a >= 65 && a <= 90 { a += 32 }
+            if b >= 65 && b <= 90 { b += 32 }
+            << a == b
+        }
+        << ch == atom_a
+    }
+    << false
+}
+
+fn js_re_match_backref(txt &string, tpos int, ref_s int, ref_e int, ci bool, out_next $&int) bool {
+    if ref_s < 0 || ref_e < ref_s {
+        *out_next = tpos
+        << true
+    }
+    rlen := ref_e - ref_s
+    if tpos + rlen > txt.len { << false }
+    for k in 0:rlen {
+        $a := (*txt)[ref_s + k] & 255
+        $b := (*txt)[tpos + k] & 255
+        if ci {
+            if a >= 65 && a <= 90 { a += 32 }
+            if b >= 65 && b <= 90 { b += 32 }
+        }
+        if a != b { << false }
+    }
+    *out_next = tpos + rlen
+    << true
+}
+
+fn js_re_match_alt(pat &string, meta &JsReMeta, p0 int, pend int, txt &string, tpos int, ci bool, ml bool, dot_all bool, out_end $&int, cap_s $&[]int, cap_e $&[]int, depth int, steps_left $&int) bool {
+    if *steps_left <= 0 || depth > 64 { << false }
+    *steps_left -= 1
+    $seg_s := p0
+    $i := p0
+    $d := 0
+    $in_cls := false
+    nc := hcore.aq_sel_i(meta.total_caps > 0, hcore.aq_min_i(cap_s.len, meta.total_caps + 1), 0)
+    $has_saved := false
+    $saved_s := []int{}
+    $saved_e := []int{}
+    while i <= pend {
+        $is_bar := false
+        if i == pend {
+            is_bar = true
+        } else {
+            c := (*pat)[i] & 255
+            if c == 92 { i += 2
+                -> }
+            if c == 91 { in_cls = true }
+            else if c == 93 { in_cls = false }
+            else if !in_cls && c == 40 { d += 1 }
+            else if !in_cls && c == 41 && d > 0 { d -= 1 }
+            else if !in_cls && d == 0 && c == 124 { is_bar = true }
+        }
+        if is_bar {
+            if seg_s == p0 && i == pend {
+                << js_re_match_seq(pat, meta, p0, pend, txt, tpos, ci, ml, dot_all, out_end, cap_s, cap_e, depth, steps_left)
+            }
+            if nc > 0 && !has_saved {
+                saved_s = js_re_save_caps_n(cap_s, nc)
+                saved_e = js_re_save_caps_n(cap_e, nc)
+                has_saved = true
+            }
+            if js_re_match_seq(pat, meta, seg_s, i, txt, tpos, ci, ml, dot_all, out_end, cap_s, cap_e, depth + 1, steps_left) {
+                << true
+            }
+            if has_saved {
+                js_re_rest_caps_n(cap_s, &saved_s, nc)
+                js_re_rest_caps_n(cap_e, &saved_e, nc)
+            }
+            seg_s = i + 1
+        }
+        i += 1
+    }
+    << false
+}
+
+fn js_re_match_seq(pat &string, meta &JsReMeta, p int, pend int, txt &string, t int, ci bool, ml bool, dot_all bool, out_end $&int, cap_s $&[]int, cap_e $&[]int, depth int, steps_left $&int) bool {
+    if *steps_left <= 0 || depth > 64 { << false }
+    *steps_left -= 1
+    if p >= pend {
+        *out_end = t
+        << true
+    }
+    c := (*pat)[p] & 255
+    if c == 94 {
+        if ml {
+            if t != 0 && !(t > 0 && (((*txt)[t - 1] & 255) == 10 || ((*txt)[t - 1] & 255) == 13)) { << false }
+        } else {
+            if t != 0 { << false }
+        }
+        << js_re_match_seq(pat, meta, p + 1, pend, txt, t, ci, ml, dot_all, out_end, cap_s, cap_e, depth, steps_left)
+    }
+    if c == 36 {
+        if ml {
+            if t != txt.len && ((*txt)[t] & 255) != 10 && ((*txt)[t] & 255) != 13 { << false }
+        } else {
+            if t != txt.len { << false }
+        }
+        << js_re_match_seq(pat, meta, p + 1, pend, txt, t, ci, ml, dot_all, out_end, cap_s, cap_e, depth, steps_left)
+    }
+    if c == 92 && p + 1 < pend && (((*pat)[p + 1] & 255) == 98 || ((*pat)[p + 1] & 255) == 66) {
+        prev_w := t > 0 && js_is_re_word((*txt)[t - 1] & 255)
+        cur_w := t < txt.len && js_is_re_word((*txt)[t] & 255)
+        is_b := ((*pat)[p + 1] & 255) == 98
+        if (is_b && prev_w == cur_w) || (!is_b && prev_w != cur_w) { << false }
+        << js_re_match_seq(pat, meta, p + 2, pend, txt, t, ci, ml, dot_all, out_end, cap_s, cap_e, depth, steps_left)
+    }
+    if c == 40 && p + 2 < pend && ((*pat)[p + 1] & 255) == 63 && (((*pat)[p + 2] & 255) == 61 || ((*pat)[p + 2] & 255) == 33) {
+        ge := js_re_find_group_end(pat, p + 1, pend)
+        is_pos := ((*pat)[p + 2] & 255) == 61
+        nc := hcore.aq_sel_i(meta.total_caps > 0, hcore.aq_min_i(cap_s.len, meta.total_caps + 1), 0)
+        $saved_s := []int{}
+        $saved_e := []int{}
+        if nc > 0 {
+            saved_s = js_re_save_caps_n(cap_s, nc)
+            saved_e = js_re_save_caps_n(cap_e, nc)
+        }
+        $la_end := t
+        ok_la := js_re_match_alt(pat, meta, p + 3, ge, txt, t, ci, ml, dot_all, $&la_end, cap_s, cap_e, depth + 1, steps_left)
+        if !is_pos {
+            if nc > 0 {
+                js_re_rest_caps_n(cap_s, &saved_s, nc)
+                js_re_rest_caps_n(cap_e, &saved_e, nc)
+            }
+            if ok_la { << false }
+        } else {
+            if !ok_la {
+                if nc > 0 {
+                    js_re_rest_caps_n(cap_s, &saved_s, nc)
+                    js_re_rest_caps_n(cap_e, &saved_e, nc)
+                }
+                << false
+            }
+        }
+        next_pos := hcore.aq_min_i(pend, ge + 1)
+        << js_re_match_seq(pat, meta, next_pos, pend, txt, t, ci, ml, dot_all, out_end, cap_s, cap_e, depth, steps_left)
+    }
+    if c == 40 && p + 3 < pend && ((*pat)[p + 1] & 255) == 63 && ((*pat)[p + 2] & 255) == 60 && (((*pat)[p + 3] & 255) == 61 || ((*pat)[p + 3] & 255) == 33) {
+        ge := js_re_find_group_end(pat, p + 1, pend)
+        is_pos := ((*pat)[p + 3] & 255) == 61
+        nc := hcore.aq_sel_i(meta.total_caps > 0, hcore.aq_min_i(cap_s.len, meta.total_caps + 1), 0)
+        $saved_s := []int{}
+        $saved_e := []int{}
+        if nc > 0 {
+            saved_s = js_re_save_caps_n(cap_s, nc)
+            saved_e = js_re_save_caps_n(cap_e, nc)
+        }
+        $ok_lb := false
+        $lb_s := t
+        while lb_s >= 0 && *steps_left > 0 {
+            if nc > 0 {
+                js_re_rest_caps_n(cap_s, &saved_s, nc)
+                js_re_rest_caps_n(cap_e, &saved_e, nc)
+            }
+            $lb_e := lb_s
+            if js_re_match_alt(pat, meta, p + 4, ge, txt, lb_s, ci, ml, dot_all, $&lb_e, cap_s, cap_e, depth + 1, steps_left) && lb_e == t {
+                ok_lb = true
+                <-
+            }
+            lb_s -= 1
+        }
+        if !is_pos {
+            if nc > 0 {
+                js_re_rest_caps_n(cap_s, &saved_s, nc)
+                js_re_rest_caps_n(cap_e, &saved_e, nc)
+            }
+            if ok_lb { << false }
+        } else {
+            if !ok_lb {
+                if nc > 0 {
+                    js_re_rest_caps_n(cap_s, &saved_s, nc)
+                    js_re_rest_caps_n(cap_e, &saved_e, nc)
+                }
+                << false
+            }
+        }
+        next_pos := hcore.aq_min_i(pend, ge + 1)
+        << js_re_match_seq(pat, meta, next_pos, pend, txt, t, ci, ml, dot_all, out_end, cap_s, cap_e, depth, steps_left)
+    }
+
+    $atom_kind := 0
+    $atom_a := p
+    $atom_b := p + 1
+    $cap_g := -1
+    if c == 92 && p + 1 < pend {
+        ec := (*pat)[p + 1] & 255
+        if ec == 107 && p + 2 < pend && ((*pat)[p + 2] & 255) == 60 {
+            gt := hcore.br_index_of(pat, ">", p + 3)
+            if gt > p + 3 && gt < pend {
+                gn := (*pat)[p + 3 : gt]
+                $gidx := -1
+                for ni in 0:meta.cap_names.len {
+                    if meta.cap_names[ni] == gn {
+                        gidx = ni + 1
+                        <-
+                    }
+                }
+                if gidx > 0 {
+                    atom_kind = 4
+                    atom_a = gidx
+                    atom_b = gt + 1
+                } else {
+                    atom_kind = 1
+                    atom_a = ec
+                    atom_b = p + 2
+                }
+            } else {
+                atom_kind = 1
+                atom_a = ec
+                atom_b = p + 2
+            }
+        } else if ec >= 49 && ec <= 57 {
+            $gnum := ec - 48
+            $nb := p + 2
+            if nb < pend {
+                d2 := (*pat)[nb] & 255
+                if d2 >= 48 && d2 <= 57 && gnum * 10 + (d2 - 48) <= meta.total_caps {
+                    gnum = gnum * 10 + (d2 - 48)
+                    nb += 1
+                }
+            }
+            if gnum <= meta.total_caps {
+                atom_kind = 4
+                atom_a = gnum
+                atom_b = nb
+            } else {
+                atom_kind = 1
+                atom_a = ec
+                atom_b = p + 2
+            }
+        } else if ec == 120 && p + 3 < pend {
+            h1 := js_re_hex_val((*pat)[p + 2] & 255)
+            h2 := js_re_hex_val((*pat)[p + 3] & 255)
+            if h1 >= 0 && h2 >= 0 {
+                atom_kind = 5
+                atom_a = (h1 << 4) | h2
+                atom_b = p + 4
+            } else {
+                atom_kind = 1
+                atom_a = ec
+                atom_b = p + 2
+            }
+        } else if ec == 117 && p + 5 < pend {
+            u0 := js_re_hex_val((*pat)[p + 2] & 255)
+            u1 := js_re_hex_val((*pat)[p + 3] & 255)
+            u2 := js_re_hex_val((*pat)[p + 4] & 255)
+            u3 := js_re_hex_val((*pat)[p + 5] & 255)
+            if u0 >= 0 && u1 >= 0 && u2 >= 0 && u3 >= 0 {
+                atom_kind = 5
+                atom_a = ((u0 << 12) | (u1 << 8) | (u2 << 4) | u3) & 255
+                atom_b = p + 6
+            } else {
+                atom_kind = 1
+                atom_a = ec
+                atom_b = p + 2
+            }
+        } else {
+            atom_kind = 1
+            atom_a = ec
+            atom_b = p + 2
+        }
+    } else if c == 91 {
+        $rb := p + 1
+        while rb < pend {
+            if ((*pat)[rb] & 255) == 92 { rb += 2
+                -> }
+            if ((*pat)[rb] & 255) == 93 { <- }
+            rb += 1
+        }
+        atom_kind = 2
+        atom_a = p + 1
+        atom_b = hcore.aq_min_i(pend, rb + 1)
+    } else if c == 40 {
+        ge := js_re_find_group_end(pat, p + 1, pend)
+        atom_kind = 3
+        atom_a = p + 1
+        if atom_a + 1 < ge && ((*pat)[atom_a] & 255) == 63 && ((*pat)[atom_a + 1] & 255) == 58 {
+            atom_a += 2
+        } else if atom_a + 2 < ge && ((*pat)[atom_a] & 255) == 63 && ((*pat)[atom_a + 1] & 255) == 60 {
+            gt := hcore.br_index_of(pat, ">", atom_a + 2)
+            if gt > atom_a + 1 && gt < ge {
+                atom_a = gt + 1
+                cap_g = js_re_group_idx_at(meta, p)
+            }
+        } else {
+            cap_g = js_re_group_idx_at(meta, p)
+        }
+        atom_b = hcore.aq_min_i(pend, ge + 1)
+    }
+
+    $q_min := 1
+    $q_max := 1
+    $is_lazy := false
+    $next_p := atom_b
+    if next_p < pend {
+        qc := (*pat)[next_p] & 255
+        if qc == 42 {
+            q_min = 0
+            q_max = 4096
+            next_p += 1
+        } else if qc == 43 {
+            q_min = 1
+            q_max = 4096
+            next_p += 1
+        } else if qc == 63 {
+            q_min = 0
+            q_max = 1
+            next_p += 1
+        } else if qc == 123 {
+            cb := hcore.br_index_of(pat, "}", next_p + 1)
+            if cb > next_p && cb < pend {
+                qs := (*pat)[next_p + 1 : cb]
+                cm := hcore.br_index_of(&qs, ",", 0)
+                if cm < 0 {
+                    q_min = hcore.aq_parse_int(&qs)
+                    q_max = q_min
+                } else {
+                    s0 := qs[0:cm]
+                    s1 := qs[cm + 1 : qs.len]
+                    q_min = hcore.aq_parse_int(&s0)
+                    q_max = hcore.aq_sel_i(s1.len > 0, hcore.aq_parse_int(&s1), 4096)
+                }
+                next_p = cb + 1
+            }
+        }
+        if next_p < pend && ((*pat)[next_p] & 255) == 63 && next_p > atom_b {
+            is_lazy = true
+            next_p += 1
+        }
+    }
+
+    nc := hcore.aq_sel_i(meta.total_caps > 0, hcore.aq_min_i(cap_s.len, meta.total_caps + 1), 0)
+    if q_min == 1 && q_max == 1 {
+        if atom_kind != 3 && atom_kind != 4 {
+            if t >= txt.len { << false }
+            ch := (*txt)[t] & 255
+            if !js_re_atom_match_byte(atom_kind, atom_a, atom_b, ch, pat, ci, dot_all) { << false }
+            << js_re_match_seq(pat, meta, next_p, pend, txt, t + 1, ci, ml, dot_all, out_end, cap_s, cap_e, depth, steps_left)
+        }
+        if atom_kind == 4 {
+            $nx_t := t
+            if !js_re_match_backref(txt, t, cap_s[atom_a], cap_e[atom_a], ci, $&nx_t) { << false }
+            << js_re_match_seq(pat, meta, next_p, pend, txt, nx_t, ci, ml, dot_all, out_end, cap_s, cap_e, depth, steps_left)
+        }
+        $gs := []int{}
+        $ge_arr := []int{}
+        if nc > 0 {
+            gs = js_re_save_caps_n(cap_s, nc)
+            ge_arr = js_re_save_caps_n(cap_e, nc)
+        }
+        $ge := 0
+        g_end := hcore.aq_max_i(atom_a, atom_b - 1)
+        if js_re_match_alt(pat, meta, atom_a, g_end, txt, t, ci, ml, dot_all, $&ge, cap_s, cap_e, depth + 1, steps_left) {
+            if cap_g >= 1 && cap_g <= 16 {
+                cap_s[cap_g] = t
+                cap_e[cap_g] = ge
+            }
+            if js_re_match_seq(pat, meta, next_p, pend, txt, ge, ci, ml, dot_all, out_end, cap_s, cap_e, depth, steps_left) {
+                << true
+            }
+        }
+        if nc > 0 {
+            js_re_rest_caps_n(cap_s, &gs, nc)
+            js_re_rest_caps_n(cap_e, &ge_arr, nc)
+        }
+        << false
+    }
+    if atom_kind != 3 && atom_kind != 4 {
+        $cnt := 0
+        $cur_t := t
+        while cnt < q_max && cur_t < txt.len {
+            ch := (*txt)[cur_t] & 255
+            if !js_re_atom_match_byte(atom_kind, atom_a, atom_b, ch, pat, ci, dot_all) { <- }
+            cur_t += 1
+            cnt += 1
+        }
+        if cnt < q_min { << false }
+        if is_lazy {
+            $k := q_min
+            while k <= cnt && *steps_left > 0 {
+                if js_re_match_seq(pat, meta, next_p, pend, txt, t + k, ci, ml, dot_all, out_end, cap_s, cap_e, depth + 1, steps_left) {
+                    << true
+                }
+                k += 1
+            }
+        } else {
+            $k := cnt
+            while k >= q_min && *steps_left > 0 {
+                if js_re_match_seq(pat, meta, next_p, pend, txt, t + k, ci, ml, dot_all, out_end, cap_s, cap_e, depth + 1, steps_left) {
+                    << true
+                }
+                k -= 1
+            }
+        }
+        << false
+    }
+
+    $base_s := []int{}
+    $base_e := []int{}
+    $snap_s := []int{}
+    $snap_e := []int{}
+    if nc > 0 {
+        base_s = js_re_save_caps_n(cap_s, nc)
+        base_e = js_re_save_caps_n(cap_e, nc)
+        for gi in 0:nc {
+            snap_s.push(base_s[gi])
+            snap_e.push(base_e[gi])
+        }
+    }
+    $ends := [t]
+    $cur_t := t
+    for cnt in 0:q_max {
+        if *steps_left <= 0 { <- }
+        if atom_kind == 3 {
+            $ge := 0
+            g_end := hcore.aq_max_i(atom_a, atom_b - 1)
+            if !js_re_match_alt(pat, meta, atom_a, g_end, txt, cur_t, ci, ml, dot_all, $&ge, cap_s, cap_e, depth + 1, steps_left) { <- }
+            if ge == cur_t && cnt >= q_min { <- }
+            if cap_g >= 1 && cap_g <= 16 {
+                cap_s[cap_g] = cur_t
+                cap_e[cap_g] = ge
+            }
+            cur_t = ge
+            ends.push(cur_t)
+            for gi in 0:nc {
+                snap_s.push(cap_s[gi])
+                snap_e.push(cap_e[gi])
+            }
+        } else {
+            $nx_t := cur_t
+            if !js_re_match_backref(txt, cur_t, cap_s[atom_a], cap_e[atom_a], ci, $&nx_t) { <- }
+            if nx_t == cur_t && cnt >= q_min { <- }
+            cur_t = nx_t
+            ends.push(cur_t)
+            for gi in 0:nc {
+                snap_s.push(cap_s[gi])
+                snap_e.push(cap_e[gi])
+            }
+        }
+    }
+
+    if is_lazy {
+        $k := q_min
+        while k < ends.len && *steps_left > 0 {
+            if nc > 0 {
+                off := k * nc
+                for gi in 0:nc {
+                    cap_s[gi] = snap_s[off + gi]
+                    cap_e[gi] = snap_e[off + gi]
+                }
+            }
+            if js_re_match_seq(pat, meta, next_p, pend, txt, ends[k], ci, ml, dot_all, out_end, cap_s, cap_e, depth + 1, steps_left) {
+                << true
+            }
+            k += 1
+        }
+    } else {
+        $k := ends.len - 1
+        while k >= q_min && *steps_left > 0 {
+            if nc > 0 {
+                off := k * nc
+                for gi in 0:nc {
+                    cap_s[gi] = snap_s[off + gi]
+                    cap_e[gi] = snap_e[off + gi]
+                }
+            }
+            if js_re_match_seq(pat, meta, next_p, pend, txt, ends[k], ci, ml, dot_all, out_end, cap_s, cap_e, depth + 1, steps_left) {
+                << true
+            }
+            k -= 1
+        }
+    }
+    if nc > 0 {
+        js_re_rest_caps_n(cap_s, &base_s, nc)
+        js_re_rest_caps_n(cap_e, &base_e, nc)
+    }
+    << false
+}
+
+fn js_re_clone_names(src &[]string) []string {
+    $out := []string{}
+    for i in 0:src.len { out.push(src[i] + "") }
+    << out
+}
+
+fn js_re_exec_backtrack(pat &string, flags &string, txt &string, start_pos int) JsReMatch {
+    meta := js_re_scan_groups(pat)
+    ci := hcore.br_index_of(flags, "i", 0) >= 0
+    ml := hcore.br_index_of(flags, "m", 0) >= 0
+    dot_all := hcore.br_index_of(flags, "s", 0) >= 0
+    sticky := hcore.br_index_of(flags, "y", 0) >= 0
+    $cap_s := []int{}
+    $cap_e := []int{}
+    for gi in 0:17 {
+        cap_s.push(-1)
+        cap_e.push(-1)
+    }
+    $pos := hcore.aq_max_i(0, start_pos)
+    $steps_left := 200000
+    while pos <= txt.len && steps_left > 0 {
+        for gi in 0:17 {
+            cap_s[gi] = -1
+            cap_e[gi] = -1
+        }
+        $e := pos
+        if js_re_match_alt(pat, &meta, 0, pat.len, txt, pos, ci, ml, dot_all, $&e, $&cap_s, $&cap_e, 0, $&steps_left) {
+            cap_s[0] = pos
+            cap_e[0] = e
+            << JsReMatch{matched: true, start: pos, end: e, cap_s: cap_s, cap_e: cap_e, cap_names: js_re_clone_names(&meta.cap_names), total_caps: meta.total_caps}
+        }
+        if sticky { <- }
+        if pat.len > 0 && ((*pat)[0] & 255) == 94 && !ml { <- }
+        pos += 1
+    }
+    << JsReMatch{matched: false, start: -1, end: -1, cap_s: cap_s, cap_e: cap_e, cap_names: js_re_clone_names(&meta.cap_names), total_caps: meta.total_caps}
+}
+
+fn js_re_exec_match(pat &string, flags &string, txt &string, start_pos int) JsReMatch {
+    has_anchor := start_pos > 0 && hcore.br_index_of(pat, "^", 0) >= 0 && hcore.br_index_of(flags, "m", 0) < 0
+    if !has_anchor && !js_re_needs_backtrack(pat) {
+        expr := js_re_compile_std_expr(pat, flags)
+        $re_list := []regexp.Regexp{}
+        if js_push_std_re($&re_list, expr) {
+            sticky := hcore.br_index_of(flags, "y", 0) >= 0
+            << js_re_match_from_std(&re_list[0], sticky, txt, start_pos)
+        }
+    }
+    << js_re_exec_backtrack(pat, flags, txt, start_pos)
+}
+
+fn js_re_exec_match_vm(vm &JsVm, rid int, pat &string, flags &string, txt &string, start_pos int) JsReMatch {
+    if rid >= 0 && rid < vm.regexes.len {
+        sidx := vm.regexes[rid].std_idx
+        if sidx >= 0 && sidx < vm.std_res.len {
+            has_anchor := start_pos > 0 && hcore.br_index_of(pat, "^", 0) >= 0 && hcore.br_index_of(flags, "m", 0) < 0
+            if !has_anchor {
+                $has_nul := false
+                sp0 := hcore.aq_max_i(0, start_pos)
+                for ni in sp0:txt.len {
+                    if ((*txt)[ni] & 255) == 0 {
+                        has_nul = true
+                        <-
+                    }
+                }
+                if !has_nul {
+                    sticky := hcore.br_index_of(flags, "y", 0) >= 0
+                    << js_re_match_from_std(&vm.std_res[sidx], sticky, txt, start_pos)
+                }
+            }
+        }
+    }
+    << js_re_exec_match(pat, flags, txt, start_pos)
+}
+
+fn js_re_build_match_arr_ex(vm $&JsVm, txt &string, m &JsReMatch, has_d bool) JsVal {
+    $items := [jv_str((*txt)[m.start : m.end])]
+    $has_named := false
+    for g in 1:(m.total_caps + 1) {
+        if g < m.cap_s.len && m.cap_s[g] >= 0 && m.cap_e[g] >= m.cap_s[g] && m.cap_e[g] <= txt.len {
+            items.push(jv_str((*txt)[m.cap_s[g] : m.cap_e[g]]))
+        } else {
+            items.push(jv_undef())
+        }
+        ni := g - 1
+        if ni >= 0 && ni < m.cap_names.len && m.cap_names[ni].len > 0 { has_named = true }
+    }
+    aid := js_new_arr(vm, items)
+    poid := js_new_obj(vm, -1)
+    js_obj_set(vm, poid, "index", jv_num(f64(js_utf8_byte_to_utf16(txt, m.start))))
+    if txt.len > 256 {
+        vm.arrs[aid].re_input_id = js_intern_re_input(vm, txt)
+    } else {
+        js_obj_set(vm, poid, "input", jv_str(*txt + ""))
+    }
+    if has_named {
+        go := js_new_obj(vm, -2)
+        for g in 1:(m.total_caps + 1) {
+            ni := g - 1
+            if ni >= 0 && ni < m.cap_names.len && m.cap_names[ni].len > 0 {
+                gn := m.cap_names[ni] + ""
+                if g < m.cap_s.len && m.cap_s[g] >= 0 && m.cap_e[g] >= m.cap_s[g] && m.cap_e[g] <= txt.len {
+                    js_obj_set(vm, go, gn, jv_str((*txt)[m.cap_s[g] : m.cap_e[g]]))
+                } else {
+                    js_obj_set(vm, go, gn, jv_undef())
+                }
+            }
+        }
+        js_obj_set(vm, poid, "groups", jv_obj(go))
+    } else {
+        js_obj_set(vm, poid, "groups", jv_undef())
+    }
+    if has_d {
+        $ind := [jv_arr(js_new_arr(vm, [jv_num(f64(js_utf8_byte_to_utf16(txt, m.start))), jv_num(f64(js_utf8_byte_to_utf16(txt, m.end)))]))]
+        for g in 1:(m.total_caps + 1) {
+            if g < m.cap_s.len && m.cap_s[g] >= 0 && m.cap_e[g] >= m.cap_s[g] && m.cap_e[g] <= txt.len {
+                ind.push(jv_arr(js_new_arr(vm, [jv_num(f64(js_utf8_byte_to_utf16(txt, m.cap_s[g]))), jv_num(f64(js_utf8_byte_to_utf16(txt, m.cap_e[g])))])))
+            } else {
+                ind.push(jv_undef())
+            }
+        }
+        ind_aid := js_new_arr(vm, ind)
+        if has_named {
+            igo := js_new_obj(vm, -2)
+            for g in 1:(m.total_caps + 1) {
+                ni := g - 1
+                if ni >= 0 && ni < m.cap_names.len && m.cap_names[ni].len > 0 {
+                    gn := m.cap_names[ni] + ""
+                    if g < m.cap_s.len && m.cap_s[g] >= 0 && m.cap_e[g] >= m.cap_s[g] && m.cap_e[g] <= txt.len {
+                        js_obj_set(vm, igo, gn, jv_arr(js_new_arr(vm, [jv_num(f64(js_utf8_byte_to_utf16(txt, m.cap_s[g]))), jv_num(f64(js_utf8_byte_to_utf16(txt, m.cap_e[g])))])))
+                    } else {
+                        js_obj_set(vm, igo, gn, jv_undef())
+                    }
+                }
+            }
+            ip := js_new_obj(vm, -1)
+            js_obj_set(vm, ip, "groups", jv_obj(igo))
+            vm.arrs[ind_aid].props_obj = ip
+        }
+        js_obj_set(vm, poid, "indices", jv_arr(ind_aid))
+    }
+    vm.arrs[aid].props_obj = poid
+    << jv_arr(aid)
+}
+
+fn js_re_build_match_arr(vm $&JsVm, txt &string, m &JsReMatch) JsVal {
+    << js_re_build_match_arr_ex(vm, txt, m, false)
+}
+
+fn js_re_format_repl(repl &string, txt &string, m &JsReMatch) string {
+    $m0 := ""
+    if m.start >= 0 && m.end >= m.start && m.end <= txt.len { m0 = (*txt)[m.start : m.end] }
+    $out := ""
+    $i := 0
+    while i < repl.len {
+        c := (*repl)[i] & 255
+        if c == 36 && i + 1 < repl.len {
+            nx := (*repl)[i + 1] & 255
+            if nx == 36 {
+                out.push_byte(36)
+                i += 2
+                ->
+            }
+            if nx == 38 {
+                out.push_str(m0)
+                i += 2
+                ->
+            }
+            if nx == 96 {
+                if m.start > 0 && m.start <= txt.len { out.push_str((*txt)[0 : m.start]) }
+                i += 2
+                ->
+            }
+            if nx == 39 {
+                if m.end >= 0 && m.end < txt.len { out.push_str((*txt)[m.end : txt.len]) }
+                i += 2
+                ->
+            }
+            if nx == 60 {
+                gt := hcore.br_index_of(repl, ">", i + 2)
+                if gt > i + 2 {
+                    gname := (*repl)[i + 2 : gt]
+                    for gi in 0:m.cap_names.len {
+                        if m.cap_names[gi] == gname {
+                            g := gi + 1
+                            if g < m.cap_s.len && m.cap_s[g] >= 0 && m.cap_e[g] >= m.cap_s[g] && m.cap_e[g] <= txt.len {
+                                out.push_str((*txt)[m.cap_s[g] : m.cap_e[g]])
+                            }
+                            <-
+                        }
+                    }
+                    i = gt + 1
+                    ->
+                }
+            }
+            if nx >= 48 && nx <= 57 {
+                $gn := nx - 48
+                $adv := 2
+                if i + 2 < repl.len {
+                    n2 := (*repl)[i + 2] & 255
+                    if n2 >= 48 && n2 <= 57 && gn * 10 + (n2 - 48) <= m.total_caps {
+                        gn = gn * 10 + (n2 - 48)
+                        adv = 3
+                    }
+                }
+                if gn >= 1 && gn <= m.total_caps {
+                    if gn < m.cap_s.len && m.cap_s[gn] >= 0 && m.cap_e[gn] >= m.cap_s[gn] && m.cap_e[gn] <= txt.len {
+                        out.push_str((*txt)[m.cap_s[gn] : m.cap_e[gn]])
+                    }
+                    i += adv
+                    ->
+                }
+            }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    << out
+}
+
+fn js_re_search_caps(pat &string, flags &string, txt &string, start_pos int, out_s $&int, out_e $&int, out_c1s $&int, out_c1e $&int, out_c2s $&int, out_c2e $&int) bool {
+    m := js_re_exec_match(pat, flags, txt, start_pos)
+    if !m.matched { << false }
+    *out_s = m.start
+    *out_e = m.end
+    if m.cap_s.len > 1 { *out_c1s = m.cap_s[1] } else { *out_c1s = -1 }
+    if m.cap_e.len > 1 { *out_c1e = m.cap_e[1] } else { *out_c1e = -1 }
+    if m.cap_s.len > 2 { *out_c2s = m.cap_s[2] } else { *out_c2s = -1 }
+    if m.cap_e.len > 2 { *out_c2e = m.cap_e[2] } else { *out_c2e = -1 }
+    << true
+}
+
+fn js_re_search_cap(pat &string, flags &string, txt &string, start_pos int, out_s $&int, out_e $&int, out_c1s $&int, out_c1e $&int) bool {
+    $c2s := -1
+    $c2e := -1
+    << js_re_search_caps(pat, flags, txt, start_pos, out_s, out_e, out_c1s, out_c1e, $&c2s, $&c2e)
+}
+
+fn js_re_search(pat &string, flags &string, txt &string, start_pos int, out_s $&int, out_e $&int) bool {
+    $c1s := -1
+    $c1e := -1
+    << js_re_search_cap(pat, flags, txt, start_pos, out_s, out_e, $&c1s, $&c1e)
+}
+
+// === Full JSON Parser & Stringifier ===
+
+fn js_json_skip_ws(s &string, pos $&int) {
+    while *pos < s.len {
+        c := (*s)[*pos] & 255
+        if c != 32 && c != 9 && c != 10 && c != 13 { <- }
+        *pos += 1
+    }
+}
+
+fn js_json_parse_str(s &string, pos $&int) string {
+    if *pos >= s.len || ((*s)[*pos] & 255) != 34 { << "" }
+    *pos += 1
+    $out := ""
+    $p := *pos
+    n := s.len
+    while p < n {
+        run_s := p
+        while p < n {
+            c := (*s)[p] & 255
+            if c == 34 || c == 92 { <- }
+            p += 1
+        }
+        if p < n && ((*s)[p] & 255) == 34 {
+            end_s := p
+            *pos = p + 1
+            if out.len == 0 {
+                if end_s == run_s { << "" }
+                << (*s)[run_s:end_s]
+            }
+            if end_s > run_s { out.push_str((*s)[run_s:end_s]) }
+            << out
+        }
+        if p > run_s { out.push_str((*s)[run_s:p]) }
+        if p >= n {
+            *pos = p
+            << out
+        }
+        if p + 1 < n {
+            p += 1
+            ec := (*s)[p] & 255
+            if ec == 110 { out.push_byte(10) }
+            else if ec == 114 { out.push_byte(13) }
+            else if ec == 116 { out.push_byte(9) }
+            else if ec == 98 { out.push_byte(8) }
+            else if ec == 102 { out.push_byte(12) }
+            else if ec == 117 && p + 4 < n {
+                h0 := hcore.br_hex_nibble((*s)[p + 1] & 255)
+                h1 := hcore.br_hex_nibble((*s)[p + 2] & 255)
+                h2 := hcore.br_hex_nibble((*s)[p + 3] & 255)
+                h3 := hcore.br_hex_nibble((*s)[p + 4] & 255)
+                if h0 >= 0 && h1 >= 0 && h2 >= 0 && h3 >= 0 {
+                    out.push_str(hcore.br_encode_utf8((h0 << 12) | (h1 << 8) | (h2 << 4) | h3))
+                    p += 4
+                }
+            } else {
+                out.push_byte(ec)
+            }
+            p += 1
+        } else {
+            out.push_byte((*s)[p] & 255)
+            p += 1
+        }
+    }
+    *pos = p
+    << out
+}
+
+fn js_json_parse_val(vm $&JsVm, s &string, pos $&int, depth int) JsVal {
+    js_json_skip_ws(s, pos)
+    if *pos >= s.len || depth > 48 { << jv_null() }
+    c := (*s)[*pos] & 255
+    if c == 34 { << jv_str(js_json_parse_str(s, pos)) }
+    if c == 123 {
+        *pos += 1
+        oid := js_new_obj(vm, -1)
+        js_json_skip_ws(s, pos)
+        if *pos < s.len && ((*s)[*pos] & 255) == 125 {
+            *pos += 1
+            << jv_obj(oid)
+        }
+        for g in 0:2048 {
+            js_json_skip_ws(s, pos)
+            if *pos >= s.len || ((*s)[*pos] & 255) == 125 {
+                if *pos < s.len { *pos += 1 }
+                <-
+            }
+            k := js_json_parse_str(s, pos)
+            js_json_skip_ws(s, pos)
+            if *pos < s.len && ((*s)[*pos] & 255) == 58 { *pos += 1 }
+            v := js_json_parse_val(vm, s, pos, depth + 1)
+            js_obj_set(vm, oid, k, v)
+            js_json_skip_ws(s, pos)
+            if *pos < s.len && ((*s)[*pos] & 255) == 44 { *pos += 1 }
+            else {
+                if *pos < s.len && ((*s)[*pos] & 255) == 125 { *pos += 1 }
+                <-
+            }
+        }
+        << jv_obj(oid)
+    }
+    if c == 91 {
+        *pos += 1
+        $items := []JsVal{}
+        js_json_skip_ws(s, pos)
+        if *pos < s.len && ((*s)[*pos] & 255) == 93 {
+            *pos += 1
+            << jv_arr(js_new_arr(vm, items))
+        }
+        for g in 0:2048 {
+            js_json_skip_ws(s, pos)
+            if *pos >= s.len || ((*s)[*pos] & 255) == 93 {
+                if *pos < s.len { *pos += 1 }
+                <-
+            }
+            items.push(js_json_parse_val(vm, s, pos, depth + 1))
+            js_json_skip_ws(s, pos)
+            if *pos < s.len && ((*s)[*pos] & 255) == 44 { *pos += 1 }
+            else {
+                if *pos < s.len && ((*s)[*pos] & 255) == 93 { *pos += 1 }
+                <-
+            }
+        }
+        << jv_arr(js_new_arr(vm, items))
+    }
+    if *pos + 4 <= s.len && (*s)[*pos : *pos + 4] == "true" {
+        *pos += 4
+        << jv_bool(true)
+    }
+    if *pos + 5 <= s.len && (*s)[*pos : *pos + 5] == "false" {
+        *pos += 5
+        << jv_bool(false)
+    }
+    if *pos + 4 <= s.len && (*s)[*pos : *pos + 4] == "null" {
+        *pos += 4
+        << jv_null()
+    }
+    p0 := *pos
+    while *pos < s.len {
+        ch := (*s)[*pos] & 255
+        if js_is_digit(ch) || ch == 45 || ch == 43 || ch == 46 || ch == 101 || ch == 69 {
+            *pos += 1
+        } else { <- }
+    }
+    if *pos > p0 {
+        ns := (*s)[p0:*pos]
+        << jv_num(js_parse_f64_str(&ns))
+    }
+    *pos += 1
+    << jv_null()
+}
+
+fn js_json_escape_str(s &string) string {
+    $out := ""
+    hex := "0123456789abcdef"
+    $last := 0
+    for i in 0:s.len {
+        c := (*s)[i] & 255
+        $esc := ""
+        if c == 34 { esc = "\\\"" }
+        else if c == 92 { esc = "\\\\" }
+        else if c == 8 { esc = "\\b" }
+        else if c == 12 { esc = "\\f" }
+        else if c == 10 { esc = "\\n" }
+        else if c == 13 { esc = "\\r" }
+        else if c == 9 { esc = "\\t" }
+        else if c < 32 {
+            hi := (c >> 4) & 15
+            lo := c & 15
+            esc = "\\u00" + hex[hi : hi + 1] + hex[lo : lo + 1]
+        }
+        if esc.len > 0 {
+            if i > last { out = out + (*s)[last:i] }
+            out = out + esc
+            last = i + 1
+        }
+    }
+    if last == 0 { << *s + "" }
+    if last < s.len { out = out + (*s)[last:s.len] }
+    << out
+}
+
+fn js_json_stringify_fmt(vm &JsVm, v &JsVal, depth int, indent &string) string {
+    if depth > 24 { << "null" }
+    if v.kind == JS_NULL || v.kind == JS_UNDEF { << "null" }
+    if v.kind == JS_BOOL { << hcore.aq_sel_s(v.b, "true", "false") }
+    if v.kind == JS_NUM {
+        if math.is_nan(v.n) || math.is_inf(v.n) { << "null" }
+        << js_format_num(v.n)
+    }
+    if v.kind == JS_STR { << "\"" + js_json_escape_str(&v.s) + "\"" }
+    if v.kind == JS_ARR && v.id >= 0 && v.id < vm.arrs.len {
+        aid := v.id
+        arr := &vm.arrs[aid]
+        if arr.items.len == 0 { << "[]" }
+        $out := "["
+        $pad := ""
+        $ppad := ""
+        if indent.len > 0 {
+            for k in 0:(depth + 1) { pad = pad + *indent }
+            for k in 0:depth { ppad = ppad + *indent }
+            out = out + "\n"
+        }
+        for i in 0:arr.items.len {
+            if i > 0 {
+                if indent.len > 0 { out = out + ",\n" } else { out = out + "," }
+            }
+            if indent.len > 0 { out = out + pad }
+            out = out + js_json_stringify_fmt(vm, &arr.items[i], depth + 1, indent)
+        }
+        if indent.len > 0 { << out + "\n" + ppad + "]" }
+        << out + "]"
+    }
+    if v.kind == JS_OBJ && v.id >= 0 && v.id < vm.objs.len {
+        oid := v.id
+        o := &vm.objs[oid]
+        $out := "{"
+        $pad := ""
+        $ppad := ""
+        if indent.len > 0 {
+            for k in 0:(depth + 1) { pad = pad + *indent }
+            for k in 0:depth { ppad = ppad + *indent }
+        }
+        $cnt := 0
+        for i in 0:o.keys.len {
+            if js_is_internal_key(&o.keys[i]) { -> }
+            if o.vals[i].kind != JS_UNDEF && o.vals[i].kind != JS_FUNC && o.vals[i].kind != JS_NATIVE {
+                if cnt > 0 {
+                    if indent.len > 0 { out = out + ",\n" } else { out = out + "," }
+                } else if indent.len > 0 {
+                    out = out + "\n"
+                }
+                if indent.len > 0 { out = out + pad }
+                sep := hcore.aq_sel_s(indent.len > 0, "\": ", "\":")
+                out = out + "\"" + js_json_escape_str(&o.keys[i]) + sep + js_json_stringify_fmt(vm, &o.vals[i], depth + 1, indent)
+                cnt += 1
+            }
+        }
+        if cnt > 0 && indent.len > 0 { << out + "\n" + ppad + "}" }
+        << out + "}"
+    }
+    << "null"
+}
+
+fn js_json_stringify(vm &JsVm, v &JsVal, depth int) string {
+    empty := ""
+    << js_json_stringify_fmt(vm, v, depth, &empty)
+}
+
+fn js_json_parse_str_strict(vm $&JsVm, s &string, pos $&int) string {
+    if *pos >= s.len || ((*s)[*pos] & 255) != 34 {
+        _ := js_throw_error(vm, "SyntaxError", "Expected JSON string")
+        << ""
+    }
+    *pos += 1
+    $out := ""
+    $p := *pos
+    n := s.len
+    while p < n {
+        run_s := p
+        while p < n {
+            c := (*s)[p] & 255
+            if c == 34 || c == 92 || c < 32 { <- }
+            p += 1
+        }
+        if p < n {
+            c := (*s)[p] & 255
+            if c == 34 {
+                end_s := p
+                *pos = p + 1
+                if out.len == 0 {
+                    if end_s == run_s { << "" }
+                    << (*s)[run_s:end_s]
+                }
+                if end_s > run_s { out.push_str((*s)[run_s:end_s]) }
+                << out
+            }
+            if c < 32 {
+                *pos = p
+                _ := js_throw_error(vm, "SyntaxError", "Unescaped control character in JSON string")
+                << ""
+            }
+            if p > run_s { out.push_str((*s)[run_s:p]) }
+            p += 1
+            if p >= n {
+                *pos = p
+                _ := js_throw_error(vm, "SyntaxError", "Unterminated escape in JSON string")
+                << ""
+            }
+            ec := (*s)[p] & 255
+            if ec == 34 || ec == 92 || ec == 47 { out.push_byte(ec) }
+            else if ec == 98 { out.push_byte(8) }
+            else if ec == 102 { out.push_byte(12) }
+            else if ec == 110 { out.push_byte(10) }
+            else if ec == 114 { out.push_byte(13) }
+            else if ec == 116 { out.push_byte(9) }
+            else if ec == 117 {
+                if p + 4 >= n {
+                    *pos = p
+                    _ := js_throw_error(vm, "SyntaxError", "Invalid unicode escape in JSON")
+                    << ""
+                }
+                h0 := hcore.br_hex_nibble((*s)[p + 1] & 255)
+                h1 := hcore.br_hex_nibble((*s)[p + 2] & 255)
+                h2 := hcore.br_hex_nibble((*s)[p + 3] & 255)
+                h3 := hcore.br_hex_nibble((*s)[p + 4] & 255)
+                if h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0 {
+                    *pos = p
+                    _ := js_throw_error(vm, "SyntaxError", "Invalid unicode hex escape in JSON")
+                    << ""
+                }
+                cp := (h0 << 12) | (h1 << 8) | (h2 << 4) | h3
+                p += 4
+                if cp >= 0xD800 && cp <= 0xDBFF && p + 6 < n &&
+                   ((*s)[p + 1] & 255) == 92 && ((*s)[p + 2] & 255) == 117 {
+                    l0 := hcore.br_hex_nibble((*s)[p + 3] & 255)
+                    l1 := hcore.br_hex_nibble((*s)[p + 4] & 255)
+                    l2 := hcore.br_hex_nibble((*s)[p + 5] & 255)
+                    l3 := hcore.br_hex_nibble((*s)[p + 6] & 255)
+                    if l0 >= 0 && l1 >= 0 && l2 >= 0 && l3 >= 0 {
+                        lo := (l0 << 12) | (l1 << 8) | (l2 << 4) | l3
+                        if lo >= 0xDC00 && lo <= 0xDFFF {
+                            full_cp := 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+                            out.push_str(hcore.br_encode_utf8(full_cp))
+                            p += 7
+                            ->
+                        }
+                    }
+                }
+                out.push_str(hcore.br_encode_utf8(cp))
+            } else {
+                *pos = p
+                _ := js_throw_error(vm, "SyntaxError", "Invalid escape sequence in JSON")
+                << ""
+            }
+            p += 1
+            ->
+        }
+    }
+    *pos = p
+    _ := js_throw_error(vm, "SyntaxError", "Unterminated JSON string")
+    << ""
+}
+
+fn js_json_parse_val_strict(vm $&JsVm, s &string, pos $&int, depth int) JsVal {
+    js_json_skip_ws(s, pos)
+    if *pos >= s.len {
+        << js_throw_error(vm, "SyntaxError", "Unexpected end of JSON input")
+    }
+    if depth > 64 {
+        << js_throw_error(vm, "RangeError", "JSON nesting too deep")
+    }
+    c := (*s)[*pos] & 255
+    if c == 34 { << jv_str(js_json_parse_str_strict(vm, s, pos)) }
+    if c == 123 {
+        *pos += 1
+        oid := js_new_obj(vm, -1)
+        js_json_skip_ws(s, pos)
+        if *pos < s.len && ((*s)[*pos] & 255) == 125 {
+            *pos += 1
+            << jv_obj(oid)
+        }
+        for g in 0:8192 {
+            js_json_skip_ws(s, pos)
+            if *pos >= s.len || ((*s)[*pos] & 255) != 34 {
+                << js_throw_error(vm, "SyntaxError", "Expected property name or '}' in JSON")
+            }
+            k := js_json_parse_str_strict(vm, s, pos)
+            if vm.sig != JS_SIG_NONE { << jv_undef() }
+            js_json_skip_ws(s, pos)
+            if *pos >= s.len || ((*s)[*pos] & 255) != 58 {
+                << js_throw_error(vm, "SyntaxError", "Expected ':' after property name in JSON")
+            }
+            *pos += 1
+            v := js_json_parse_val_strict(vm, s, pos, depth + 1)
+            if vm.sig != JS_SIG_NONE { << jv_undef() }
+            js_obj_set(vm, oid, k, v)
+            js_json_skip_ws(s, pos)
+            if *pos >= s.len {
+                << js_throw_error(vm, "SyntaxError", "Unexpected end of JSON object")
+            }
+            nx := (*s)[*pos] & 255
+            if nx == 125 {
+                *pos += 1
+                << jv_obj(oid)
+            }
+            if nx == 44 {
+                *pos += 1
+                ->
+            }
+            << js_throw_error(vm, "SyntaxError", "Expected ',' or '}' in JSON object")
+        }
+        << js_throw_error(vm, "SyntaxError", "JSON object too large")
+    }
+    if c == 91 {
+        *pos += 1
+        $items := []JsVal{}
+        js_json_skip_ws(s, pos)
+        if *pos < s.len && ((*s)[*pos] & 255) == 93 {
+            *pos += 1
+            << jv_arr(js_new_arr(vm, items))
+        }
+        for g in 0:8192 {
+            v := js_json_parse_val_strict(vm, s, pos, depth + 1)
+            if vm.sig != JS_SIG_NONE { << jv_undef() }
+            items.push(v)
+            js_json_skip_ws(s, pos)
+            if *pos >= s.len {
+                << js_throw_error(vm, "SyntaxError", "Unexpected end of JSON array")
+            }
+            nx := (*s)[*pos] & 255
+            if nx == 93 {
+                *pos += 1
+                << jv_arr(js_new_arr(vm, items))
+            }
+            if nx == 44 {
+                *pos += 1
+                ->
+            }
+            << js_throw_error(vm, "SyntaxError", "Expected ',' or ']' in JSON array")
+        }
+        << js_throw_error(vm, "SyntaxError", "JSON array too large")
+    }
+    if *pos + 4 <= s.len && (*s)[*pos : *pos + 4] == "true" {
+        *pos += 4
+        << jv_bool(true)
+    }
+    if *pos + 5 <= s.len && (*s)[*pos : *pos + 5] == "false" {
+        *pos += 5
+        << jv_bool(false)
+    }
+    if *pos + 4 <= s.len && (*s)[*pos : *pos + 4] == "null" {
+        *pos += 4
+        << jv_null()
+    }
+    p0 := *pos
+    if ((*s)[*pos] & 255) == 45 { *pos += 1 }
+    if *pos >= s.len || !js_is_digit((*s)[*pos] & 255) {
+        << js_throw_error(vm, "SyntaxError", "Unexpected token in JSON")
+    }
+    if ((*s)[*pos] & 255) == 48 {
+        *pos += 1
+        if *pos < s.len && js_is_digit((*s)[*pos] & 255) {
+            << js_throw_error(vm, "SyntaxError", "Leading zero in JSON number")
+        }
+    } else {
+        while *pos < s.len && js_is_digit((*s)[*pos] & 255) { *pos += 1 }
+    }
+    if *pos < s.len && ((*s)[*pos] & 255) == 46 {
+        *pos += 1
+        if *pos >= s.len || !js_is_digit((*s)[*pos] & 255) {
+            << js_throw_error(vm, "SyntaxError", "Unterminated fraction in JSON number")
+        }
+        while *pos < s.len && js_is_digit((*s)[*pos] & 255) { *pos += 1 }
+    }
+    if *pos < s.len && (((*s)[*pos] & 255) == 101 || ((*s)[*pos] & 255) == 69) {
+        *pos += 1
+        if *pos < s.len && (((*s)[*pos] & 255) == 45 || ((*s)[*pos] & 255) == 43) { *pos += 1 }
+        if *pos >= s.len || !js_is_digit((*s)[*pos] & 255) {
+            << js_throw_error(vm, "SyntaxError", "Invalid exponent in JSON number")
+        }
+        while *pos < s.len && js_is_digit((*s)[*pos] & 255) { *pos += 1 }
+    }
+    ns := (*s)[p0:*pos]
+    << jv_num(js_parse_f64_str(&ns))
+}
+
+fn js_json_revive(vm $&JsVm, holder_v JsVal, key string, reviver &JsVal, depth int) JsVal {
+    if depth > 48 { << jv_undef() }
+    cur := js_get_prop(vm, jv_clone(&holder_v), &key)
+    if vm.sig != JS_SIG_NONE { << jv_undef() }
+    if cur.kind == JS_ARR && cur.id >= 0 && cur.id < vm.arrs.len {
+        n := vm.arrs[cur.id].items.len
+        for i in 0:n {
+            nv := js_json_revive(vm, jv_clone(&cur), str(i), reviver, depth + 1)
+            if vm.sig != JS_SIG_NONE { << jv_undef() }
+            if nv.kind == JS_UNDEF { _ := js_delete_prop(vm, jv_clone(&cur), &str(i)) }
+            else { js_set_prop(vm, jv_clone(&cur), str(i), jv_clone(&nv)) }
+        }
+    } else if cur.kind == JS_OBJ && cur.id >= 0 && cur.id < vm.objs.len {
+        oid := cur.id
+        $ks := []string{}
+        for i in 0:vm.objs[oid].keys.len {
+            k0 := vm.objs[oid].keys[i] + ""
+            if !js_is_internal_key(&k0) { ks.push(k0) }
+        }
+        for i in 0:ks.len {
+            pk := ks[i] + ""
+            nv := js_json_revive(vm, jv_clone(&cur), pk + "", reviver, depth + 1)
+            if vm.sig != JS_SIG_NONE { << jv_undef() }
+            if nv.kind == JS_UNDEF { _ := js_obj_delete(vm, oid, &pk) }
+            else { js_obj_set(vm, oid, pk, jv_clone(&nv)) }
+        }
+    }
+    << js_call_val(vm, jv_clone(reviver), holder_v, &[jv_str(key), cur])
+}
+
+fn js_json_has_int(stk &[]int, x int) bool {
+    for i in 0:stk.len {
+        if stk[i] == x { << true }
+    }
+    << false
+}
+
+fn js_json_stringify_ex(vm $&JsVm, holder JsVal, key string, raw_v JsVal, depth int, indent &string, repl_fn &JsVal, repl_keys &[]string, has_repl_arr bool, act_objs &[]int, act_arrs &[]int, out_omit $&bool) string {
+    *out_omit = false
+    if depth > 48 {
+        _ := js_throw_error(vm, "RangeError", "JSON stringify depth exceeded")
+        << ""
+    }
+    $v := raw_v
+    if js_is_obj_like(&v) {
+        toj := js_get_prop(vm, jv_clone(&v), &"toJSON")
+        if vm.sig != JS_SIG_NONE { << "" }
+        if js_is_callable_vm(vm, &toj) {
+            v = js_call_val(vm, jv_clone(&toj), jv_clone(&v), &[jv_str(key + "")])
+            if vm.sig != JS_SIG_NONE { << "" }
+        }
+    }
+    if js_is_callable_vm(vm, repl_fn) {
+        v = js_call_val(vm, jv_clone(repl_fn), jv_clone(&holder), &[jv_str(key + ""), v])
+        if vm.sig != JS_SIG_NONE { << "" }
+    }
+    if v.kind == JS_UNDEF || v.kind == JS_FUNC || v.kind == JS_NATIVE || v.kind == JS_SYMBOL {
+        *out_omit = true
+        << ""
+    }
+    if v.kind == JS_BIGINT {
+        _ := js_throw_error(vm, "TypeError", "Do not know how to serialize a BigInt")
+        << ""
+    }
+    if v.kind == JS_NULL { << "null" }
+    if v.kind == JS_BOOL { << hcore.aq_sel_s(v.b, "true", "false") }
+    if v.kind == JS_NUM {
+        if math.is_nan(v.n) || math.is_inf(v.n) { << "null" }
+        << js_format_num(v.n)
+    }
+    if v.kind == JS_STR { << "\"" + js_json_escape_str(&v.s) + "\"" }
+    if v.kind == JS_ARR && v.id >= 0 && v.id < vm.arrs.len {
+        aid := v.id
+        if js_json_has_int(act_arrs, aid) {
+            _ := js_throw_error(vm, "TypeError", "Converting circular structure to JSON")
+            << ""
+        }
+        $next_arrs := []int{}
+        for ai in 0:act_arrs.len { next_arrs.push(act_arrs[ai]) }
+        next_arrs.push(aid)
+        n := vm.arrs[aid].items.len
+        if n == 0 { << "[]" }
+        $out := "["
+        $pad := ""
+        $ppad := ""
+        if indent.len > 0 {
+            for k in 0:(depth + 1) { pad = pad + *indent }
+            for k in 0:depth { ppad = ppad + *indent }
+            out = out + "\n"
+        }
+        for i in 0:n {
+            if i > 0 {
+                if indent.len > 0 { out = out + ",\n" } else { out = out + "," }
+            }
+            if indent.len > 0 { out = out + pad }
+            elem := jv_clone(&vm.arrs[aid].items[i])
+            $e_omit := false
+            es := js_json_stringify_ex(vm, jv_clone(&v), str(i), elem, depth + 1, indent, repl_fn, repl_keys, has_repl_arr, act_objs, &next_arrs, $&e_omit)
+            if vm.sig != JS_SIG_NONE { << "" }
+            if e_omit { out = out + "null" } else { out = out + es }
+        }
+        if indent.len > 0 { << out + "\n" + ppad + "]" }
+        << out + "]"
+    }
+    if v.kind == JS_OBJ && v.id >= 0 && v.id < vm.objs.len {
+        oid := v.id
+        if js_json_has_int(act_objs, oid) {
+            _ := js_throw_error(vm, "TypeError", "Converting circular structure to JSON")
+            << ""
+        }
+        $next_objs := []int{}
+        for oi in 0:act_objs.len { next_objs.push(act_objs[oi]) }
+        next_objs.push(oid)
+        $ks := []string{}
+        if has_repl_arr {
+            for ri in 0:repl_keys.len { ks.push(repl_keys[ri] + "") }
+        } else if js_proxy_id(vm, &v) >= 0 {
+            pks := js_proxy_own_keys(vm, &v)
+            if vm.sig != JS_SIG_NONE { << "" }
+            for ki in 0:pks.len {
+                if pks[ki].kind == JS_STR { ks.push(pks[ki].s + "") }
+            }
+        } else {
+            js_obj_ensure_pflags(vm, oid)
+            for ki in 0:vm.objs[oid].keys.len {
+                k0 := vm.objs[oid].keys[ki] + ""
+                pf := vm.objs[oid].pflags[ki]
+                if !js_is_internal_key(&k0) && (pf & JS_PF_ENUM) != 0 { ks.push(k0) }
+            }
+        }
+        $out := "{"
+        $pad := ""
+        $ppad := ""
+        if indent.len > 0 {
+            for k in 0:(depth + 1) { pad = pad + *indent }
+            for k in 0:depth { ppad = ppad + *indent }
+        }
+        $cnt := 0
+        for i in 0:ks.len {
+            pk := ks[i] + ""
+            pv := js_get_prop(vm, jv_clone(&v), &pk)
+            if vm.sig != JS_SIG_NONE { << "" }
+            $k_omit := false
+            vs := js_json_stringify_ex(vm, jv_clone(&v), pk + "", pv, depth + 1, indent, repl_fn, repl_keys, has_repl_arr, &next_objs, act_arrs, $&k_omit)
+            if vm.sig != JS_SIG_NONE { << "" }
+            if !k_omit {
+                if cnt > 0 {
+                    if indent.len > 0 { out = out + ",\n" } else { out = out + "," }
+                } else if indent.len > 0 {
+                    out = out + "\n"
+                }
+                if indent.len > 0 { out = out + pad }
+                sep := hcore.aq_sel_s(indent.len > 0, "\": ", "\":")
+                out = out + "\"" + js_json_escape_str(&pk) + sep + vs
+                cnt += 1
+            }
+        }
+        if cnt > 0 && indent.len > 0 { << out + "\n" + ppad + "}" }
+        << out + "}"
+    }
+    << "{}"
+}
+
+fn js_uri_is_unreserved(c int, include_uri_reserved bool) bool {
+    if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) { << true }
+    if c == 45 || c == 95 || c == 46 || c == 33 || c == 126 || c == 42 || c == 39 || c == 40 || c == 41 { << true }
+    if include_uri_reserved {
+        if c == 59 || c == 44 || c == 47 || c == 63 || c == 58 || c == 64 || c == 38 || c == 61 || c == 43 || c == 36 || c == 35 { << true }
+    }
+    << false
+}
+
+fn js_uri_is_reserved_ch(c int) bool {
+    << c == 59 || c == 44 || c == 47 || c == 63 || c == 58 || c == 64 || c == 38 || c == 61 || c == 43 || c == 36 || c == 35
+}
+
+fn js_uri_encode(s &string, is_comp bool, out_ok $&bool) string {
+    *out_ok = true
+    hex := "0123456789ABCDEF"
+    $out := ""
+    $i := 0
+    while i < s.len {
+        b := (*s)[i] & 255
+        if b < 128 {
+            if js_uri_is_unreserved(b, !is_comp) {
+                out.push_byte(b)
+            } else {
+                out.push_byte(37)
+                out.push_byte(hex[(b >> 4) & 15] & 255)
+                out.push_byte(hex[b & 15] & 255)
+            }
+            i += 1
+            ->
+        }
+        $nbytes := 0
+        if (b & 0xE0) == 0xC0 { nbytes = 2 }
+        else if (b & 0xF0) == 0xE0 { nbytes = 3 }
+        else if (b & 0xF8) == 0xF0 { nbytes = 4 }
+        else {
+            *out_ok = false
+            << ""
+        }
+        if i + nbytes > s.len {
+            *out_ok = false
+            << ""
+        }
+        if nbytes == 3 && b == 0xED && (((*s)[i + 1] & 255) >= 0xA0) {
+            *out_ok = false
+            << ""
+        }
+        for k in 0:nbytes {
+            bk := (*s)[i + k] & 255
+            if k > 0 && (bk & 0xC0) != 0x80 {
+                *out_ok = false
+                << ""
+            }
+            out.push_byte(37)
+            out.push_byte(hex[(bk >> 4) & 15] & 255)
+            out.push_byte(hex[bk & 15] & 255)
+        }
+        i += nbytes
+    }
+    << out
+}
+
+fn js_uri_decode(s &string, is_comp bool, out_ok $&bool) string {
+    *out_ok = true
+    $out := ""
+    $i := 0
+    while i < s.len {
+        b := (*s)[i] & 255
+        if b != 37 {
+            out.push_byte(b)
+            i += 1
+            ->
+        }
+        if i + 2 >= s.len {
+            *out_ok = false
+            << ""
+        }
+        h0 := hcore.br_hex_nibble((*s)[i + 1] & 255)
+        h1 := hcore.br_hex_nibble((*s)[i + 2] & 255)
+        if h0 < 0 || h1 < 0 {
+            *out_ok = false
+            << ""
+        }
+        v := (h0 << 4) | h1
+        if v < 128 {
+            if !is_comp && js_uri_is_reserved_ch(v) {
+                out.push_str((*s)[i : i + 3])
+            } else {
+                out.push_byte(v)
+            }
+            i += 3
+            ->
+        }
+        $nbytes := 0
+        if (v & 0xE0) == 0xC0 && v >= 0xC2 { nbytes = 2 }
+        else if (v & 0xF0) == 0xE0 { nbytes = 3 }
+        else if (v & 0xF8) == 0xF0 && v <= 0xF4 { nbytes = 4 }
+        else {
+            *out_ok = false
+            << ""
+        }
+        if i + nbytes * 3 > s.len {
+            *out_ok = false
+            << ""
+        }
+        $cp := 0
+        if nbytes == 2 { cp = v & 0x1F }
+        else if nbytes == 3 { cp = v & 0x0F }
+        else { cp = v & 0x07 }
+        $bytes := [v]
+        for k in 1:nbytes {
+            off := i + k * 3
+            if ((*s)[off] & 255) != 37 {
+                *out_ok = false
+                << ""
+            }
+            x0 := hcore.br_hex_nibble((*s)[off + 1] & 255)
+            x1 := hcore.br_hex_nibble((*s)[off + 2] & 255)
+            if x0 < 0 || x1 < 0 {
+                *out_ok = false
+                << ""
+            }
+            bv := (x0 << 4) | x1
+            if (bv & 0xC0) != 0x80 {
+                *out_ok = false
+                << ""
+            }
+            cp = (cp << 6) | (bv & 0x3F)
+            bytes.push(bv)
+        }
+        if (nbytes == 3 && cp < 0x800) || (nbytes == 4 && (cp < 0x10000 || cp > 0x10FFFF)) || (cp >= 0xD800 && cp <= 0xDFFF) {
+            *out_ok = false
+            << ""
+        }
+        for k in 0:bytes.len { out.push_byte(bytes[k]) }
+        i += nbytes * 3
+    }
+    << out
+}
+
+fn js_parse_int_radix(s_in &string, radix_in int, has_radix bool) f64 {
+    t := strings.trim_space(s_in)
+    if t.len == 0 { << math.nan() }
+    $i := 0
+    $neg := false
+    c0 := t[0] & 255
+    if c0 == 45 {
+        neg = true
+        i = 1
+    } else if c0 == 43 {
+        i = 1
+    }
+    $rad := radix_in
+    $strip_prefix := true
+    if has_radix && radix_in != 0 {
+        if radix_in < 2 || radix_in > 36 { << math.nan() }
+        if radix_in != 16 { strip_prefix = false }
+    } else {
+        rad = 10
+    }
+    if strip_prefix && i + 1 < t.len && (t[i] & 255) == 48 && (((t[i + 1] & 255) == 120) || ((t[i + 1] & 255) == 88)) {
+        rad = 16
+        i += 2
+    }
+    $acc := 0.0
+    $cnt := 0
+    while i < t.len {
+        ch := t[i] & 255
+        $d := -1
+        if ch >= 48 && ch <= 57 { d = ch - 48 }
+        else if ch >= 97 && ch <= 122 { d = ch - 97 + 10 }
+        else if ch >= 65 && ch <= 90 { d = ch - 65 + 10 }
+        if d < 0 || d >= rad { <- }
+        acc = acc * f64(rad) + f64(d)
+        cnt += 1
+        i += 1
+    }
+    if cnt == 0 { << math.nan() }
+    if neg { << 0.0 - acc }
+    << acc
+}
+
+fn js_parse_float_js(s_in &string) f64 {
+    t := strings.trim_space(s_in)
+    if t.len == 0 { << math.nan() }
+    if hcore.aq_starts_with(&t, "Infinity") || hcore.aq_starts_with(&t, "+Infinity") { << math.inf(1) }
+    if hcore.aq_starts_with(&t, "-Infinity") { << math.inf(-1) }
+    $i := 0
+    if (t[0] & 255) == 43 || (t[0] & 255) == 45 { i = 1 }
+    $digits := 0
+    while i < t.len && js_is_digit(t[i] & 255) {
+        digits += 1
+        i += 1
+    }
+    if i < t.len && (t[i] & 255) == 46 {
+        i += 1
+        while i < t.len && js_is_digit(t[i] & 255) {
+            digits += 1
+            i += 1
+        }
+    }
+    if digits == 0 { << math.nan() }
+    $end_i := i
+    if i < t.len && (((t[i] & 255) == 101) || ((t[i] & 255) == 69)) {
+        $j := i + 1
+        if j < t.len && (((t[j] & 255) == 43) || ((t[j] & 255) == 45)) { j += 1 }
+        $ed := 0
+        while j < t.len && js_is_digit(t[j] & 255) {
+            ed += 1
+            j += 1
+        }
+        if ed > 0 { end_i = j }
+    }
+    sub := t[0:end_i]
+    << js_parse_f64_str(&sub)
+}
+
+fn js_num_to_radix(n f64, radix int) string {
+    if n != n { << "NaN" }
+    if math.is_inf(n) {
+        if n < 0.0 { << "-Infinity" }
+        << "Infinity"
+    }
+    if n == 0.0 { << "0" }
+    $rad := radix
+    if rad < 2 || rad > 36 { rad = 10 }
+    if rad == 10 { << js_format_num(n) }
+    digits := "0123456789abcdefghijklmnopqrstuvwxyz"
+    neg := n < 0.0
+    av := math.abs(n)
+    $ip := math.floor(av)
+    $fp := av - ip
+    $rev := ""
+    if ip == 0.0 { rev = "0" }
+    else {
+        for g in 0:128 {
+            if ip < 1.0 { <- }
+            $rem := int(math.mod(ip, f64(rad)))
+            if rem < 0 || rem >= rad { rem = 0 }
+            rev.push_byte(digits[rem] & 255)
+            ip = math.floor(ip / f64(rad))
+        }
+    }
+    $out := hcore.aq_sel_s(neg, "-", "")
+    $ri := rev.len - 1
+    while ri >= 0 {
+        out.push_byte(rev[ri] & 255)
+        ri -= 1
+    }
+    if fp > 1.0e-12 {
+        out.push_byte(46)
+        for g in 0:24 {
+            if fp <= 1.0e-12 { <- }
+            fp = fp * f64(rad)
+            $d := int(math.floor(fp + 1.0e-12))
+            if d >= rad { d = rad - 1 }
+            if d < 0 { d = 0 }
+            out.push_byte(digits[d] & 255)
+            fp = fp - f64(d)
+            if fp < 0.0 { fp = 0.0 }
+        }
+    }
+    << out
+}
+
+fn js_num_to_exp(val f64, digits int, has_digits bool) string {
+    if val != val { << "NaN" }
+    if math.is_inf(val) { << hcore.aq_sel_s(val < 0.0, "-Infinity", "Infinity") }
+    neg := val < 0.0
+    $av := math.abs(val)
+    $exp := 0
+    if av > 0.0 {
+        while av >= 10.0 {
+            av = av / 10.0
+            exp += 1
+        }
+        while av < 1.0 {
+            av = av * 10.0
+            exp -= 1
+        }
+    }
+    $d := hcore.aq_sel_i(has_digits, hcore.aq_clamp_i(digits, 0, 12), 6)
+    if !has_digits {
+        s := js_to_fixed_str(av, 10)
+        $e := s.len
+        while e > 0 && ((s[e - 1] & 255) == 48) { e -= 1 }
+        if e > 0 && ((s[e - 1] & 255) == 46) { e -= 1 }
+        mant := s[0:e]
+        es := hcore.aq_sel_s(exp >= 0, "e+" + str(exp), "e" + str(exp))
+        << hcore.aq_sel_s(neg, "-", "") + mant + es
+    }
+    mant := js_to_fixed_str(av, d)
+    es := hcore.aq_sel_s(exp >= 0, "e+" + str(exp), "e" + str(exp))
+    << hcore.aq_sel_s(neg, "-", "") + mant + es
+}
+
+fn js_num_to_prec(val f64, prec int) string {
+    if val != val { << "NaN" }
+    if math.is_inf(val) { << hcore.aq_sel_s(val < 0.0, "-Infinity", "Infinity") }
+    if val == 0.0 {
+        if prec <= 1 { << "0" }
+        $z := "0."
+        for i in 1:prec { z.push_byte(48) }
+        << z
+    }
+    av := math.abs(val)
+    $exp := 0
+    $tmp := av
+    while tmp >= 10.0 {
+        tmp = tmp / 10.0
+        exp += 1
+    }
+    while tmp < 1.0 {
+        tmp = tmp * 10.0
+        exp -= 1
+    }
+    if exp < -6 || exp >= prec {
+        << js_num_to_exp(val, prec - 1, true)
+    }
+    dec_digits := hcore.aq_max_i(0, prec - 1 - exp)
+    << js_to_fixed_str(val, dec_digits)
+}
+
+fn js_utf8_decode_at(s &string, pos int, out_len $&int, out_well $&bool) int {
+    *out_len = 1
+    *out_well = true
+    if pos < 0 || pos >= s.len { << 0 }
+    dr := utf8.decode_rune(s, pos)
+    *out_len = hcore.aq_max_i(1, dr.size)
+    if dr.rune_val == utf8.RUNE_ERROR && dr.size == 1 {
+        *out_well = false
+    }
+    << dr.rune_val
+}
+
+fn js_utf8_is_well_formed(s &string) bool {
+    << utf8.valid(s)
+}
+
+fn js_utf8_to_well_formed(s &string) string {
+    if utf8.valid(s) { << *s + "" }
+    $out := ""
+    $i := 0
+    while i < s.len {
+        dr := utf8.decode_rune(s, i)
+        w := hcore.aq_max_i(1, dr.size)
+        if dr.rune_val == utf8.RUNE_ERROR && dr.size == 1 {
+            out.push_str(hcore.br_encode_utf8(0xFFFD))
+        } else {
+            out.push_str((*s)[i : i + w])
+        }
+        i += w
+    }
+    << out
+}
+
+fn js_utf8_at(s &string, idx_in int, out_ok $&bool) string {
+    $spans := []int{}
+    $i := 0
+    while i < s.len {
+        $clen := 1
+        $well := true
+        _ := js_utf8_decode_at(s, i, $&clen, $&well)
+        spans.push(i)
+        spans.push(i + clen)
+        i += clen
+    }
+    cnt := spans.len / 2
+    $idx := idx_in
+    if idx < 0 { idx = cnt + idx }
+    if idx < 0 || idx >= cnt {
+        *out_ok = false
+        << ""
+    }
+    *out_ok = true
+    a := spans[idx * 2]
+    b := spans[idx * 2 + 1]
+    << (*s)[a:b]
+}
+
+fn js_str_is_ascii(s &string) bool {
+    for i in 0:s.len {
+        if ((*s)[i] & 255) >= 128 { << false }
+    }
+    << true
+}
+
+fn js_utf8_next_pos(s &string, pos int) int {
+    if pos < 0 { << 0 }
+    if pos >= s.len { << s.len }
+    b0 := (*s)[pos] & 255
+    if b0 < 128 { << pos + 1 }
+    $cl := 1
+    $wl := true
+    _ := js_utf8_decode_at(s, pos, $&cl, $&wl)
+    << hcore.aq_min_i(s.len, pos + cl)
+}
+
+fn js_utf16_decompose(s &string, out_u $&[]int, out_b0 $&[]int, out_b1 $&[]int) {
+    $i := 0
+    while i < s.len {
+        $cl := 1
+        $wl := true
+        cp := js_utf8_decode_at(s, i, $&cl, $&wl)
+        b1 := hcore.aq_min_i(s.len, i + cl)
+        if cp <= 0xFFFF {
+            out_u.push(cp)
+            out_b0.push(i)
+            out_b1.push(b1)
+        } else {
+            v := cp - 0x10000
+            out_u.push(0xD800 + ((v >> 10) & 0x3FF))
+            out_b0.push(i)
+            out_b1.push(b1)
+            out_u.push(0xDC00 + (v & 0x3FF))
+            out_b0.push(i)
+            out_b1.push(b1)
+        }
+        i = b1
+    }
+}
+
+fn js_utf16_len(s &string) int {
+    if js_str_is_ascii(s) { << s.len }
+    n := s.len
+    $i := 0
+    $u := 0
+    while i < n {
+        if ((*s)[i] & 255) < 128 {
+            u += 1
+            i += 1
+        } else {
+            $cl := 1
+            $wl := true
+            cp := js_utf8_decode_at(s, i, $&cl, $&wl)
+            u += hcore.aq_sel_i(cp > 0xFFFF, 2, 1)
+            i = hcore.aq_min_i(n, i + cl)
+        }
+    }
+    << u
+}
+
+fn js_utf16_slice(s &string, u0_in int, u1_in int) string {
+    u0 := hcore.aq_max_i(0, u0_in)
+    if u1_in <= u0 || u0 >= s.len { << "" }
+    n := s.len
+    lim := hcore.aq_min_i(n, u1_in)
+    $k := 0
+    while k < lim && ((*s)[k] & 255) < 128 { k += 1 }
+    if k == lim { << (*s)[u0:lim] }
+    $i := k
+    $u := k
+    $lead_lo_surr := -1
+    $trail_hi_surr := -1
+    $byte_start := n
+    $byte_end := n
+    $start_set := false
+    $end_set := false
+    if u0 < k {
+        byte_start = u0
+        start_set = true
+    }
+    while i < n {
+        if ((*s)[i] & 255) < 128 {
+            if !start_set && u >= u0 {
+                byte_start = i
+                start_set = true
+            }
+            if !end_set && u >= u1_in {
+                byte_end = i
+                end_set = true
+                <-
+            }
+            u += 1
+            i += 1
+        } else {
+            $cl := 1
+            $wl := true
+            cp := js_utf8_decode_at(s, i, $&cl, $&wl)
+            b1 := hcore.aq_min_i(n, i + cl)
+            if cp <= 0xFFFF {
+                if !start_set && u >= u0 {
+                    byte_start = i
+                    start_set = true
+                }
+                if !end_set && u >= u1_in {
+                    byte_end = i
+                    end_set = true
+                    <-
+                }
+                u += 1
+            } else {
+                v := cp - 0x10000
+                hi := 0xD800 + ((v >> 10) & 0x3FF)
+                lo := 0xDC00 + (v & 0x3FF)
+                if !start_set {
+                    if u == u0 {
+                        byte_start = i
+                        start_set = true
+                    } else if u + 1 == u0 {
+                        lead_lo_surr = lo
+                        byte_start = b1
+                        start_set = true
+                    }
+                }
+                if !end_set {
+                    if u >= u1_in {
+                        byte_end = i
+                        end_set = true
+                        <-
+                    } else if u + 1 == u1_in {
+                        if u + 1 == u0 {
+                            byte_end = b1
+                        } else {
+                            trail_hi_surr = hi
+                            byte_end = i
+                        }
+                        end_set = true
+                        <-
+                    }
+                }
+                u += 2
+            }
+            i = b1
+        }
+    }
+    if !start_set { << "" }
+    if !end_set { byte_end = n }
+    if byte_end < byte_start { byte_end = byte_start }
+    if lead_lo_surr < 0 && trail_hi_surr < 0 {
+        << (*s)[byte_start:byte_end]
+    }
+    $out := ""
+    if lead_lo_surr >= 0 { out.push_str(hcore.br_encode_utf8(lead_lo_surr)) }
+    if byte_end > byte_start { out.push_str((*s)[byte_start:byte_end]) }
+    if trail_hi_surr >= 0 { out.push_str(hcore.br_encode_utf8(trail_hi_surr)) }
+    << out
+}
+
+fn js_utf16_unit_at(s &string, idx int) int {
+    if idx < 0 || idx >= s.len { << -1 }
+    $k := 0
+    while k <= idx && ((*s)[k] & 255) < 128 { k += 1 }
+    if k > idx { << (*s)[idx] & 255 }
+    n := s.len
+    $i := k
+    $u := k
+    while i < n {
+        if ((*s)[i] & 255) < 128 {
+            if u == idx { << (*s)[i] & 255 }
+            u += 1
+            i += 1
+        } else {
+            $cl := 1
+            $wl := true
+            cp := js_utf8_decode_at(s, i, $&cl, $&wl)
+            if cp <= 0xFFFF {
+                if u == idx { << cp }
+                u += 1
+            } else {
+                v := cp - 0x10000
+                if u == idx { << 0xD800 + ((v >> 10) & 0x3FF) }
+                if u + 1 == idx { << 0xDC00 + (v & 0x3FF) }
+                u += 2
+            }
+            i = hcore.aq_min_i(n, i + cl)
+        }
+    }
+    << -1
+}
+
+fn js_utf16_cp_at(s &string, idx int) int {
+    if idx < 0 || idx >= s.len { << -1 }
+    $k := 0
+    while k <= idx && ((*s)[k] & 255) < 128 { k += 1 }
+    if k > idx { << (*s)[idx] & 255 }
+    n := s.len
+    $i := k
+    $u := k
+    while i < n {
+        if ((*s)[i] & 255) < 128 {
+            if u == idx { << (*s)[i] & 255 }
+            u += 1
+            i += 1
+        } else {
+            $cl := 1
+            $wl := true
+            cp := js_utf8_decode_at(s, i, $&cl, $&wl)
+            if cp <= 0xFFFF {
+                if u == idx { << cp }
+                u += 1
+            } else {
+                if u == idx { << cp }
+                if u + 1 == idx { << 0xDC00 + ((cp - 0x10000) & 0x3FF) }
+                u += 2
+            }
+            i = hcore.aq_min_i(n, i + cl)
+        }
+    }
+    << -1
+}
+
+fn js_utf16_to_byte(s &string, u_idx int) int {
+    if u_idx <= 0 { << 0 }
+    n := s.len
+    lim := hcore.aq_min_i(n, u_idx)
+    $k := 0
+    while k < lim && ((*s)[k] & 255) < 128 { k += 1 }
+    if k == lim { << lim }
+    $i := k
+    $u := k
+    while i < n {
+        if u >= u_idx { << i }
+        if ((*s)[i] & 255) < 128 {
+            u += 1
+            i += 1
+        } else {
+            $cl := 1
+            $wl := true
+            cp := js_utf8_decode_at(s, i, $&cl, $&wl)
+            u += hcore.aq_sel_i(cp > 0xFFFF, 2, 1)
+            i = hcore.aq_min_i(n, i + cl)
+        }
+    }
+    << n
+}
+
+fn js_byte_to_utf16(s &string, b_idx int) int {
+    if b_idx <= 0 { << 0 }
+    lim := hcore.aq_min_i(s.len, b_idx)
+    $k := 0
+    while k < lim && ((*s)[k] & 255) < 128 { k += 1 }
+    if k == lim { << lim }
+    $i := k
+    $u := k
+    while i < lim {
+        if ((*s)[i] & 255) < 128 {
+            u += 1
+            i += 1
+        } else {
+            $cl := 1
+            $wl := true
+            cp := js_utf8_decode_at(s, i, $&cl, $&wl)
+            u += hcore.aq_sel_i(cp > 0xFFFF, 2, 1)
+            i = hcore.aq_min_i(s.len, i + cl)
+        }
+    }
+    << u
+}
+
+// === URL & URLSearchParams backed by Xu #net/url ===
+
+fn js_make_sp_obj(vm $&JsVm, raw_q &string) JsVal {
+    ks_a := js_new_arr(vm, []JsVal{})
+    vs_a := js_new_arr(vm, []JsVal{})
+    $qs := *raw_q + ""
+    if hcore.aq_starts_with(&qs, "?") { qs = qs[1:qs.len] }
+    if qs.len > 0 {
+        q := url.parse_query(qs)
+        for i in 0:q.keys.len {
+            vm.arrs[ks_a].items.push(jv_str(q.keys[i] + ""))
+            vm.arrs[vs_a].items.push(jv_str(q.vals[i] + ""))
+        }
+    }
+    sp_id := js_new_obj(vm, -1)
+    js_obj_set(vm, sp_id, "__ctor", jv_str("URLSearchParams"))
+    js_obj_set(vm, sp_id, "__keys", jv_arr(ks_a))
+    js_obj_set(vm, sp_id, "__vals", jv_arr(vs_a))
+    js_obj_set(vm, sp_id, "get", jv_native("sp.get", sp_id))
+    js_obj_set(vm, sp_id, "getAll", jv_native("sp.getAll", sp_id))
+    js_obj_set(vm, sp_id, "has", jv_native("sp.has", sp_id))
+    js_obj_set(vm, sp_id, "set", jv_native("sp.set", sp_id))
+    js_obj_set(vm, sp_id, "append", jv_native("sp.append", sp_id))
+    js_obj_set(vm, sp_id, "delete", jv_native("sp.delete", sp_id))
+    js_obj_set(vm, sp_id, "toString", jv_native("sp.toString", sp_id))
+    js_obj_set(vm, sp_id, "entries", jv_native("map.entries", sp_id))
+    js_obj_set(vm, sp_id, "keys", jv_native("map.keys", sp_id))
+    js_obj_set(vm, sp_id, "values", jv_native("map.values", sp_id))
+    js_obj_set(vm, sp_id, "forEach", jv_native("map.forEach", sp_id))
+    js_obj_set(vm, sp_id, js_sym_key(JS_SYM_ITERATOR), jv_native("map.entries", sp_id))
+    << jv_obj(sp_id)
+}
+
+fn js_sp_serialize(vm &JsVm, sp_oid int) string {
+    ks := js_obj_get(vm, sp_oid, &"__keys")
+    vs := js_obj_get(vm, sp_oid, &"__vals")
+    if ks.kind != JS_ARR || vs.kind != JS_ARR || ks.id < 0 || ks.id >= vm.arrs.len || vs.id < 0 || vs.id >= vm.arrs.len {
+        << ""
+    }
+    ka := ks.id
+    va := vs.id
+    $out := ""
+    for i in 0:vm.arrs[ka].items.len {
+        if i > 0 { out.push_byte(38) }
+        ks0 := vm.arrs[ka].items[i].s + ""
+        $vs0 := ""
+        if i < vm.arrs[va].items.len { vs0 = vm.arrs[va].items[i].s + "" }
+        out.push_str(url.query_escape(&ks0) + "=" + url.query_escape(&vs0))
+    }
+    << out
+}
+
+fn js_url_rebuild_href(vm $&JsVm, oid int) {
+    proto := js_obj_get(vm, oid, &"protocol").s + ""
+    host := js_obj_get(vm, oid, &"host").s + ""
+    path := js_obj_get(vm, oid, &"pathname").s + ""
+    srch := js_obj_get(vm, oid, &"search").s + ""
+    hsh := js_obj_get(vm, oid, &"hash").s + ""
+    $base := ""
+    if proto.len > 0 && host.len > 0 { base = proto + "//" + host }
+    else if proto == "file:" { base = "file://" }
+    js_obj_set(vm, oid, "href", jv_str(base + path + srch + hsh))
+}
+
+fn js_url_sync_from_sp(vm $&JsVm, sp_oid int) {
+    uoid_v := js_obj_get(vm, sp_oid, &"__url_oid")
+    if uoid_v.kind != JS_NUM { << }
+    uoid := int(uoid_v.n)
+    if uoid < 0 || uoid >= vm.objs.len { << }
+    qs := js_sp_serialize(vm, sp_oid)
+    srch := hcore.aq_sel_s(qs.len > 0, "?" + qs, "")
+    js_obj_set(vm, uoid, "search", jv_str(srch))
+    js_url_rebuild_href(vm, uoid)
+}
+
+fn js_make_url_obj(vm $&JsVm, raw_u &string, base_u &string) JsVal {
+    full := hcore.br_resolve_url(base_u, raw_u)
+    u := url.parse(full + "")
+    scheme := u.scheme()
+    host := u.host()
+    hostname := u.hostname()
+    port := u.port()
+    username := u.username()
+    password := u.password()
+    protocol := hcore.aq_sel_s(scheme.len > 0, scheme + ":", "")
+    origin := hcore.aq_sel_s(scheme.len > 0 && host.len > 0, scheme + "://" + host, "")
+    $pathname := u.path()
+    if pathname.len == 0 && host.len > 0 { pathname = "/" }
+    rq := u.raw_query()
+    search := hcore.aq_sel_s(rq.len > 0, "?" + rq, "")
+    frag := u.fragment()
+    hash := hcore.aq_sel_s(frag.len > 0, "#" + frag, "")
+    oid := js_new_obj(vm, -1)
+    js_obj_set(vm, oid, "__ctor", jv_str("URL"))
+    js_obj_set(vm, oid, "href", jv_str(full))
+    js_obj_set(vm, oid, "origin", jv_str(origin))
+    js_obj_set(vm, oid, "protocol", jv_str(protocol))
+    js_obj_set(vm, oid, "username", jv_str(username))
+    js_obj_set(vm, oid, "password", jv_str(password))
+    js_obj_set(vm, oid, "host", jv_str(host))
+    js_obj_set(vm, oid, "hostname", jv_str(hostname))
+    js_obj_set(vm, oid, "port", jv_str(port))
+    js_obj_set(vm, oid, "pathname", jv_str(pathname))
+    js_obj_set(vm, oid, "search", jv_str(search))
+    js_obj_set(vm, oid, "hash", jv_str(hash))
+    sp_v := js_make_sp_obj(vm, &rq)
+    if sp_v.kind == JS_OBJ && sp_v.id >= 0 { js_obj_set(vm, sp_v.id, "__url_oid", jv_num(f64(oid))) }
+    js_obj_set(vm, oid, "searchParams", sp_v)
+    js_obj_set(vm, oid, "toString", jv_native("url.toString", oid))
+    << jv_obj(oid)
+}
+
+pub fn js_atob(s &string) string {
+    $clean := ""
+    for i in 0:s.len {
+        c := (*s)[i] & 255
+        if c == 32 || c == 9 || c == 10 || c == 12 || c == 13 { -> }
+        clean.push_byte(c)
+    }
+    rem := clean.len % 4
+    if rem == 2 { clean.push_str("==") }
+    else if rem == 3 { clean.push_byte(61) }
+    << base64.decode_string(clean) >>> (err) {
+        << ""
+    }
+}
+
+fn js_bytes_to_raw_str(data &[]u8) string {
+    $raw := ""
+    for i in 0:data.len { raw.push_byte(int(data[i]) & 255) }
+    << raw
+}
+
+fn js_try_rand_read(n int) string {
+    if n <= 0 { << "" }
+    << rand.read(n) >>> (err) {
+        << ""
+    }
+}
+
+fn js_raw_str_to_bytes(s &string) []u8 {
+    $out := []u8{}
+    out.reserve(s.len)
+    for i in 0:s.len { out.push(u8((*s)[i] & 255)) }
+    << out
+}
+
+fn js_bind_global(vm $&JsVm, win int, genv int, name string, val JsVal) {
+    js_obj_set(vm, win, name + "", jv_clone(&val))
+    js_env_define(vm, genv, name, val)
+}

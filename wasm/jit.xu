@@ -1,0 +1,2260 @@
+@"github.com/xulang-org/horizon/wasm"
+
+hcore #"github.com/xulang-org/horizon/core"
+hplat #"github.com/xulang-org/horizon/platform"
+
+const HJIT_COMPILE_FN = 1
+
+const HJIT_HOST_CALL = 2
+
+const HJIT_CALL_IND = 3
+
+const HJIT_COLD_MEM = 4
+
+const HJIT_COLD_ALU = 5
+
+const HJIT_COLD_FLOAT = 6
+
+const HJIT_GROW_STK = 7
+
+const HJIT_POLL = 8
+
+const HJIT_TRAP = 9
+
+const JIT_TRAP_OOB = 1
+
+const JIT_TRAP_DEPTH = 2
+
+const JIT_TRAP_IMMUT = 3
+
+const CTX_MOD_U = 0
+
+const CTX_INST_U = 8
+
+const CTX_HELPER_CB = 16
+
+const CTX_STK_U = 24
+
+const CTX_STK_LIM = 32
+
+const CTX_MEM_U = 40
+
+const CTX_MEM_LEN_M8 = 48
+
+const CTX_GL_U = 56
+
+const CTX_JIT_TBL_U = 64
+
+const CTX_LBP = 72
+
+const CTX_SPP = 80
+
+const CTX_STEPS_REM = 88
+
+const CTX_CHUNK_START = 96
+
+const CTX_LIM_STEPS = 104
+
+const CTX_DEPTH_REM = 112
+
+const CTX_HALTED = 120
+
+const CTX_ENTRY = 128
+
+const CTX_HELPER_STUB = 136
+
+const CTX_POLL_STUB = 144
+
+const JIT_PATCH_B = 1
+
+const JIT_PATCH_BCOND = 2
+
+const JIT_PATCH_CBZ64 = 3
+
+const JIT_PATCH_CBNZ64 = 4
+
+const JIT_PATCH_CBZ32 = 5
+
+const JIT_PATCH_CBNZ32 = 6
+
+const JIT_PATCH_TBL_I32 = 7
+
+// Target IDs for local patches (< 0 = special footer stubs, >= 0 = ir index k)
+const JTGT_RET = -1
+
+const JTGT_UNWIND = -2
+
+const JTGT_TRAP_OOB = -3
+
+const JTGT_TRAP_DEPTH = -4
+
+const JTGT_TRAP_IMMUT = -5
+
+const JTGT_POLL_RET = -6
+
+const JIT_REG_CTX = 19
+
+const JIT_REG_LBP = 20
+
+const JIT_REG_SPP = 21
+
+const JIT_REG_MEM = 22
+
+const JIT_REG_MLEN8 = 23
+
+const JIT_REG_GL = 24
+
+const JIT_REG_TBL = 25
+
+const JIT_REG_STEPS = 26
+
+const JIT_REG_SLIM = 27
+
+const JIT_REG_DEPTH = 28
+
+const JSTATE_BASE = 0
+
+const JSTATE_CAP = 8
+
+const JSTATE_USED = 16
+
+const JSTATE_TRAMP = 24
+
+const JSTATE_HELPER_STUB = 32
+
+const JSTATE_POLL_STUB = 40
+
+const JSTATE_CB = 48
+
+const JSTATE_CHUNK_CNT = 56
+
+const JSTATE_CHUNKS_OFF = 64
+
+const JSTATE_MAX_CHUNKS = 24
+
+const JSTATE_LOCK = 448
+
+pub struct WasmJitPatch {
+    pub at int
+    pub kind int
+    pub tgt int
+    pub cond int
+    pub reg int
+    pub base int
+}
+
+pub struct WasmJitDropStub {
+    pub code_off int
+    pub tip_ir int
+    pub drop int
+    pub keep int
+}
+
+pub struct WasmJitFnBox {
+    pub f fn(usize) int
+}
+
+fn j_state_get(st usize, off int) usize {
+    unsafe { << usize(*((st + usize(off)) as *raw u64)) }
+}
+
+fn j_state_set(st usize, off int, v usize) {
+    unsafe { *((st + usize(off)) as *raw u64) = u64(v) }
+}
+
+fn j_arena_lock(st usize) {
+    if st == usize(0) { << }
+    unsafe {
+        lp := c_ptr(int(st + usize(JSTATE_LOCK)))
+        while !atomic_cas(lp, 0, 1) {
+        }
+    }
+}
+
+fn j_arena_unlock(st usize) {
+    if st == usize(0) { << }
+    unsafe {
+        lp := c_ptr(int(st + usize(JSTATE_LOCK)))
+        atomic_store(lp, 0)
+    }
+}
+
+fn j_valid_local_off(off int, tot int) bool {
+    << off >= 0 && (off & 7) == 0 && (off / 8) < tot
+}
+
+fn j_state_record_chunk(st usize, base usize, cap int) {
+    cnt := int(j_state_get(st, JSTATE_CHUNK_CNT))
+    if cnt >= 0 && cnt < JSTATE_MAX_CHUNKS {
+        off := JSTATE_CHUNKS_OFF + cnt * 16
+        j_state_set(st, off, base)
+        j_state_set(st, off + 8, usize(cap))
+        j_state_set(st, JSTATE_CHUNK_CNT, usize(cnt + 1))
+    }
+}
+
+fn wasm_jit_tramp_dummy(x usize) int { << int(x) }
+
+fn wasm_jit_invoke_box(bx &WasmJitFnBox, ctx_u usize) int {
+    ff := bx.f
+    << ff(ctx_u)
+}
+
+// ===== AArch64 Instruction Emitters =====
+
+fn j_e(c $&[]u32, w u32) { c.push(w) }
+
+fn j_movz(c $&[]u32, rd int, u16_v int, hw int) {
+    j_e(c, u32(0xD2800000) | (u32(hw & 3) << u32(21)) | (u32(u16_v & 0xFFFF) << u32(5)) | u32(rd & 31))
+}
+
+fn j_movn(c $&[]u32, rd int, u16_v int, hw int) {
+    j_e(c, u32(0x92800000) | (u32(hw & 3) << u32(21)) | (u32(u16_v & 0xFFFF) << u32(5)) | u32(rd & 31))
+}
+
+fn j_movk(c $&[]u32, rd int, u16_v int, hw int) {
+    j_e(c, u32(0xF2800000) | (u32(hw & 3) << u32(21)) | (u32(u16_v & 0xFFFF) << u32(5)) | u32(rd & 31))
+}
+
+fn j_mov_x(c $&[]u32, rd int, rm int) {
+    if rd == rm { << }
+    j_e(c, u32(0xAA0003E0) | (u32(rm & 31) << u32(16)) | u32(rd & 31))
+}
+
+fn j_mov_w(c $&[]u32, rd int, rm int) {
+    // 32-bit ORR zero-extends rm[31:0] into rd[63:0]
+    j_e(c, u32(0x2A0003E0) | (u32(rm & 31) << u32(16)) | u32(rd & 31))
+}
+
+fn j_sxtw(c $&[]u32, rd int, rn int) {
+    j_e(c, u32(0x93407C00) | (u32(rn & 31) << u32(5)) | u32(rd & 31))
+}
+
+fn j_mov_imm64(c $&[]u32, rd int, imm i64) {
+    u := u64(imm)
+    if imm >= i64(0) && imm <= i64(0xFFFF) {
+        j_movz(c, rd, int(u), 0)
+        <<
+    }
+    if imm < i64(0) && imm >= i64(-65536) {
+        j_movn(c, rd, int(i64(-1) - imm) & 0xFFFF, 0)
+        <<
+    }
+    $first := true
+    for hw in 0:4 {
+        part := int((u >> u64(hw * 16)) & u64(0xFFFF))
+        if part != 0 || (hw == 3 && first) {
+            if first {
+                j_movz(c, rd, part, hw)
+                first = false
+            } else {
+                j_movk(c, rd, part, hw)
+            }
+        }
+    }
+}
+
+fn j_add_x(c $&[]u32, rd int, rn int, rm int) {
+    j_e(c, u32(0x8B000000) | (u32(rm & 31) << u32(16)) | (u32(rn & 31) << u32(5)) | u32(rd & 31))
+}
+
+fn j_sub_x(c $&[]u32, rd int, rn int, rm int) {
+    j_e(c, u32(0xCB000000) | (u32(rm & 31) << u32(16)) | (u32(rn & 31) << u32(5)) | u32(rd & 31))
+}
+
+fn j_add_w(c $&[]u32, rd int, rn int, rm int) {
+    j_e(c, u32(0x0B000000) | (u32(rm & 31) << u32(16)) | (u32(rn & 31) << u32(5)) | u32(rd & 31))
+}
+
+fn j_sub_w(c $&[]u32, rd int, rn int, rm int) {
+    j_e(c, u32(0x4B000000) | (u32(rm & 31) << u32(16)) | (u32(rn & 31) << u32(5)) | u32(rd & 31))
+}
+
+fn j_mul_x(c $&[]u32, rd int, rn int, rm int) {
+    j_e(c, u32(0x9B007C00) | (u32(rm & 31) << u32(16)) | (u32(rn & 31) << u32(5)) | u32(rd & 31))
+}
+
+fn j_mul_w(c $&[]u32, rd int, rn int, rm int) {
+    j_e(c, u32(0x1B007C00) | (u32(rm & 31) << u32(16)) | (u32(rn & 31) << u32(5)) | u32(rd & 31))
+}
+
+fn j_and_x(c $&[]u32, rd int, rn int, rm int) {
+    j_e(c, u32(0x8A000000) | (u32(rm & 31) << u32(16)) | (u32(rn & 31) << u32(5)) | u32(rd & 31))
+}
+
+fn j_orr_x(c $&[]u32, rd int, rn int, rm int) {
+    j_e(c, u32(0xAA000000) | (u32(rm & 31) << u32(16)) | (u32(rn & 31) << u32(5)) | u32(rd & 31))
+}
+
+fn j_eor_x(c $&[]u32, rd int, rn int, rm int) {
+    j_e(c, u32(0xCA000000) | (u32(rm & 31) << u32(16)) | (u32(rn & 31) << u32(5)) | u32(rd & 31))
+}
+
+fn j_lsl_x(c $&[]u32, rd int, rn int, rm int) {
+    j_e(c, u32(0x9AC02000) | (u32(rm & 31) << u32(16)) | (u32(rn & 31) << u32(5)) | u32(rd & 31))
+}
+
+fn j_lsr_x(c $&[]u32, rd int, rn int, rm int) {
+    j_e(c, u32(0x9AC02400) | (u32(rm & 31) << u32(16)) | (u32(rn & 31) << u32(5)) | u32(rd & 31))
+}
+
+fn j_asr_x(c $&[]u32, rd int, rn int, rm int) {
+    j_e(c, u32(0x9AC02800) | (u32(rm & 31) << u32(16)) | (u32(rn & 31) << u32(5)) | u32(rd & 31))
+}
+
+fn j_lsl_w(c $&[]u32, rd int, rn int, rm int) {
+    j_e(c, u32(0x1AC02000) | (u32(rm & 31) << u32(16)) | (u32(rn & 31) << u32(5)) | u32(rd & 31))
+}
+
+fn j_lsr_w(c $&[]u32, rd int, rn int, rm int) {
+    j_e(c, u32(0x1AC02400) | (u32(rm & 31) << u32(16)) | (u32(rn & 31) << u32(5)) | u32(rd & 31))
+}
+
+fn j_asr_w(c $&[]u32, rd int, rn int, rm int) {
+    j_e(c, u32(0x1AC02800) | (u32(rm & 31) << u32(16)) | (u32(rn & 31) << u32(5)) | u32(rd & 31))
+}
+
+fn j_add_imm12(c $&[]u32, rd int, rn int, imm12 int) {
+    j_e(c, u32(0x91000000) | (u32(imm12 & 0xFFF) << u32(10)) | (u32(rn & 31) << u32(5)) | u32(rd & 31))
+}
+
+fn j_sub_imm12(c $&[]u32, rd int, rn int, imm12 int) {
+    j_e(c, u32(0xD1000000) | (u32(imm12 & 0xFFF) << u32(10)) | (u32(rn & 31) << u32(5)) | u32(rd & 31))
+}
+
+fn j_subs_imm12(c $&[]u32, rd int, rn int, imm12 int) {
+    j_e(c, u32(0xF1000000) | (u32(imm12 & 0xFFF) << u32(10)) | (u32(rn & 31) << u32(5)) | u32(rd & 31))
+}
+
+fn j_add_w_imm12(c $&[]u32, rd int, rn int, imm12 int) {
+    j_e(c, u32(0x11000000) | (u32(imm12 & 0xFFF) << u32(10)) | (u32(rn & 31) << u32(5)) | u32(rd & 31))
+}
+
+fn j_sub_w_imm12(c $&[]u32, rd int, rn int, imm12 int) {
+    j_e(c, u32(0x51000000) | (u32(imm12 & 0xFFF) << u32(10)) | (u32(rn & 31) << u32(5)) | u32(rd & 31))
+}
+
+fn j_add_imm64(c $&[]u32, rd int, rn int, imm i64) {
+    if imm == i64(0) {
+        j_mov_x(c, rd, rn)
+        <<
+    }
+    if imm > i64(0) && imm <= i64(4095) {
+        j_add_imm12(c, rd, rn, int(imm))
+        <<
+    }
+    if imm < i64(0) && imm >= i64(-4095) {
+        j_sub_imm12(c, rd, rn, int(i64(0) - imm))
+        <<
+    }
+    if imm > i64(0) && imm <= i64(0xFFFFFF) && (imm & i64(0xFFF)) == i64(0) {
+        // ADD Xd, Xn, #u12, lsl #12
+        j_e(c, u32(0x91400000) | (u32((imm >> i64(12)) & i64(0xFFF)) << u32(10)) | (u32(rn & 31) << u32(5)) | u32(rd & 31))
+        <<
+    }
+    j_mov_imm64(c, 17, imm)
+    j_add_x(c, rd, rn, 17)
+}
+
+fn j_add_w_imm32(c $&[]u32, rd int, rn int, imm i64) {
+    v32 := i64(i32(imm))
+    if v32 == i64(0) {
+        j_mov_w(c, rd, rn)
+        <<
+    }
+    if v32 > i64(0) && v32 <= i64(4095) {
+        j_add_w_imm12(c, rd, rn, int(v32))
+        <<
+    }
+    if v32 < i64(0) && v32 >= i64(-4095) {
+        j_sub_w_imm12(c, rd, rn, int(i64(0) - v32))
+        <<
+    }
+    j_mov_imm64(c, 17, v32)
+    j_add_w(c, rd, rn, 17)
+}
+
+fn j_cmp_x(c $&[]u32, rn int, rm int) {
+    j_e(c, u32(0xEB00001F) | (u32(rm & 31) << u32(16)) | (u32(rn & 31) << u32(5)))
+}
+
+fn j_cmp_w(c $&[]u32, rn int, rm int) {
+    j_e(c, u32(0x6B00001F) | (u32(rm & 31) << u32(16)) | (u32(rn & 31) << u32(5)))
+}
+
+fn j_cmp_x_imm12(c $&[]u32, rn int, imm12 int) {
+    j_e(c, u32(0xF100001F) | (u32(imm12 & 0xFFF) << u32(10)) | (u32(rn & 31) << u32(5)))
+}
+
+fn j_cmp_w_imm12(c $&[]u32, rn int, imm12 int) {
+    j_e(c, u32(0x7100001F) | (u32(imm12 & 0xFFF) << u32(10)) | (u32(rn & 31) << u32(5)))
+}
+
+fn j_cset(c $&[]u32, rd int, cond int) {
+    j_e(c, u32(0x9A9F07E0) | (u32((cond ^ 1) & 15) << u32(12)) | u32(rd & 31))
+}
+
+fn j_csel_x(c $&[]u32, rd int, rn int, rm int, cond int) {
+    j_e(c, u32(0x9A800000) | (u32(rm & 31) << u32(16)) | (u32(cond & 15) << u32(12)) | (u32(rn & 31) << u32(5)) | u32(rd & 31))
+}
+
+fn j_ldr_x(c $&[]u32, rt int, rn int, off int) {
+    if off >= 0 && (off & 7) == 0 && (off >> 3) <= 4095 {
+        j_e(c, u32(0xF9400000) | (u32(off >> 3) << u32(10)) | (u32(rn & 31) << u32(5)) | u32(rt & 31))
+        <<
+    }
+    j_mov_imm64(c, 17, i64(off))
+    j_e(c, u32(0xF8606800) | (u32(17) << u32(16)) | (u32(rn & 31) << u32(5)) | u32(rt & 31))
+}
+
+fn j_str_x(c $&[]u32, rt int, rn int, off int) {
+    if off >= 0 && (off & 7) == 0 && (off >> 3) <= 4095 {
+        j_e(c, u32(0xF9000000) | (u32(off >> 3) << u32(10)) | (u32(rn & 31) << u32(5)) | u32(rt & 31))
+        <<
+    }
+    j_mov_imm64(c, 17, i64(off))
+    j_e(c, u32(0xF8206800) | (u32(17) << u32(16)) | (u32(rn & 31) << u32(5)) | u32(rt & 31))
+}
+
+fn j_ldr_w(c $&[]u32, rt int, rn int, off int) {
+    if off >= 0 && (off & 3) == 0 && (off >> 2) <= 4095 {
+        j_e(c, u32(0xB9400000) | (u32(off >> 2) << u32(10)) | (u32(rn & 31) << u32(5)) | u32(rt & 31))
+        <<
+    }
+    j_mov_imm64(c, 17, i64(off))
+    j_e(c, u32(0xB8606800) | (u32(17) << u32(16)) | (u32(rn & 31) << u32(5)) | u32(rt & 31))
+}
+
+fn j_ldr_x_reg(c $&[]u32, rt int, rn int, rm int) {
+    j_e(c, u32(0xF8606800) | (u32(rm & 31) << u32(16)) | (u32(rn & 31) << u32(5)) | u32(rt & 31))
+}
+
+fn j_str_x_reg(c $&[]u32, rt int, rn int, rm int) {
+    j_e(c, u32(0xF8206800) | (u32(rm & 31) << u32(16)) | (u32(rn & 31) << u32(5)) | u32(rt & 31))
+}
+
+fn j_ldrsw_reg(c $&[]u32, rt int, rn int, rm int) {
+    j_e(c, u32(0xB8A06800) | (u32(rm & 31) << u32(16)) | (u32(rn & 31) << u32(5)) | u32(rt & 31))
+}
+
+fn j_str_w_reg(c $&[]u32, rt int, rn int, rm int) {
+    j_e(c, u32(0xB8206800) | (u32(rm & 31) << u32(16)) | (u32(rn & 31) << u32(5)) | u32(rt & 31))
+}
+
+fn j_ldrb_reg(c $&[]u32, rt int, rn int, rm int) {
+    j_e(c, u32(0x38606800) | (u32(rm & 31) << u32(16)) | (u32(rn & 31) << u32(5)) | u32(rt & 31))
+}
+
+fn j_strb_reg(c $&[]u32, rt int, rn int, rm int) {
+    j_e(c, u32(0x38206800) | (u32(rm & 31) << u32(16)) | (u32(rn & 31) << u32(5)) | u32(rt & 31))
+}
+
+fn j_ldr_x_pre(c $&[]u32, rt int, rn int, simm9 int) {
+    j_e(c, u32(0xF8400C00) | (u32(simm9 & 0x1FF) << u32(12)) | (u32(rn & 31) << u32(5)) | u32(rt & 31))
+}
+
+fn j_ldr_x_post(c $&[]u32, rt int, rn int, simm9 int) {
+    j_e(c, u32(0xF8400400) | (u32(simm9 & 0x1FF) << u32(12)) | (u32(rn & 31) << u32(5)) | u32(rt & 31))
+}
+
+fn j_str_x_post(c $&[]u32, rt int, rn int, simm9 int) {
+    j_e(c, u32(0xF8000400) | (u32(simm9 & 0x1FF) << u32(12)) | (u32(rn & 31) << u32(5)) | u32(rt & 31))
+}
+
+fn j_stp_pre(c $&[]u32, rt1 int, rt2 int, rn int, imm7 int) {
+    j_e(c, u32(0xA9800000) | (u32(imm7 & 0x7F) << u32(15)) | (u32(rt2 & 31) << u32(10)) | (u32(rn & 31) << u32(5)) | u32(rt1 & 31))
+}
+
+fn j_stp_post(c $&[]u32, rt1 int, rt2 int, rn int, imm7 int) {
+    j_e(c, u32(0xA8800000) | (u32(imm7 & 0x7F) << u32(15)) | (u32(rt2 & 31) << u32(10)) | (u32(rn & 31) << u32(5)) | u32(rt1 & 31))
+}
+
+fn j_ldp_post(c $&[]u32, rt1 int, rt2 int, rn int, imm7 int) {
+    j_e(c, u32(0xA8C00000) | (u32(imm7 & 0x7F) << u32(15)) | (u32(rt2 & 31) << u32(10)) | (u32(rn & 31) << u32(5)) | u32(rt1 & 31))
+}
+
+fn j_stp_off(c $&[]u32, rt1 int, rt2 int, rn int, imm7 int) {
+    j_e(c, u32(0xA9000000) | (u32(imm7 & 0x7F) << u32(15)) | (u32(rt2 & 31) << u32(10)) | (u32(rn & 31) << u32(5)) | u32(rt1 & 31))
+}
+
+fn j_b(c $&[]u32, imm26 int) {
+    j_e(c, u32(0x14000000) | (u32(imm26) & u32(0x03FFFFFF)))
+}
+
+fn j_bcond(c $&[]u32, cond int, imm19 int) {
+    j_e(c, u32(0x54000000) | ((u32(imm19) & u32(0x7FFFF)) << u32(5)) | u32(cond & 15))
+}
+
+fn j_cbz_x(c $&[]u32, rt int, imm19 int) {
+    j_e(c, u32(0xB4000000) | ((u32(imm19) & u32(0x7FFFF)) << u32(5)) | u32(rt & 31))
+}
+
+fn j_cbnz_x(c $&[]u32, rt int, imm19 int) {
+    j_e(c, u32(0xB5000000) | ((u32(imm19) & u32(0x7FFFF)) << u32(5)) | u32(rt & 31))
+}
+
+fn j_cbnz_w(c $&[]u32, rt int, imm19 int) {
+    j_e(c, u32(0x35000000) | ((u32(imm19) & u32(0x7FFFF)) << u32(5)) | u32(rt & 31))
+}
+
+fn j_blr(c $&[]u32, rn int) {
+    j_e(c, u32(0xD63F0000) | (u32(rn & 31) << u32(5)))
+}
+
+fn j_br(c $&[]u32, rn int) {
+    j_e(c, u32(0xD61F0000) | (u32(rn & 31) << u32(5)))
+}
+
+fn j_ret(c $&[]u32) {
+    j_e(c, u32(0xD65F03C0))
+}
+
+fn j_adr(c $&[]u32, rd int, simm21 int) {
+    immlo := u32(simm21) & u32(3)
+    immhi := (u32(simm21) >> u32(2)) & u32(0x7FFFF)
+    j_e(c, u32(0x10000000) | (immlo << u32(29)) | (immhi << u32(5)) | u32(rd & 31))
+}
+
+fn j_cond_from_subc(subc int) int {
+    if subc == 0 { << 0 }       // EQ
+    else if subc == 1 { << 1 }  // NE
+    else if subc == 2 { << 11 } // LT (signed)
+    else if subc == 3 { << 3 }  // CC/LO (unsigned)
+    else if subc == 4 { << 12 } // GT (signed)
+    else if subc == 5 { << 8 }  // HI (unsigned)
+    else if subc == 6 { << 13 } // LE (signed)
+    else if subc == 7 { << 9 }  // LS (unsigned)
+    else if subc == 8 { << 10 } // GE (signed)
+    << 2                        // CS/HS (unsigned >=)
+}
+
+fn j_emit_patch(c $&[]u32, ps $&[]WasmJitPatch, kind int, tgt int, cond int, reg int, base int) {
+    at := c.len
+    ps.push(WasmJitPatch{at: at, kind: kind, tgt: tgt, cond: cond, reg: reg, base: base})
+    if kind == JIT_PATCH_TBL_I32 {
+        j_e(c, u32(0))
+    } else if kind == JIT_PATCH_B {
+        j_b(c, 0)
+    } else if kind == JIT_PATCH_BCOND {
+        j_bcond(c, cond, 0)
+    } else if kind == JIT_PATCH_CBZ64 {
+        j_cbz_x(c, reg, 0)
+    } else if kind == JIT_PATCH_CBNZ64 {
+        j_cbnz_x(c, reg, 0)
+    } else if kind == JIT_PATCH_CBZ32 {
+        j_e(c, u32(0x34000000) | u32(reg & 31))
+    } else {
+        j_cbnz_w(c, reg, 0)
+    }
+}
+
+fn j_patch_rel19(c $&[]u32, patch_idx int) {
+    diff := c.len - patch_idx
+    c[patch_idx] = (c[patch_idx] & u32(0xFF00001F)) | ((u32(diff) & u32(0x7FFFF)) << u32(5))
+}
+
+fn j_emit_br_cond_any(c $&[]u32, ps $&[]WasmJitPatch, cond int, tgt int, long_fn bool) {
+    if !long_fn {
+        j_emit_patch(c, ps, JIT_PATCH_BCOND, tgt, cond, 0, 0)
+    } else {
+        j_bcond(c, cond ^ 1, 2)
+        j_emit_patch(c, ps, JIT_PATCH_B, tgt, 0, 0, 0)
+    }
+}
+
+fn j_emit_cbnz_w_any(c $&[]u32, ps $&[]WasmJitPatch, reg int, tgt int, long_fn bool) {
+    if !long_fn {
+        j_emit_patch(c, ps, JIT_PATCH_CBNZ32, tgt, 0, reg, 0)
+    } else {
+        j_e(c, u32(0x34000000) | (u32(2) << u32(5)) | u32(reg & 31)) // cbz w, +2
+        j_emit_patch(c, ps, JIT_PATCH_B, tgt, 0, 0, 0)
+    }
+}
+
+fn j_emit_cbz_x_any(c $&[]u32, ps $&[]WasmJitPatch, reg int, tgt int, long_fn bool) {
+    if !long_fn {
+        j_emit_patch(c, ps, JIT_PATCH_CBZ64, tgt, 0, reg, 0)
+    } else {
+        j_cbnz_x(c, reg, 2)
+        j_emit_patch(c, ps, JIT_PATCH_B, tgt, 0, 0, 0)
+    }
+}
+
+fn j_emit_cbnz_x_any(c $&[]u32, ps $&[]WasmJitPatch, reg int, tgt int, long_fn bool) {
+    if !long_fn {
+        j_emit_patch(c, ps, JIT_PATCH_CBNZ64, tgt, 0, reg, 0)
+    } else {
+        j_cbz_x(c, reg, 2)
+        j_emit_patch(c, ps, JIT_PATCH_B, tgt, 0, 0, 0)
+    }
+}
+
+// ===== Virtual Stack Cache (x8, x9, x10, x11) Helpers =====
+
+fn j_vstk_flush(c $&[]u32, vdepth $&int) {
+    vd := *vdepth
+    if vd <= 0 { << }
+    if vd == 1 {
+        j_str_x_post(c, 8, JIT_REG_SPP, 8)
+    } else if vd == 2 {
+        j_stp_post(c, 8, 9, JIT_REG_SPP, 2)
+    } else if vd == 3 {
+        j_stp_post(c, 8, 9, JIT_REG_SPP, 2)
+        j_str_x_post(c, 10, JIT_REG_SPP, 8)
+    } else {
+        j_stp_post(c, 8, 9, JIT_REG_SPP, 2)
+        j_stp_post(c, 10, 11, JIT_REG_SPP, 2)
+    }
+    *vdepth = 0
+}
+
+fn j_vstk_alloc_push(c $&[]u32, vdepth $&int) int {
+    if *vdepth >= 4 {
+        j_stp_post(c, 8, 9, JIT_REG_SPP, 2)
+        j_mov_x(c, 8, 10)
+        j_mov_x(c, 9, 11)
+        *vdepth = 2
+    }
+    reg := 8 + *vdepth
+    *vdepth += 1
+    << reg
+}
+
+fn j_vstk_pop_reg(c $&[]u32, vdepth $&int, fallback int) int {
+    if *vdepth > 0 {
+        *vdepth -= 1
+        << 8 + *vdepth
+    }
+    j_ldr_x_pre(c, fallback, JIT_REG_SPP, -8)
+    << fallback
+}
+
+fn j_vstk_peek_reg(c $&[]u32, vdepth &int, fallback int) int {
+    if *vdepth > 0 {
+        << 8 + (*vdepth - 1)
+    }
+    j_ldr_x(c, fallback, JIT_REG_SPP, -8)
+    << fallback
+}
+
+// ===== Executable Arena Management =====
+
+fn wasm_jit_commit_code_locked(st usize, code &[]u32) usize {
+    if code.len == 0 || st == usize(0) { << usize(0) }
+    nbytes := code.len * 4
+    $arena_base := j_state_get(st, JSTATE_BASE)
+    $arena_cap := int(j_state_get(st, JSTATE_CAP))
+    $arena_used := int(j_state_get(st, JSTATE_USED))
+    $aligned := (arena_used + 15) & -16
+    if arena_base == usize(0) || aligned + nbytes > arena_cap {
+        if int(j_state_get(st, JSTATE_CHUNK_CNT)) >= JSTATE_MAX_CHUNKS { << usize(0) }
+        alloc_sz := hcore.aq_max_i(16 * 1024 * 1024, (nbytes + 65535) & -65536)
+        new_base := hplat.wasm_jit_alloc(alloc_sz)
+        if new_base == usize(0) { << usize(0) }
+        arena_base = new_base
+        arena_cap = alloc_sz
+        arena_used = 0
+        aligned = 0
+        j_state_record_chunk(st, arena_base, arena_cap)
+        j_state_set(st, JSTATE_BASE, arena_base)
+        j_state_set(st, JSTATE_CAP, usize(arena_cap))
+    }
+    dst_addr := arena_base + usize(aligned)
+    hplat.wasm_jit_write_begin(dst_addr, nbytes)
+    unsafe {
+        src_u := usize(*(code as *raw u64))
+        $i := 0
+        while i < code.len {
+            *((dst_addr + usize(i * 4)) as *raw u32) = *((src_u + usize(i * 4)) as *raw u32)
+            i += 1
+        }
+    }
+    hplat.wasm_jit_write_end(dst_addr, nbytes)
+    j_state_set(st, JSTATE_USED, usize(aligned + nbytes))
+    << dst_addr
+}
+
+fn wasm_jit_commit_code(code &[]u32) usize {
+    if code.len == 0 { << usize(0) }
+    st := hplat.wasm_jit_state_ptr()
+    if st == usize(0) { << usize(0) }
+    j_arena_lock(st)
+    addr := wasm_jit_commit_code_locked(st, code)
+    j_arena_unlock(st)
+    << addr
+}
+
+fn wasm_jit_init_arena() bool {
+    if !hplat.wasm_jit_supported() { << false }
+    st := hplat.wasm_jit_state_ptr()
+    if st == usize(0) { << false }
+    j_arena_lock(st)
+    if j_state_get(st, JSTATE_TRAMP) != usize(0) {
+        j_arena_unlock(st)
+        << true
+    }
+    if j_state_get(st, JSTATE_BASE) == usize(0) {
+        init_sz := 16 * 1024 * 1024
+        base0 := hplat.wasm_jit_alloc(init_sz)
+        if base0 == usize(0) {
+            j_arena_unlock(st)
+            << false
+        }
+        j_state_set(st, JSTATE_CHUNK_CNT, usize(0))
+        j_state_record_chunk(st, base0, init_sz)
+        j_state_set(st, JSTATE_BASE, base0)
+        j_state_set(st, JSTATE_CAP, usize(init_sz))
+        j_state_set(st, JSTATE_USED, usize(0))
+    }
+    if j_state_get(st, JSTATE_CB) == usize(0) {
+        cb := hplat.wasm_jit_make_cb(wasm_jit_helper)
+        if cb == usize(0) {
+            j_arena_unlock(st)
+            << false
+        }
+        j_state_set(st, JSTATE_CB, cb)
+    }
+
+    // 1. Trampoline: x0 = ctx_u -> returns CTX_HALTED
+    $tr := []u32{}
+    j_stp_pre($&tr, 29, 30, 31, -2)
+    j_mov_x($&tr, 29, 31)
+    j_stp_pre($&tr, 19, 20, 31, -2)
+    j_stp_pre($&tr, 21, 22, 31, -2)
+    j_stp_pre($&tr, 23, 24, 31, -2)
+    j_stp_pre($&tr, 25, 26, 31, -2)
+    j_stp_pre($&tr, 27, 28, 31, -2)
+    j_mov_x($&tr, JIT_REG_CTX, 0)
+    j_ldr_x($&tr, JIT_REG_LBP, JIT_REG_CTX, CTX_LBP)
+    j_ldr_x($&tr, JIT_REG_SPP, JIT_REG_CTX, CTX_SPP)
+    j_ldr_x($&tr, JIT_REG_MEM, JIT_REG_CTX, CTX_MEM_U)
+    j_ldr_x($&tr, JIT_REG_MLEN8, JIT_REG_CTX, CTX_MEM_LEN_M8)
+    j_ldr_x($&tr, JIT_REG_GL, JIT_REG_CTX, CTX_GL_U)
+    j_ldr_x($&tr, JIT_REG_TBL, JIT_REG_CTX, CTX_JIT_TBL_U)
+    j_ldr_x($&tr, JIT_REG_STEPS, JIT_REG_CTX, CTX_STEPS_REM)
+    j_ldr_x($&tr, JIT_REG_SLIM, JIT_REG_CTX, CTX_STK_LIM)
+    j_ldr_x($&tr, JIT_REG_DEPTH, JIT_REG_CTX, CTX_DEPTH_REM)
+    j_ldr_x($&tr, 16, JIT_REG_CTX, CTX_ENTRY)
+    j_blr($&tr, 16)
+    j_str_x($&tr, JIT_REG_LBP, JIT_REG_CTX, CTX_LBP)
+    j_str_x($&tr, JIT_REG_SPP, JIT_REG_CTX, CTX_SPP)
+    j_str_x($&tr, JIT_REG_STEPS, JIT_REG_CTX, CTX_STEPS_REM)
+    j_str_x($&tr, JIT_REG_MEM, JIT_REG_CTX, CTX_MEM_U)
+    j_str_x($&tr, JIT_REG_MLEN8, JIT_REG_CTX, CTX_MEM_LEN_M8)
+    j_str_x($&tr, JIT_REG_SLIM, JIT_REG_CTX, CTX_STK_LIM)
+    j_ldr_w($&tr, 0, JIT_REG_CTX, CTX_HALTED)
+    j_ldp_post($&tr, 27, 28, 31, 2)
+    j_ldp_post($&tr, 25, 26, 31, 2)
+    j_ldp_post($&tr, 23, 24, 31, 2)
+    j_ldp_post($&tr, 21, 22, 31, 2)
+    j_ldp_post($&tr, 19, 20, 31, 2)
+    j_ldp_post($&tr, 29, 30, 31, 2)
+    j_ret($&tr)
+    t_addr := wasm_jit_commit_code_locked(st, &tr)
+    if t_addr == usize(0) {
+        j_arena_unlock(st)
+        << false
+    }
+
+    // 2. Helper stub: x0=kind, x1=arg0, x2=arg1 -> calls g_jit_cb(x19, x0, x1, x2)
+    $hs := []u32{}
+    j_stp_pre($&hs, 29, 30, 31, -2)
+    j_mov_x($&hs, 3, 2)
+    j_mov_x($&hs, 2, 1)
+    j_mov_x($&hs, 1, 0)
+    j_mov_x($&hs, 0, JIT_REG_CTX)
+    j_str_x($&hs, JIT_REG_LBP, JIT_REG_CTX, CTX_LBP)
+    j_str_x($&hs, JIT_REG_SPP, JIT_REG_CTX, CTX_SPP)
+    j_str_x($&hs, JIT_REG_STEPS, JIT_REG_CTX, CTX_STEPS_REM)
+    j_ldr_x($&hs, 16, JIT_REG_CTX, CTX_HELPER_CB)
+    j_blr($&hs, 16)
+    j_ldr_x($&hs, JIT_REG_LBP, JIT_REG_CTX, CTX_LBP)
+    j_ldr_x($&hs, JIT_REG_SPP, JIT_REG_CTX, CTX_SPP)
+    j_ldr_x($&hs, JIT_REG_MEM, JIT_REG_CTX, CTX_MEM_U)
+    j_ldr_x($&hs, JIT_REG_MLEN8, JIT_REG_CTX, CTX_MEM_LEN_M8)
+    j_ldr_x($&hs, JIT_REG_TBL, JIT_REG_CTX, CTX_JIT_TBL_U)
+    j_ldr_x($&hs, JIT_REG_STEPS, JIT_REG_CTX, CTX_STEPS_REM)
+    j_ldr_x($&hs, JIT_REG_SLIM, JIT_REG_CTX, CTX_STK_LIM)
+    j_ldp_post($&hs, 29, 30, 31, 2)
+    j_ret($&hs)
+    h_addr := wasm_jit_commit_code_locked(st, &hs)
+    if h_addr == usize(0) {
+        j_arena_unlock(st)
+        << false
+    }
+
+    // 3. Poll stub: sets x0 = HJIT_POLL and tail-branches to helper stub
+    $ps := []u32{}
+    j_movz($&ps, 0, HJIT_POLL, 0)
+    j_ldr_x($&ps, 16, JIT_REG_CTX, CTX_HELPER_STUB)
+    j_br($&ps, 16)
+    p_addr := wasm_jit_commit_code_locked(st, &ps)
+    if p_addr == usize(0) {
+        j_arena_unlock(st)
+        << false
+    }
+
+    j_state_set(st, JSTATE_TRAMP, t_addr)
+    j_state_set(st, JSTATE_HELPER_STUB, h_addr)
+    j_state_set(st, JSTATE_POLL_STUB, p_addr)
+    j_arena_unlock(st)
+    << true
+}
+
+pub fn wasm_jit_release() {
+    if !hplat.wasm_jit_supported() { << }
+    st := hplat.wasm_jit_state_ptr()
+    if st == usize(0) { << }
+    j_arena_lock(st)
+    cnt := int(j_state_get(st, JSTATE_CHUNK_CNT))
+    $freed_any := false
+    for i in 0:cnt {
+        if i >= JSTATE_MAX_CHUNKS { <- }
+        off := JSTATE_CHUNKS_OFF + i * 16
+        cbase := j_state_get(st, off)
+        ccap := int(j_state_get(st, off + 8))
+        if cbase != usize(0) && ccap > 0 {
+            hplat.wasm_jit_free(cbase, ccap)
+            freed_any = true
+        }
+        j_state_set(st, off, usize(0))
+        j_state_set(st, off + 8, usize(0))
+    }
+    base := j_state_get(st, JSTATE_BASE)
+    cap := int(j_state_get(st, JSTATE_CAP))
+    if !freed_any && base != usize(0) && cap > 0 {
+        hplat.wasm_jit_free(base, cap)
+    }
+    j_state_set(st, JSTATE_CHUNK_CNT, usize(0))
+    j_state_set(st, JSTATE_BASE, usize(0))
+    j_state_set(st, JSTATE_CAP, usize(0))
+    j_state_set(st, JSTATE_USED, usize(0))
+    j_state_set(st, JSTATE_TRAMP, usize(0))
+    j_state_set(st, JSTATE_HELPER_STUB, usize(0))
+    j_state_set(st, JSTATE_POLL_STUB, usize(0))
+    j_arena_unlock(st)
+}
+
+// ===== Runtime Helper Callback Invoked From JIT Code =====
+
+fn wasm_jit_refresh_mem_ctx(ctx_u usize, inst &WasmInstance) {
+    unsafe {
+        *(((ctx_u + usize(CTX_MEM_U)) as *raw u64)) = *(&inst.mem as *raw u64)
+        *(((ctx_u + usize(CTX_MEM_LEN_M8)) as *raw i64)) = i64(inst.mem.len) - i64(8)
+    }
+}
+
+fn wasm_jit_helper(ctx_u usize, kind_i i64, arg0 i64, arg1 i64) i64 {
+    kind := int(kind_i)
+    unsafe {
+        m_u := usize(*((ctx_u + usize(CTX_MOD_U)) as *raw u64))
+        inst_u := usize(*((ctx_u + usize(CTX_INST_U)) as *raw u64))
+        m := (m_u as *raw WasmModule) as $&WasmModule
+        inst := (inst_u as *raw WasmInstance) as $&WasmInstance
+        lim_steps := int(*((ctx_u + usize(CTX_LIM_STEPS)) as *raw i64))
+        stk_u := usize(*((ctx_u + usize(CTX_STK_U)) as *raw u64))
+        lbp_u := usize(*((ctx_u + usize(CTX_LBP)) as *raw u64))
+        spp_u := usize(*((ctx_u + usize(CTX_SPP)) as *raw u64))
+        steps_rem := int(*((ctx_u + usize(CTX_STEPS_REM)) as *raw i64))
+        chunk_start := int(*((ctx_u + usize(CTX_CHUNK_START)) as *raw i64))
+
+        if kind == HJIT_COMPILE_FN {
+            c_def := int(arg0)
+            addr := wasm_jit_ensure_fn(m, c_def)
+            *((ctx_u + usize(CTX_JIT_TBL_U)) as *raw u64) = *(&m.jit_fn_addrs as *raw u64)
+            if addr == usize(0) {
+                if inst.err.len == 0 { inst.err = "jit compilation failed" }
+                inst.halted = true
+                *((ctx_u + usize(CTX_HALTED)) as *raw u64) = u64(1)
+                << i64(0)
+            }
+            << i64(addr)
+        }
+
+        if kind == HJIT_HOST_CALL {
+            u0 := u64(arg0)
+            callee := int(u0 & u64(0xFFFFFFFF))
+            cnp := int((u0 >> u64(32)) & u64(0xFFFFFF))
+            drop_ret := (u0 >> u64(56)) != u64(0)
+            $sp := int((spp_u - stk_u) >> usize(3))
+            $st := inst.steps + (chunk_start - steps_rem)
+            _ := wasm_call_host_fast(m, inst, callee, cnp, stk_u, $&sp, $&st, lim_steps)
+            if drop_ret && !inst.halted && sp > 0 { sp -= 1 }
+            inst.steps = st
+            $nc := hcore.aq_min_i(lim_steps - st + 1, 65536)
+            if nc < 1 { nc = 1 }
+            *((ctx_u + usize(CTX_CHUNK_START)) as *raw i64) = i64(nc)
+            *((ctx_u + usize(CTX_STEPS_REM)) as *raw i64) = i64(nc)
+            *((ctx_u + usize(CTX_SPP)) as *raw u64) = u64(stk_u + usize(sp * 8))
+            wasm_jit_refresh_mem_ctx(ctx_u, inst)
+            if inst.halted {
+                *((ctx_u + usize(CTX_HALTED)) as *raw u64) = u64(1)
+            }
+            << i64(0)
+        }
+
+        if kind == HJIT_CALL_IND {
+            tidx_v := int(i32(arg0))
+            u1 := u64(arg1)
+            want_tidx := int(i32(u1 & u64(0xFFFFFFFF)))
+            cnp := int(u1 >> u64(32))
+            if tidx_v < 0 || tidx_v >= inst.table.len || inst.table[tidx_v] < 0 {
+                inst.err = "call_indirect out of bounds"
+                inst.halted = true
+                *((ctx_u + usize(CTX_HALTED)) as *raw u64) = u64(1)
+                << i64(0)
+            }
+            callee := inst.table[tidx_v]
+            if !wasm_check_sig_match(m, want_tidx, callee) {
+                inst.err = "indirect call type mismatch"
+                inst.halted = true
+                *((ctx_u + usize(CTX_HALTED)) as *raw u64) = u64(1)
+                << i64(0)
+            }
+            if callee < m.num_imported_funcs {
+                $sp := int((spp_u - stk_u) >> usize(3))
+                $st := inst.steps + (chunk_start - steps_rem)
+                _ := wasm_call_host_fast(m, inst, callee, cnp, stk_u, $&sp, $&st, lim_steps)
+                inst.steps = st
+                $nc := hcore.aq_min_i(lim_steps - st + 1, 65536)
+                if nc < 1 { nc = 1 }
+                *((ctx_u + usize(CTX_CHUNK_START)) as *raw i64) = i64(nc)
+                *((ctx_u + usize(CTX_STEPS_REM)) as *raw i64) = i64(nc)
+                *((ctx_u + usize(CTX_SPP)) as *raw u64) = u64(stk_u + usize(sp * 8))
+                wasm_jit_refresh_mem_ctx(ctx_u, inst)
+                if inst.halted {
+                    *((ctx_u + usize(CTX_HALTED)) as *raw u64) = u64(1)
+                }
+                << i64(0)
+            }
+            c_def := callee - m.num_imported_funcs
+            addr := wasm_jit_ensure_fn(m, c_def)
+            *((ctx_u + usize(CTX_JIT_TBL_U)) as *raw u64) = *(&m.jit_fn_addrs as *raw u64)
+            if addr == usize(0) {
+                if inst.err.len == 0 { inst.err = "jit indirect compile failed" }
+                inst.halted = true
+                *((ctx_u + usize(CTX_HALTED)) as *raw u64) = u64(1)
+                << i64(0)
+            }
+            << i64(addr)
+        }
+
+        if kind == HJIT_COLD_MEM {
+            raw_op := int(arg0)
+            $sp := int((spp_u - stk_u) >> usize(3))
+            $st := inst.steps + (chunk_start - steps_rem)
+            wasm_exec_cold_mem(m, inst, raw_op, arg1, stk_u, $&sp, $&st, lim_steps)
+            inst.steps = st
+            $nc := hcore.aq_min_i(lim_steps - st + 1, 65536)
+            if nc < 1 { nc = 1 }
+            *((ctx_u + usize(CTX_CHUNK_START)) as *raw i64) = i64(nc)
+            *((ctx_u + usize(CTX_STEPS_REM)) as *raw i64) = i64(nc)
+            *((ctx_u + usize(CTX_SPP)) as *raw u64) = u64(stk_u + usize(sp * 8))
+            wasm_jit_refresh_mem_ctx(ctx_u, inst)
+            if inst.halted {
+                *((ctx_u + usize(CTX_HALTED)) as *raw u64) = u64(1)
+            }
+            << i64(0)
+        }
+
+        if kind == HJIT_COLD_ALU {
+            raw_op := int(arg0)
+            $sp := int((spp_u - stk_u) >> usize(3))
+            wasm_exec_cold_alu(inst, raw_op, stk_u, $&sp)
+            *((ctx_u + usize(CTX_SPP)) as *raw u64) = u64(stk_u + usize(sp * 8))
+            if inst.halted {
+                *((ctx_u + usize(CTX_HALTED)) as *raw u64) = u64(1)
+            }
+            << i64(0)
+        }
+
+        if kind == HJIT_COLD_FLOAT {
+            raw_op := int(arg0)
+            $sp := int((spp_u - stk_u) >> usize(3))
+            wasm_exec_cold_float(inst, raw_op, arg1, stk_u, $&sp)
+            *((ctx_u + usize(CTX_SPP)) as *raw u64) = u64(stk_u + usize(sp * 8))
+            if inst.halted {
+                *((ctx_u + usize(CTX_HALTED)) as *raw u64) = u64(1)
+            }
+            << i64(0)
+        }
+
+        if kind == HJIT_GROW_STK {
+            need_extra := int(arg0)
+            lbase := int((lbp_u - stk_u) >> usize(3))
+            sp := int((spp_u - stk_u) >> usize(3))
+            need := lbase + need_extra
+            if need > 262144 {
+                inst.err = "operand stack overflow"
+                inst.halted = true
+                *((ctx_u + usize(CTX_HALTED)) as *raw u64) = u64(1)
+                << i64(0)
+            }
+            cur_cap := inst.vm_stk.len
+            if need > cur_cap {
+                new_cap := hcore.aq_min_i(262144, hcore.aq_max_i(cur_cap * 2, need))
+                inst.vm_stk.reserve(new_cap)
+                while inst.vm_stk.len < new_cap { inst.vm_stk.push(i64(0)) }
+            }
+            new_stk := usize(*(&inst.vm_stk as *raw u64))
+            *((ctx_u + usize(CTX_STK_U)) as *raw u64) = u64(new_stk)
+            *((ctx_u + usize(CTX_STK_LIM)) as *raw u64) = u64(new_stk + usize(inst.vm_stk.len * 8))
+            *((ctx_u + usize(CTX_LBP)) as *raw u64) = u64(new_stk + usize(lbase * 8))
+            *((ctx_u + usize(CTX_SPP)) as *raw u64) = u64(new_stk + usize(sp * 8))
+            << i64(0)
+        }
+
+        if kind == HJIT_POLL {
+            st := inst.steps + (chunk_start - steps_rem)
+            inst.steps = st
+            if st > lim_steps {
+                inst.err = "step limit exceeded (" + str(lim_steps) + " ops; press Esc to cancel)"
+                inst.halted = true
+                *((ctx_u + usize(CTX_CHUNK_START)) as *raw i64) = i64(0)
+                *((ctx_u + usize(CTX_STEPS_REM)) as *raw i64) = i64(0)
+                *((ctx_u + usize(CTX_HALTED)) as *raw u64) = u64(1)
+                << i64(0)
+            }
+            if hplat.br_wasm_poll_cancel() {
+                inst.err = "cancelled by user (Esc)"
+                inst.halted = true
+                *((ctx_u + usize(CTX_CHUNK_START)) as *raw i64) = i64(0)
+                *((ctx_u + usize(CTX_STEPS_REM)) as *raw i64) = i64(0)
+                *((ctx_u + usize(CTX_HALTED)) as *raw u64) = u64(1)
+                << i64(0)
+            }
+            $nc := hcore.aq_min_i(lim_steps - st + 1, 65536)
+            if nc < 1 { nc = 1 }
+            *((ctx_u + usize(CTX_CHUNK_START)) as *raw i64) = i64(nc)
+            *((ctx_u + usize(CTX_STEPS_REM)) as *raw i64) = i64(nc)
+            << i64(0)
+        }
+
+        // HJIT_TRAP
+        trap_code := int(arg0)
+        if trap_code == JIT_TRAP_OOB {
+            inst.err = "out of bounds memory access"
+        } else if trap_code == JIT_TRAP_DEPTH {
+            inst.err = "call stack exhausted"
+        } else {
+            inst.err = "immutable global"
+        }
+        inst.halted = true
+        *((ctx_u + usize(CTX_HALTED)) as *raw u64) = u64(1)
+        << i64(0)
+    }
+}
+
+// ===== Function Compiler Helpers =====
+
+fn j_emit_mem_ea(c $&[]u32, ps $&[]WasmJitPatch, base_reg int, off i64, size_b int, long_fn bool) {
+    // Computes ea = (u32(base_reg) + u32(off)) in x0 and traps if out of bounds.
+    j_mov_w(c, 0, base_reg)
+    if off != i64(0) {
+        j_add_imm64(c, 0, 0, off)
+    }
+    if size_b == 8 {
+        j_cmp_x(c, 0, JIT_REG_MLEN8)
+    } else if size_b == 4 {
+        j_sub_imm12(c, 3, 0, 4)
+        j_cmp_x(c, 3, JIT_REG_MLEN8)
+    } else {
+        j_sub_imm12(c, 3, 0, 7)
+        j_cmp_x(c, 3, JIT_REG_MLEN8)
+    }
+    j_emit_br_cond_any(c, ps, 12, JTGT_TRAP_OOB, long_fn) // GT
+}
+
+fn j_emit_drop_keep_mem(c $&[]u32, drop int, keep int) {
+    if drop <= 0 { << }
+    if keep == 1 {
+        j_ldr_x(c, 0, JIT_REG_SPP, -8)
+        j_add_imm64(c, JIT_REG_SPP, JIT_REG_SPP, i64(0 - drop * 8))
+        j_str_x(c, 0, JIT_REG_SPP, -8)
+    } else if keep > 1 {
+        for ki in 0:keep {
+            j_ldr_x(c, 0, JIT_REG_SPP, (ki - keep) * 8)
+            j_str_x(c, 0, JIT_REG_SPP, (ki - keep - drop) * 8)
+        }
+        j_add_imm64(c, JIT_REG_SPP, JIT_REG_SPP, i64(0 - drop * 8))
+    } else {
+        j_add_imm64(c, JIT_REG_SPP, JIT_REG_SPP, i64(0 - drop * 8))
+    }
+}
+
+fn j_emit_poll_check(c $&[]u32, ps $&[]WasmJitPatch, cost int, long_fn bool) {
+    if cost <= 4095 {
+        j_subs_imm12(c, JIT_REG_STEPS, JIT_REG_STEPS, cost)
+    } else {
+        j_mov_imm64(c, 17, i64(cost))
+        j_e(c, u32(0xEB000000) | (u32(17) << u32(16)) | (u32(JIT_REG_STEPS) << u32(5)) | u32(JIT_REG_STEPS)) // subs
+    }
+    p_skip := c.len
+    j_bcond(c, 12, 0) // b.gt past slow poll
+    j_ldr_x(c, 16, JIT_REG_CTX, CTX_POLL_STUB)
+    j_blr(c, 16)
+    j_ldr_w(c, 4, JIT_REG_CTX, CTX_HALTED)
+    j_emit_cbnz_w_any(c, ps, 4, JTGT_POLL_RET, long_fn)
+    j_patch_rel19(c, p_skip)
+}
+
+fn j_emit_helper_call(c $&[]u32, ps $&[]WasmJitPatch, kind int, long_fn bool) {
+    j_movz(c, 0, kind, 0)
+    j_ldr_x(c, 16, JIT_REG_CTX, CTX_HELPER_STUB)
+    j_blr(c, 16)
+    j_ldr_w(c, 4, JIT_REG_CTX, CTX_HALTED)
+    j_emit_cbnz_w_any(c, ps, 4, JTGT_UNWIND, long_fn)
+}
+
+// ===== Single-Pass WasmIr -> AArch64 Compiler =====
+
+fn wasm_jit_compile_fn(m $&WasmModule, def_idx int) usize {
+    if !m.ok || def_idx < 0 || def_idx >= m.codes.len { << usize(0) }
+    if !wasm_jit_init_arena() { << usize(0) }
+    if !m.codes[def_idx].ir_ready {
+        wasm_compile_ir(m, def_idx)
+    }
+    n := m.codes[def_idx].ir.len
+    np := m.fn_np[def_idx]
+    nr := m.fn_nr[def_idx]
+    tot := m.fn_total_locals[def_idx]
+    max_sp := m.codes[def_idx].max_sp
+    $zend := tot
+    if def_idx * 4 + 2 < m.fast_fn.len {
+        zend = int((m.fast_fn[def_idx * 4 + 2] >> u64(21)) & u64(0x1FFFFF))
+    }
+    if zend < np { zend = np }
+    if zend > tot { zend = tot }
+
+    // Identify all IR branch targets so vdepth flushes cleanly at block boundaries
+    $is_tgt := []bool{}
+    is_tgt.reserve(n + 1)
+    for _ in 0:(n + 1) { is_tgt.push(false) }
+    for k in 0:n {
+        meta := m.codes[def_idx].ir[k].meta
+        op := int(meta & u64(255))
+        if op == WOP_JMP || op == WOP_BR_COND || op == WOP_I32_CMP_JZ || op == WOP_I64_CMP_JZ {
+            t := int(m.codes[def_idx].ir[k].imm) / 16
+            if t >= 0 && t <= n { is_tgt[t] = true }
+        } else if op == WOP_BR_IF_ELSE || op == WOP_I64_CMP_BR2 {
+            tt := int(m.codes[def_idx].ir[k].imm) / 16
+            tf := int(meta >> u64(32)) / 16
+            if tt >= 0 && tt <= n { is_tgt[tt] = true }
+            if tf >= 0 && tf <= n { is_tgt[tf] = true }
+        } else if op == WOP_I64_CMP_C_JZ {
+            t := int(meta >> u64(32)) / 16
+            if t >= 0 && t <= n { is_tgt[t] = true }
+        } else if op == WOP_I64_CMP_C_BR2 {
+            tt := int((meta >> u64(16)) & u64(0xFFFFFF)) / 16
+            tf := int((meta >> u64(40)) & u64(0xFFFFFF)) / 16
+            if tt >= 0 && tt <= n { is_tgt[tt] = true }
+            if tf >= 0 && tf <= n { is_tgt[tf] = true }
+        } else if op == WOP_BR_TABLE || op == WOP_SELECT_BT {
+            nt := int(meta >> u64(32))
+            bt_base := int(m.codes[def_idx].ir[k].imm)
+            for ti in 0:(nt + 1) {
+                bi := bt_base + ti
+                if bi >= 0 && bi < m.codes[def_idx].bt_ips.len {
+                    t := m.codes[def_idx].bt_ips[bi]
+                    if t >= 0 {
+                        tir := t / 16
+                        if tir <= n { is_tgt[tir] = true }
+                    }
+                }
+            }
+        }
+    }
+
+    long_fn := n > 2000
+    $c := []u32{}
+    c.reserve(hcore.aq_max_i(128, n * 6))
+    $ps := []WasmJitPatch{}
+    $drops := []WasmJitDropStub{}
+    $ir_off := []int{}
+    ir_off.reserve(n + 1)
+    for _ in 0:(n + 1) { ir_off.push(0) }
+
+    // ===== Prologue =====
+    // Save caller (lbp - stk_u, lr) on CPU stack so stack growth in callees safely rebases x20
+    j_ldr_x($&c, 9, JIT_REG_CTX, CTX_STK_U)
+    j_sub_x($&c, 9, JIT_REG_LBP, 9)
+    j_stp_pre($&c, 9, 30, 31, -2)
+
+    // Depth check: depth_rem -= 1
+    j_subs_imm12($&c, JIT_REG_DEPTH, JIT_REG_DEPTH, 1)
+    j_emit_br_cond_any($&c, $&ps, 11, JTGT_TRAP_DEPTH, long_fn) // LT
+
+    // Frame local base: x20 = x21 - np*8
+    if np > 0 {
+        j_add_imm64($&c, JIT_REG_LBP, JIT_REG_SPP, i64(0 - np * 8))
+    } else {
+        j_mov_x($&c, JIT_REG_LBP, JIT_REG_SPP)
+    }
+
+    // Operand stack overflow / reserve check: (x20 + (tot + max_sp + 8)*8) <= x27
+    need_extra := tot + max_sp + 8
+    j_add_imm64($&c, 2, JIT_REG_LBP, i64(need_extra * 8))
+    j_cmp_x($&c, 2, JIT_REG_SLIM)
+    p_grow := c.len
+    j_bcond($&c, 9, 0) // B.LS past inline grow call
+    j_mov_imm64($&c, 1, i64(need_extra))
+    j_emit_helper_call($&c, $&ps, HJIT_GROW_STK, long_fn)
+    j_patch_rel19($&c, p_grow)
+
+    // Zero locals [np .. zend)
+    zcnt := zend - np
+    if zcnt > 0 {
+        $li := np
+        if zcnt <= 8 {
+            while li + 1 < zend && (li * 8) <= 504 {
+                j_stp_off($&c, 31, 31, JIT_REG_LBP, li)
+                li += 2
+            }
+            while li < zend {
+                j_str_x($&c, 31, JIT_REG_LBP, li * 8)
+                li += 1
+            }
+        } else {
+            j_add_imm64($&c, 2, JIT_REG_LBP, i64(np * 8))
+            j_mov_imm64($&c, 3, i64(zcnt))
+            loop_zero := c.len
+            j_str_x_post($&c, 31, 2, 8)
+            j_subs_imm12($&c, 3, 3, 1)
+            lz_off := loop_zero - c.len
+            j_bcond($&c, 1, lz_off) // B.NE loop_zero
+        }
+    }
+
+    // Operand stack pointer: x21 = x20 + tot*8
+    if tot > 0 {
+        j_add_imm64($&c, JIT_REG_SPP, JIT_REG_LBP, i64(tot * 8))
+    } else {
+        j_mov_x($&c, JIT_REG_SPP, JIT_REG_LBP)
+    }
+
+    // Entry budget poll
+    j_emit_poll_check($&c, $&ps, 1, long_fn)
+
+    // ===== Compile IR Body =====
+    $vdepth := 0
+    $bb_ops := 0
+    for k in 0:n {
+        if is_tgt[k] {
+            j_vstk_flush($&c, $&vdepth)
+            bb_ops = 0
+        }
+        ir_off[k] = c.len
+        meta := m.codes[def_idx].ir[k].meta
+        imm := m.codes[def_idx].ir[k].imm
+        op := int(meta & u64(255))
+        bb_ops += 1
+
+        if op == WOP_LOCAL_GET {
+            off := int((meta >> u64(8)) & u64(0xFFFFFF))
+            if !j_valid_local_off(off, tot) { << usize(0) }
+            rd := j_vstk_alloc_push($&c, $&vdepth)
+            j_ldr_x($&c, rd, JIT_REG_LBP, off)
+        } else if op == WOP_LGET_I64_LOAD {
+            l_off := int((meta >> u64(8)) & u64(0xFFFFFF))
+            if !j_valid_local_off(l_off, tot) { << usize(0) }
+            m_off := i64(meta >> u64(32))
+            j_ldr_x($&c, 1, JIT_REG_LBP, l_off)
+            j_emit_mem_ea($&c, $&ps, 1, m_off, 8, long_fn)
+            rd := j_vstk_alloc_push($&c, $&vdepth)
+            j_ldr_x_reg($&c, rd, JIT_REG_MEM, 0)
+        } else if op == WOP_CONST {
+            rd := j_vstk_alloc_push($&c, $&vdepth)
+            j_mov_imm64($&c, rd, imm)
+        } else if op == WOP_I64_LOAD {
+            m_off := i64(meta >> u64(32))
+            ra := j_vstk_pop_reg($&c, $&vdepth, 1)
+            j_emit_mem_ea($&c, $&ps, ra, m_off, 8, long_fn)
+            rd := j_vstk_alloc_push($&c, $&vdepth)
+            j_ldr_x_reg($&c, rd, JIT_REG_MEM, 0)
+        } else if op == WOP_I64_STORE {
+            m_off := i64(meta >> u64(32))
+            rval := j_vstk_pop_reg($&c, $&vdepth, 2)
+            raddr := j_vstk_pop_reg($&c, $&vdepth, 1)
+            j_emit_mem_ea($&c, $&ps, raddr, m_off, 8, long_fn)
+            j_str_x_reg($&c, rval, JIT_REG_MEM, 0)
+        } else if op == WOP_JMP {
+            ext := int(meta >> u64(32))
+            if ext != 0 {
+                if !j_valid_local_off(ext - 1, tot) { << usize(0) }
+                rv := j_vstk_pop_reg($&c, $&vdepth, 0)
+                j_str_x($&c, rv, JIT_REG_LBP, ext - 1)
+            }
+            dk := int((meta >> u64(8)) & u64(0xFFFFFF))
+            drop := dk & 0xFFFF
+            keep := dk >> 16
+            j_vstk_flush($&c, $&vdepth)
+            if drop > 0 { j_emit_drop_keep_mem($&c, drop, keep) }
+            t_ir := int(imm) / 16
+            if t_ir <= k {
+                j_emit_poll_check($&c, $&ps, hcore.aq_max_i(1, bb_ops), long_fn)
+            }
+            if t_ir != k + 1 {
+                j_emit_patch($&c, $&ps, JIT_PATCH_B, t_ir, 0, 0, 0)
+            }
+            bb_ops = 0
+        } else if op == WOP_BR_IF_ELSE {
+            rc := j_vstk_pop_reg($&c, $&vdepth, 0)
+            j_mov_w($&c, 0, rc)
+            j_vstk_flush($&c, $&vdepth)
+            tt_ir := int(imm) / 16
+            tf_ir := int(meta >> u64(32)) / 16
+            if tt_ir <= k {
+                // If zero -> go tf_ir; else poll + go tt_ir
+                if tf_ir <= k {
+                    p_sk := c.len
+                    j_e($&c, u32(0x34000000)) // cbz w0, p_sk
+                    j_emit_poll_check($&c, $&ps, hcore.aq_max_i(1, bb_ops), long_fn)
+                    j_emit_patch($&c, $&ps, JIT_PATCH_B, tt_ir, 0, 0, 0)
+                    j_patch_rel19($&c, p_sk)
+                    j_emit_poll_check($&c, $&ps, hcore.aq_max_i(1, bb_ops), long_fn)
+                    if tf_ir != k + 1 { j_emit_patch($&c, $&ps, JIT_PATCH_B, tf_ir, 0, 0, 0) }
+                } else {
+                    p_sk := c.len
+                    j_e($&c, u32(0x34000000)) // cbz w0 -> tf_ir branch
+                    j_emit_poll_check($&c, $&ps, hcore.aq_max_i(1, bb_ops), long_fn)
+                    j_emit_patch($&c, $&ps, JIT_PATCH_B, tt_ir, 0, 0, 0)
+                    j_patch_rel19($&c, p_sk)
+                    if tf_ir != k + 1 { j_emit_patch($&c, $&ps, JIT_PATCH_B, tf_ir, 0, 0, 0) }
+                }
+            } else {
+                j_emit_cbnz_w_any($&c, $&ps, 0, tt_ir, long_fn)
+                if tf_ir <= k {
+                    j_emit_poll_check($&c, $&ps, hcore.aq_max_i(1, bb_ops), long_fn)
+                }
+                if tf_ir != k + 1 {
+                    j_emit_patch($&c, $&ps, JIT_PATCH_B, tf_ir, 0, 0, 0)
+                }
+            }
+            bb_ops = 0
+        } else if op == WOP_I64_CMP_BR2 {
+            rb := j_vstk_pop_reg($&c, $&vdepth, 1)
+            ra := j_vstk_pop_reg($&c, $&vdepth, 0)
+            j_cmp_x($&c, ra, rb)
+            j_vstk_flush($&c, $&vdepth)
+            cond := j_cond_from_subc(int((meta >> u64(8)) & u64(0xFFFFFF)))
+            tt_ir := int(imm) / 16
+            tf_ir := int(meta >> u64(32)) / 16
+            if tt_ir <= k {
+                p_sk := c.len
+                j_bcond($&c, cond ^ 1, 0)
+                j_emit_poll_check($&c, $&ps, hcore.aq_max_i(1, bb_ops), long_fn)
+                j_emit_patch($&c, $&ps, JIT_PATCH_B, tt_ir, 0, 0, 0)
+                j_patch_rel19($&c, p_sk)
+                if tf_ir <= k {
+                    j_emit_poll_check($&c, $&ps, hcore.aq_max_i(1, bb_ops), long_fn)
+                }
+                if tf_ir != k + 1 { j_emit_patch($&c, $&ps, JIT_PATCH_B, tf_ir, 0, 0, 0) }
+            } else {
+                j_emit_br_cond_any($&c, $&ps, cond, tt_ir, long_fn)
+                if tf_ir <= k {
+                    j_emit_poll_check($&c, $&ps, hcore.aq_max_i(1, bb_ops), long_fn)
+                }
+                if tf_ir != k + 1 { j_emit_patch($&c, $&ps, JIT_PATCH_B, tf_ir, 0, 0, 0) }
+            }
+            bb_ops = 0
+        } else if op == WOP_LOCAL_SET {
+            off := int((meta >> u64(8)) & u64(0xFFFFFF))
+            if !j_valid_local_off(off, tot) { << usize(0) }
+            ra := j_vstk_pop_reg($&c, $&vdepth, 0)
+            j_str_x($&c, ra, JIT_REG_LBP, off)
+        } else if op == WOP_LOCAL_TEE {
+            off := int((meta >> u64(8)) & u64(0xFFFFFF))
+            if !j_valid_local_off(off, tot) { << usize(0) }
+            rt := j_vstk_peek_reg($&c, &vdepth, 0)
+            j_str_x($&c, rt, JIT_REG_LBP, off)
+            if (meta >> u64(32)) != u64(0) {
+                if vdepth > 0 {
+                    j_sxtw($&c, rt, rt)
+                } else {
+                    j_sxtw($&c, 0, 0)
+                    j_str_x($&c, 0, JIT_REG_SPP, -8)
+                }
+            }
+        } else if op == WOP_LGET2 {
+            offa := int((meta >> u64(8)) & u64(0xFFFFFF))
+            offb := int(meta >> u64(32))
+            if !j_valid_local_off(offa, tot) || !j_valid_local_off(offb, tot) { << usize(0) }
+            ra := j_vstk_alloc_push($&c, $&vdepth)
+            j_ldr_x($&c, ra, JIT_REG_LBP, offa)
+            rb := j_vstk_alloc_push($&c, $&vdepth)
+            j_ldr_x($&c, rb, JIT_REG_LBP, offb)
+        } else if op == WOP_LGET_I64_LOAD_LSET {
+            offa := int((meta >> u64(8)) & u64(0xFFFFFF))
+            offb := int(meta >> u64(32))
+            if !j_valid_local_off(offa, tot) || !j_valid_local_off(offb, tot) { << usize(0) }
+            j_ldr_x($&c, 1, JIT_REG_LBP, offa)
+            j_emit_mem_ea($&c, $&ps, 1, imm, 8, long_fn)
+            j_ldr_x_reg($&c, 2, JIT_REG_MEM, 0)
+            j_str_x($&c, 2, JIT_REG_LBP, offb)
+        } else if op == WOP_LGET_LGET_I64_STORE {
+            offa := int((meta >> u64(8)) & u64(0xFFFFFF))
+            offb := int(meta >> u64(32))
+            if !j_valid_local_off(offa, tot) || !j_valid_local_off(offb, tot) { << usize(0) }
+            j_ldr_x($&c, 1, JIT_REG_LBP, offa)
+            j_emit_mem_ea($&c, $&ps, 1, imm, 8, long_fn)
+            j_ldr_x($&c, 2, JIT_REG_LBP, offb)
+            j_str_x_reg($&c, 2, JIT_REG_MEM, 0)
+        } else if op == WOP_LGET_CONST_I64_STORE {
+            offa := int((meta >> u64(8)) & u64(0xFFFFFF))
+            if !j_valid_local_off(offa, tot) { << usize(0) }
+            m_off := i64(meta >> u64(32))
+            j_ldr_x($&c, 1, JIT_REG_LBP, offa)
+            j_emit_mem_ea($&c, $&ps, 1, m_off, 8, long_fn)
+            j_mov_imm64($&c, 2, imm)
+            j_str_x_reg($&c, 2, JIT_REG_MEM, 0)
+        } else if op == WOP_LGET_I64_LOAD_STORE {
+            offa := int((meta >> u64(8)) & u64(0xFFFFFF))
+            if !j_valid_local_off(offa, tot) { << usize(0) }
+            m_off1 := i64(meta >> u64(32))
+            r_dst := j_vstk_pop_reg($&c, $&vdepth, 3)
+            j_mov_x($&c, 4, r_dst)
+            j_ldr_x($&c, 1, JIT_REG_LBP, offa)
+            j_emit_mem_ea($&c, $&ps, 1, m_off1, 8, long_fn)
+            j_ldr_x_reg($&c, 5, JIT_REG_MEM, 0)
+            j_emit_mem_ea($&c, $&ps, 4, imm, 8, long_fn)
+            j_str_x_reg($&c, 5, JIT_REG_MEM, 0)
+        } else if op == WOP_CONST_I64_STORE {
+            m_off := i64(meta >> u64(32))
+            raddr := j_vstk_pop_reg($&c, $&vdepth, 1)
+            j_emit_mem_ea($&c, $&ps, raddr, m_off, 8, long_fn)
+            j_mov_imm64($&c, 2, imm)
+            j_str_x_reg($&c, 2, JIT_REG_MEM, 0)
+        } else if op == WOP_LGET_ADD_C {
+            l_off := int((meta >> u64(8)) & u64(0xFFFFFF))
+            if !j_valid_local_off(l_off, tot) { << usize(0) }
+            kind := int(meta >> u64(32))
+            if kind == 2 {
+                j_ldr_w($&c, 0, JIT_REG_LBP, l_off)
+                j_add_w_imm32($&c, 0, 0, imm)
+                j_sxtw($&c, 0, 0)
+                j_str_x($&c, 0, JIT_REG_LBP, l_off)
+            } else if kind == 3 {
+                rd := j_vstk_alloc_push($&c, $&vdepth)
+                j_ldr_x($&c, rd, JIT_REG_LBP, l_off)
+                j_add_imm64($&c, rd, rd, imm)
+            } else if kind == 1 {
+                rd := j_vstk_alloc_push($&c, $&vdepth)
+                j_ldr_w($&c, rd, JIT_REG_LBP, l_off)
+                j_add_w_imm32($&c, rd, rd, imm)
+            } else {
+                rd := j_vstk_alloc_push($&c, $&vdepth)
+                j_ldr_w($&c, rd, JIT_REG_LBP, l_off)
+                j_add_w_imm32($&c, rd, rd, imm)
+                j_sxtw($&c, rd, rd)
+            }
+        } else if op == WOP_I64_ADD_C {
+            ra := j_vstk_pop_reg($&c, $&vdepth, 0)
+            rd := j_vstk_alloc_push($&c, $&vdepth)
+            j_add_imm64($&c, rd, ra, imm)
+        } else if op == WOP_I32_ADD_C {
+            ra := j_vstk_pop_reg($&c, $&vdepth, 0)
+            rd := j_vstk_alloc_push($&c, $&vdepth)
+            j_add_w_imm32($&c, rd, ra, imm)
+            j_sxtw($&c, rd, rd)
+        } else if op == WOP_I64_CMP_C {
+            subc := int((meta >> u64(8)) & u64(0xFFFFFF))
+            ra := j_vstk_pop_reg($&c, $&vdepth, 0)
+            if imm >= i64(0) && imm <= i64(4095) {
+                j_cmp_x_imm12($&c, ra, int(imm))
+            } else {
+                j_mov_imm64($&c, 1, imm)
+                j_cmp_x($&c, ra, 1)
+            }
+            rd := j_vstk_alloc_push($&c, $&vdepth)
+            j_cset($&c, rd, j_cond_from_subc(subc))
+        } else if op == WOP_SP_SUB {
+            l_off := int((meta >> u64(8)) & u64(0xFFFFFF))
+            if m.globals.len == 0 || !m.globals[0].is_mut || !j_valid_local_off(l_off, tot) { << usize(0) }
+            j_ldr_w($&c, 0, JIT_REG_GL, 0)
+            j_add_w_imm32($&c, 0, 0, i64(0) - i64(i32(imm)))
+            j_sxtw($&c, 0, 0)
+            j_str_x($&c, 0, JIT_REG_GL, 0)
+            j_str_x($&c, 0, JIT_REG_LBP, l_off)
+        } else if op == WOP_SP_ADD {
+            l_off := int((meta >> u64(8)) & u64(0xFFFFFF))
+            if m.globals.len == 0 || !m.globals[0].is_mut || !j_valid_local_off(l_off, tot) { << usize(0) }
+            j_ldr_w($&c, 0, JIT_REG_LBP, l_off)
+            j_add_w_imm32($&c, 0, 0, imm)
+            j_sxtw($&c, 0, 0)
+            j_str_x($&c, 0, JIT_REG_GL, 0)
+        } else if op == WOP_CONV32 {
+            ra := j_vstk_pop_reg($&c, $&vdepth, 0)
+            rd := j_vstk_alloc_push($&c, $&vdepth)
+            if (meta & u64(0x100)) != u64(0) {
+                j_mov_w($&c, rd, ra)
+            } else {
+                j_sxtw($&c, rd, ra)
+            }
+        } else if op == WOP_I64_ADD {
+            rb := j_vstk_pop_reg($&c, $&vdepth, 1)
+            ra := j_vstk_pop_reg($&c, $&vdepth, 0)
+            rd := j_vstk_alloc_push($&c, $&vdepth)
+            j_add_x($&c, rd, ra, rb)
+        } else if op == WOP_DROP {
+            if vdepth > 0 {
+                vdepth -= 1
+            } else {
+                j_sub_imm12($&c, JIT_REG_SPP, JIT_REG_SPP, 8)
+            }
+        } else if op == WOP_SELECT {
+            rc := j_vstk_pop_reg($&c, $&vdepth, 2)
+            rb := j_vstk_pop_reg($&c, $&vdepth, 1)
+            ra := j_vstk_pop_reg($&c, $&vdepth, 0)
+            j_cmp_w_imm12($&c, rc, 0)
+            rd := j_vstk_alloc_push($&c, $&vdepth)
+            j_csel_x($&c, rd, ra, rb, 1) // NE -> ra, EQ -> rb
+        } else if op == WOP_BR_COND {
+            rc := j_vstk_pop_reg($&c, $&vdepth, 0)
+            j_mov_w($&c, 0, rc)
+            is_jnz := (meta & u64(0x80000000)) != u64(0)
+            drop := int((meta >> u64(8)) & u64(0x7FFFFF))
+            keep := int(meta >> u64(32))
+            t_ir := int(imm) / 16
+            if vdepth > 0 && drop == 0 && t_ir > k {
+                // Fast forward branch without spilling cache across fall-through path!
+                // On taken path: branch to small flush stub or just flush here when vdepth==0.
+                // Note flushing before branch ensures target always sees vdepth==0.
+                j_vstk_flush($&c, $&vdepth)
+                j_cmp_w_imm12($&c, 0, 0)
+                j_emit_br_cond_any($&c, $&ps, hcore.aq_sel_i(is_jnz, 1, 0), t_ir, long_fn)
+            } else {
+                j_vstk_flush($&c, $&vdepth)
+                j_cmp_w_imm12($&c, 0, 0)
+                cond_taken := hcore.aq_sel_i(is_jnz, 1, 0)
+                if drop == 0 && t_ir > k {
+                    j_emit_br_cond_any($&c, $&ps, cond_taken, t_ir, long_fn)
+                } else {
+                    // Invert to skip body (drop + poll + B t_ir)
+                    j_emit_patch($&c, $&ps, JIT_PATCH_BCOND, -100000 - k, cond_taken ^ 1, 0, 0)
+                    if drop > 0 { j_emit_drop_keep_mem($&c, drop, keep) }
+                    if t_ir <= k {
+                        j_emit_poll_check($&c, $&ps, hcore.aq_max_i(1, bb_ops), long_fn)
+                    }
+                    j_emit_patch($&c, $&ps, JIT_PATCH_B, t_ir, 0, 0, 0)
+                    $pi := ps.len - 1
+                    while pi >= 0 {
+                        if ps[pi].tgt == -100000 - k {
+                            j_patch_rel19($&c, ps[pi].at)
+                            // Convert sentinel to harmless NOP? No, remove from patch list by setting kind=-1
+                            ps[pi].kind = -1
+                            <-
+                        }
+                        pi -= 1
+                    }
+                }
+            }
+            bb_ops = 0
+        } else if op == WOP_SELECT_BT {
+            rc := j_vstk_pop_reg($&c, $&vdepth, 2)
+            rb := j_vstk_pop_reg($&c, $&vdepth, 1)
+            ra := j_vstk_pop_reg($&c, $&vdepth, 0)
+            j_cmp_w_imm12($&c, rc, 0)
+            j_csel_x($&c, 0, ra, rb, 1)
+            j_sxtw($&c, 0, 0)
+            j_vstk_flush($&c, $&vdepth)
+            subc := int((meta >> u64(8)) & u64(0xFFFFFF))
+            nt := int(meta >> u64(32))
+            bt_base := int(imm)
+            if subc != 0 {
+                j_add_imm64($&c, 0, 0, i64(0) - i64(subc))
+            }
+            j_mov_imm64($&c, 1, i64(nt))
+            j_cmp_x($&c, 0, 1)
+            j_csel_x($&c, 0, 0, 1, 3) // CC/LO: unsigned < nt -> keep x0, else nt
+            j_adr($&c, 2, 16)
+            j_e($&c, u32(0xB8A05800) | (u32(0) << u32(16)) | (u32(2) << u32(5)) | u32(3)) // ldrsw x3, [x2, w0, uxtw #2]
+            j_add_x($&c, 2, 2, 3)
+            j_br($&c, 2)
+            tbl_base := c.len
+            for ti in 0:(nt + 1) {
+                bi := bt_base + ti
+                $t_ir := JTGT_RET
+                if bi >= 0 && bi < m.codes[def_idx].bt_ips.len {
+                    raw_tip := m.codes[def_idx].bt_ips[bi]
+                    if raw_tip >= 0 { t_ir = raw_tip / 16 }
+                }
+                j_emit_patch($&c, $&ps, JIT_PATCH_TBL_I32, t_ir, 0, 0, tbl_base)
+            }
+            bb_ops = 0
+        } else if op == WOP_BR_TABLE {
+            ri := j_vstk_pop_reg($&c, $&vdepth, 0)
+            j_mov_w($&c, 0, ri)
+            j_vstk_flush($&c, $&vdepth)
+            nt := int(meta >> u64(32))
+            bt_base := int(imm)
+            j_mov_imm64($&c, 1, i64(nt))
+            j_cmp_x($&c, 0, 1)
+            j_csel_x($&c, 0, 0, 1, 3)
+            j_adr($&c, 2, 16)
+            j_e($&c, u32(0xB8A05800) | (u32(0) << u32(16)) | (u32(2) << u32(5)) | u32(3))
+            j_add_x($&c, 2, 2, 3)
+            j_br($&c, 2)
+            tbl_base := c.len
+            for ti in 0:(nt + 1) {
+                bi := bt_base + ti
+                $t_ir := JTGT_RET
+                $bdrop := 0
+                $bkeep := 0
+                if bi >= 0 && bi < m.codes[def_idx].bt_ips.len {
+                    raw_tip := m.codes[def_idx].bt_ips[bi]
+                    if raw_tip >= 0 {
+                        t_ir = raw_tip / 16
+                        if bi < m.codes[def_idx].bt_drops.len { bdrop = m.codes[def_idx].bt_drops[bi] }
+                        if bi < m.codes[def_idx].bt_arities.len { bkeep = m.codes[def_idx].bt_arities[bi] }
+                    }
+                }
+                if t_ir >= 0 && bdrop > 0 {
+                    stub_id := -200000 - drops.len
+                    drops.push(WasmJitDropStub{code_off: 0, tip_ir: t_ir, drop: bdrop, keep: bkeep})
+                    j_emit_patch($&c, $&ps, JIT_PATCH_TBL_I32, stub_id, 0, 0, tbl_base)
+                } else {
+                    j_emit_patch($&c, $&ps, JIT_PATCH_TBL_I32, t_ir, 0, 0, tbl_base)
+                }
+            }
+            bb_ops = 0
+        } else if op == WOP_CALL {
+            j_vstk_flush($&c, $&vdepth)
+            callee := int(imm)
+            drop_ret := (meta >> u64(32)) != u64(0)
+            cnp := int((meta >> u64(8)) & u64(0xFFFFFF))
+            if callee < m.num_imported_funcs {
+                packed := u64(u32(callee)) | (u64(u32(cnp)) << u64(32)) | (u64(hcore.aq_sel_i(drop_ret, 1, 0)) << u64(56))
+                j_mov_imm64($&c, 1, i64(packed))
+                j_emit_helper_call($&c, $&ps, HJIT_HOST_CALL, long_fn)
+            } else {
+                c_def := callee - m.num_imported_funcs
+                if c_def < 0 || c_def >= m.codes.len { << usize(0) }
+                j_ldr_x($&c, 16, JIT_REG_TBL, c_def * 8)
+                p_comp := c.len
+                j_cbnz_x($&c, 16, 0) // already compiled -> skip helper compile
+                j_mov_imm64($&c, 1, i64(c_def))
+                j_movz($&c, 0, HJIT_COMPILE_FN, 0)
+                j_ldr_x($&c, 16, JIT_REG_CTX, CTX_HELPER_STUB)
+                j_blr($&c, 16)
+                j_mov_x($&c, 16, 0)
+                j_emit_cbz_x_any($&c, $&ps, 16, JTGT_UNWIND, long_fn)
+                j_patch_rel19($&c, p_comp)
+                j_blr($&c, 16)
+                j_ldr_w($&c, 4, JIT_REG_CTX, CTX_HALTED)
+                j_emit_cbnz_w_any($&c, $&ps, 4, JTGT_UNWIND, long_fn)
+                if drop_ret && c_def >= 0 && c_def < m.fn_nr.len && m.fn_nr[c_def] > 0 {
+                    j_add_imm64($&c, JIT_REG_SPP, JIT_REG_SPP, i64(0 - m.fn_nr[c_def] * 8))
+                }
+            }
+        } else if op == WOP_RET {
+            j_vstk_flush($&c, $&vdepth)
+            j_emit_patch($&c, $&ps, JIT_PATCH_B, JTGT_RET, 0, 0, 0)
+            bb_ops = 0
+        } else if op == WOP_GLOBAL_GET {
+            g_off := int((meta >> u64(8)) & u64(0xFFFFFF))
+            gidx := int(meta >> u64(32))
+            if gidx < 0 || gidx >= m.globals.len || g_off != gidx * 8 { << usize(0) }
+            rd := j_vstk_alloc_push($&c, $&vdepth)
+            j_ldr_x($&c, rd, JIT_REG_GL, g_off)
+        } else if op == WOP_GLOBAL_SET {
+            g_off := int((meta >> u64(8)) & u64(0xFFFFFF))
+            gidx := int(meta >> u64(32))
+            if gidx < 0 || gidx >= m.globals.len || g_off != gidx * 8 || !m.globals[gidx].is_mut {
+                << usize(0)
+            }
+            ra := j_vstk_pop_reg($&c, $&vdepth, 0)
+            j_str_x($&c, ra, JIT_REG_GL, g_off)
+        } else if op == WOP_I32_LOAD {
+            m_off := i64(meta >> u64(32))
+            ra := j_vstk_pop_reg($&c, $&vdepth, 1)
+            j_emit_mem_ea($&c, $&ps, ra, m_off, 4, long_fn)
+            rd := j_vstk_alloc_push($&c, $&vdepth)
+            j_ldrsw_reg($&c, rd, JIT_REG_MEM, 0)
+        } else if op == WOP_I32_LOAD8_U {
+            m_off := i64(meta >> u64(32))
+            ra := j_vstk_pop_reg($&c, $&vdepth, 1)
+            j_emit_mem_ea($&c, $&ps, ra, m_off, 1, long_fn)
+            rd := j_vstk_alloc_push($&c, $&vdepth)
+            j_ldrb_reg($&c, rd, JIT_REG_MEM, 0)
+        } else if op == WOP_I32_STORE {
+            m_off := i64(meta >> u64(32))
+            rval := j_vstk_pop_reg($&c, $&vdepth, 2)
+            raddr := j_vstk_pop_reg($&c, $&vdepth, 1)
+            j_emit_mem_ea($&c, $&ps, raddr, m_off, 4, long_fn)
+            j_str_w_reg($&c, rval, JIT_REG_MEM, 0)
+        } else if op == WOP_I32_STORE8 {
+            m_off := i64(meta >> u64(32))
+            rval := j_vstk_pop_reg($&c, $&vdepth, 2)
+            raddr := j_vstk_pop_reg($&c, $&vdepth, 1)
+            j_emit_mem_ea($&c, $&ps, raddr, m_off, 1, long_fn)
+            j_strb_reg($&c, rval, JIT_REG_MEM, 0)
+        } else if op == WOP_LGET_I32_LOAD {
+            l_off := int((meta >> u64(8)) & u64(0xFFFFFF))
+            if !j_valid_local_off(l_off, tot) { << usize(0) }
+            m_off := i64(meta >> u64(32))
+            j_ldr_x($&c, 1, JIT_REG_LBP, l_off)
+            j_emit_mem_ea($&c, $&ps, 1, m_off, 4, long_fn)
+            rd := j_vstk_alloc_push($&c, $&vdepth)
+            j_ldrsw_reg($&c, rd, JIT_REG_MEM, 0)
+        } else if op == WOP_LOCAL_MOV {
+            offa := int((meta >> u64(8)) & u64(0xFFFFFF))
+            offb := int(meta >> u64(32))
+            if !j_valid_local_off(offa, tot) || !j_valid_local_off(offb, tot) { << usize(0) }
+            j_ldr_x($&c, 0, JIT_REG_LBP, offa)
+            j_str_x($&c, 0, JIT_REG_LBP, offb)
+        } else if op == WOP_CONST_LSET {
+            offa := int((meta >> u64(8)) & u64(0xFFFFFF))
+            if !j_valid_local_off(offa, tot) { << usize(0) }
+            j_mov_imm64($&c, 0, imm)
+            j_str_x($&c, 0, JIT_REG_LBP, offa)
+        } else if op == WOP_I32_ADD {
+            rb := j_vstk_pop_reg($&c, $&vdepth, 1)
+            ra := j_vstk_pop_reg($&c, $&vdepth, 0)
+            rd := j_vstk_alloc_push($&c, $&vdepth)
+            j_add_w($&c, rd, ra, rb)
+            j_sxtw($&c, rd, rd)
+        } else if op == WOP_I32_SUB {
+            rb := j_vstk_pop_reg($&c, $&vdepth, 1)
+            ra := j_vstk_pop_reg($&c, $&vdepth, 0)
+            rd := j_vstk_alloc_push($&c, $&vdepth)
+            j_sub_w($&c, rd, ra, rb)
+            j_sxtw($&c, rd, rd)
+        } else if op == WOP_I32_MUL {
+            rb := j_vstk_pop_reg($&c, $&vdepth, 1)
+            ra := j_vstk_pop_reg($&c, $&vdepth, 0)
+            rd := j_vstk_alloc_push($&c, $&vdepth)
+            j_mul_w($&c, rd, ra, rb)
+            j_sxtw($&c, rd, rd)
+        } else if op == WOP_I32_AND {
+            rb := j_vstk_pop_reg($&c, $&vdepth, 1)
+            ra := j_vstk_pop_reg($&c, $&vdepth, 0)
+            rd := j_vstk_alloc_push($&c, $&vdepth)
+            j_and_x($&c, rd, ra, rb)
+        } else if op == WOP_I32_OR {
+            rb := j_vstk_pop_reg($&c, $&vdepth, 1)
+            ra := j_vstk_pop_reg($&c, $&vdepth, 0)
+            rd := j_vstk_alloc_push($&c, $&vdepth)
+            j_orr_x($&c, rd, ra, rb)
+        } else if op == WOP_I32_XOR {
+            rb := j_vstk_pop_reg($&c, $&vdepth, 1)
+            ra := j_vstk_pop_reg($&c, $&vdepth, 0)
+            rd := j_vstk_alloc_push($&c, $&vdepth)
+            j_eor_x($&c, rd, ra, rb)
+        } else if op == WOP_I32_SHL {
+            rb := j_vstk_pop_reg($&c, $&vdepth, 1)
+            ra := j_vstk_pop_reg($&c, $&vdepth, 0)
+            rd := j_vstk_alloc_push($&c, $&vdepth)
+            j_lsl_w($&c, rd, ra, rb)
+            j_sxtw($&c, rd, rd)
+        } else if op == WOP_I32_SHR_S {
+            rb := j_vstk_pop_reg($&c, $&vdepth, 1)
+            ra := j_vstk_pop_reg($&c, $&vdepth, 0)
+            rd := j_vstk_alloc_push($&c, $&vdepth)
+            j_asr_w($&c, rd, ra, rb)
+            j_sxtw($&c, rd, rd)
+        } else if op == WOP_I32_SHR_U {
+            rb := j_vstk_pop_reg($&c, $&vdepth, 1)
+            ra := j_vstk_pop_reg($&c, $&vdepth, 0)
+            rd := j_vstk_alloc_push($&c, $&vdepth)
+            j_lsr_w($&c, rd, ra, rb)
+            j_sxtw($&c, rd, rd)
+        } else if op == WOP_I32_EQZ {
+            ra := j_vstk_pop_reg($&c, $&vdepth, 0)
+            j_cmp_w_imm12($&c, ra, 0)
+            rd := j_vstk_alloc_push($&c, $&vdepth)
+            j_cset($&c, rd, 0) // EQ
+        } else if op == WOP_I32_CMP {
+            subc := int((meta >> u64(8)) & u64(0xFFFFFF))
+            rb := j_vstk_pop_reg($&c, $&vdepth, 1)
+            ra := j_vstk_pop_reg($&c, $&vdepth, 0)
+            j_cmp_w($&c, ra, rb)
+            rd := j_vstk_alloc_push($&c, $&vdepth)
+            j_cset($&c, rd, j_cond_from_subc(subc))
+        } else if op == WOP_I64_SUB {
+            rb := j_vstk_pop_reg($&c, $&vdepth, 1)
+            ra := j_vstk_pop_reg($&c, $&vdepth, 0)
+            rd := j_vstk_alloc_push($&c, $&vdepth)
+            j_sub_x($&c, rd, ra, rb)
+        } else if op == WOP_I64_MUL {
+            rb := j_vstk_pop_reg($&c, $&vdepth, 1)
+            ra := j_vstk_pop_reg($&c, $&vdepth, 0)
+            rd := j_vstk_alloc_push($&c, $&vdepth)
+            j_mul_x($&c, rd, ra, rb)
+        } else if op == WOP_I64_AND {
+            rb := j_vstk_pop_reg($&c, $&vdepth, 1)
+            ra := j_vstk_pop_reg($&c, $&vdepth, 0)
+            rd := j_vstk_alloc_push($&c, $&vdepth)
+            j_and_x($&c, rd, ra, rb)
+        } else if op == WOP_I64_OR {
+            rb := j_vstk_pop_reg($&c, $&vdepth, 1)
+            ra := j_vstk_pop_reg($&c, $&vdepth, 0)
+            rd := j_vstk_alloc_push($&c, $&vdepth)
+            j_orr_x($&c, rd, ra, rb)
+        } else if op == WOP_I64_XOR {
+            rb := j_vstk_pop_reg($&c, $&vdepth, 1)
+            ra := j_vstk_pop_reg($&c, $&vdepth, 0)
+            rd := j_vstk_alloc_push($&c, $&vdepth)
+            j_eor_x($&c, rd, ra, rb)
+        } else if op == WOP_I64_SHL {
+            rb := j_vstk_pop_reg($&c, $&vdepth, 1)
+            ra := j_vstk_pop_reg($&c, $&vdepth, 0)
+            rd := j_vstk_alloc_push($&c, $&vdepth)
+            j_lsl_x($&c, rd, ra, rb)
+        } else if op == WOP_I64_SHR_S {
+            rb := j_vstk_pop_reg($&c, $&vdepth, 1)
+            ra := j_vstk_pop_reg($&c, $&vdepth, 0)
+            rd := j_vstk_alloc_push($&c, $&vdepth)
+            j_asr_x($&c, rd, ra, rb)
+        } else if op == WOP_I64_SHR_U {
+            rb := j_vstk_pop_reg($&c, $&vdepth, 1)
+            ra := j_vstk_pop_reg($&c, $&vdepth, 0)
+            rd := j_vstk_alloc_push($&c, $&vdepth)
+            j_lsr_x($&c, rd, ra, rb)
+        } else if op == WOP_I64_EQZ {
+            ra := j_vstk_pop_reg($&c, $&vdepth, 0)
+            j_cmp_x_imm12($&c, ra, 0)
+            rd := j_vstk_alloc_push($&c, $&vdepth)
+            j_cset($&c, rd, 0)
+        } else if op == WOP_I64_CMP {
+            subc := int((meta >> u64(8)) & u64(0xFFFFFF))
+            rb := j_vstk_pop_reg($&c, $&vdepth, 1)
+            ra := j_vstk_pop_reg($&c, $&vdepth, 0)
+            j_cmp_x($&c, ra, rb)
+            rd := j_vstk_alloc_push($&c, $&vdepth)
+            j_cset($&c, rd, j_cond_from_subc(subc))
+        } else if op == WOP_I32_CMP_JZ || op == WOP_I64_CMP_JZ {
+            subc := int((meta >> u64(8)) & u64(0xFFFFFF))
+            $cond := j_cond_from_subc(subc)
+            is_jnz := (meta >> u64(32)) != u64(0)
+            if !is_jnz { cond = cond ^ 1 }
+            rb := j_vstk_pop_reg($&c, $&vdepth, 1)
+            ra := j_vstk_pop_reg($&c, $&vdepth, 0)
+            if op == WOP_I32_CMP_JZ {
+                j_cmp_w($&c, ra, rb)
+            } else {
+                j_cmp_x($&c, ra, rb)
+            }
+            j_vstk_flush($&c, $&vdepth)
+            t_ir := int(imm) / 16
+            if t_ir <= k {
+                p_sk := c.len
+                j_bcond($&c, cond ^ 1, 0)
+                j_emit_poll_check($&c, $&ps, hcore.aq_max_i(1, bb_ops), long_fn)
+                j_emit_patch($&c, $&ps, JIT_PATCH_B, t_ir, 0, 0, 0)
+                j_patch_rel19($&c, p_sk)
+            } else {
+                j_emit_br_cond_any($&c, $&ps, cond, t_ir, long_fn)
+            }
+            bb_ops = 0
+        } else if op == WOP_MEMCPY_Q {
+            cnt := int(meta >> u64(48))
+            dst_off := int((meta >> u64(8)) & u64(0xFFFFF))
+            src_off := int((meta >> u64(28)) & u64(0xFFFFF))
+            if !j_valid_local_off(dst_off, tot) || !j_valid_local_off(src_off, tot) { << usize(0) }
+            imm_u := u64(imm)
+            soff := i64(imm_u & u64(0xFFFFFFFF))
+            doff := i64(imm_u >> u64(32))
+            bytes_m8 := i64(cnt * 8 - 8)
+            j_ldr_x($&c, 1, JIT_REG_LBP, src_off)
+            j_mov_w($&c, 1, 1)
+            if soff != i64(0) { j_add_imm64($&c, 1, 1, soff) }
+            j_add_imm64($&c, 2, 1, bytes_m8)
+            j_cmp_x($&c, 2, JIT_REG_MLEN8)
+            j_emit_br_cond_any($&c, $&ps, 12, JTGT_TRAP_OOB, long_fn)
+
+            j_ldr_x($&c, 0, JIT_REG_LBP, dst_off)
+            j_mov_w($&c, 0, 0)
+            if doff != i64(0) { j_add_imm64($&c, 0, 0, doff) }
+            j_add_imm64($&c, 2, 0, bytes_m8)
+            j_cmp_x($&c, 2, JIT_REG_MLEN8)
+            j_emit_br_cond_any($&c, $&ps, 12, JTGT_TRAP_OOB, long_fn)
+
+            j_add_x($&c, 1, JIT_REG_MEM, 1)
+            j_add_x($&c, 0, JIT_REG_MEM, 0)
+            if cnt <= 6 {
+                for qi in 0:cnt {
+                    j_ldr_x($&c, 4, 1, qi * 8)
+                    j_str_x($&c, 4, 0, qi * 8)
+                }
+            } else {
+                j_mov_imm64($&c, 2, i64(cnt))
+                lp_mc := c.len
+                j_ldr_x_post($&c, 4, 1, 8)
+                j_str_x_post($&c, 4, 0, 8)
+                j_subs_imm12($&c, 2, 2, 1)
+                mc_off := lp_mc - c.len
+                j_bcond($&c, 1, mc_off)
+            }
+        } else if op == WOP_LGET_DEREF_LOAD {
+            l_off := int((meta >> u64(8)) & u64(0xFFFFFF))
+            if !j_valid_local_off(l_off, tot) { << usize(0) }
+            off1 := i64(meta >> u64(32))
+            off2 := imm
+            j_ldr_x($&c, 1, JIT_REG_LBP, l_off)
+            j_emit_mem_ea($&c, $&ps, 1, off1, 8, long_fn)
+            j_ldr_x_reg($&c, 1, JIT_REG_MEM, 0)
+            j_emit_mem_ea($&c, $&ps, 1, off2, 8, long_fn)
+            rd := j_vstk_alloc_push($&c, $&vdepth)
+            j_ldr_x_reg($&c, rd, JIT_REG_MEM, 0)
+        } else if op == WOP_LGET_ADD_C_TEE {
+            la_off := int((meta >> u64(8)) & u64(0xFFFFF))
+            lb_off := int((meta >> u64(28)) & u64(0xFFFFF))
+            if !j_valid_local_off(la_off, tot) || !j_valid_local_off(lb_off, tot) { << usize(0) }
+            mode_t := int(meta >> u64(48))
+            rd := j_vstk_alloc_push($&c, $&vdepth)
+            if mode_t == 2 {
+                j_ldr_x($&c, rd, JIT_REG_LBP, la_off)
+                j_add_imm64($&c, rd, rd, imm)
+                j_str_x($&c, rd, JIT_REG_LBP, lb_off)
+            } else {
+                j_ldr_w($&c, 0, JIT_REG_LBP, la_off)
+                j_add_w_imm32($&c, 0, 0, imm)
+                j_sxtw($&c, 1, 0)
+                j_str_x($&c, 1, JIT_REG_LBP, lb_off)
+                if mode_t == 1 {
+                    j_mov_w($&c, rd, 0)
+                } else {
+                    j_mov_x($&c, rd, 1)
+                }
+            }
+        } else if op == WOP_LGET_I64_LOAD2 {
+            l_off := int((meta >> u64(8)) & u64(0xFFFFFF))
+            if !j_valid_local_off(l_off, tot) { << usize(0) }
+            off1 := i64(meta >> u64(32))
+            off2 := imm
+            j_ldr_x($&c, 1, JIT_REG_LBP, l_off)
+            j_mov_w($&c, 1, 1)
+            j_add_imm64($&c, 2, 1, off1)
+            j_cmp_x($&c, 2, JIT_REG_MLEN8)
+            j_emit_br_cond_any($&c, $&ps, 12, JTGT_TRAP_OOB, long_fn)
+            j_add_imm64($&c, 3, 1, off2)
+            j_cmp_x($&c, 3, JIT_REG_MLEN8)
+            j_emit_br_cond_any($&c, $&ps, 12, JTGT_TRAP_OOB, long_fn)
+            r0 := j_vstk_alloc_push($&c, $&vdepth)
+            j_ldr_x_reg($&c, r0, JIT_REG_MEM, 2)
+            r1 := j_vstk_alloc_push($&c, $&vdepth)
+            j_ldr_x_reg($&c, r1, JIT_REG_MEM, 3)
+        } else if op == WOP_I64_CMP_C_BR2 {
+            subc := int((meta >> u64(8)) & u64(255))
+            cond := j_cond_from_subc(subc)
+            tt_ir := int((meta >> u64(16)) & u64(0xFFFFFF)) / 16
+            tf_ir := int((meta >> u64(40)) & u64(0xFFFFFF)) / 16
+            ra := j_vstk_pop_reg($&c, $&vdepth, 0)
+            if imm >= i64(0) && imm <= i64(4095) {
+                j_cmp_x_imm12($&c, ra, int(imm))
+            } else {
+                j_mov_imm64($&c, 1, imm)
+                j_cmp_x($&c, ra, 1)
+            }
+            j_vstk_flush($&c, $&vdepth)
+            if tt_ir <= k {
+                p_sk := c.len
+                j_bcond($&c, cond ^ 1, 0)
+                j_emit_poll_check($&c, $&ps, hcore.aq_max_i(1, bb_ops), long_fn)
+                j_emit_patch($&c, $&ps, JIT_PATCH_B, tt_ir, 0, 0, 0)
+                j_patch_rel19($&c, p_sk)
+                if tf_ir <= k { j_emit_poll_check($&c, $&ps, hcore.aq_max_i(1, bb_ops), long_fn) }
+                if tf_ir != k + 1 { j_emit_patch($&c, $&ps, JIT_PATCH_B, tf_ir, 0, 0, 0) }
+            } else {
+                j_emit_br_cond_any($&c, $&ps, cond, tt_ir, long_fn)
+                if tf_ir <= k { j_emit_poll_check($&c, $&ps, hcore.aq_max_i(1, bb_ops), long_fn) }
+                if tf_ir != k + 1 { j_emit_patch($&c, $&ps, JIT_PATCH_B, tf_ir, 0, 0, 0) }
+            }
+            bb_ops = 0
+        } else if op == WOP_I64_CMP_C_JZ {
+            subc := int((meta >> u64(8)) & u64(255))
+            $cond := j_cond_from_subc(subc)
+            is_jnz := (meta & u64(0x10000)) != u64(0)
+            if !is_jnz { cond = cond ^ 1 }
+            t_ir := int(meta >> u64(32)) / 16
+            ra := j_vstk_pop_reg($&c, $&vdepth, 0)
+            if imm >= i64(0) && imm <= i64(4095) {
+                j_cmp_x_imm12($&c, ra, int(imm))
+            } else {
+                j_mov_imm64($&c, 1, imm)
+                j_cmp_x($&c, ra, 1)
+            }
+            j_vstk_flush($&c, $&vdepth)
+            if t_ir <= k {
+                p_sk := c.len
+                j_bcond($&c, cond ^ 1, 0)
+                j_emit_poll_check($&c, $&ps, hcore.aq_max_i(1, bb_ops), long_fn)
+                j_emit_patch($&c, $&ps, JIT_PATCH_B, t_ir, 0, 0, 0)
+                j_patch_rel19($&c, p_sk)
+            } else {
+                j_emit_br_cond_any($&c, $&ps, cond, t_ir, long_fn)
+            }
+            bb_ops = 0
+        } else if op == WOP_I64_ADD_LOAD {
+            m_off := i64(meta >> u64(32))
+            ra := j_vstk_pop_reg($&c, $&vdepth, 1)
+            j_add_w_imm32($&c, 0, ra, imm)
+            if m_off != i64(0) { j_add_imm64($&c, 0, 0, m_off) }
+            j_cmp_x($&c, 0, JIT_REG_MLEN8)
+            j_emit_br_cond_any($&c, $&ps, 12, JTGT_TRAP_OOB, long_fn)
+            rd := j_vstk_alloc_push($&c, $&vdepth)
+            j_ldr_x_reg($&c, rd, JIT_REG_MEM, 0)
+        } else if op == WOP_LGET_I64_STORE {
+            l_off := int((meta >> u64(8)) & u64(0xFFFFFF))
+            m_off := i64(meta >> u64(32))
+            raddr := j_vstk_pop_reg($&c, $&vdepth, 1)
+            j_emit_mem_ea($&c, $&ps, raddr, m_off, 8, long_fn)
+            j_ldr_x($&c, 2, JIT_REG_LBP, l_off)
+            j_str_x_reg($&c, 2, JIT_REG_MEM, 0)
+        } else if op == WOP_JNZ_RET {
+            rc := j_vstk_pop_reg($&c, $&vdepth, 0)
+            j_mov_w($&c, 0, rc)
+            j_vstk_flush($&c, $&vdepth)
+            j_emit_cbnz_w_any($&c, $&ps, 0, JTGT_RET, long_fn)
+        } else if op == WOP_CALL_IND {
+            rt := j_vstk_pop_reg($&c, $&vdepth, 1)
+            j_mov_x($&c, 1, rt)
+            j_vstk_flush($&c, $&vdepth)
+            cnp := int((meta >> u64(8)) & u64(0xFFFFFF))
+            packed1 := u64(u32(int(imm))) | (u64(u32(cnp)) << u64(32))
+            j_mov_imm64($&c, 2, i64(packed1))
+            j_emit_helper_call($&c, $&ps, HJIT_CALL_IND, long_fn)
+            // x0 == 0 means imported host function already executed; >0 means JIT code addr
+            p_sk := c.len
+            j_cbz_x($&c, 0, 0)
+            j_mov_x($&c, 16, 0)
+            j_blr($&c, 16)
+            j_ldr_w($&c, 4, JIT_REG_CTX, CTX_HALTED)
+            j_emit_cbnz_w_any($&c, $&ps, 4, JTGT_UNWIND, long_fn)
+            j_patch_rel19($&c, p_sk)
+        } else if op == WOP_COLD_MEM || op == WOP_COLD_ALU || op == WOP_COLD_FLOAT {
+            j_vstk_flush($&c, $&vdepth)
+            raw_op := int((meta >> u64(8)) & u64(0xFFFFFF))
+            j_mov_imm64($&c, 1, i64(raw_op))
+            j_mov_imm64($&c, 2, imm)
+            hkind := hcore.aq_sel_i(op == WOP_COLD_MEM, HJIT_COLD_MEM, hcore.aq_sel_i(op == WOP_COLD_ALU, HJIT_COLD_ALU, HJIT_COLD_FLOAT))
+            j_emit_helper_call($&c, $&ps, hkind, long_fn)
+        }
+    }
+    ir_off[n] = c.len
+    j_vstk_flush($&c, $&vdepth)
+
+    // ===== Footer: L_ret =====
+    ret_off := c.len
+    if nr == 1 {
+        j_ldr_x($&c, 0, JIT_REG_SPP, -8)
+        j_str_x($&c, 0, JIT_REG_LBP, 0)
+        j_add_imm12($&c, JIT_REG_SPP, JIT_REG_LBP, 8)
+    } else if nr == 0 {
+        j_mov_x($&c, JIT_REG_SPP, JIT_REG_LBP)
+    } else {
+        for ri in 0:nr {
+            j_ldr_x($&c, 0, JIT_REG_SPP, (ri - nr) * 8)
+            j_str_x($&c, 0, JIT_REG_LBP, ri * 8)
+        }
+        j_add_imm64($&c, JIT_REG_SPP, JIT_REG_LBP, i64(nr * 8))
+    }
+
+    // ===== Footer: L_unwind (restore caller lbp from STK_U + saved_lbase, lr, depth_rem) =====
+    unwind_off := c.len
+    j_ldp_post($&c, 9, 30, 31, 2)
+    j_add_imm12($&c, JIT_REG_DEPTH, JIT_REG_DEPTH, 1)
+    j_ldr_x($&c, 10, JIT_REG_CTX, CTX_STK_U)
+    j_add_x($&c, JIT_REG_LBP, 10, 9)
+    j_ret($&c)
+
+    // Poll-unwind: restore caller frame then return
+    poll_ret_off := c.len
+    j_b($&c, unwind_off - poll_ret_off)
+
+    // ===== Footer: Trap stubs =====
+    trap_oob_off := c.len
+    j_mov_imm64($&c, 1, i64(JIT_TRAP_OOB))
+    j_movz($&c, 0, HJIT_TRAP, 0)
+    j_ldr_x($&c, 16, JIT_REG_CTX, CTX_HELPER_STUB)
+    j_blr($&c, 16)
+    u_oob := unwind_off - c.len
+    j_b($&c, u_oob)
+
+    trap_depth_off := c.len
+    j_mov_imm64($&c, 1, i64(JIT_TRAP_DEPTH))
+    j_movz($&c, 0, HJIT_TRAP, 0)
+    j_ldr_x($&c, 16, JIT_REG_CTX, CTX_HELPER_STUB)
+    j_blr($&c, 16)
+    // Depth wasn't incremented past callee stack push? Prologue already pushed (lbp, lr) before depth check!
+    u_dep := unwind_off - c.len
+    j_b($&c, u_dep)
+
+    trap_immut_off := c.len
+    j_mov_imm64($&c, 1, i64(JIT_TRAP_IMMUT))
+    j_movz($&c, 0, HJIT_TRAP, 0)
+    j_ldr_x($&c, 16, JIT_REG_CTX, CTX_HELPER_STUB)
+    j_blr($&c, 16)
+    u_imm := unwind_off - c.len
+    j_b($&c, u_imm)
+
+    // ===== Footer: br_table drop/keep trampolines =====
+    for di in 0:drops.len {
+        drops[di].code_off = c.len
+        j_emit_drop_keep_mem($&c, drops[di].drop, drops[di].keep)
+        t_ir := drops[di].tip_ir
+        if t_ir <= n {
+            j_emit_poll_check($&c, $&ps, 1, long_fn)
+            j_emit_patch($&c, $&ps, JIT_PATCH_B, t_ir, 0, 0, 0)
+        } else {
+            r_off := ret_off - c.len
+            j_b($&c, r_off)
+        }
+    }
+
+    // ===== Resolve Patches =====
+    for pi in 0:ps.len {
+        p := &ps[pi]
+        if p.kind < 0 { -> }
+        $tgt_off := 0
+        if p.tgt == JTGT_RET { tgt_off = ret_off }
+        else if p.tgt == JTGT_UNWIND { tgt_off = unwind_off }
+        else if p.tgt == JTGT_TRAP_OOB { tgt_off = trap_oob_off }
+        else if p.tgt == JTGT_TRAP_DEPTH { tgt_off = trap_depth_off }
+        else if p.tgt == JTGT_TRAP_IMMUT { tgt_off = trap_immut_off }
+        else if p.tgt == JTGT_POLL_RET { tgt_off = poll_ret_off }
+        else if p.tgt >= 1000000 { tgt_off = p.tgt - 1000000 }
+        else if p.tgt <= -200000 {
+            did := (0 - p.tgt) - 200000
+            tgt_off = drops[did].code_off
+        } else if p.tgt >= 0 && p.tgt <= n {
+            tgt_off = ir_off[p.tgt]
+        }
+        diff := tgt_off - p.at
+        if p.kind == JIT_PATCH_TBL_I32 {
+            c[p.at] = u32((tgt_off - p.base) * 4)
+        } else if p.kind == JIT_PATCH_B {
+            c[p.at] = u32(0x14000000) | (u32(diff) & u32(0x03FFFFFF))
+        } else if p.kind == JIT_PATCH_BCOND {
+            if diff < -262144 || diff > 262143 { << usize(0) }
+            c[p.at] = u32(0x54000000) | ((u32(diff) & u32(0x7FFFF)) << u32(5)) | u32(p.cond & 15)
+        } else if p.kind == JIT_PATCH_CBZ64 {
+            if diff < -262144 || diff > 262143 { << usize(0) }
+            c[p.at] = u32(0xB4000000) | ((u32(diff) & u32(0x7FFFF)) << u32(5)) | u32(p.reg & 31)
+        } else if p.kind == JIT_PATCH_CBNZ64 {
+            if diff < -262144 || diff > 262143 { << usize(0) }
+            c[p.at] = u32(0xB5000000) | ((u32(diff) & u32(0x7FFFF)) << u32(5)) | u32(p.reg & 31)
+        } else if p.kind == JIT_PATCH_CBZ32 {
+            if diff < -262144 || diff > 262143 { << usize(0) }
+            c[p.at] = u32(0x34000000) | ((u32(diff) & u32(0x7FFFF)) << u32(5)) | u32(p.reg & 31)
+        } else {
+            if diff < -262144 || diff > 262143 { << usize(0) }
+            c[p.at] = u32(0x35000000) | ((u32(diff) & u32(0x7FFFF)) << u32(5)) | u32(p.reg & 31)
+        }
+    }
+
+    << wasm_jit_commit_code(&c)
+}
+
+fn wasm_jit_ensure_fn(m $&WasmModule, def_idx int) usize {
+    if def_idx < 0 || def_idx >= m.codes.len { << usize(0) }
+    while m.jit_fn_addrs.len < m.codes.len {
+        m.jit_fn_addrs.push(u64(0))
+    }
+    if m.jit_fn_addrs[def_idx] != u64(0) {
+        << usize(m.jit_fn_addrs[def_idx])
+    }
+    addr := wasm_jit_compile_fn(m, def_idx)
+    if addr != usize(0) {
+        m.jit_fn_addrs[def_idx] = u64(addr)
+        m.codes[def_idx].ir = []WasmIr{}
+        m.codes[def_idx].jumps = []WasmJumpEntry{}
+        m.codes[def_idx].bt_ips = []int{}
+        m.codes[def_idx].bt_drops = []int{}
+        m.codes[def_idx].bt_arities = []int{}
+        m.codes[def_idx].ir_ready = false
+        m.codes[def_idx].jumps_ready = false
+        if def_idx * 4 + 1 < m.fast_fn.len {
+            m.fast_fn[def_idx * 4] = u64(0)
+            m.fast_fn[def_idx * 4 + 1] = u64(0)
+        }
+    }
+    << addr
+}
+
+fn wasm_jit_try_exec(
+    m $&WasmModule,
+    inst $&WasmInstance,
+    func_idx int,
+    entry_sp int,
+    depth int
+) int {
+    if !wasm_jit_init_arena() { << -1 }
+    if depth >= WASM_MAX_CALL_DEPTH - 1 {
+        inst.err = "call stack exhausted"
+        inst.halted = true
+        << entry_sp
+    }
+    cur_def := func_idx - m.num_imported_funcs
+    if cur_def < 0 || cur_def >= m.codes.len || cur_def >= m.fn_np.len {
+        inst.err = "invalid function index " + str(func_idx)
+        inst.halted = true
+        << entry_sp
+    }
+    entry_addr := wasm_jit_ensure_fn(m, cur_def)
+    if entry_addr == usize(0) { << -1 }
+
+    np := m.fn_np[cur_def]
+    init_lbase := entry_sp - np
+    need := init_lbase + m.fn_total_locals[cur_def] + m.codes[cur_def].max_sp + 8
+    if need > 262144 {
+        inst.err = "operand stack overflow"
+        inst.halted = true
+        << init_lbase
+    }
+    if need > inst.vm_stk.len {
+        inst.vm_stk.reserve(hcore.aq_max_i(inst.vm_stk.len * 2, need))
+        while inst.vm_stk.len < need { inst.vm_stk.push(i64(0)) }
+    }
+
+    lim_steps := hcore.aq_sel_i(inst.step_limit > 0, inst.step_limit, WASM_MAX_STEPS)
+    $chunk := hcore.aq_min_i(lim_steps - inst.steps + 1, 65536)
+    if chunk < 1 { chunk = 1 }
+    depth_rem := (WASM_MAX_CALL_DEPTH - 1) - depth
+
+    st := hplat.wasm_jit_state_ptr()
+    jit_cb := j_state_get(st, JSTATE_CB)
+    jit_tramp := j_state_get(st, JSTATE_TRAMP)
+    jit_hstub := j_state_get(st, JSTATE_HELPER_STUB)
+    jit_pstub := j_state_get(st, JSTATE_POLL_STUB)
+    $ctx := [20]u64{}
+    $stk_u := u64(0)
+    unsafe {
+        stk_u = *(&inst.vm_stk as *raw u64)
+        ctx[0] = u64((m as *raw WasmModule) as usize)
+        ctx[1] = u64((inst as *raw WasmInstance) as usize)
+        ctx[2] = u64(jit_cb)
+        ctx[3] = stk_u
+        ctx[4] = stk_u + u64(inst.vm_stk.len * 8)
+        ctx[5] = *(&inst.mem as *raw u64)
+        ctx[6] = u64(i64(inst.mem.len) - i64(8))
+        ctx[7] = *(&inst.vm_globals as *raw u64)
+        ctx[8] = *(&m.jit_fn_addrs as *raw u64)
+        ctx[9] = stk_u + u64(init_lbase * 8)
+        ctx[10] = stk_u + u64(entry_sp * 8)
+        ctx[11] = u64(chunk)
+        ctx[12] = u64(chunk)
+        ctx[13] = u64(lim_steps)
+        ctx[14] = u64(depth_rem)
+        ctx[15] = u64(0)
+        ctx[16] = u64(entry_addr)
+        ctx[17] = u64(jit_hstub)
+        ctx[18] = u64(jit_pstub)
+    }
+
+    $bx := WasmJitFnBox{f: wasm_jit_tramp_dummy}
+    $ctx_u := usize(0)
+    unsafe {
+        bx_u := ($&bx as *raw u64) as usize
+        *(bx_u as *raw u64) = u64(jit_tramp)
+        *((bx_u + usize(8)) as *raw u64) = u64(0)
+        ctx_u = ($&ctx[0] as *raw u64) as usize
+    }
+    _ := wasm_jit_invoke_box(&bx, ctx_u)
+
+    inst.steps += int(i64(ctx[12]) - i64(ctx[11]))
+    final_stk_u := ctx[3]
+    final_lbase := int((ctx[9] - final_stk_u) >> u64(3))
+    if inst.halted { << final_lbase }
+    << int((ctx[10] - final_stk_u) >> u64(3))
+}
