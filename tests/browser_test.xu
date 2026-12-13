@@ -11254,6 +11254,110 @@ fn suite_m7_multi_context_rpc_and_actions(fails $&int) {
     t_check("m7.rpc_selector_actions_and_history", rpc_act_ok, fails)
 }
 
+fn suite_m8_observability_and_extensions(fails $&int) {
+    // 1. Engine observability: console_logs_json, cookies_json, local_storage_json, wait_for_js
+    $wv := hengine.webview_new(hengine.engine_config_default())
+    html_obs := "<!doctype html><html><head><title>Obs</title></head><body><h1>Obs</h1>" +
+        "<script>console.log('m8-init-log'); setTimeout(function(){ window.__m8_ready = true; }, 10);</script>" +
+        "</body></html>"
+    wv.load_html("app://obs", &html_obs)
+    expr_w := "window.__m8_ready === true"
+    w_ok := wv.wait_for_js(&expr_w, 10, 16)
+    logs_j := wv.console_logs_json(50)
+    wv.clear_console_logs()
+    logs_clr := wv.console_logs_json(50)
+    wv.set_cookie("obs.test", "/", "k", "v", false, false)
+    cks_j := wv.cookies_json()
+    set_ls := wv.set_local_storage("ls_k", "ls_v")
+    ls_j := wv.local_storage_json()
+    wv.clear_local_storage()
+    ls_clr := wv.local_storage_json()
+    wv.close()
+    obs_ok := w_ok &&
+        strings.contains(&logs_j, "m8-init-log") && logs_clr == "[]" &&
+        strings.contains(&cks_j, "\"name\":\"k\"") && strings.contains(&cks_j, "\"value\":\"v\"") &&
+        set_ls && strings.contains(&ls_j, "\"key\":\"ls_k\"") && strings.contains(&ls_j, "\"value\":\"ls_v\"") &&
+        ls_clr == "[]"
+    t_check("m8.engine_observability_storage_and_wait_js", obs_ok, fails)
+
+    // 2. RPC observability + zero-disk screenshot_base64
+    $sess := hengine.engine_rpc_session_new(hengine.engine_config_mobile(), "", false) >>> (err) {
+        _ := err
+        t_check("m8.rpc_observability_and_screenshot_base64", false, fails)
+        <<
+    }
+    $dq := false
+    r_lh := "{\"id\":1,\"method\":\"load_html\",\"params\":{\"url\":\"app://m8rpc\",\"html\":\"<html><head><title>Shot</title></head><body><h1 style='color:#38BDF8'>Shot</h1></body></html>\"}}"
+    _ := sess.dispatch_line(&r_lh, $&dq)
+    r_ev := "{\"id\":2,\"method\":\"eval_js\",\"params\":{\"code\":\"console.log('rpc-m8'); setTimeout(function(){ window.__rpc_done=true; }, 5);\"}}"
+    _ := sess.dispatch_line(&r_ev, $&dq)
+    r_wj := "{\"id\":3,\"method\":\"wait_js\",\"params\":{\"expr\":\"window.__rpc_done===true\",\"max_ticks\":10,\"step_ms\":10}}"
+    o_wj := sess.dispatch_line(&r_wj, $&dq)
+    r_cl := "{\"id\":4,\"method\":\"console_logs\",\"params\":{\"limit\":10,\"clear\":true}}"
+    o_cl := sess.dispatch_line(&r_cl, $&dq)
+    r_sls := "{\"id\":5,\"method\":\"set_local_storage\",\"params\":{\"key\":\"rk\",\"value\":\"rv\"}}"
+    _ := sess.dispatch_line(&r_sls, $&dq)
+    r_ls := "{\"id\":6,\"method\":\"local_storage\"}"
+    o_ls := sess.dispatch_line(&r_ls, $&dq)
+    r_sck := "{\"id\":7,\"method\":\"set_cookie\",\"params\":{\"domain\":\"rpc.test\",\"name\":\"rc\",\"value\":\"1\"}}"
+    _ := sess.dispatch_line(&r_sck, $&dq)
+    r_ck := "{\"id\":8,\"method\":\"cookies\"}"
+    o_ck := sess.dispatch_line(&r_ck, $&dq)
+    r_shot := "{\"id\":9,\"method\":\"screenshot_base64\"}"
+    o_shot := sess.dispatch_line(&r_shot, $&dq)
+    sess.close_all()
+    rpc_obs_ok := strings.contains(&o_wj, "\"matched\":true") &&
+        strings.contains(&o_cl, "rpc-m8") &&
+        strings.contains(&o_ls, "\"key\":\"rk\"") &&
+        strings.contains(&o_ck, "\"name\":\"rc\"") &&
+        strings.contains(&o_shot, "\"mime\":\"image/png\"") &&
+        strings.contains(&o_shot, "\"base64\":\"iVBORw0KGgo")
+    t_check("m8.rpc_observability_and_screenshot_base64", rpc_obs_ok, fails)
+
+    // 3. Browser shell user_scripts, user_styles & horizon://extensions management
+    $d := hbrowser.br_host_new_ex(false, "horizon://home", true, 1280, 800)
+    d.br_add_net_policy("*://sub.m8.test/*", hengine.ENG_ACT_BLOCK, "", "")
+    d.br_add_user_script("*", "document.getElementById('h').setAttribute('data-m8', 'injected');", hengine.ENG_RUN_DOC_START)
+    d.br_add_user_style("*", "body { background: #102030; }")
+    d.browser_navigate("data:text/html,<html><head><title>ExtPage</title></head><body><h1 id='h'>Ext</h1></body></html>", true)
+    h_nid := hdom.js_dom_query_one(&d.br.tabs[0].js_vm.dom, 0, &"h1#h")
+    us_ran := h_nid >= 0 && hdom.js_dom_get_attr(&d.br.tabs[0].js_vm.dom, h_nid, "data-m8") == "injected"
+    dom_ser := hdom.js_dom_serialize(&d.br.tabs[0].js_vm.dom)
+    ust_injected := strings.contains(&dom_ser, "data-horizon-user-style")
+
+    d.browser_navigate("horizon://extensions", true)
+    ext_html := d.br.tabs[0].raw_html + ""
+    ext_shown := strings.contains(&ext_html, "Network Policy Rules") &&
+        strings.contains(&ext_html, "User Scripts") &&
+        strings.contains(&ext_html, "User Styles") &&
+        strings.contains(&ext_html, "sub.m8.test")
+    ext_dom_ser := hdom.js_dom_serialize(&d.br.tabs[0].js_vm.dom)
+    horizon_isolated := !strings.contains(&ext_dom_ser, "data-horizon-user-style")
+
+    d.browser_navigate("horizon://extensions?clear=all", true)
+    cleared_all := d.br.net_rules.len == 0 && d.br.user_scripts.len == 0 && d.br.user_styles.len == 0
+    t_check("m8.browser_shell_user_scripts_styles_and_extensions", us_ran && ust_injected && ext_shown && horizon_isolated && cleared_all, fails)
+
+    // 4. Browser shell persistent cookies.tsv save / load / clear roundtrip
+    tmp_prof := "/tmp/horizon_m8_prof"
+    _ := hplat.platform_set_profile_dir(tmp_prof + "")
+    d.br.cookies.push(hcore.AqHttpCookie{
+        domain: "persist.m8.test", path: "/", name: "session", val: "tok99",
+        secure: false, http_only: false, host_only: true
+    })
+    d.browser_navigate("horizon://settings?cookies=save", true)
+    d.br.cookies = []hcore.AqHttpCookie{}
+    d.browser_navigate("horizon://settings?cookies=load", true)
+    loaded_ok := d.br.cookies.len == 1 && d.br.cookies[0].name == "session" && d.br.cookies[0].val == "tok99"
+    d.browser_navigate("horizon://settings?clear=cookies", true)
+    ck_tsv := hnet.br_tmp_path("cookies.tsv")
+    cleared_ck := d.br.cookies.len == 0 && hengine.eng_cookies_load(ck_tsv + "").len == 0
+    _ := m2_rm_quiet(ck_tsv + "")
+    _ := hplat.platform_set_profile_dir("")
+    hbrowser.br_close_all_tabs_rtc($&d)
+    t_check("m8.browser_shell_persistent_cookies_roundtrip", loaded_ok && cleared_ck, fails)
+}
+
 fn main() int {
     $fails := 0
     suite_security_and_cookies($&fails)
@@ -11333,6 +11437,7 @@ fn main() int {
     suite_m5_sdk_storage_and_rpc($&fails)
     suite_m6_browser_shell_ha($&fails)
     suite_m7_multi_context_rpc_and_actions($&fails)
+    suite_m8_observability_and_extensions($&fails)
     println("Total failed assertions: " + str(fails))
     if fails > 0 { << 1 }
     << 0

@@ -1538,3 +1538,114 @@ pub fn (v &WebView) query_selector_all_json(sel &string, limit int) string {
     }
     << "[" + arr + "]"
 }
+
+pub fn (v &WebView) console_logs_json(limit int) string {
+    cap := hcore.aq_clamp_i(hcore.aq_sel_i(limit <= 0, 100, limit), 1, 500)
+    $filtered := []string{}
+    for i in 0:v.js_vm.console_logs.len {
+        ln := &v.js_vm.console_logs[i]
+        if hcore.aq_starts_with(ln, "__HORIZON_BRIDGE__:") { -> }
+        filtered.push(*ln + "")
+    }
+    start := hcore.aq_max_i(0, filtered.len - cap)
+    $arr := ""
+    for i in start:filtered.len {
+        if arr.len > 0 { arr.push_str(",") }
+        s := filtered[i] + ""
+        arr = arr + "\"" + eng_json_escape(&s) + "\""
+    }
+    << "[" + arr + "]"
+}
+
+pub fn (v $&WebView) clear_console_logs() {
+    v.js_vm.console_logs = []string{}
+    v.host_log_cursor = 0
+}
+
+pub fn (v &WebView) cookies_json() string {
+    $arr := ""
+    for i in 0:v.cookies.len {
+        c := &v.cookies[i]
+        if c.domain.len == 0 || c.name.len == 0 { -> }
+        if arr.len > 0 { arr.push_str(",") }
+        arr = arr + "{\"domain\":\"" + eng_json_escape(&c.domain) + "\"," +
+            "\"path\":\"" + eng_json_escape(&c.path) + "\"," +
+            "\"name\":\"" + eng_json_escape(&c.name) + "\"," +
+            "\"value\":\"" + eng_json_escape(&c.val) + "\"," +
+            "\"secure\":" + hcore.aq_sel_s(c.secure, "true", "false") + "," +
+            "\"http_only\":" + hcore.aq_sel_s(c.http_only, "true", "false") + "," +
+            "\"host_only\":" + hcore.aq_sel_s(c.host_only, "true", "false") + "}"
+    }
+    << "[" + arr + "]"
+}
+
+pub fn (v &WebView) local_storage_json() string {
+    n := hcore.aq_min_i(v.js_vm.ls_keys.len, v.js_vm.ls_vals.len)
+    $arr := ""
+    for i in 0:n {
+        if v.js_vm.ls_keys[i].len == 0 { -> }
+        if arr.len > 0 { arr.push_str(",") }
+        k := v.js_vm.ls_keys[i] + ""
+        val := v.js_vm.ls_vals[i] + ""
+        arr = arr + "{\"key\":\"" + eng_json_escape(&k) + "\",\"value\":\"" + eng_json_escape(&val) + "\"}"
+    }
+    << "[" + arr + "]"
+}
+
+pub fn (v $&WebView) set_local_storage(key string, val string) bool {
+    if key.len == 0 { << false }
+    $found := false
+    for i in 0:v.js_vm.ls_keys.len {
+        if v.js_vm.ls_keys[i] == key {
+            v.js_vm.ls_vals[i] = val + ""
+            found = true
+            <-
+        }
+    }
+    if !found {
+        if v.js_vm.ls_keys.len >= 256 { << false }
+        v.js_vm.ls_keys.push(key + "")
+        v.js_vm.ls_vals.push(val + "")
+    }
+    v.js_vm.ls_dirty = true
+    if !v.cfg.is_private {
+        ls_orig := hcore.br_host_from_url(&v.url)
+        if ls_orig.len > 0 {
+            hnet.br_ls_save_origin(&ls_orig, &v.js_vm.ls_keys, &v.js_vm.ls_vals)
+        }
+    }
+    << true
+}
+
+pub fn (v $&WebView) clear_local_storage() {
+    v.js_vm.ls_keys = []string{}
+    v.js_vm.ls_vals = []string{}
+    v.js_vm.ls_dirty = true
+    if !v.cfg.is_private {
+        ls_orig := hcore.br_host_from_url(&v.url)
+        if ls_orig.len > 0 {
+            hnet.br_ls_save_origin(&ls_orig, &v.js_vm.ls_keys, &v.js_vm.ls_vals)
+        }
+    }
+}
+
+pub fn (v $&WebView) wait_for_js(expr &string, max_ticks int, step_ms int) bool {
+    if !v.cfg.enable_js || expr.len == 0 || v.health_st.status == ENG_HEALTH_TRIPPED {
+        << false
+    }
+    rv0 := v.eval_js_val(expr)
+    if v.last_err.len == 0 && hjs.js_to_bool(&rv0) {
+        << true
+    }
+    limit := hcore.aq_clamp_i(max_ticks, 1, 500)
+    dt := hcore.aq_sel_i(step_ms <= 0, 16, step_ms)
+    for _ in 0:limit {
+        if v.health_st.status == ENG_HEALTH_TRIPPED { << false }
+        _ := v.tick(dt)
+        rv := v.eval_js_val(expr)
+        if v.last_err.len == 0 && hjs.js_to_bool(&rv) {
+            << true
+        }
+    }
+    << false
+}

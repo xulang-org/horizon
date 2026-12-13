@@ -134,6 +134,26 @@ async function main() {
     assert.equal(diag.diagnostics.form_factor, "tablet");
 
     await cli.call("close_context", { context_id: privCtx.context_id });
+
+    // M8 observability, localStorage, wait_js & zero-disk base64 PNG screenshot
+    await cli.call("eval_js", {
+      code: "console.log('m8-node-log'); setTimeout(function(){ window.__m8_n = true; }, 5);",
+    });
+    const wj = await cli.call("wait_js", { expr: "window.__m8_n === true", max_ticks: 10, step_ms: 10 });
+    assert.equal(wj.matched, true);
+    const logs = await cli.call("console_logs", { limit: 20 });
+    assert.equal(logs.logs.some((x) => x.includes("m8-node-log")), true);
+
+    await cli.call("set_local_storage", { key: "nk", value: "nv" });
+    const ls = await cli.call("local_storage");
+    assert.equal(ls.items.some((it) => it.key === "nk" && it.value === "nv"), true);
+    await cli.call("clear_local_storage");
+    assert.equal((await cli.call("local_storage")).items.length, 0);
+
+    const shot = await cli.call("screenshot_base64");
+    assert.equal(shot.mime, "image/png");
+    const pngHdr = Buffer.from(shot.base64, "base64").subarray(0, 8);
+    assert.deepEqual([...pngHdr], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
   } finally {
     rc = await cli.close();
   }

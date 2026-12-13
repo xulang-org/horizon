@@ -30,18 +30,18 @@ Horizon exposes a newline-delimited JSON (NDJSON) stdio RPC daemon via `horizon 
 | `close_page` | `page_id` | `closed` |
 | `sync_context` | `page_id?` | `context_id`, `cookie_count` (persists to `cookies.tsv` if `profile_dir` set & propagates across non-private sibling pages) |
 
-## 3. Page & Automation Methods (39)
+## 3. Page & Automation Methods (46)
 
 All page methods accept optional `page_id`:
 
 - **Lifecycle**: `ping` (`pong`, `version`, `multi_page`, `contexts`, `pages`), `quit` (`bye`)
 - **Navigation & History**: `navigate` (`url`), `back`, `forward`, `reload`, `load_html` (`url?`, `html`)
-- **DOM & JS**: `eval_js` (`code`), `query` (`selector`, `attr?`), `query_all` (`selector`, `limit?`), `wait_selector` (`selector`, `max_ticks?`, `step_ms?`), `html`, `text`
+- **DOM & JS**: `eval_js` (`code`), `wait_js` (`expr`, `max_ticks?`, `step_ms?`), `query` (`selector`, `attr?`), `query_all` (`selector`, `limit?`), `wait_selector` (`selector`, `max_ticks?`, `step_ms?`), `html`, `text`, `console_logs` (`limit?`, `clear?`)
 - **Actions & Input**: `click` (`x`, `y`), `click_selector` (`selector`), `fill_selector` (`selector`, `value`), `touch` (`phase`, `touch_id`, `x`, `y`), `wheel` (`x`, `y`, `dx`, `dy`), `key` (`key`, `mods?`)
 - **Viewport & Preset**: `resize` (`width`, `height`, `dpr?`), `set_form_factor` (`preset`: `desktop|mobile|tablet|headless`), `set_dark_mode` (`dark`), `set_zoom` (`zoom_pct`)
 - **Policies, Routes & Scripts**: `add_policy` (`pattern`, `action`, `hdr_name?`, `hdr_val?`), `clear_policies`, `add_user_script` (`pattern?`, `code`, `run_at?`), `add_user_style` (`pattern?`, `css`), `register_route` (`prefix`, `mime?`, `body`), `register_route_file` (`prefix`, `path`)
-- **Cookies & Host Bridge**: `set_cookie` (`domain`, `path?`, `name`, `value`, `secure?`, `http_only?`), `clear_cookies`, `drain_host_messages`, `emit_host_event` (`event`, `payload`)
-- **Loop, Render, HAR & HA**: `tick` (`dt_ms?`), `screenshot` (`path`), `health`, `recover`, `diagnostics`, `har`
+- **Cookies, Storage & Host Bridge**: `cookies`, `set_cookie` (`domain`, `path?`, `name`, `value`, `secure?`, `http_only?`), `clear_cookies`, `local_storage`, `set_local_storage` (`key`, `value`), `clear_local_storage`, `drain_host_messages`, `emit_host_event` (`event`, `payload`)
+- **Loop, Render, HAR & HA**: `tick` (`dt_ms?`), `screenshot` (`path`), `screenshot_base64`, `health`, `recover`, `diagnostics`, `har`
 
 ## 4. Reference SDK Examples
 

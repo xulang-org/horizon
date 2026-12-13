@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import subprocess
 import sys
@@ -157,6 +158,27 @@ def main() -> int:
         assert cli.call("close_page", {"page_id": p3_id})["closed"] is True
         assert cli.call("close_page", {"page_id": p2_id})["closed"] is True
         assert cli.call("close_context", {"context_id": priv_cid})["closed"] is True
+
+        # M8 observability, localStorage, wait_js & zero-disk base64 PNG screenshot
+        cli.call("eval_js", {"code": "console.log('m8-py-log'); setTimeout(function(){ window.__m8_ready = true; }, 5);"})
+        wj = cli.call("wait_js", {"expr": "window.__m8_ready === true", "max_ticks": 10, "step_ms": 10})
+        assert wj["matched"] is True
+        logs = cli.call("console_logs", {"limit": 20, "clear": False})
+        assert any("m8-py-log" in item for item in logs["logs"])
+
+        assert cli.call("set_local_storage", {"key": "pyk", "value": "pyv"})["set"] is True
+        ls_items = cli.call("local_storage")["items"]
+        assert any(it["key"] == "pyk" and it["value"] == "pyv" for it in ls_items)
+        assert cli.call("clear_local_storage")["cleared"] is True
+        assert len(cli.call("local_storage")["items"]) == 0
+
+        cks = cli.call("cookies")["cookies"]
+        assert any(c["name"] == "sid" and c["value"] == "pub1" for c in cks)
+
+        shot = cli.call("screenshot_base64")
+        assert shot["mime"] == "image/png" and shot["width"] > 0 and shot["height"] > 0
+        raw_png = base64.b64decode(shot["base64"])
+        assert raw_png[:8] == b"\x89PNG\r\n\x1a\n"
     finally:
         rc = cli.close()
 

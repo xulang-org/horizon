@@ -62,11 +62,12 @@ Packages strictly depend downward with zero cycles and zero external sibling che
 - **Session Context, Storage, Query & Stdio RPC (`engine/storage.xu`, `engine/context.xu`, `engine/rpc.xu`)**:
   - `EngineContext` shares cookie jars, `BrHttpCache`, network policy rules, and user scripts/styles across isolated child `WebView` instances.
   - `storage.xu` persists cookies and `localStorage` via crash-safe atomic TSV files (`atomic_write_file`) and exposes MIME mapping (`eng_mime_for_path`).
-  - `webview.xu` provides `query_selector_*`, `query_selector_all_json`, `wait_for_selector`, `click_selector`, `fill_selector`, `set_form_factor`, `reload`, `register_route_file`, `set_cookie`, and `export_har_json`.
+  - `webview.xu` provides `query_selector_*`, `query_selector_all_json`, `wait_for_selector`, `wait_for_js`, `click_selector`, `fill_selector`, `set_form_factor`, `reload`, `register_route_file`, `console_logs_json`, `cookies_json`, `local_storage_json`/`set_local_storage`/`clear_local_storage`, `set_cookie`, `screenshot_png_base64`, and `export_har_json`.
   - `engine/rpc.xu` provides `EngineRpcSession` for multi-context (`<= 16`), multi-page (`<= 32`) NDJSON stdio RPC automation (`horizon --serve-stdio`, [RPC_PROTOCOL.md](RPC_PROTOCOL.md)) with lazy font loading and Python/Node.js SDK clients (`examples/rpc_client.py`, `examples/rpc_client.mjs`).
 
 ## 5. Browser Shell HA Parity (`browser/`)
 
-- `AqBrowserState` shares a bounded LRU `BrHttpCache` and `EngineNetPolicyRule` rules across top-level tab navigations and `--block-url` CLI flags, cleared atomically via `horizon://settings?clear=cache|all`.
+- `AqBrowserState` shares a bounded LRU `BrHttpCache`, `EngineNetPolicyRule` rules (enforced across navigations and external subresource scripts), `EngineUserScript` (`DOC_START`/`DOC_END`), and `EngineUserStyle` rules (`--block-url`, `--user-script`, `--user-style`).
+- Persistent cookies (`cookies.tsv`) load/save atomically per `--profile-dir` via `horizon://settings?cookies=save|load` and startup/shutdown hooks.
 - Each `AqBrowserTab` tracks an independent `EngineHealthState` circuit breaker across deferred scripts, timers, and RAF frames, short-circuiting tripped tabs without affecting sibling tabs.
-- `horizon://net` surfaces live `HTTP Cache`, `Policy Rules`, and `Tab Health` tables with one-click `horizon://net?recover=<idx>` recovery.
+- `horizon://net` surfaces live `HTTP Cache`, `Policy Rules`, and `Tab Health` tables with one-click `horizon://net?recover=<idx>` recovery; `horizon://extensions` surfaces active policy rules, user scripts, and user styles with clear controls.

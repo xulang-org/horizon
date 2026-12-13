@@ -80,6 +80,16 @@ fn rpc_err(id_j string, msg string) string {
     << "{\"id\":" + id_j + ",\"ok\":false,\"error\":\"" + eng_json_escape(&msg) + "\"}"
 }
 
+fn rpc_ensure_fonts(fonts $&EngineFonts, fonts_loaded $&bool) bool {
+    if *fonts_loaded { << true }
+    if !engine_fonts_load_into(fonts, false) {
+        << false
+    }
+    engine_fonts_bind_svg(fonts)
+    *fonts_loaded = true
+    << true
+}
+
 fn rpc_dispatch_page_method(
     wv $&WebView,
     fonts $&EngineFonts,
@@ -263,16 +273,54 @@ fn rpc_dispatch_page_method(
         if sp.len == 0 || hcore.br_index_of(&sp, "..", 0) >= 0 {
             << rpc_err(id_j, "invalid screenshot path")
         }
-        if !*fonts_loaded {
-            if !engine_fonts_load_into(fonts, false) {
-                << rpc_err(id_j, "font_load_error")
-            }
-            engine_fonts_bind_svg(fonts)
-            *fonts_loaded = true
+        if !rpc_ensure_fonts(fonts, fonts_loaded) {
+            << rpc_err(id_j, "font_load_error")
         }
         wv.layout()
         ok := wv.save_screenshot_png(&sp, &fonts.fstack, $&fonts.fatlas, &fonts.mfstack, $&fonts.matlas)
         << rpc_ok_bool(id_j, "saved", ok)
+    }
+    if meth == "screenshot_base64" {
+        if !rpc_ensure_fonts(fonts, fonts_loaded) {
+            << rpc_err(id_j, "font_load_error")
+        }
+        b64 := wv.screenshot_png_base64(&fonts.fstack, $&fonts.fatlas, &fonts.mfstack, $&fonts.matlas)
+        if b64.len == 0 {
+            << rpc_err(id_j, "screenshot_encode_error")
+        }
+        pw := hcore.aq_max_i(64, wv.cfg.viewport_w) * hcore.aq_clamp_i(wv.cfg.dpr, 1, 2)
+        ph := hcore.aq_max_i(64, wv.cfg.viewport_h) * hcore.aq_clamp_i(wv.cfg.dpr, 1, 2)
+        << "{\"id\":" + id_j + ",\"ok\":true,\"mime\":\"image/png\",\"width\":" + str(pw) + ",\"height\":" + str(ph) + ",\"base64\":\"" + b64 + "\"}"
+    }
+    if meth == "console_logs" {
+        lim := rpc_get_int(doc, params, "limit", 100)
+        clr := rpc_get_bool(doc, params, "clear", false)
+        logs_j := wv.console_logs_json(lim)
+        if clr { wv.clear_console_logs() }
+        << "{\"id\":" + id_j + ",\"ok\":true,\"logs\":" + logs_j + "}"
+    }
+    if meth == "cookies" {
+        << "{\"id\":" + id_j + ",\"ok\":true,\"cookies\":" + wv.cookies_json() + "}"
+    }
+    if meth == "local_storage" {
+        << "{\"id\":" + id_j + ",\"ok\":true,\"items\":" + wv.local_storage_json() + "}"
+    }
+    if meth == "set_local_storage" {
+        k := rpc_get_str(doc, params, "key", "")
+        val := rpc_get_str(doc, params, "value", "")
+        if k.len == 0 { << rpc_err(id_j, "missing key") }
+        << rpc_ok_bool(id_j, "set", wv.set_local_storage(k + "", val + ""))
+    }
+    if meth == "clear_local_storage" {
+        wv.clear_local_storage()
+        << rpc_ok_bool(id_j, "cleared", true)
+    }
+    if meth == "wait_js" {
+        expr := rpc_get_str(doc, params, "expr", "")
+        mt := rpc_get_int(doc, params, "max_ticks", 25)
+        sm := rpc_get_int(doc, params, "step_ms", 16)
+        if expr.len == 0 { << rpc_err(id_j, "missing expr") }
+        << rpc_ok_bool(id_j, "matched", wv.wait_for_js(&expr, mt, sm))
     }
     if meth == "health" {
         h := wv.health()
