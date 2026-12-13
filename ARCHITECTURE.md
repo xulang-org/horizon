@@ -66,8 +66,14 @@ Packages strictly depend downward with zero cycles and zero external sibling che
   - `webview.xu` provides `query_selector_*`, `query_selector_all_json`, `wait_for_selector`, `wait_for_js`, `click_selector`, `fill_selector`, `set_form_factor`, `reload`, `register_route_file`, `console_logs_json`, `cookies_json`, `local_storage_json`/`set_local_storage`/`clear_local_storage`, `set_cookie`, `screenshot_png_base64`, and `export_har_json`.
   - `engine/rpc.xu` provides `EngineRpcSession` for multi-context (`<= 16`), multi-page (`<= 32`) NDJSON stdio RPC automation (`horizon --serve-stdio`, [RPC_PROTOCOL.md](RPC_PROTOCOL.md)) with lazy font loading and Python/Node.js SDK clients (`examples/rpc_client.py`, `examples/rpc_client.mjs`).
 
-## 5. Browser Shell HA Parity (`browser/`)
+## 5. Browser Shell UI Architecture & HA Parity (`browser/`)
 
+- **Modular Browser UI** (zero mutable globals across `browser/`):
+  - `theme.xu`: Dual-mode **Obsidian Dark** & **Warm Titanium Paper Light** semantic palette (`HorizonTheme`, `br_theme_resolve`, private frame tinting, and `XuIcons` internal page icon mapping — documented in [DESIGN.md](DESIGN.md)).
+  - `chrome_layout.xu`: Single-source-of-truth geometry (`ChromeLayout`, `br_compute_chrome_layout`, smart `bookmarks_bar_mode` auto-collapse, quiet bottom defaults, and dynamic Quiet Horizon Capsule state/width via `br_capsule_state`).
+  - `components.xu`: Shared surface cards (`ui_draw_surface_card`), icon buttons (`ui_draw_icon_btn`), Horizon Brand Line (`ui_draw_horizon_line`), floating link hover pill (`ui_draw_hover_link_pill`), and HUD toasts.
+  - `command_palette.xu`: `Cmd/Ctrl+K` Command Palette (`br_palette_items`, `br_palette_exec`, `ui_draw_command_palette`) indexing browser actions, open tabs, `horizon://` destinations, and bookmarks.
+  - `page_shell.xu`: Unified dual-mode CSS token system (`--hz-*` + `@media (prefers-color-scheme: light)`) and responsive `@media (max-width: 780px)` shells (`hz_render_app_shell`, `hz_render_start_shell`, `hz_render_notice_shell`, `hz_render_reader_shell`).
 - `AqBrowserState` shares a bounded LRU `BrHttpCache`, `EngineNetPolicyRule` rules (enforced across navigations, external scripts, and `<link rel="stylesheet">` CSS subresources), `EngineUserScript` (`DOC_START`/`DOC_END`), `EngineUserStyle`, `EngineRouteRule`, and `EngineExtensionInfo` bundles (`--block-url`, `--user-script`, `--user-style`, `--load-extension`, `--offline`, `--user-agent`).
 - Persistent cookies (`cookies.tsv`) and extensions (`extensions.tsv`) load/save atomically per `--profile-dir` via `horizon://settings?cookies=save|load`, `horizon://extensions?save=1|load=1`, and startup/shutdown hooks.
 - Each `AqBrowserTab` tracks an independent `EngineHealthState` circuit breaker across deferred scripts, timers, and RAF frames, short-circuiting tripped tabs without affecting sibling tabs.
