@@ -46,6 +46,8 @@ pub struct WebView {
     pub host_inbox []EngineHostMessage
     pub host_log_cursor int
     pub health_st EngineHealthState
+    pub touch_st EngineTouchState
+    pub focused_nid int
     pub hist []string
     pub hist_scrolls []int
     pub hist_pos int
@@ -108,6 +110,8 @@ pub fn webview_new(in_cfg EngineConfig) WebView {
         host_inbox: []EngineHostMessage{},
         host_log_cursor: 0,
         health_st: engine_health_new(),
+        touch_st: engine_touch_state_new(),
+        focused_nid: -1,
         hist: []string{},
         hist_scrolls: []int{},
         hist_pos: -1,
@@ -132,6 +136,8 @@ pub fn (v $&WebView) close() {
     v.host_inbox = []EngineHostMessage{}
     v.host_log_cursor = 0
     v.health_st = engine_health_new()
+    v.touch_st = engine_touch_state_new()
+    v.focused_nid = -1
     v.hist = []string{}
     v.hist_scrolls = []int{}
     v.hist_pos = -1
@@ -438,6 +444,8 @@ fn eng_load_html_internal(v $&WebView, base_url string, html &string, push_hist 
     v.scroll_y = 0
     v.last_err = ""
     v.host_log_cursor = 0
+    v.touch_st = engine_touch_state_new()
+    v.focused_nid = -1
     v.page_dark = v.cfg.dark_mode
     v.js_vm = hjs.js_vm_new_ex(base_url + "", html, v.page_dark, v.cfg.is_private)
     hjs.js_set_viewport_size($&v.js_vm, hcore.aq_max_i(64, v.cfg.viewport_w), hcore.aq_max_i(64, v.cfg.viewport_h))
@@ -839,11 +847,15 @@ pub fn (v &WebView) diagnostics_json() string {
     err_q := eng_json_escape(&v.last_err)
     h_name := engine_health_name(v.health_st.status)
     tv_s := hcore.aq_sel_s(v.tls_verified, "true", "false")
+    ff_s := engine_form_factor_name(v.cfg.form_factor)
+    tc_s := hcore.aq_sel_s(v.cfg.touch_enabled, "true", "false")
     << "{\"url\":\"" + u_q + "\"," +
         "\"title\":\"" + t_q + "\"," +
         "\"status_code\":" + str(v.status_code) + "," +
         "\"remote_ip\":\"" + ip_q + "\"," +
         "\"tls_verified\":" + tv_s + "," +
+        "\"form_factor\":\"" + ff_s + "\"," +
+        "\"touch_enabled\":" + tc_s + "," +
         "\"dom_nodes\":" + str(v.js_vm.dom.nodes.len) + "," +
         "\"scripts_ran\":" + str(v.js_vm.scripts_ran) + "," +
         "\"boxes\":" + str(v.boxes.len) + "," +
@@ -871,6 +883,150 @@ pub fn (v $&WebView) resize(w int, h int, dpr int) {
     v.cfg.dpr = ndpr
     hjs.js_set_viewport_size($&v.js_vm, nw, nh)
     v.layout_dirty = true
+}
+
+pub fn (v $&WebView) set_dark_mode(dark bool) {
+    v.cfg.dark_mode = dark
+    v.page_dark = dark
+    v.layout_dirty = true
+}
+
+pub fn (v $&WebView) set_zoom(pct int) {
+    v.cfg.zoom_pct = hcore.aq_clamp_i(pct, 50, 200)
+    v.layout_dirty = true
+}
+
+pub fn (v $&WebView) send_wheel(vx int, vy int, dx int, dy int) bool {
+    _ := vx
+    _ := vy
+    _ := dx
+    v.layout()
+    prev_y := v.scroll_y
+    v.scroll_by(dy)
+    << v.scroll_y != prev_y
+}
+
+pub fn (v $&WebView) send_mouse(kind int, vx int, vy int, btn int, mods int) bool {
+    _ := mods
+    v.layout()
+    nid := v.hit_test_nid(vx, vy)
+    v.js_vm.dom.hover_nid = nid
+    if kind == ENG_MOUSE_DOWN {
+        v.focused_nid = nid
+        v.js_vm.dom.focus_nid = nid
+        << nid >= 0
+    }
+    if kind == ENG_MOUSE_UP && btn == 1 {
+        << v.click(vx, vy)
+    }
+    << nid >= 0
+}
+
+pub fn (v $&WebView) send_touch(phase int, touch_id int, vx int, vy int) bool {
+    if phase == ENG_TOUCH_START {
+        v.touch_st.active = true
+        v.touch_st.touch_id = touch_id
+        v.touch_st.start_x = vx
+        v.touch_st.start_y = vy
+        v.touch_st.last_x = vx
+        v.touch_st.last_y = vy
+        v.touch_st.moved = false
+        << true
+    }
+    if phase == ENG_TOUCH_CANCEL {
+        v.touch_st.active = false
+        << true
+    }
+    if !v.touch_st.active || v.touch_st.touch_id != touch_id {
+        << false
+    }
+    if phase == ENG_TOUCH_MOVE {
+        dy := v.touch_st.last_y - vy
+        dx_tot := vx - v.touch_st.start_x
+        dy_tot := vy - v.touch_st.start_y
+        if dx_tot > 8 || dx_tot < -8 || dy_tot > 8 || dy_tot < -8 {
+            v.touch_st.moved = true
+        }
+        v.touch_st.last_x = vx
+        v.touch_st.last_y = vy
+        v.layout()
+        v.scroll_by(dy)
+        << true
+    }
+    if phase == ENG_TOUCH_END {
+        was_moved := v.touch_st.moved
+        v.touch_st.active = false
+        if !was_moved {
+            << v.click(vx, vy)
+        }
+        << true
+    }
+    << false
+}
+
+pub fn (v $&WebView) send_key(key string, mods int) bool {
+    $prev := false
+    $dom_changed := false
+    $navigated := false
+    if v.cfg.enable_js && v.health_st.status != ENG_HEALTH_TRIPPED {
+        $target_nid := v.focused_nid
+        if target_nid < 0 || target_nid >= v.js_vm.dom.nodes.len {
+            target_nid = v.js_vm.dom.body_id
+        }
+        if target_nid < 0 && v.js_vm.dom.nodes.len > 0 {
+            target_nid = 0
+        }
+        prev = hjs.js_dispatch_keydown_ex(
+            $&v.js_vm,
+            target_nid,
+            key + "",
+            (mods & hcore.AQ_MOD_CTRL) != 0,
+            (mods & hcore.AQ_MOD_SHIFT) != 0,
+            (mods & hcore.AQ_MOD_ALT) != 0,
+            (mods & hcore.AQ_MOD_CMD) != 0
+        )
+        eng_collect_host_messages(v)
+        if v.js_vm.last_err.len > 0 {
+            v.last_err = v.js_vm.last_err + ""
+            _ := eng_health_record_error($&v.health_st, &v.last_err, v.cfg.max_consecutive_errors)
+        }
+        if v.js_vm.dom.dirty {
+            v.dom_html = hdom.js_dom_serialize(&v.js_vm.dom)
+            v.js_vm.dom.dirty = false
+            v.layout_dirty = true
+            eng_sync_title(v)
+            dom_changed = true
+        }
+        if v.js_vm.pending_nav.len > 0 {
+            pnav := v.js_vm.pending_nav + ""
+            v.js_vm.pending_nav = ""
+            res_p := hcore.br_resolve_url(&v.url, &pnav)
+            if res_p.len > 0 && hcore.br_is_allowed_target_url(&v.url, &res_p) {
+                navigated = eng_navigate_internal(v, res_p, true, true)
+            }
+        }
+    }
+    $scrolled := false
+    if !prev && !navigated {
+        v.layout()
+        prev_y := v.scroll_y
+        page_step := hcore.aq_max_i(80, (v.cfg.viewport_h * 8) / 10)
+        if key == "PageDown" || key == " " {
+            v.scroll_by(page_step)
+        } else if key == "PageUp" {
+            v.scroll_by(-page_step)
+        } else if key == "ArrowDown" {
+            v.scroll_by(48)
+        } else if key == "ArrowUp" {
+            v.scroll_by(-48)
+        } else if key == "Home" {
+            v.scroll_to(0)
+        } else if key == "End" {
+            v.scroll_to(v.content_h)
+        }
+        scrolled = v.scroll_y != prev_y
+    }
+    << prev || dom_changed || navigated || scrolled
 }
 
 pub fn (v $&WebView) scroll_to(y int) {

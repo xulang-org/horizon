@@ -10802,6 +10802,105 @@ fn suite_m2_extensibility_and_ha(fails $&int) {
     t_check("m2.engine_circuit_breaker_recovery_and_json_diag", h_trip.status == hengine.ENG_HEALTH_TRIPPED && h_trip.trip_count == 1 && sc_tripped && rec_ok && h_ok.status == hengine.ENG_HEALTH_OK && eval_after == "3" && json_ok, fails)
 }
 
+fn suite_m3_multiplatform_and_multiend(fails $&int) {
+    // 1. OS-native data/cache/downloads resolution and runtime profile override
+    d_mac := hplat.platform_resolve_data_dir(hplat.PLAT_MACOS, &"", &"/Users/u", &"", &"", &"", &"/tmp")
+    d_lin_xdg := hplat.platform_resolve_data_dir(hplat.PLAT_LINUX, &"", &"/home/u", &"/xdg/data", &"", &"", &"/tmp")
+    d_lin_def := hplat.platform_resolve_data_dir(hplat.PLAT_LINUX, &"", &"/home/u", &"", &"", &"", &"/tmp")
+    d_win := hplat.platform_resolve_data_dir(hplat.PLAT_WINDOWS, &"", &"", &"", &"C:\\Users\\u\\AppData\\Local", &"C:\\Users\\u\\AppData\\Roaming", &"C:\\Temp")
+    d_xuos := hplat.platform_resolve_data_dir(hplat.PLAT_XUOS, &"/opt/ignored", &"/home/u", &"", &"", &"", &"/tmp")
+    c_mac := hplat.platform_resolve_cache_dir(hplat.PLAT_MACOS, &"", &"/Users/u", &"", &"", &"/tmp")
+    dl_win := hplat.platform_resolve_downloads_dir(hplat.PLAT_WINDOWS, &"", &"C:\\Users\\u", &"C:\\Temp")
+
+    prev_prof := os.getenv("HORIZON_PROFILE_DIR")
+    test_prof := "/tmp/horizon_m3_prof_test"
+    set_ok := hplat.platform_set_profile_dir(test_prof + "")
+    bm_path := hnet.br_tmp_path("bookmarks.txt")
+    scratch_path := hnet.br_tmp_path("m3_scratch.txt")
+    _ := hplat.platform_set_profile_dir(prev_prof + "")
+    _ := m2_rm_quiet(test_prof + "")
+    paths_ok := d_mac == "/Users/u/Library/Application Support/Horizon" &&
+        d_lin_xdg == "/xdg/data/horizon" &&
+        d_lin_def == "/home/u/.local/share/horizon" &&
+        d_win == "C:\\Users\\u\\AppData\\Local\\Horizon" &&
+        d_xuos == "/tmp" &&
+        c_mac == "/Users/u/Library/Caches/Horizon" &&
+        dl_win == "C:\\Users\\u\\Downloads" &&
+        set_ok &&
+        bm_path == "/tmp/horizon_m3_prof_test/bookmarks.txt" &&
+        !strings.contains(&scratch_path, "horizon_m3_prof_test")
+    t_check("m3.platform_paths_all_oses_and_override", paths_ok, fails)
+
+    // 2. OS-adaptive shortcut modifier labels
+    mod_ok := hplat.platform_mod_label_for(hplat.PLAT_MACOS) == "Cmd" &&
+        hplat.platform_mod_label_for(hplat.PLAT_LINUX) == "Ctrl" &&
+        hplat.platform_mod_label_for(hplat.PLAT_WINDOWS) == "Ctrl" &&
+        hplat.platform_mod_label_for(hplat.PLAT_XUOS) == "Ctrl" &&
+        hplat.platform_shortcut("T") == (hplat.platform_mod_label() + "+T")
+    t_check("m3.platform_shortcuts_and_mod_labels", mod_ok, fails)
+
+    // 3. Engine form-factor presets, dark/zoom toggles, and diagnostics_json
+    c_mob := hengine.engine_config_mobile()
+    c_tab := hengine.engine_config_tablet()
+    c_hdl := hengine.engine_config_headless()
+    presets_ok := c_mob.viewport_w == 390 && c_mob.viewport_h == 844 && c_mob.dpr == 2 && c_mob.touch_enabled && c_mob.form_factor == hengine.ENG_FORM_MOBILE &&
+        c_tab.viewport_w == 820 && c_tab.viewport_h == 1180 && c_tab.touch_enabled && c_tab.form_factor == hengine.ENG_FORM_TABLET &&
+        !c_hdl.touch_enabled && c_hdl.form_factor == hengine.ENG_FORM_EMBEDDED
+    $wv_m := hengine.webview_new(c_mob)
+    wv_m.load_html("app://mob", &"<html><body><h1>Mobile</h1></body></html>")
+    wv_m.set_dark_mode(true)
+    wv_m.set_zoom(125)
+    dj_m := wv_m.diagnostics_json()
+    diag_ok := wv_m.page_dark && wv_m.cfg.zoom_pct == 125 &&
+        strings.contains(&dj_m, "\"form_factor\":\"mobile\"") &&
+        strings.contains(&dj_m, "\"touch_enabled\":true")
+    wv_m.close()
+    t_check("m3.engine_form_factor_presets_and_diag", presets_ok && diag_ok, fails)
+
+    // 4. Unified touch swipe scroll, wheel scroll, and tap-to-click navigation
+    $wv_t := hengine.webview_new(hengine.engine_config_mobile())
+    wv_t.register_route("app://touch", "text/html",
+        "<!doctype html><html><head><title>Touch</title></head><body style='margin:8px;'>" +
+        "<p><a href='app://tapped'>Tap Me</a></p>" +
+        "<div style='height:2200px;'>Tall</div></body></html>"
+    )
+    wv_t.register_route("app://tapped", "text/html", "<!doctype html><html><head><title>Tapped</title></head><body><h1>Tapped</h1></body></html>")
+    _ := wv_t.navigate("app://touch")
+    wv_t.layout()
+    $tx := -1
+    $ty := -1
+    for li in 0:wv_t.lines.len {
+        if wv_t.lines[li].links.len > 0 && wv_t.lines[li].links[0].href == "app://tapped" {
+            tx = wv_t.lines[li].x + wv_t.lines[li].x_pad + 8
+            ty = wv_t.lines[li].y + wv_t.lines[li].h / 2
+            <-
+        }
+    }
+    _ := wv_t.send_touch(hengine.ENG_TOUCH_START, 1, 180, 500)
+    _ := wv_t.send_touch(hengine.ENG_TOUCH_MOVE, 1, 180, 320)
+    _ := wv_t.send_touch(hengine.ENG_TOUCH_END, 1, 180, 320)
+    sy_after_swipe := wv_t.scroll_y
+    wheel_ok := wv_t.send_wheel(180, 200, 0, 120)
+    sy_after_wheel := wv_t.scroll_y
+    wv_t.scroll_to(0)
+    _ := wv_t.send_touch(hengine.ENG_TOUCH_START, 2, tx, ty)
+    tapped_ok := wv_t.send_touch(hengine.ENG_TOUCH_END, 2, tx, ty)
+    arrived_t := wv_t.current_url() == "app://tapped" && wv_t.page_title() == "Tapped"
+    wv_t.close()
+    t_check("m3.engine_touch_swipe_tap_and_wheel", sy_after_swipe >= 150 && wheel_ok && sy_after_wheel > sy_after_swipe && tapped_ok && arrived_t, fails)
+
+    // 5. Unified keyboard dispatch + PageDown scroll fallback
+    $wv_k := hengine.webview_new(hengine.engine_config_default())
+    wv_k.load_html("https://key.example/",
+        &"<html><body><script>document.body.addEventListener('keydown', function(e){ window.m3Key = e.key; });</script><div style='height:2400px;'>Tall</div></body></html>")
+    k_hit := wv_k.send_key("Enter", 0)
+    got_k := wv_k.eval_js(&"window.m3Key")
+    pg_ok := wv_k.send_key("PageDown", 0)
+    sy_k := wv_k.scroll_y
+    wv_k.close()
+    t_check("m3.engine_keyboard_dispatch_and_scroll", (k_hit || got_k == "Enter") && got_k == "Enter" && pg_ok && sy_k > 0, fails)
+}
+
 fn main() int {
     $fails := 0
     suite_security_and_cookies($&fails)
@@ -10877,6 +10976,7 @@ fn main() int {
     suite_m0_security_and_hardening($&fails)
     suite_m1_engine_and_platform($&fails)
     suite_m2_extensibility_and_ha($&fails)
+    suite_m3_multiplatform_and_multiend($&fails)
     println("Total failed assertions: " + str(fails))
     if fails > 0 { << 1 }
     << 0
