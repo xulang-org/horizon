@@ -1,0 +1,1404 @@
+@"github.com/xulang-org/horizon/js"
+
+hcore #"github.com/xulang-org/horizon/core"
+hmedia #"github.com/xulang-org/horizon/media"
+#math
+
+// WebAudio Node Kinds
+const WA_DEST = 0
+const WA_OSC = 1
+const WA_GAIN = 2
+const WA_BIQUAD = 3
+const WA_BUFSRC = 4
+const WA_DELAY = 5
+const WA_PANNER = 6
+const WA_ANALYSER = 7
+const WA_COMP = 8
+const WA_SHAPER = 9
+
+// AudioParam Automation Event Kinds
+const WAP_SET = 0
+const WAP_LINEAR = 1
+const WAP_EXP = 2
+const WAP_TARGET = 3
+
+pub struct JsAudioParamEvent {
+    pub kind int
+    pub val f64
+    pub t f64
+    pub tc f64
+}
+
+pub struct JsAudioParam {
+    pub oid int
+    pub val f64
+    pub default_val f64
+    pub events []JsAudioParamEvent
+}
+
+pub struct JsAudioBuf {
+    pub oid int
+    pub sample_rate int
+    pub length int
+    pub channels int
+    pub ch0_oid int
+    pub ch1_oid int
+    pub ch0 []f64
+    pub ch1 []f64
+}
+
+pub struct JsAudioNode {
+    pub oid int
+    pub kind int
+    pub inputs []int
+    pub outputs []int
+    pub params []JsAudioParam
+    pub str_type string
+    pub started bool
+    pub start_t f64
+    pub stop_t f64
+    pub has_stop bool
+    pub buf_id int
+    pub loop bool
+    pub loop_start f64
+    pub loop_end f64
+    pub max_delay f64
+    pub fft_size int
+    pub smoothing f64
+    pub min_db f64
+    pub max_db f64
+    pub last_time_l []f64
+    pub last_freq_db []f64
+    pub curve []f64
+    pub phase f64
+    pub bq_z1l f64
+    pub bq_z2l f64
+    pub bq_z1r f64
+    pub bq_z2r f64
+}
+
+pub struct JsAudioCtx {
+    pub ctx_oid int
+    pub dest_oid int
+    pub is_offline bool
+    pub sample_rate int
+    pub offline_len int
+    pub offline_ch int
+    pub state string
+    pub current_time f64
+    pub nodes []JsAudioNode
+    pub bufs []JsAudioBuf
+}
+
+fn wa_sel_f64(c bool, a f64, b f64) f64 {
+    if c { << a }
+    << b
+}
+
+fn wa_min_f64(a f64, b f64) f64 {
+    if a < b { << a }
+    << b
+}
+
+fn wa_max_f64(a f64, b f64) f64 {
+    if a > b { << a }
+    << b
+}
+
+fn wa_clamp_f64(x f64, lo f64, hi f64) f64 {
+    if x < lo { << lo }
+    if x > hi { << hi }
+    << x
+}
+
+fn wa_arg_num(args &[]JsVal, idx int, def_v f64) f64 {
+    if idx < 0 || idx >= args.len || args[idx].kind == JS_UNDEF { << def_v }
+    v := js_to_num(&args[idx])
+    if math.is_nan(v) { << def_v }
+    << v
+}
+
+fn wa_pack2(ctx_id int, id int) int {
+    << (ctx_id << 20) | (id & 1048575)
+}
+
+fn wa_pack_param(ctx_id int, nid int, pid int) int {
+    << (ctx_id << 24) | ((nid & 262143) << 6) | (pid & 63)
+}
+
+fn wa_clone_param(p &JsAudioParam) JsAudioParam {
+    $evs := []JsAudioParamEvent{}
+    for i in 0:p.events.len {
+        evs.push(JsAudioParamEvent{
+            kind: p.events[i].kind, val: p.events[i].val,
+            t: p.events[i].t, tc: p.events[i].tc
+        })
+    }
+    << JsAudioParam{oid: p.oid, val: p.val, default_val: p.default_val, events: evs}
+}
+
+fn wa_make_param(vm $&JsVm, ctx_id int, nid int, pid int, def_v f64) JsAudioParam {
+    o := js_new_obj(vm, -1)
+    paux := wa_pack_param(ctx_id, nid, pid)
+    js_obj_set(vm, o, "__ctor", jv_str("AudioParam"))
+    js_obj_set(vm, o, "__wa_ctx", jv_num(f64(ctx_id)))
+    js_obj_set(vm, o, "__wa_nid", jv_num(f64(nid)))
+    js_obj_set(vm, o, "__wa_pid", jv_num(f64(pid)))
+    js_obj_set(vm, o, "value", jv_num(def_v))
+    js_obj_set(vm, o, "defaultValue", jv_num(def_v))
+    js_obj_set(vm, o, "setValueAtTime", jv_native("wa.param.setValueAtTime", paux))
+    js_obj_set(vm, o, "linearRampToValueAtTime", jv_native("wa.param.linearRamp", paux))
+    js_obj_set(vm, o, "exponentialRampToValueAtTime", jv_native("wa.param.expRamp", paux))
+    js_obj_set(vm, o, "setTargetAtTime", jv_native("wa.param.setTarget", paux))
+    js_obj_set(vm, o, "cancelScheduledValues", jv_native("wa.param.cancel", paux))
+    << JsAudioParam{oid: o, val: def_v, default_val: def_v, events: []JsAudioParamEvent{}}
+}
+
+fn wa_empty_node(oid int, kind int) JsAudioNode {
+    << JsAudioNode{
+        oid: oid, kind: kind, inputs: []int{}, outputs: []int{}, params: []JsAudioParam{},
+        str_type: "", started: false, start_t: 0.0, stop_t: 0.0, has_stop: false,
+        buf_id: -1, loop: false, loop_start: 0.0, loop_end: 0.0, max_delay: 1.0,
+        fft_size: 2048, smoothing: 0.8, min_db: -100.0, max_db: -30.0,
+        last_time_l: []f64{}, last_freq_db: []f64{}, curve: []f64{},
+        phase: 0.0, bq_z1l: 0.0, bq_z2l: 0.0, bq_z1r: 0.0, bq_z2r: 0.0
+    }
+}
+
+fn wa_eval_param(p &JsAudioParam, t f64) f64 {
+    if p.events.len == 0 { << p.val }
+    $cur_v := p.val
+    $cur_t := 0.0
+    for i in 0:p.events.len {
+        ev := &p.events[i]
+        if ev.kind == WAP_SET {
+            if t < ev.t { << cur_v }
+            cur_v = ev.val
+            cur_t = ev.t
+        } else if ev.kind == WAP_LINEAR {
+            if t <= ev.t {
+                dt := ev.t - cur_t
+                if dt <= 1e-12 { << ev.val }
+                frac := wa_clamp_f64((t - cur_t) / dt, 0.0, 1.0)
+                << cur_v + (ev.val - cur_v) * frac
+            }
+            cur_v = ev.val
+            cur_t = ev.t
+        } else if ev.kind == WAP_EXP {
+            if t <= ev.t {
+                dt := ev.t - cur_t
+                if dt <= 1e-12 { << ev.val }
+                frac := wa_clamp_f64((t - cur_t) / dt, 0.0, 1.0)
+                v0 := wa_sel_f64(math.abs(cur_v) < 1e-6, wa_sel_f64(cur_v < 0.0, -1e-6, 1e-6), cur_v)
+                v1 := wa_sel_f64(math.abs(ev.val) < 1e-6, wa_sel_f64(ev.val < 0.0, -1e-6, 1e-6), ev.val)
+                if (v0 > 0.0 && v1 > 0.0) || (v0 < 0.0 && v1 < 0.0) {
+                    << v0 * math.pow_f64(v1 / v0, frac)
+                }
+                << v0 + (v1 - v0) * frac
+            }
+            cur_v = ev.val
+            cur_t = ev.t
+        } else if ev.kind == WAP_TARGET {
+            if t < ev.t { << cur_v }
+            tc := wa_max_f64(1e-6, ev.tc)
+            $next_t := t
+            if i + 1 < p.events.len && p.events[i + 1].t < t {
+                next_t = p.events[i + 1].t
+                cur_v = ev.val + (cur_v - ev.val) * math.exp(-(next_t - ev.t) / tc)
+                cur_t = next_t
+            } else {
+                << ev.val + (cur_v - ev.val) * math.exp(-(t - ev.t) / tc)
+            }
+        }
+    }
+    << cur_v
+}
+
+fn wa_insert_param_event(p $&JsAudioParam, ev JsAudioParamEvent) {
+    $pos := p.events.len
+    for i in 0:p.events.len {
+        if ev.t < p.events[i].t {
+            pos = i
+            <-
+        }
+    }
+    if pos == p.events.len {
+        p.events.push(ev)
+        <<
+    }
+    $out := []JsAudioParamEvent{}
+    for i in 0:pos { out.push(p.events[i]) }
+    out.push(ev)
+    for i in pos:p.events.len { out.push(p.events[i]) }
+    p.events = out
+}
+
+fn wa_sync_from_js(vm &JsVm, ctx $&JsAudioCtx) {
+    for ni in 0:ctx.nodes.len {
+        oid := ctx.nodes[ni].oid
+        if oid < 0 || oid >= vm.objs.len { -> }
+        for pi in 0:ctx.nodes[ni].params.len {
+            poid := ctx.nodes[ni].params[pi].oid
+            if poid >= 0 && poid < vm.objs.len {
+                pv := js_obj_get(vm, poid, &"value")
+                if pv.kind == JS_NUM && !math.is_nan(pv.n) {
+                    ctx.nodes[ni].params[pi].val = pv.n
+                }
+            }
+        }
+        kd := ctx.nodes[ni].kind
+        if kd == WA_OSC || kd == WA_BIQUAD {
+            tv := js_obj_get(vm, oid, &"type")
+            if tv.kind == JS_STR && tv.s.len > 0 { ctx.nodes[ni].str_type = tv.s + "" }
+        }
+        if kd == WA_BUFSRC {
+            bv := js_obj_get(vm, oid, &"buffer")
+            if bv.kind == JS_OBJ && bv.id >= 0 && bv.id < vm.objs.len {
+                bid_v := js_obj_get(vm, bv.id, &"__wa_bid")
+                if bid_v.kind == JS_NUM { ctx.nodes[ni].buf_id = int(bid_v.n) }
+            } else if bv.kind == JS_NULL {
+                ctx.nodes[ni].buf_id = -1
+            }
+            ctx.nodes[ni].loop = js_to_bool(&js_obj_get(vm, oid, &"loop"))
+            ctx.nodes[ni].loop_start = js_obj_get(vm, oid, &"loopStart").n
+            ctx.nodes[ni].loop_end = js_obj_get(vm, oid, &"loopEnd").n
+        }
+        if kd == WA_ANALYSER {
+            fv := js_obj_get(vm, oid, &"fftSize")
+            if fv.kind == JS_NUM {
+                $fsz := int(fv.n)
+                $p2 := 32
+                while p2 < fsz && p2 < 32768 { p2 = p2 * 2 }
+                ctx.nodes[ni].fft_size = p2
+            }
+            smv := js_obj_get(vm, oid, &"smoothingTimeConstant")
+            if smv.kind == JS_NUM { ctx.nodes[ni].smoothing = wa_clamp_f64(smv.n, 0.0, 1.0) }
+            mnd := js_obj_get(vm, oid, &"minDecibels")
+            if mnd.kind == JS_NUM { ctx.nodes[ni].min_db = mnd.n }
+            mxd := js_obj_get(vm, oid, &"maxDecibels")
+            if mxd.kind == JS_NUM { ctx.nodes[ni].max_db = mxd.n }
+        }
+        if kd == WA_SHAPER {
+            cv := js_obj_get(vm, oid, &"curve")
+            if cv.kind == JS_TYPED_ARR && cv.id >= 0 && cv.id < vm.typed_arrs.len {
+                tid := cv.id
+                $nc := []f64{}
+                tlen := vm.typed_arrs[tid].length
+                nc.reserve(tlen)
+                for ci in 0:tlen { nc.push(js_ta_read(vm, tid, ci).n) }
+                ctx.nodes[ni].curve = nc
+            }
+        }
+    }
+    // Also sync JS Float32Array AudioBuffer channel writes back into native bufs
+    for bi in 0:ctx.bufs.len {
+        blen := ctx.bufs[bi].length
+        c0_v := js_new_obj_val_lookup(ctx.bufs[bi].ch0_oid)
+        if ctx.bufs[bi].ch0_oid >= 0 {
+            // ch0_oid stores typed_array id directly
+            tid0 := ctx.bufs[bi].ch0_oid
+            if tid0 >= 0 && tid0 < vm.typed_arrs.len {
+                n0 := hcore.aq_min_i(blen, vm.typed_arrs[tid0].length)
+                for i in 0:n0 { ctx.bufs[bi].ch0[i] = js_ta_read(vm, tid0, i).n }
+            }
+        }
+        if ctx.bufs[bi].ch1_oid >= 0 {
+            tid1 := ctx.bufs[bi].ch1_oid
+            if tid1 >= 0 && tid1 < vm.typed_arrs.len {
+                n1 := hcore.aq_min_i(blen, vm.typed_arrs[tid1].length)
+                for i in 0:n1 { ctx.bufs[bi].ch1[i] = js_ta_read(vm, tid1, i).n }
+            }
+        }
+        _ := c0_v
+    }
+}
+
+fn js_new_obj_val_lookup(id int) int { << id }
+
+fn wa_sync_bufs_to_ta(vm $&JsVm, ctx &JsAudioCtx) {
+    for bi in 0:ctx.bufs.len {
+        tid0 := ctx.bufs[bi].ch0_oid
+        if tid0 >= 0 && tid0 < vm.typed_arrs.len {
+            n0 := hcore.aq_min_i(ctx.bufs[bi].ch0.len, vm.typed_arrs[tid0].length)
+            for i in 0:n0 { _ := js_ta_write(vm, tid0, i, &jv_num(ctx.bufs[bi].ch0[i])) }
+        }
+        tid1 := ctx.bufs[bi].ch1_oid
+        if tid1 >= 0 && tid1 < vm.typed_arrs.len {
+            n1 := hcore.aq_min_i(ctx.bufs[bi].ch1.len, vm.typed_arrs[tid1].length)
+            for i in 0:n1 { _ := js_ta_write(vm, tid1, i, &jv_num(ctx.bufs[bi].ch1[i])) }
+        }
+    }
+}
+
+fn wa_compute_biquad_coeffs(ftype &string, sr f64, f0 f64, q_in f64, gain_db f64,
+                            b0 $&f64, b1 $&f64, b2 $&f64, a1 $&f64, a2 $&f64) {
+    freq := wa_clamp_f64(f0, 10.0, sr * 0.49)
+    q := wa_max_f64(0.0001, q_in)
+    w0 := 2.0 * math.PI * freq / sr
+    cw := math.cos(w0)
+    sw := math.sin(w0)
+    alpha := sw / (2.0 * q)
+    aa := math.pow_f64(10.0, gain_db / 40.0)
+    $rb0 := 1.0
+    $rb1 := 0.0
+    $rb2 := 0.0
+    $ra0 := 1.0
+    $ra1 := 0.0
+    $ra2 := 0.0
+
+    if *ftype == "highpass" {
+        rb0 = (1.0 + cw) * 0.5
+        rb1 = -(1.0 + cw)
+        rb2 = (1.0 + cw) * 0.5
+        ra0 = 1.0 + alpha
+        ra1 = -2.0 * cw
+        ra2 = 1.0 - alpha
+    } else if *ftype == "bandpass" {
+        rb0 = alpha
+        rb1 = 0.0
+        rb2 = -alpha
+        ra0 = 1.0 + alpha
+        ra1 = -2.0 * cw
+        ra2 = 1.0 - alpha
+    } else if *ftype == "notch" {
+        rb0 = 1.0
+        rb1 = -2.0 * cw
+        rb2 = 1.0
+        ra0 = 1.0 + alpha
+        ra1 = -2.0 * cw
+        ra2 = 1.0 - alpha
+    } else if *ftype == "allpass" {
+        rb0 = 1.0 - alpha
+        rb1 = -2.0 * cw
+        rb2 = 1.0 + alpha
+        ra0 = 1.0 + alpha
+        ra1 = -2.0 * cw
+        ra2 = 1.0 - alpha
+    } else if *ftype == "peaking" {
+        rb0 = 1.0 + alpha * aa
+        rb1 = -2.0 * cw
+        rb2 = 1.0 - alpha * aa
+        ra0 = 1.0 + alpha / aa
+        ra1 = -2.0 * cw
+        ra2 = 1.0 - alpha / aa
+    } else if *ftype == "lowshelf" {
+        sa := 2.0 * math.sqrt(aa) * (sw / math.sqrt(2.0))
+        rb0 = aa * ((aa + 1.0) - (aa - 1.0) * cw + sa)
+        rb1 = 2.0 * aa * ((aa - 1.0) - (aa + 1.0) * cw)
+        rb2 = aa * ((aa + 1.0) - (aa - 1.0) * cw - sa)
+        ra0 = (aa + 1.0) + (aa - 1.0) * cw + sa
+        ra1 = -2.0 * ((aa - 1.0) + (aa + 1.0) * cw)
+        ra2 = (aa + 1.0) + (aa - 1.0) * cw - sa
+    } else if *ftype == "highshelf" {
+        sa := 2.0 * math.sqrt(aa) * (sw / math.sqrt(2.0))
+        rb0 = aa * ((aa + 1.0) + (aa - 1.0) * cw + sa)
+        rb1 = -2.0 * aa * ((aa - 1.0) + (aa + 1.0) * cw)
+        rb2 = aa * ((aa + 1.0) + (aa - 1.0) * cw - sa)
+        ra0 = (aa + 1.0) - (aa - 1.0) * cw + sa
+        ra1 = 2.0 * ((aa - 1.0) - (aa + 1.0) * cw)
+        ra2 = (aa + 1.0) - (aa - 1.0) * cw - sa
+    } else {
+        // default: lowpass
+        rb0 = (1.0 - cw) * 0.5
+        rb1 = 1.0 - cw
+        rb2 = (1.0 - cw) * 0.5
+        ra0 = 1.0 + alpha
+        ra1 = -2.0 * cw
+        ra2 = 1.0 - alpha
+    }
+    inv := 1.0 / ra0
+    *b0 = rb0 * inv
+    *b1 = rb1 * inv
+    *b2 = rb2 * inv
+    *a1 = ra1 * inv
+    *a2 = ra2 * inv
+}
+
+fn wa_compute_fft_db(time_samples &[]f64, prev_db &[]f64, fft_size int, smoothing f64, min_db f64, max_db f64) []f64 {
+    _ := min_db
+    _ := max_db
+    n := fft_size
+    $re := []f64{}
+    $im := []f64{}
+    re.resize_zero(n)
+    im.resize_zero(n)
+    off := time_samples.len - n
+    denom := wa_max_f64(1.0, f64(n - 1))
+    for i in 0:n {
+        $x := 0.0
+        si := i + off
+        if si >= 0 && si < time_samples.len { x = time_samples[si] }
+        win := 0.42 - 0.5 * math.cos(2.0 * math.PI * f64(i) / denom) + 0.08 * math.cos(4.0 * math.PI * f64(i) / denom)
+        re[i] = x * win
+    }
+    // Bit-reversal permutation
+    $j := 0
+    for i in 1:n {
+        $bit := n >> 1
+        while (j & bit) != 0 {
+            j = j ^ bit
+            bit = bit >> 1
+        }
+        j = j ^ bit
+        if i < j {
+            tr := re[i]
+            re[i] = re[j]
+            re[j] = tr
+            ti := im[i]
+            im[i] = im[j]
+            im[j] = ti
+        }
+    }
+    // Iterative Cooley-Tukey Radix-2 FFT
+    $size := 2
+    while size <= n {
+        half := size >> 1
+        ang := -2.0 * math.PI / f64(size)
+        wlr := math.cos(ang)
+        wli := math.sin(ang)
+        $k := 0
+        while k < n {
+            $wr := 1.0
+            $wi := 0.0
+            for m in 0:half {
+                i0 := k + m
+                i1 := i0 + half
+                tr := wr * re[i1] - wi * im[i1]
+                ti := wr * im[i1] + wi * re[i1]
+                re[i1] = re[i0] - tr
+                im[i1] = im[i0] - ti
+                re[i0] = re[i0] + tr
+                im[i0] = im[i0] + ti
+                nwr := wr * wlr - wi * wli
+                wi = wr * wli + wi * wlr
+                wr = nwr
+            }
+            k += size
+        }
+        size = size << 1
+    }
+    bins := n >> 1
+    $out := []f64{}
+    out.resize_zero(bins)
+    scale := 1.0 / f64(n)
+    for k in 0:bins {
+        mag := math.sqrt(re[k] * re[k] + im[k] * im[k]) * scale
+        $sm_mag := mag
+        if k < prev_db.len {
+            prev_lin := math.pow_f64(10.0, prev_db[k] / 20.0)
+            sm_mag = smoothing * prev_lin + (1.0 - smoothing) * mag
+        }
+        db := 20.0 * math.log10(wa_max_f64(sm_mag, 1e-10))
+        out[k] = db
+    }
+    << out
+}
+
+fn wa_render_node(ctx $&JsAudioCtx, nid int, nframes int, out_l $&[]f64, out_r $&[]f64, depth int) {
+    out_l.resize_zero(nframes)
+    out_r.resize_zero(nframes)
+    if nid < 0 || nid >= ctx.nodes.len || nframes <= 0 || depth > 32 { << }
+
+    $in_ids := []int{}
+    for k in 0:ctx.nodes[nid].inputs.len { in_ids.push(ctx.nodes[nid].inputs[k]) }
+    $in_l := []f64{}
+    $in_r := []f64{}
+    in_l.resize_zero(nframes)
+    in_r.resize_zero(nframes)
+    for k in 0:in_ids.len {
+        $kl := []f64{}
+        $kr := []f64{}
+        wa_render_node(ctx, in_ids[k], nframes, $&kl, $&kr, depth + 1)
+        for i in 0:nframes {
+            in_l[i] = in_l[i] + kl[i]
+            in_r[i] = in_r[i] + kr[i]
+        }
+    }
+
+    sr := wa_max_f64(1000.0, f64(ctx.sample_rate))
+    inv_sr := 1.0 / sr
+    kd := ctx.nodes[nid].kind
+
+    if kd == WA_DEST {
+        for i in 0:nframes {
+            out_l[i] = in_l[i]
+            out_r[i] = in_r[i]
+        }
+        <<
+    }
+
+    if kd == WA_OSC {
+        if !ctx.nodes[nid].started { << }
+        st := ctx.nodes[nid].start_t
+        has_stop := ctx.nodes[nid].has_stop
+        sp := ctx.nodes[nid].stop_t
+        wt := ctx.nodes[nid].str_type + ""
+        $phase := ctx.nodes[nid].phase
+        p_freq := wa_clone_param(&ctx.nodes[nid].params[0])
+        p_det := wa_clone_param(&ctx.nodes[nid].params[1])
+        for i in 0:nframes {
+            t := ctx.current_time + f64(i) * inv_sr
+            if t < st { -> }
+            if has_stop && t >= sp { -> }
+            f := wa_eval_param(&p_freq, t) * math.pow_f64(2.0, wa_eval_param(&p_det, t) / 1200.0)
+            frac := phase - math.floor(phase)
+            $s := 0.0
+            if wt == "square" {
+                s = wa_sel_f64(frac < 0.5, 1.0, -1.0)
+            } else if wt == "sawtooth" {
+                s = 2.0 * frac - 1.0
+            } else if wt == "triangle" {
+                if frac < 0.25 { s = frac * 4.0 }
+                else if frac < 0.75 { s = 2.0 - frac * 4.0 }
+                else { s = frac * 4.0 - 4.0 }
+            } else {
+                s = math.sin(2.0 * math.PI * frac)
+            }
+            out_l[i] = s
+            out_r[i] = s
+            phase = phase + f * inv_sr
+        }
+        ctx.nodes[nid].phase = phase
+        <<
+    }
+
+    if kd == WA_BUFSRC {
+        bid := ctx.nodes[nid].buf_id
+        if !ctx.nodes[nid].started || bid < 0 || bid >= ctx.bufs.len { << }
+        st := ctx.nodes[nid].start_t
+        has_stop := ctx.nodes[nid].has_stop
+        sp := ctx.nodes[nid].stop_t
+        do_loop := ctx.nodes[nid].loop
+        ls_sec := ctx.nodes[nid].loop_start
+        le_sec := ctx.nodes[nid].loop_end
+        p_rate := wa_clone_param(&ctx.nodes[nid].params[0])
+        p_det := wa_clone_param(&ctx.nodes[nid].params[1])
+        bsr := f64(ctx.bufs[bid].sample_rate)
+        blen := ctx.bufs[bid].length
+        has_r := ctx.bufs[bid].ch1.len >= blen
+        if blen <= 0 { << }
+        $ls_samp := wa_clamp_f64(ls_sec * bsr, 0.0, f64(blen - 1))
+        $le_samp := wa_sel_f64(le_sec > ls_sec, wa_clamp_f64(le_sec * bsr, ls_samp + 1.0, f64(blen)), f64(blen))
+        $spos := ctx.nodes[nid].phase
+        for i in 0:nframes {
+            t := ctx.current_time + f64(i) * inv_sr
+            if t < st { -> }
+            if has_stop && t >= sp { -> }
+            if spos >= f64(blen) {
+                if do_loop {
+                    span := wa_max_f64(1.0, le_samp - ls_samp)
+                    while spos >= le_samp { spos -= span }
+                } else {
+                    <-
+                }
+            } else if do_loop && spos >= le_samp {
+                span := wa_max_f64(1.0, le_samp - ls_samp)
+                while spos >= le_samp { spos -= span }
+            }
+            idx0 := int(math.floor(spos))
+            frac := spos - f64(idx0)
+            if idx0 >= 0 && idx0 < blen {
+                idx1 := hcore.aq_min_i(blen - 1, idx0 + 1)
+                sl := ctx.bufs[bid].ch0[idx0] * (1.0 - frac) + ctx.bufs[bid].ch0[idx1] * frac
+                $sr_v := sl
+                if has_r {
+                    sr_v = ctx.bufs[bid].ch1[idx0] * (1.0 - frac) + ctx.bufs[bid].ch1[idx1] * frac
+                }
+                out_l[i] = sl
+                out_r[i] = sr_v
+            }
+            rate := wa_eval_param(&p_rate, t) * math.pow_f64(2.0, wa_eval_param(&p_det, t) / 1200.0)
+            spos = spos + rate * (bsr * inv_sr)
+        }
+        ctx.nodes[nid].phase = spos
+        <<
+    }
+
+    if kd == WA_GAIN {
+        p_g := wa_clone_param(&ctx.nodes[nid].params[0])
+        for i in 0:nframes {
+            t := ctx.current_time + f64(i) * inv_sr
+            g := wa_eval_param(&p_g, t)
+            out_l[i] = in_l[i] * g
+            out_r[i] = in_r[i] * g
+        }
+        <<
+    }
+
+    if kd == WA_BIQUAD {
+        ft := ctx.nodes[nid].str_type + ""
+        p_f := wa_clone_param(&ctx.nodes[nid].params[0])
+        p_q := wa_clone_param(&ctx.nodes[nid].params[1])
+        p_g := wa_clone_param(&ctx.nodes[nid].params[2])
+        p_d := wa_clone_param(&ctx.nodes[nid].params[3])
+        $z1l := ctx.nodes[nid].bq_z1l
+        $z2l := ctx.nodes[nid].bq_z2l
+        $z1r := ctx.nodes[nid].bq_z1r
+        $z2r := ctx.nodes[nid].bq_z2r
+        $b0 := 1.0
+        $b1 := 0.0
+        $b2 := 0.0
+        $a1 := 0.0
+        $a2 := 0.0
+        wa_compute_biquad_coeffs(&ft, sr, wa_eval_param(&p_f, ctx.current_time) * math.pow_f64(2.0, wa_eval_param(&p_d, ctx.current_time) / 1200.0),
+                                 wa_eval_param(&p_q, ctx.current_time), wa_eval_param(&p_g, ctx.current_time),
+                                 $&b0, $&b1, $&b2, $&a1, $&a2)
+        has_ev := p_f.events.len > 0 || p_q.events.len > 0 || p_g.events.len > 0
+        for i in 0:nframes {
+            if has_ev && (i & 31) == 0 {
+                t := ctx.current_time + f64(i) * inv_sr
+                wa_compute_biquad_coeffs(&ft, sr, wa_eval_param(&p_f, t) * math.pow_f64(2.0, wa_eval_param(&p_d, t) / 1200.0),
+                                         wa_eval_param(&p_q, t), wa_eval_param(&p_g, t),
+                                         $&b0, $&b1, $&b2, $&a1, $&a2)
+            }
+            xl := in_l[i]
+            yl := b0 * xl + z1l
+            z1l = b1 * xl - a1 * yl + z2l
+            z2l = b2 * xl - a2 * yl
+            out_l[i] = yl
+
+            xr := in_r[i]
+            yr := b0 * xr + z1r
+            z1r = b1 * xr - a1 * yr + z2r
+            z2r = b2 * xr - a2 * yr
+            out_r[i] = yr
+        }
+        ctx.nodes[nid].bq_z1l = z1l
+        ctx.nodes[nid].bq_z2l = z2l
+        ctx.nodes[nid].bq_z1r = z1r
+        ctx.nodes[nid].bq_z2r = z2r
+        <<
+    }
+
+    if kd == WA_DELAY {
+        p_dt := wa_clone_param(&ctx.nodes[nid].params[0])
+        max_s := hcore.aq_max_i(1, int(math.ceil(ctx.nodes[nid].max_delay * sr)))
+        for i in 0:nframes {
+            t := ctx.current_time + f64(i) * inv_sr
+            dsamp := wa_clamp_f64(wa_eval_param(&p_dt, t) * sr, 0.0, f64(max_s))
+            $src_f := f64(i) - dsamp
+            if src_f > -1e-9 && src_f < 0.0 { src_f = 0.0 }
+            if src_f >= 0.0 {
+                idx0 := int(math.floor(src_f))
+                frac := src_f - f64(idx0)
+                idx1 := hcore.aq_min_i(nframes - 1, idx0 + 1)
+                if idx0 < nframes {
+                    out_l[i] = in_l[idx0] * (1.0 - frac) + in_l[idx1] * frac
+                    out_r[i] = in_r[idx0] * (1.0 - frac) + in_r[idx1] * frac
+                }
+            }
+        }
+        <<
+    }
+
+    if kd == WA_PANNER {
+        p_pan := wa_clone_param(&ctx.nodes[nid].params[0])
+        for i in 0:nframes {
+            t := ctx.current_time + f64(i) * inv_sr
+            pan := wa_clamp_f64(wa_eval_param(&p_pan, t), -1.0, 1.0)
+            il := in_l[i]
+            ir := in_r[i]
+            if pan <= 0.0 {
+                px := pan + 1.0
+                g_l := math.cos(px * math.PI * 0.5)
+                g_r := math.sin(px * math.PI * 0.5)
+                out_l[i] = il + ir * g_l
+                out_r[i] = ir * g_r
+            } else {
+                px := pan
+                g_l := math.cos(px * math.PI * 0.5)
+                g_r := math.sin(px * math.PI * 0.5)
+                out_l[i] = il * g_l
+                out_r[i] = ir + il * g_r
+            }
+        }
+        <<
+    }
+
+    if kd == WA_ANALYSER {
+        for i in 0:nframes {
+            out_l[i] = in_l[i]
+            out_r[i] = in_r[i]
+        }
+        fsz := ctx.nodes[nid].fft_size
+        $mono := []f64{}
+        mono.resize_zero(fsz)
+        start_s := hcore.aq_max_i(0, nframes - fsz)
+        pad := fsz - (nframes - start_s)
+        for i in start_s:nframes {
+            idx := pad + (i - start_s)
+            mono[idx] = (in_l[i] + in_r[i]) * 0.5
+        }
+        ctx.nodes[nid].last_freq_db = wa_compute_fft_db(&mono, &ctx.nodes[nid].last_freq_db,
+            fsz, ctx.nodes[nid].smoothing, ctx.nodes[nid].min_db, ctx.nodes[nid].max_db)
+        ctx.nodes[nid].last_time_l = mono
+        <<
+    }
+
+    if kd == WA_COMP {
+        p_th := wa_clone_param(&ctx.nodes[nid].params[0])
+        p_kn := wa_clone_param(&ctx.nodes[nid].params[1])
+        p_rt := wa_clone_param(&ctx.nodes[nid].params[2])
+        p_at := wa_clone_param(&ctx.nodes[nid].params[3])
+        p_rl := wa_clone_param(&ctx.nodes[nid].params[4])
+        $env := 0.0
+        for i in 0:nframes {
+            t := ctx.current_time + f64(i) * inv_sr
+            th := wa_eval_param(&p_th, t)
+            kn := wa_max_f64(0.0, wa_eval_param(&p_kn, t))
+            rt := wa_max_f64(1.0, wa_eval_param(&p_rt, t))
+            at := wa_max_f64(0.0001, wa_eval_param(&p_at, t))
+            rl := wa_max_f64(0.0001, wa_eval_param(&p_rl, t))
+            pk := wa_max_f64(math.abs(in_l[i]), math.abs(in_r[i]))
+            ca := math.exp(-1.0 / (at * sr))
+            cr := math.exp(-1.0 / (rl * sr))
+            if pk > env { env = ca * env + (1.0 - ca) * pk }
+            else { env = cr * env + (1.0 - cr) * pk }
+            db_in := 20.0 * math.log10(wa_max_f64(env, 1e-6))
+            $db_out := db_in
+            if db_in > th {
+                if kn > 0.0 && db_in < th + kn {
+                    diff := db_in - th
+                    db_out = db_in + ((1.0 / rt - 1.0) * diff * diff) / (2.0 * kn)
+                } else {
+                    db_out = th + (db_in - th) / rt
+                }
+            }
+            gain := math.pow_f64(10.0, (db_out - db_in) / 20.0)
+            out_l[i] = in_l[i] * gain
+            out_r[i] = in_r[i] * gain
+        }
+        <<
+    }
+
+    if kd == WA_SHAPER {
+        clen := ctx.nodes[nid].curve.len
+        for i in 0:nframes {
+            if clen < 2 {
+                out_l[i] = in_l[i]
+                out_r[i] = in_r[i]
+            } else {
+                xl := wa_clamp_f64(in_l[i], -1.0, 1.0)
+                fl := ((xl + 1.0) * 0.5) * f64(clen - 1)
+                il0 := hcore.aq_clamp_i(int(math.floor(fl)), 0, clen - 1)
+                il1 := hcore.aq_min_i(clen - 1, il0 + 1)
+                tl := fl - f64(il0)
+                out_l[i] = ctx.nodes[nid].curve[il0] * (1.0 - tl) + ctx.nodes[nid].curve[il1] * tl
+
+                xr := wa_clamp_f64(in_r[i], -1.0, 1.0)
+                fr := ((xr + 1.0) * 0.5) * f64(clen - 1)
+                ir0 := hcore.aq_clamp_i(int(math.floor(fr)), 0, clen - 1)
+                ir1 := hcore.aq_min_i(clen - 1, ir0 + 1)
+                tr := fr - f64(ir0)
+                out_r[i] = ctx.nodes[nid].curve[ir0] * (1.0 - tr) + ctx.nodes[nid].curve[ir1] * tr
+            }
+        }
+        <<
+    }
+
+    for i in 0:nframes {
+        out_l[i] = in_l[i]
+        out_r[i] = in_r[i]
+    }
+}
+
+fn wa_find_sink_for_realtime(ctx &JsAudioCtx, start_nid int) int {
+    if ctx.nodes[0].inputs.len > 0 { << 0 }
+    $cur := start_nid
+    for _ in 0:32 {
+        if cur < 0 || cur >= ctx.nodes.len { <- }
+        if ctx.nodes[cur].outputs.len == 0 { <- }
+        cur = ctx.nodes[cur].outputs[0]
+    }
+    << cur
+}
+
+fn wa_create_buf_obj(vm $&JsVm, ctx_id int, ch int, len_f int, sr int, ch0 []f64, ch1 []f64) JsVal {
+    bid := vm.audio_ctxs[ctx_id].bufs.len
+    $c0 := ch0
+    $c1 := ch1
+    if c0.len < len_f { c0.resize_zero(len_f) }
+    ta0 := js_make_ta_alloc(vm, TA_F32, len_f)
+    for i in 0:len_f { _ := js_ta_write(vm, ta0.id, i, &jv_num(c0[i])) }
+
+    $ta1_id := -1
+    if ch >= 2 {
+        if c1.len < len_f { c1.resize_zero(len_f) }
+        ta1 := js_make_ta_alloc(vm, TA_F32, len_f)
+        for i in 0:len_f { _ := js_ta_write(vm, ta1.id, i, &jv_num(c1[i])) }
+        ta1_id = ta1.id
+    }
+
+    bobj := js_new_obj(vm, -1)
+    baux := wa_pack2(ctx_id, bid)
+    js_obj_set(vm, bobj, "__ctor", jv_str("AudioBuffer"))
+    js_obj_set(vm, bobj, "__wa_ctx", jv_num(f64(ctx_id)))
+    js_obj_set(vm, bobj, "__wa_bid", jv_num(f64(bid)))
+    js_obj_set(vm, bobj, "numberOfChannels", jv_num(f64(ch)))
+    js_obj_set(vm, bobj, "length", jv_num(f64(len_f)))
+    js_obj_set(vm, bobj, "sampleRate", jv_num(f64(sr)))
+    js_obj_set(vm, bobj, "duration", jv_num(f64(len_f) / f64(sr)))
+    js_obj_set(vm, bobj, "getChannelData", jv_native("wa.buf.getChannelData", baux))
+    js_obj_set(vm, bobj, "copyFromChannel", jv_native("wa.buf.copyFromChannel", baux))
+    js_obj_set(vm, bobj, "copyToChannel", jv_native("wa.buf.copyToChannel", baux))
+
+    vm.audio_ctxs[ctx_id].bufs.push(JsAudioBuf{
+        oid: bobj, sample_rate: sr, length: len_f, channels: ch,
+        ch0_oid: ta0.id, ch1_oid: ta1_id, ch0: c0, ch1: c1
+    })
+    << jv_obj(bobj)
+}
+
+fn wa_setup_base_node(vm $&JsVm, ctx_id int, oid int, nid int, n_in int, n_out int) {
+    naux := wa_pack2(ctx_id, nid)
+    js_obj_set(vm, oid, "__wa_ctx", jv_num(f64(ctx_id)))
+    js_obj_set(vm, oid, "__wa_nid", jv_num(f64(nid)))
+    js_obj_set(vm, oid, "numberOfInputs", jv_num(f64(n_in)))
+    js_obj_set(vm, oid, "numberOfOutputs", jv_num(f64(n_out)))
+    js_obj_set(vm, oid, "context", jv_obj(vm.audio_ctxs[ctx_id].ctx_oid))
+    js_obj_set(vm, oid, "connect", jv_native("wa.node.connect", naux))
+    js_obj_set(vm, oid, "disconnect", jv_native("wa.node.disconnect", naux))
+}
+
+fn js_webaudio_handle_native(vm $&JsVm, nm &string, aux int, this_v &JsVal, args &[]JsVal, handled $&bool) JsVal {
+    *handled = true
+    _ := this_v
+
+    if *nm == "AudioBuffer" {
+        if vm.audio_ctxs.len == 0 {
+            << js_throw_error(vm, "TypeError", "AudioBuffer requires an AudioContext")
+        }
+        $ch := 1
+        $len_f := 128
+        $sr := 48000
+        if args.len >= 1 && args[0].kind == JS_OBJ {
+            o := args[0].id
+            cv := js_obj_get(vm, o, &"numberOfChannels")
+            lv := js_obj_get(vm, o, &"length")
+            sv := js_obj_get(vm, o, &"sampleRate")
+            if cv.kind == JS_NUM { ch = hcore.aq_clamp_i(int(cv.n), 1, 2) }
+            if lv.kind == JS_NUM { len_f = hcore.aq_max_i(1, int(lv.n)) }
+            if sv.kind == JS_NUM { sr = hcore.aq_clamp_i(int(sv.n), 3000, 192000) }
+        }
+        << wa_create_buf_obj(vm, 0, ch, len_f, sr, []f64{}, []f64{})
+    }
+
+    if *nm == "AudioContext" || *nm == "OfflineAudioContext" {
+        is_off := *nm == "OfflineAudioContext"
+        $sr := 48000
+        $off_ch := 2
+        $off_len := 4800
+        if is_off {
+            if args.len >= 3 {
+                off_ch = hcore.aq_clamp_i(js_arg_int(args, 0, 1), 1, 2)
+                off_len = hcore.aq_max_i(1, js_arg_int(args, 1, 4800))
+                sr = hcore.aq_clamp_i(js_arg_int(args, 2, 48000), 3000, 192000)
+            } else if args.len >= 1 && args[0].kind == JS_OBJ {
+                o := args[0].id
+                cv := js_obj_get(vm, o, &"numberOfChannels")
+                lv := js_obj_get(vm, o, &"length")
+                sv := js_obj_get(vm, o, &"sampleRate")
+                if cv.kind == JS_NUM { off_ch = hcore.aq_clamp_i(int(cv.n), 1, 2) }
+                if lv.kind == JS_NUM { off_len = hcore.aq_max_i(1, int(lv.n)) }
+                if sv.kind == JS_NUM { sr = hcore.aq_clamp_i(int(sv.n), 3000, 192000) }
+            }
+        } else if args.len >= 1 && args[0].kind == JS_OBJ {
+            sv := js_obj_get(vm, args[0].id, &"sampleRate")
+            if sv.kind == JS_NUM { sr = hcore.aq_clamp_i(int(sv.n), 3000, 192000) }
+        }
+
+        ctx_id := vm.audio_ctxs.len
+        ac := js_new_obj(vm, -1)
+        dest := js_new_obj(vm, -1)
+        js_et_init(vm, ac)
+        init_state := hcore.aq_sel_s(is_off, "suspended", "running")
+        vm.audio_ctxs.push(JsAudioCtx{
+            ctx_oid: ac, dest_oid: dest, is_offline: is_off,
+            sample_rate: sr, offline_len: off_len, offline_ch: off_ch,
+            state: init_state + "", current_time: 0.0,
+            nodes: [wa_empty_node(dest, WA_DEST)], bufs: []JsAudioBuf{}
+        })
+        js_obj_set(vm, dest, "__ctor", jv_str("AudioDestinationNode"))
+        js_obj_set(vm, dest, "maxChannelCount", jv_num(2.0))
+        wa_setup_base_node(vm, ctx_id, dest, 0, 1, 0)
+
+        js_obj_set(vm, ac, "__ctor", jv_str(*nm + ""))
+        js_obj_set(vm, ac, "__wa_ctx", jv_num(f64(ctx_id)))
+        js_obj_set(vm, ac, "state", jv_str(init_state + ""))
+        js_obj_set(vm, ac, "sampleRate", jv_num(f64(sr)))
+        js_obj_set(vm, ac, "currentTime", jv_num(0.0))
+        js_obj_set(vm, ac, "destination", jv_obj(dest))
+        js_obj_set(vm, ac, "addEventListener", jv_native("et.add", ac))
+        js_obj_set(vm, ac, "removeEventListener", jv_native("et.remove", ac))
+        js_obj_set(vm, ac, "dispatchEvent", jv_native("et.dispatch", ac))
+        js_obj_set(vm, ac, "createOscillator", jv_native("wa.ctx.createOscillator", ctx_id))
+        js_obj_set(vm, ac, "createGain", jv_native("wa.ctx.createGain", ctx_id))
+        js_obj_set(vm, ac, "createBiquadFilter", jv_native("wa.ctx.createBiquadFilter", ctx_id))
+        js_obj_set(vm, ac, "createBuffer", jv_native("wa.ctx.createBuffer", ctx_id))
+        js_obj_set(vm, ac, "createBufferSource", jv_native("wa.ctx.createBufferSource", ctx_id))
+        js_obj_set(vm, ac, "createDelay", jv_native("wa.ctx.createDelay", ctx_id))
+        js_obj_set(vm, ac, "createStereoPanner", jv_native("wa.ctx.createStereoPanner", ctx_id))
+        js_obj_set(vm, ac, "createAnalyser", jv_native("wa.ctx.createAnalyser", ctx_id))
+        js_obj_set(vm, ac, "createDynamicsCompressor", jv_native("wa.ctx.createDynamicsCompressor", ctx_id))
+        js_obj_set(vm, ac, "createWaveShaper", jv_native("wa.ctx.createWaveShaper", ctx_id))
+        js_obj_set(vm, ac, "decodeAudioData", jv_native("wa.ctx.decodeAudioData", ctx_id))
+        js_obj_set(vm, ac, "resume", jv_native("wa.ctx.resume", ctx_id))
+        js_obj_set(vm, ac, "suspend", jv_native("wa.ctx.suspend", ctx_id))
+        js_obj_set(vm, ac, "close", jv_native("wa.ctx.close", ctx_id))
+        if is_off {
+            js_obj_set(vm, ac, "length", jv_num(f64(off_len)))
+            js_obj_set(vm, ac, "oncomplete", jv_null())
+            js_obj_set(vm, ac, "startRendering", jv_native("wa.ctx.startRendering", ctx_id))
+        }
+        << jv_obj(ac)
+    }
+
+    // AudioParam methods: aux encodes (ctx_id << 24) | (nid << 6) | pid
+    if hcore.aq_starts_with(nm, "wa.param.") {
+        ctx_id := aux >> 24
+        nid := (aux >> 6) & 262143
+        pid := aux & 63
+        if ctx_id < 0 || ctx_id >= vm.audio_ctxs.len { << jv_clone(this_v) }
+        if nid < 0 || nid >= vm.audio_ctxs[ctx_id].nodes.len { << jv_clone(this_v) }
+        if pid < 0 || pid >= vm.audio_ctxs[ctx_id].nodes[nid].params.len { << jv_clone(this_v) }
+        val := wa_arg_num(args, 0, 0.0)
+        tm := wa_arg_num(args, 1, 0.0)
+        poid := vm.audio_ctxs[ctx_id].nodes[nid].params[pid].oid
+        if *nm == "wa.param.setValueAtTime" {
+            wa_insert_param_event($&vm.audio_ctxs[ctx_id].nodes[nid].params[pid], JsAudioParamEvent{kind: WAP_SET, val: val, t: tm, tc: 0.0})
+            if tm <= vm.audio_ctxs[ctx_id].current_time {
+                vm.audio_ctxs[ctx_id].nodes[nid].params[pid].val = val
+                js_obj_set(vm, poid, "value", jv_num(val))
+            }
+        } else if *nm == "wa.param.linearRamp" {
+            wa_insert_param_event($&vm.audio_ctxs[ctx_id].nodes[nid].params[pid], JsAudioParamEvent{kind: WAP_LINEAR, val: val, t: tm, tc: 0.0})
+        } else if *nm == "wa.param.expRamp" {
+            wa_insert_param_event($&vm.audio_ctxs[ctx_id].nodes[nid].params[pid], JsAudioParamEvent{kind: WAP_EXP, val: val, t: tm, tc: 0.0})
+        } else if *nm == "wa.param.setTarget" {
+            tc := wa_arg_num(args, 2, 0.1)
+            wa_insert_param_event($&vm.audio_ctxs[ctx_id].nodes[nid].params[pid], JsAudioParamEvent{kind: WAP_TARGET, val: val, t: tm, tc: tc})
+        } else if *nm == "wa.param.cancel" {
+            $kept := []JsAudioParamEvent{}
+            for i in 0:vm.audio_ctxs[ctx_id].nodes[nid].params[pid].events.len {
+                ev := vm.audio_ctxs[ctx_id].nodes[nid].params[pid].events[i]
+                if ev.t < val { kept.push(ev) }
+            }
+            vm.audio_ctxs[ctx_id].nodes[nid].params[pid].events = kept
+        }
+        << jv_obj(poid)
+    }
+
+    // AudioBuffer methods: aux encodes (ctx_id << 20) | bid
+    if hcore.aq_starts_with(nm, "wa.buf.") {
+        ctx_id := aux >> 20
+        bid := aux & 1048575
+        if ctx_id < 0 || ctx_id >= vm.audio_ctxs.len { << jv_undef() }
+        if bid < 0 || bid >= vm.audio_ctxs[ctx_id].bufs.len { << jv_undef() }
+        if *nm == "wa.buf.getChannelData" {
+            ch := js_arg_int(args, 0, 0)
+            if ch == 1 && vm.audio_ctxs[ctx_id].bufs[bid].ch1_oid >= 0 {
+                << jv_typed_arr(vm.audio_ctxs[ctx_id].bufs[bid].ch1_oid, TA_F32)
+            }
+            << jv_typed_arr(vm.audio_ctxs[ctx_id].bufs[bid].ch0_oid, TA_F32)
+        }
+        if *nm == "wa.buf.copyFromChannel" && args.len >= 2 && args[0].kind == JS_TYPED_ARR {
+            dst_tid := args[0].id
+            ch := js_arg_int(args, 1, 0)
+            off := hcore.aq_max_i(0, js_arg_int(args, 2, 0))
+            src_tid := hcore.aq_sel_i(ch == 1 && vm.audio_ctxs[ctx_id].bufs[bid].ch1_oid >= 0,
+                vm.audio_ctxs[ctx_id].bufs[bid].ch1_oid, vm.audio_ctxs[ctx_id].bufs[bid].ch0_oid)
+            if src_tid >= 0 && src_tid < vm.typed_arrs.len && dst_tid >= 0 && dst_tid < vm.typed_arrs.len {
+                cnt := hcore.aq_min_i(vm.typed_arrs[dst_tid].length, vm.typed_arrs[src_tid].length - off)
+                for i in 0:cnt {
+                    v := js_ta_read(vm, src_tid, off + i)
+                    _ := js_ta_write(vm, dst_tid, i, &v)
+                }
+            }
+            << jv_undef()
+        }
+        if *nm == "wa.buf.copyToChannel" && args.len >= 2 && args[0].kind == JS_TYPED_ARR {
+            src_tid := args[0].id
+            ch := js_arg_int(args, 1, 0)
+            off := hcore.aq_max_i(0, js_arg_int(args, 2, 0))
+            dst_tid := hcore.aq_sel_i(ch == 1 && vm.audio_ctxs[ctx_id].bufs[bid].ch1_oid >= 0,
+                vm.audio_ctxs[ctx_id].bufs[bid].ch1_oid, vm.audio_ctxs[ctx_id].bufs[bid].ch0_oid)
+            if src_tid >= 0 && src_tid < vm.typed_arrs.len && dst_tid >= 0 && dst_tid < vm.typed_arrs.len {
+                cnt := hcore.aq_min_i(vm.typed_arrs[src_tid].length, vm.typed_arrs[dst_tid].length - off)
+                for i in 0:cnt {
+                    v := js_ta_read(vm, src_tid, i)
+                    _ := js_ta_write(vm, dst_tid, off + i, &v)
+                }
+            }
+            << jv_undef()
+        }
+        << jv_undef()
+    }
+
+    // Node methods: aux encodes (ctx_id << 20) | nid
+    if hcore.aq_starts_with(nm, "wa.node.") || hcore.aq_starts_with(nm, "wa.src.") || hcore.aq_starts_with(nm, "wa.an.") {
+        ctx_id := aux >> 20
+        nid := aux & 1048575
+        if ctx_id < 0 || ctx_id >= vm.audio_ctxs.len { << jv_undef() }
+        if nid < 0 || nid >= vm.audio_ctxs[ctx_id].nodes.len { << jv_undef() }
+
+        if *nm == "wa.node.connect" {
+            if args.len >= 1 && args[0].kind == JS_OBJ && args[0].id >= 0 && args[0].id < vm.objs.len {
+                dst_nid_v := js_obj_get(vm, args[0].id, &"__wa_nid")
+                dst_ctx_v := js_obj_get(vm, args[0].id, &"__wa_ctx")
+                if dst_nid_v.kind == JS_NUM && int(dst_ctx_v.n) == ctx_id {
+                    dst_nid := int(dst_nid_v.n)
+                    if dst_nid >= 0 && dst_nid < vm.audio_ctxs[ctx_id].nodes.len {
+                        $seen_o := false
+                        for oi in 0:vm.audio_ctxs[ctx_id].nodes[nid].outputs.len {
+                            if vm.audio_ctxs[ctx_id].nodes[nid].outputs[oi] == dst_nid { seen_o = true }
+                        }
+                        if !seen_o { vm.audio_ctxs[ctx_id].nodes[nid].outputs.push(dst_nid) }
+                        $seen_i := false
+                        for ii in 0:vm.audio_ctxs[ctx_id].nodes[dst_nid].inputs.len {
+                            if vm.audio_ctxs[ctx_id].nodes[dst_nid].inputs[ii] == nid { seen_i = true }
+                        }
+                        if !seen_i { vm.audio_ctxs[ctx_id].nodes[dst_nid].inputs.push(nid) }
+                    }
+                }
+                << jv_clone(&args[0])
+            }
+            << jv_undef()
+        }
+
+        if *nm == "wa.node.disconnect" {
+            $outs := []int{}
+            for oi in 0:vm.audio_ctxs[ctx_id].nodes[nid].outputs.len {
+                outs.push(vm.audio_ctxs[ctx_id].nodes[nid].outputs[oi])
+            }
+            for k in 0:outs.len {
+                dnid := outs[k]
+                if dnid >= 0 && dnid < vm.audio_ctxs[ctx_id].nodes.len {
+                    $ni := []int{}
+                    for ii in 0:vm.audio_ctxs[ctx_id].nodes[dnid].inputs.len {
+                        v := vm.audio_ctxs[ctx_id].nodes[dnid].inputs[ii]
+                        if v != nid { ni.push(v) }
+                    }
+                    vm.audio_ctxs[ctx_id].nodes[dnid].inputs = ni
+                }
+            }
+            vm.audio_ctxs[ctx_id].nodes[nid].outputs = []int{}
+            << jv_undef()
+        }
+
+        if *nm == "wa.src.start" {
+            when := wa_arg_num(args, 0, 0.0)
+            vm.audio_ctxs[ctx_id].nodes[nid].started = true
+            vm.audio_ctxs[ctx_id].nodes[nid].start_t = when
+            if args.len >= 2 && vm.audio_ctxs[ctx_id].nodes[nid].kind == WA_BUFSRC {
+                off_sec := wa_max_f64(0.0, wa_arg_num(args, 1, 0.0))
+                vm.audio_ctxs[ctx_id].nodes[nid].phase = off_sec * f64(vm.audio_ctxs[ctx_id].sample_rate)
+            }
+            if !vm.audio_ctxs[ctx_id].is_offline {
+                wa_sync_from_js(vm, $&vm.audio_ctxs[ctx_id])
+                sink := wa_find_sink_for_realtime(&vm.audio_ctxs[ctx_id], nid)
+                $frames := 4800
+                if vm.audio_ctxs[ctx_id].nodes[nid].kind == WA_BUFSRC {
+                    bid := vm.audio_ctxs[ctx_id].nodes[nid].buf_id
+                    if bid >= 0 && bid < vm.audio_ctxs[ctx_id].bufs.len {
+                        frames = hcore.aq_clamp_i(vm.audio_ctxs[ctx_id].bufs[bid].length, 1, 48000)
+                    }
+                }
+                $ol := []f64{}
+                $or := []f64{}
+                wa_render_node($&vm.audio_ctxs[ctx_id], sink, frames, $&ol, $&or, 0)
+                sub := hmedia.br_webaudio_play_f64(&ol, &or)
+                js_obj_set(vm, vm.audio_ctxs[ctx_id].nodes[nid].oid, "__submitted", jv_num(f64(sub)))
+            }
+            << jv_undef()
+        }
+
+        if *nm == "wa.src.stop" {
+            when := wa_arg_num(args, 0, 0.0)
+            vm.audio_ctxs[ctx_id].nodes[nid].has_stop = true
+            vm.audio_ctxs[ctx_id].nodes[nid].stop_t = when
+            << jv_undef()
+        }
+
+        if hcore.aq_starts_with(nm, "wa.an.") && args.len >= 1 && args[0].kind == JS_TYPED_ARR && args[0].id >= 0 && args[0].id < vm.typed_arrs.len {
+            tid := args[0].id
+            tlen := vm.typed_arrs[tid].length
+            if *nm == "wa.an.getFloatFreq" {
+                flen := hcore.aq_min_i(tlen, vm.audio_ctxs[ctx_id].nodes[nid].last_freq_db.len)
+                for i in 0:flen {
+                    _ := js_ta_write(vm, tid, i, &jv_num(vm.audio_ctxs[ctx_id].nodes[nid].last_freq_db[i]))
+                }
+                for i in flen:tlen { _ := js_ta_write(vm, tid, i, &jv_num(-200.0)) }
+            } else if *nm == "wa.an.getByteFreq" {
+                mn := vm.audio_ctxs[ctx_id].nodes[nid].min_db
+                mx := vm.audio_ctxs[ctx_id].nodes[nid].max_db
+                rng := wa_max_f64(1e-6, mx - mn)
+                flen := hcore.aq_min_i(tlen, vm.audio_ctxs[ctx_id].nodes[nid].last_freq_db.len)
+                for i in 0:flen {
+                    db := vm.audio_ctxs[ctx_id].nodes[nid].last_freq_db[i]
+                    bv := int(math.round(wa_clamp_f64((db - mn) / rng, 0.0, 1.0) * 255.0))
+                    _ := js_ta_write(vm, tid, i, &jv_num(f64(bv)))
+                }
+                for i in flen:tlen { _ := js_ta_write(vm, tid, i, &jv_num(0.0)) }
+            } else if *nm == "wa.an.getFloatTime" {
+                flen := hcore.aq_min_i(tlen, vm.audio_ctxs[ctx_id].nodes[nid].last_time_l.len)
+                for i in 0:flen {
+                    _ := js_ta_write(vm, tid, i, &jv_num(vm.audio_ctxs[ctx_id].nodes[nid].last_time_l[i]))
+                }
+                for i in flen:tlen { _ := js_ta_write(vm, tid, i, &jv_num(0.0)) }
+            } else if *nm == "wa.an.getByteTime" {
+                flen := hcore.aq_min_i(tlen, vm.audio_ctxs[ctx_id].nodes[nid].last_time_l.len)
+                for i in 0:flen {
+                    s := vm.audio_ctxs[ctx_id].nodes[nid].last_time_l[i]
+                    bv := hcore.aq_clamp_i(int(math.round((s + 1.0) * 128.0)), 0, 255)
+                    _ := js_ta_write(vm, tid, i, &jv_num(f64(bv)))
+                }
+                for i in flen:tlen { _ := js_ta_write(vm, tid, i, &jv_num(128.0)) }
+            }
+            << jv_undef()
+        }
+        << jv_undef()
+    }
+
+    // AudioContext methods: aux == ctx_id
+    ctx_id := aux
+    if ctx_id < 0 || ctx_id >= vm.audio_ctxs.len { << jv_undef() }
+
+    if *nm == "wa.ctx.createOscillator" {
+        nid := vm.audio_ctxs[ctx_id].nodes.len
+        o := js_new_obj(vm, -1)
+        fp := wa_make_param(vm, ctx_id, nid, 0, 440.0)
+        dp := wa_make_param(vm, ctx_id, nid, 1, 0.0)
+        $nd := wa_empty_node(o, WA_OSC)
+        nd.str_type = "sine"
+        nd.params = [fp, dp]
+        vm.audio_ctxs[ctx_id].nodes.push(nd)
+        wa_setup_base_node(vm, ctx_id, o, nid, 0, 1)
+        js_obj_set(vm, o, "__ctor", jv_str("OscillatorNode"))
+        js_obj_set(vm, o, "type", jv_str("sine"))
+        js_obj_set(vm, o, "frequency", jv_obj(vm.audio_ctxs[ctx_id].nodes[nid].params[0].oid))
+        js_obj_set(vm, o, "detune", jv_obj(vm.audio_ctxs[ctx_id].nodes[nid].params[1].oid))
+        js_obj_set(vm, o, "start", jv_native("wa.src.start", wa_pack2(ctx_id, nid)))
+        js_obj_set(vm, o, "stop", jv_native("wa.src.stop", wa_pack2(ctx_id, nid)))
+        << jv_obj(o)
+    }
+
+    if *nm == "wa.ctx.createGain" {
+        nid := vm.audio_ctxs[ctx_id].nodes.len
+        o := js_new_obj(vm, -1)
+        gp := wa_make_param(vm, ctx_id, nid, 0, 1.0)
+        $nd := wa_empty_node(o, WA_GAIN)
+        nd.params = [gp]
+        vm.audio_ctxs[ctx_id].nodes.push(nd)
+        wa_setup_base_node(vm, ctx_id, o, nid, 1, 1)
+        js_obj_set(vm, o, "__ctor", jv_str("GainNode"))
+        js_obj_set(vm, o, "gain", jv_obj(vm.audio_ctxs[ctx_id].nodes[nid].params[0].oid))
+        << jv_obj(o)
+    }
+
+    if *nm == "wa.ctx.createBiquadFilter" {
+        nid := vm.audio_ctxs[ctx_id].nodes.len
+        o := js_new_obj(vm, -1)
+        fp := wa_make_param(vm, ctx_id, nid, 0, 350.0)
+        qp := wa_make_param(vm, ctx_id, nid, 1, 1.0)
+        gp := wa_make_param(vm, ctx_id, nid, 2, 0.0)
+        dp := wa_make_param(vm, ctx_id, nid, 3, 0.0)
+        $nd := wa_empty_node(o, WA_BIQUAD)
+        nd.str_type = "lowpass"
+        nd.params = [fp, qp, gp, dp]
+        vm.audio_ctxs[ctx_id].nodes.push(nd)
+        wa_setup_base_node(vm, ctx_id, o, nid, 1, 1)
+        js_obj_set(vm, o, "__ctor", jv_str("BiquadFilterNode"))
+        js_obj_set(vm, o, "type", jv_str("lowpass"))
+        js_obj_set(vm, o, "frequency", jv_obj(vm.audio_ctxs[ctx_id].nodes[nid].params[0].oid))
+        js_obj_set(vm, o, "Q", jv_obj(vm.audio_ctxs[ctx_id].nodes[nid].params[1].oid))
+        js_obj_set(vm, o, "gain", jv_obj(vm.audio_ctxs[ctx_id].nodes[nid].params[2].oid))
+        js_obj_set(vm, o, "detune", jv_obj(vm.audio_ctxs[ctx_id].nodes[nid].params[3].oid))
+        << jv_obj(o)
+    }
+
+    if *nm == "wa.ctx.createBuffer" {
+        ch := hcore.aq_clamp_i(js_arg_int(args, 0, 1), 1, 2)
+        len_f := hcore.aq_max_i(1, js_arg_int(args, 1, 128))
+        sr := hcore.aq_clamp_i(js_arg_int(args, 2, vm.audio_ctxs[ctx_id].sample_rate), 3000, 192000)
+        << wa_create_buf_obj(vm, ctx_id, ch, len_f, sr, []f64{}, []f64{})
+    }
+
+    if *nm == "wa.ctx.createBufferSource" {
+        nid := vm.audio_ctxs[ctx_id].nodes.len
+        o := js_new_obj(vm, -1)
+        rp := wa_make_param(vm, ctx_id, nid, 0, 1.0)
+        dp := wa_make_param(vm, ctx_id, nid, 1, 0.0)
+        $nd := wa_empty_node(o, WA_BUFSRC)
+        nd.params = [rp, dp]
+        vm.audio_ctxs[ctx_id].nodes.push(nd)
+        wa_setup_base_node(vm, ctx_id, o, nid, 0, 1)
+        js_obj_set(vm, o, "__ctor", jv_str("AudioBufferSourceNode"))
+        js_obj_set(vm, o, "buffer", jv_null())
+        js_obj_set(vm, o, "playbackRate", jv_obj(vm.audio_ctxs[ctx_id].nodes[nid].params[0].oid))
+        js_obj_set(vm, o, "detune", jv_obj(vm.audio_ctxs[ctx_id].nodes[nid].params[1].oid))
+        js_obj_set(vm, o, "loop", jv_bool(false))
+        js_obj_set(vm, o, "loopStart", jv_num(0.0))
+        js_obj_set(vm, o, "loopEnd", jv_num(0.0))
+        js_obj_set(vm, o, "start", jv_native("wa.src.start", wa_pack2(ctx_id, nid)))
+        js_obj_set(vm, o, "stop", jv_native("wa.src.stop", wa_pack2(ctx_id, nid)))
+        << jv_obj(o)
+    }
+
+    if *nm == "wa.ctx.createDelay" {
+        nid := vm.audio_ctxs[ctx_id].nodes.len
+        o := js_new_obj(vm, -1)
+        max_d := wa_clamp_f64(wa_arg_num(args, 0, 1.0), 0.001, 180.0)
+        dp := wa_make_param(vm, ctx_id, nid, 0, 0.0)
+        $nd := wa_empty_node(o, WA_DELAY)
+        nd.max_delay = max_d
+        nd.params = [dp]
+        vm.audio_ctxs[ctx_id].nodes.push(nd)
+        wa_setup_base_node(vm, ctx_id, o, nid, 1, 1)
+        js_obj_set(vm, o, "__ctor", jv_str("DelayNode"))
+        js_obj_set(vm, o, "delayTime", jv_obj(vm.audio_ctxs[ctx_id].nodes[nid].params[0].oid))
+        << jv_obj(o)
+    }
+
+    if *nm == "wa.ctx.createStereoPanner" {
+        nid := vm.audio_ctxs[ctx_id].nodes.len
+        o := js_new_obj(vm, -1)
+        pp := wa_make_param(vm, ctx_id, nid, 0, 0.0)
+        $nd := wa_empty_node(o, WA_PANNER)
+        nd.params = [pp]
+        vm.audio_ctxs[ctx_id].nodes.push(nd)
+        wa_setup_base_node(vm, ctx_id, o, nid, 1, 1)
+        js_obj_set(vm, o, "__ctor", jv_str("StereoPannerNode"))
+        js_obj_set(vm, o, "pan", jv_obj(vm.audio_ctxs[ctx_id].nodes[nid].params[0].oid))
+        << jv_obj(o)
+    }
+
+    if *nm == "wa.ctx.createAnalyser" {
+        nid := vm.audio_ctxs[ctx_id].nodes.len
+        o := js_new_obj(vm, -1)
+        $nd := wa_empty_node(o, WA_ANALYSER)
+        vm.audio_ctxs[ctx_id].nodes.push(nd)
+        wa_setup_base_node(vm, ctx_id, o, nid, 1, 1)
+        naux := wa_pack2(ctx_id, nid)
+        js_obj_set(vm, o, "__ctor", jv_str("AnalyserNode"))
+        js_obj_set(vm, o, "fftSize", jv_num(2048.0))
+        js_obj_set(vm, o, "frequencyBinCount", jv_num(1024.0))
+        js_obj_set(vm, o, "smoothingTimeConstant", jv_num(0.8))
+        js_obj_set(vm, o, "minDecibels", jv_num(-100.0))
+        js_obj_set(vm, o, "maxDecibels", jv_num(-30.0))
+        js_obj_set(vm, o, "getFloatFrequencyData", jv_native("wa.an.getFloatFreq", naux))
+        js_obj_set(vm, o, "getByteFrequencyData", jv_native("wa.an.getByteFreq", naux))
+        js_obj_set(vm, o, "getFloatTimeDomainData", jv_native("wa.an.getFloatTime", naux))
+        js_obj_set(vm, o, "getByteTimeDomainData", jv_native("wa.an.getByteTime", naux))
+        << jv_obj(o)
+    }
+
+    if *nm == "wa.ctx.createDynamicsCompressor" {
+        nid := vm.audio_ctxs[ctx_id].nodes.len
+        o := js_new_obj(vm, -1)
+        p0 := wa_make_param(vm, ctx_id, nid, 0, -24.0)
+        p1 := wa_make_param(vm, ctx_id, nid, 1, 30.0)
+        p2 := wa_make_param(vm, ctx_id, nid, 2, 12.0)
+        p3 := wa_make_param(vm, ctx_id, nid, 3, 0.003)
+        p4 := wa_make_param(vm, ctx_id, nid, 4, 0.25)
+        $nd := wa_empty_node(o, WA_COMP)
+        nd.params = [p0, p1, p2, p3, p4]
+        vm.audio_ctxs[ctx_id].nodes.push(nd)
+        wa_setup_base_node(vm, ctx_id, o, nid, 1, 1)
+        js_obj_set(vm, o, "__ctor", jv_str("DynamicsCompressorNode"))
+        js_obj_set(vm, o, "threshold", jv_obj(vm.audio_ctxs[ctx_id].nodes[nid].params[0].oid))
+        js_obj_set(vm, o, "knee", jv_obj(vm.audio_ctxs[ctx_id].nodes[nid].params[1].oid))
+        js_obj_set(vm, o, "ratio", jv_obj(vm.audio_ctxs[ctx_id].nodes[nid].params[2].oid))
+        js_obj_set(vm, o, "attack", jv_obj(vm.audio_ctxs[ctx_id].nodes[nid].params[3].oid))
+        js_obj_set(vm, o, "release", jv_obj(vm.audio_ctxs[ctx_id].nodes[nid].params[4].oid))
+        js_obj_set(vm, o, "reduction", jv_num(0.0))
+        << jv_obj(o)
+    }
+
+    if *nm == "wa.ctx.createWaveShaper" {
+        nid := vm.audio_ctxs[ctx_id].nodes.len
+        o := js_new_obj(vm, -1)
+        $nd := wa_empty_node(o, WA_SHAPER)
+        vm.audio_ctxs[ctx_id].nodes.push(nd)
+        wa_setup_base_node(vm, ctx_id, o, nid, 1, 1)
+        js_obj_set(vm, o, "__ctor", jv_str("WaveShaperNode"))
+        js_obj_set(vm, o, "curve", jv_null())
+        js_obj_set(vm, o, "oversample", jv_str("none"))
+        << jv_obj(o)
+    }
+
+    if *nm == "wa.ctx.decodeAudioData" {
+        p := js_make_promise(vm)
+        if args.len >= 1 {
+            raw := js_extract_wasm_bytes(vm, &args[0], 0)
+            bytes := js_raw_str_to_bytes(&raw)
+            $dsr := 48000
+            $dch0 := []f64{}
+            $dch1 := []f64{}
+            ok := hmedia.br_webaudio_decode_audio(&bytes, $&dsr, $&dch0, $&dch1)
+            if ok && dch0.len > 0 {
+                ch := hcore.aq_sel_i(dch1.len > 0, 2, 1)
+                ab_v := wa_create_buf_obj(vm, ctx_id, ch, dch0.len, dsr, dch0, dch1)
+                if args.len >= 2 && (args[1].kind == JS_FUNC || args[1].kind == JS_NATIVE) {
+                    js_invoke_ev_listener(vm, jv_clone(&args[1]), jv_undef(), jv_clone(&ab_v))
+                }
+                js_promise_settle(vm, p, false, ab_v)
+                << jv_obj(p)
+            }
+        }
+        err_o := js_make_error(vm, "EncodingError", "Unable to decode audio data")
+        if args.len >= 3 && (args[2].kind == JS_FUNC || args[2].kind == JS_NATIVE) {
+            js_invoke_ev_listener(vm, jv_clone(&args[2]), jv_undef(), jv_clone(&err_o))
+        }
+        js_promise_settle(vm, p, true, err_o)
+        << jv_obj(p)
+    }
+
+    if *nm == "wa.ctx.startRendering" {
+        p := js_make_promise(vm)
+        wa_sync_from_js(vm, $&vm.audio_ctxs[ctx_id])
+        for ni in 0:vm.audio_ctxs[ctx_id].nodes.len {
+            if vm.audio_ctxs[ctx_id].nodes[ni].kind == WA_ANALYSER {
+                aoid := vm.audio_ctxs[ctx_id].nodes[ni].oid
+                fsz := vm.audio_ctxs[ctx_id].nodes[ni].fft_size
+                js_obj_set(vm, aoid, "frequencyBinCount", jv_num(f64(fsz / 2)))
+            }
+        }
+        nframes := vm.audio_ctxs[ctx_id].offline_len
+        ch := vm.audio_ctxs[ctx_id].offline_ch
+        sr := vm.audio_ctxs[ctx_id].sample_rate
+        vm.audio_ctxs[ctx_id].state = "running"
+        $out_l := []f64{}
+        $out_r := []f64{}
+        wa_render_node($&vm.audio_ctxs[ctx_id], 0, nframes, $&out_l, $&out_r, 0)
+        vm.audio_ctxs[ctx_id].current_time = f64(nframes) / f64(sr)
+        vm.audio_ctxs[ctx_id].state = "closed"
+        ctx_oid := vm.audio_ctxs[ctx_id].ctx_oid
+        js_obj_set(vm, ctx_oid, "state", jv_str("closed"))
+        js_obj_set(vm, ctx_oid, "currentTime", jv_num(vm.audio_ctxs[ctx_id].current_time))
+        rbuf := wa_create_buf_obj(vm, ctx_id, ch, nframes, sr, out_l, out_r)
+        // Sync renderedBuffer if inspected via OfflineAudioCompletionEvent
+        ev_o := js_new_obj(vm, -1)
+        js_obj_set(vm, ev_o, "type", jv_str("complete"))
+        js_obj_set(vm, ev_o, "renderedBuffer", jv_clone(&rbuf))
+        js_obj_set(vm, ev_o, "target", jv_obj(ctx_oid))
+        oncomp := js_obj_get(vm, ctx_oid, &"oncomplete")
+        if oncomp.kind == JS_FUNC || oncomp.kind == JS_NATIVE {
+            js_invoke_ev_listener(vm, jv_clone(&oncomp), jv_obj(ctx_oid), jv_obj(ev_o))
+        }
+        _ := js_et_dispatch(vm, ctx_oid, jv_obj(ev_o))
+        js_promise_settle(vm, p, false, rbuf)
+        << jv_obj(p)
+    }
+
+    if *nm == "wa.ctx.resume" || *nm == "wa.ctx.suspend" || *nm == "wa.ctx.close" {
+        ns := hcore.aq_sel_s(*nm == "wa.ctx.resume", "running", hcore.aq_sel_s(*nm == "wa.ctx.suspend", "suspended", "closed"))
+        vm.audio_ctxs[ctx_id].state = ns + ""
+        js_obj_set(vm, vm.audio_ctxs[ctx_id].ctx_oid, "state", jv_str(ns))
+        p := js_make_promise(vm)
+        js_promise_settle(vm, p, false, jv_undef())
+        << jv_obj(p)
+    }
+
+    _ := wa_sync_bufs_to_ta
+    << jv_undef()
+}
