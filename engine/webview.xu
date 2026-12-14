@@ -34,6 +34,9 @@ pub struct WebView {
     pub anchor_ys []int
     pub keyframes []hstyle.BrKeyframeRule
     pub motions []hstyle.BrMotionNode
+    pub motion_frames []hstyle.BrAnimFrameState
+    pub node_snaps []hstyle.BrNodeStyleSnap
+    pub layout_gen int
     pub css_cache hstyle.AqCssCache
     pub img_cache []himg.AqImgCacheEntry
     pub cookies []hcore.AqHttpCookie
@@ -99,6 +102,9 @@ pub fn webview_new(in_cfg EngineConfig) WebView {
         anchor_ys: []int{},
         keyframes: []hstyle.BrKeyframeRule{},
         motions: []hstyle.BrMotionNode{},
+        motion_frames: []hstyle.BrAnimFrameState{},
+        node_snaps: []hstyle.BrNodeStyleSnap{},
+        layout_gen: 0,
         css_cache: hstyle.br_css_cache_new(),
         img_cache: []himg.AqImgCacheEntry{},
         cookies: []hcore.AqHttpCookie{},
@@ -1189,10 +1195,40 @@ pub fn (v $&WebView) set_zoom(pct int) {
 }
 
 pub fn (v $&WebView) send_wheel(vx int, vy int, dx int, dy int) bool {
-    _ := vx
-    _ := vy
     _ := dx
     v.layout()
+    if vx >= 0 && vy >= 0 && vx < v.cfg.viewport_w && vy < v.cfg.viewport_h && dy != 0 {
+        res := eng_hit_test_display_list(&v.boxes, &v.bars, &v.imgs, &v.lines, &v.motion_frames, v.scroll_y, vx, vy + v.scroll_y, false)
+        $cur_nid := res.dom_nid
+        for _ in 0:64 {
+            if cur_nid < 0 || cur_nid >= v.js_vm.dom.nodes.len { <- }
+            $best_bi := -1
+            $best_key := -2147483647
+            for bi in 0:v.boxes.len {
+                bx := &v.boxes[bi]
+                if bx.dom_nid == cur_nid && (bx.scroll_y_able || bx.overscroll_contain) {
+                    pk := hstyle.br_paint_key(bx.paint_layer, bx.paint_sub)
+                    if best_bi < 0 || pk >= best_key {
+                        best_bi = bi
+                        best_key = pk
+                    }
+                }
+            }
+            if best_bi >= 0 {
+                if v.boxes[best_bi].scroll_y_able && v.boxes[best_bi].scroll_max_y > 0 {
+                    old_st := v.boxes[best_bi].scroll_top
+                    new_st := hcore.aq_clamp_i(old_st + dy, 0, v.boxes[best_bi].scroll_max_y)
+                    if new_st != old_st {
+                        _ := eng_scroll_container_inplace($&v.boxes, best_bi, new_st)
+                        v.js_vm.dom.nodes[cur_nid].scroll_top = new_st
+                        << true
+                    }
+                }
+                if v.boxes[best_bi].overscroll_contain { << true }
+            }
+            cur_nid = v.js_vm.dom.nodes[cur_nid].parent
+        }
+    }
     prev_y := v.scroll_y
     v.scroll_by(dy)
     << v.scroll_y != prev_y
@@ -1422,6 +1458,8 @@ pub fn (v $&WebView) layout() {
     v.anchor_ys = []int{}
     v.keyframes = []hstyle.BrKeyframeRule{}
     v.motions = []hstyle.BrMotionNode{}
+    v.motion_frames = []hstyle.BrAnimFrameState{}
+    v.node_snaps = []hstyle.BrNodeStyleSnap{}
     ch := hstyle.br_layout_live_dom_vh(
         $&v.js_vm.dom,
         &v.url,
@@ -1451,84 +1489,30 @@ pub fn (v $&WebView) layout() {
     v.base_href = out_base
     v.page_bg_rgb = out_bg
     v.content_h = hcore.aq_max_i(0, ch)
+    v.layout_gen += 1
+    if v.motions.len > 0 {
+        $mframes := []hstyle.BrAnimFrameState{}
+        $snaps := []hstyle.BrNodeStyleSnap{}
+        $evs := []hstyle.BrMotionEvent{}
+        _ := hstyle.br_motion_eval_all(&v.motions, &v.keyframes, $&snaps, $&mframes, 0, $&evs)
+        v.motion_frames = mframes
+        v.node_snaps = snaps
+    }
     v.layout_dirty = false
     v.scroll_to(v.scroll_y)
 }
 
 pub fn (v &WebView) hit_test_href(vx int, vy int) string {
     if vx < 0 || vy < 0 || vx >= v.cfg.viewport_w || vy >= v.cfg.viewport_h { << "" }
-    doc_x := vx
-    doc_y := vy + v.scroll_y
-    $li := v.lines.len - 1
-    while li >= 0 {
-        ln := &v.lines[li]
-        if doc_y >= ln.y && doc_y <= ln.y + ln.h && ln.links.len > 0 {
-            if ln.has_clip && (doc_x < ln.clip_x0 || doc_x >= ln.clip_x1 || doc_y < ln.clip_y0 || doc_y >= ln.clip_y1) {
-                li -= 1
-                ->
-            }
-            for ki in 0:ln.links.len {
-                lk := &ln.links[ki]
-                if lk.px1 > lk.px0 {
-                    lx0 := ln.x + ln.x_pad + lk.px0
-                    lx1 := ln.x + ln.x_pad + lk.px1
-                    if doc_x >= lx0 && doc_x <= lx1 { << lk.href + "" }
-                } else if doc_x >= ln.x && doc_x <= ln.x + hcore.aq_max_i(ln.w, 120) {
-                    << lk.href + ""
-                }
-            }
-        }
-        li -= 1
-    }
-    $ii := v.imgs.len - 1
-    while ii >= 0 {
-        im := &v.imgs[ii]
-        if im.href.len > 0 && doc_x >= im.x && doc_x <= im.x + im.w && doc_y >= im.y && doc_y <= im.y + im.h {
-            << im.href + ""
-        }
-        ii -= 1
-    }
-    $bi := v.boxes.len - 1
-    while bi >= 0 {
-        bx := &v.boxes[bi]
-        if bx.href.len > 0 && doc_x >= bx.x && doc_x <= bx.x + bx.w && doc_y >= bx.y && doc_y <= bx.y + bx.h {
-            << bx.href + ""
-        }
-        bi -= 1
-    }
-    << ""
+    res := eng_hit_test_display_list(&v.boxes, &v.bars, &v.imgs, &v.lines, &v.motion_frames, v.scroll_y, vx, vy + v.scroll_y, false)
+    << res.href
 }
 
 pub fn (v $&WebView) hit_test_nid(vx int, vy int) int {
     v.layout()
     if vx < 0 || vy < 0 || vx >= v.cfg.viewport_w || vy >= v.cfg.viewport_h { << -1 }
-    doc_x := vx
-    doc_y := vy + v.scroll_y
-    $li := v.lines.len - 1
-    while li >= 0 {
-        ln := &v.lines[li]
-        if ln.dom_nid >= 0 && doc_x >= ln.x && doc_x <= ln.x + ln.w && doc_y >= ln.y && doc_y <= ln.y + ln.h {
-            << ln.dom_nid
-        }
-        li -= 1
-    }
-    $ii := v.imgs.len - 1
-    while ii >= 0 {
-        im := &v.imgs[ii]
-        if im.dom_nid >= 0 && doc_x >= im.x && doc_x <= im.x + im.w && doc_y >= im.y && doc_y <= im.y + im.h {
-            << im.dom_nid
-        }
-        ii -= 1
-    }
-    $bi := v.boxes.len - 1
-    while bi >= 0 {
-        bx := &v.boxes[bi]
-        if bx.dom_nid >= 0 && doc_x >= bx.x && doc_x <= bx.x + bx.w && doc_y >= bx.y && doc_y <= bx.y + bx.h {
-            << bx.dom_nid
-        }
-        bi -= 1
-    }
-    << -1
+    res := eng_hit_test_display_list(&v.boxes, &v.bars, &v.imgs, &v.lines, &v.motion_frames, v.scroll_y, vx, vy + v.scroll_y, false)
+    << res.dom_nid
 }
 
 pub fn (v $&WebView) click(vx int, vy int) bool {

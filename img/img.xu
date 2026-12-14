@@ -711,6 +711,40 @@ pub fn aq_blit_rgba_sprite_clipped_r(
     aq_blit_rgba_sprite_clipped_r_ex(base, spr, sw, sh, dx, dy, cx0, cy0, cx1, cy1, rad, false)
 }
 
+fn aq_clip_rrect_cov(px int, py int, cx0 int, cy0 int, cx1 int, cy1 int, cr int) int {
+    if cr <= 0 { << 255 }
+    $r := cr
+    mw := (cx1 - cx0) / 2
+    mh := (cy1 - cy0) / 2
+    if r > mw { r = mw }
+    if r > mh { r = mh }
+    if r <= 0 { << 255 }
+    if py >= cy0 + r && py < cy1 - r { << 255 }
+    if px >= cx0 + r && px < cx1 - r { << 255 }
+    cr_q4 := r * 16
+    hx_q4 := (cx1 - cx0) * 8 - cr_q4
+    hy_q4 := (cy1 - cy0) * 8 - cr_q4
+    cx_q4 := (cx0 + cx1) * 8
+    cy_q4 := (cy0 + cy1) * 8
+    ax_q4 := hcore.aq_abs_i((px * 16 + 8) - cx_q4) - hx_q4
+    ay_q4 := hcore.aq_abs_i((py * 16 + 8) - cy_q4) - hy_q4
+    if ax_q4 <= 0 || ay_q4 <= 0 {
+        d := hcore.aq_max_i(ax_q4, ay_q4) - cr_q4
+        if d <= -8 { << 255 }
+        if d >= 8 { << 0 }
+        << br_img_clamp_i(((8 - d) * 255 + 8) >> 4, 0, 255)
+    }
+    d2 := ax_q4 * ax_q4 + ay_q4 * ay_q4
+    r_in := hcore.aq_max_i(0, cr_q4 - 8)
+    r_out := cr_q4 + 8
+    r_in2 := r_in * r_in
+    r_out2 := r_out * r_out
+    if d2 <= r_in2 { << 255 }
+    if d2 >= r_out2 { << 0 }
+    band := hcore.aq_max_i(1, r_out2 - r_in2)
+    << br_img_clamp_i(((r_out2 - d2) * 255 + (band >> 1)) / band, 0, 255)
+}
+
 pub fn aq_blit_rgba_sprite_scaled_clipped_r_ex(
     base *raw u32,
     spr &[]u32,
@@ -727,9 +761,30 @@ pub fn aq_blit_rgba_sprite_scaled_clipped_r_ex(
     rad_l int,
     is_opaque bool
 ) {
-    if sw <= 0 || sh <= 0 || dw_l <= 0 || dh_l <= 0 || spr.len < sw * sh { << }
+    aq_blit_rgba_sprite_scaled_clipped_rc(base, spr, sw, sh, dx_l, dy_l, dw_l, dh_l, cx0_l, cy0_l, cx1_l, cy1_l, rad_l, 255, is_opaque, 0)
+}
+
+pub fn aq_blit_rgba_sprite_scaled_clipped_rc(
+    base *raw u32,
+    spr &[]u32,
+    sw int,
+    sh int,
+    dx_l int,
+    dy_l int,
+    dw_l int,
+    dh_l int,
+    cx0_l int,
+    cy0_l int,
+    cx1_l int,
+    cy1_l int,
+    rad_l int,
+    alpha_mul int,
+    is_opaque bool,
+    clip_rad_l int
+) {
+    if alpha_mul <= 0 || sw <= 0 || sh <= 0 || dw_l <= 0 || dh_l <= 0 || spr.len < sw * sh { << }
     dpr := hplat.aq_fb_dpr()
-    if dpr == 1 && dw_l == sw && dh_l == sh {
+    if clip_rad_l <= 0 && alpha_mul >= 255 && dpr == 1 && dw_l == sw && dh_l == sh {
         aq_blit_rgba_sprite_clipped_r_ex(base, spr, sw, sh, dx_l, dy_l, cx0_l, cy0_l, cx1_l, cy1_l, rad_l, is_opaque)
         <<
     }
@@ -738,6 +793,7 @@ pub fn aq_blit_rgba_sprite_scaled_clipped_r_ex(
     dw := dw_l * dpr
     dh := dh_l * dpr
     rad := rad_l * dpr
+    clip_r := clip_rad_l * dpr
     fb_w := hplat.aq_fb_phys_w()
     fb_h := hplat.aq_fb_phys_h()
     lx0 := br_img_clamp_i(cx0_l * dpr, 0, fb_w)
@@ -790,6 +846,8 @@ pub fn aq_blit_rgba_sprite_scaled_clipped_r_ex(
             }
         }
         if row_xs < row_xe {
+            py_abs := dy + oy
+            need_rc := clip_r > 0 && (py_abs < ly0 + clip_r || py_abs >= ly1 - clip_r)
             $v := ((i64(oy) * 2 + 1) * i64(sh) * 32768) / dh_den - 32768
             if v < 0 { v = 0 }
             if v > max_v { v = max_v }
@@ -800,10 +858,10 @@ pub fn aq_blit_rgba_sprite_scaled_clipped_r_ex(
             ify := u32(256) - fy
             src_r0 := src_base_u + usize(y0 * sw * 4)
             src_r1 := src_base_u + usize(y1 * sw * 4)
-            $dp := base_u + usize(((dy + oy) * fb_w + dx + row_xs) * 4)
+            $dp := base_u + usize((py_abs * fb_w + dx + row_xs) * 4)
             $u := ((i64(row_xs) * 2 + 1) * i64(sw) * 32768) / dw_den - 32768
             $ox := row_xs
-            if is_opaque {
+            if is_opaque && alpha_mul >= 255 && !need_rc {
                 unsafe {
                     while ox < row_xe {
                         $uc := u
@@ -839,40 +897,60 @@ pub fn aq_blit_rgba_sprite_scaled_clipped_r_ex(
             } else {
                 unsafe {
                     while ox < row_xe {
-                        $uc := u
-                        if uc < 0 { uc = 0 }
-                        if uc > max_u { uc = max_u }
-                        x0 := int(uc >> 16)
-                        $x1 := x0 + 1
-                        if x1 >= sw { x1 = sw - 1 }
-                        fx := u32((uc >> 8) & 255)
-                        ifx := u32(256) - fx
+                        $rcov := 255
+                        if need_rc {
+                            rcov = aq_clip_rrect_cov(dx + ox, py_abs, lx0, ly0, lx1, ly1, clip_r)
+                        }
+                        if rcov > 0 {
+                            $uc := u
+                            if uc < 0 { uc = 0 }
+                            if uc > max_u { uc = max_u }
+                            x0 := int(uc >> 16)
+                            $x1 := x0 + 1
+                            if x1 >= sw { x1 = sw - 1 }
+                            fx := u32((uc >> 8) & 255)
+                            ifx := u32(256) - fx
 
-                        ox0 := usize(x0 * 4)
-                        ox1 := usize(x1 * 4)
-                        c00 := *((src_r0 + ox0) as *raw u32)
-                        c10 := *((src_r0 + ox1) as *raw u32)
-                        c01 := *((src_r1 + ox0) as *raw u32)
-                        c11 := *((src_r1 + ox1) as *raw u32)
+                            ox0 := usize(x0 * 4)
+                            ox1 := usize(x1 * 4)
+                            c00 := *((src_r0 + ox0) as *raw u32)
+                            c10 := *((src_r0 + ox1) as *raw u32)
+                            c01 := *((src_r1 + ox0) as *raw u32)
+                            c11 := *((src_r1 + ox1) as *raw u32)
 
-                        top_ag := ((((c00 >> u32(8)) & u32(0x00FF00FF)) * ifx + ((c10 >> u32(8)) & u32(0x00FF00FF)) * fx + u32(0x00800080)) >> u32(8)) & u32(0x00FF00FF)
-                        bot_ag := ((((c01 >> u32(8)) & u32(0x00FF00FF)) * ifx + ((c11 >> u32(8)) & u32(0x00FF00FF)) * fx + u32(0x00800080)) >> u32(8)) & u32(0x00FF00FF)
-                        out_ag := ((top_ag * ify + bot_ag * fy + u32(0x00800080)) >> u32(8)) & u32(0x00FF00FF)
-                        sa := int((out_ag >> u32(16)) & u32(255))
-                        if sa > 0 {
-                            top_rb := (((c00 & u32(0x00FF00FF)) * ifx + (c10 & u32(0x00FF00FF)) * fx + u32(0x00800080)) >> u32(8)) & u32(0x00FF00FF)
-                            bot_rb := (((c01 & u32(0x00FF00FF)) * ifx + (c11 & u32(0x00FF00FF)) * fx + u32(0x00800080)) >> u32(8)) & u32(0x00FF00FF)
-                            out_rb := ((top_rb * ify + bot_rb * fy + u32(0x00800080)) >> u32(8)) & u32(0x00FF00FF)
-                            p := dp as *raw u32
-                            if sa >= 255 {
-                                *p = u32(0xFF000000) | out_rb | ((out_ag & u32(255)) << u32(8))
+                            $sa := 255
+                            $og_u := u32(0)
+                            if is_opaque {
+                                top_g := (((c00 & u32(0x0000FF00)) * ifx + (c10 & u32(0x0000FF00)) * fx + u32(0x00008000)) >> u32(8)) & u32(0x0000FF00)
+                                bot_g := (((c01 & u32(0x0000FF00)) * ifx + (c11 & u32(0x0000FF00)) * fx + u32(0x00008000)) >> u32(8)) & u32(0x0000FF00)
+                                og_u = (((top_g * ify + bot_g * fy + u32(0x00008000)) >> u32(8)) & u32(0x0000FF00)) >> u32(8)
                             } else {
-                                dst := *p
-                                sa_u := u32(sa)
-                                ia := u32(255 - sa)
-                                rb := ((out_rb * sa_u + (dst & u32(0x00FF00FF)) * ia + u32(0x007F007F)) >> u32(8)) & u32(0x00FF00FF)
-                                g := ((out_ag & u32(255)) * sa_u + ((dst >> u32(8)) & u32(255)) * ia + u32(127)) & u32(0x0000FF00)
-                                *p = u32(0xFF000000) | rb | g
+                                top_ag := ((((c00 >> u32(8)) & u32(0x00FF00FF)) * ifx + ((c10 >> u32(8)) & u32(0x00FF00FF)) * fx + u32(0x00800080)) >> u32(8)) & u32(0x00FF00FF)
+                                bot_ag := ((((c01 >> u32(8)) & u32(0x00FF00FF)) * ifx + ((c11 >> u32(8)) & u32(0x00FF00FF)) * fx + u32(0x00800080)) >> u32(8)) & u32(0x00FF00FF)
+                                out_ag := ((top_ag * ify + bot_ag * fy + u32(0x00800080)) >> u32(8)) & u32(0x00FF00FF)
+                                sa = int((out_ag >> u32(16)) & u32(255))
+                                og_u = out_ag & u32(255)
+                            }
+                            if sa > 0 {
+                                $ea := sa
+                                if alpha_mul < 255 { ea = (ea * alpha_mul + 127) >> 8 }
+                                if rcov < 255 { ea = (ea * rcov + 127) >> 8 }
+                                if ea > 0 {
+                                    top_rb := (((c00 & u32(0x00FF00FF)) * ifx + (c10 & u32(0x00FF00FF)) * fx + u32(0x00800080)) >> u32(8)) & u32(0x00FF00FF)
+                                    bot_rb := (((c01 & u32(0x00FF00FF)) * ifx + (c11 & u32(0x00FF00FF)) * fx + u32(0x00800080)) >> u32(8)) & u32(0x00FF00FF)
+                                    out_rb := ((top_rb * ify + bot_rb * fy + u32(0x00800080)) >> u32(8)) & u32(0x00FF00FF)
+                                    p := dp as *raw u32
+                                    if ea >= 255 {
+                                        *p = u32(0xFF000000) | out_rb | (og_u << u32(8))
+                                    } else {
+                                        dst := *p
+                                        sa_u := u32(ea)
+                                        ia := u32(255 - ea)
+                                        rb := ((out_rb * sa_u + (dst & u32(0x00FF00FF)) * ia + u32(0x007F007F)) >> u32(8)) & u32(0x00FF00FF)
+                                        g := (og_u * sa_u + ((dst >> u32(8)) & u32(255)) * ia + u32(127)) & u32(0x0000FF00)
+                                        *p = u32(0xFF000000) | rb | g
+                                    }
+                                }
                             }
                         }
                         ox += 1
@@ -883,6 +961,115 @@ pub fn aq_blit_rgba_sprite_scaled_clipped_r_ex(
             }
         }
         oy += 1
+    }
+}
+
+pub fn aq_blit_rgba_tiled_clipped(
+    base *raw u32,
+    spr &[]u32,
+    sw int,
+    sh int,
+    box_x_l int,
+    box_y_l int,
+    box_w_l int,
+    box_h_l int,
+    tile_ox_l int,
+    tile_oy_l int,
+    tile_w_l int,
+    tile_h_l int,
+    rep_mode int,
+    rad_l int,
+    alpha_mul int,
+    cx0_l int,
+    cy0_l int,
+    cx1_l int,
+    cy1_l int,
+    clip_rad_l int
+) {
+    if alpha_mul <= 0 || sw <= 0 || sh <= 0 || box_w_l <= 0 || box_h_l <= 0 || tile_w_l <= 0 || tile_h_l <= 0 || spr.len < sw * sh { << }
+    eff_cx0 := hcore.aq_max_i(cx0_l, box_x_l)
+    eff_cy0 := hcore.aq_max_i(cy0_l, box_y_l)
+    eff_cx1 := hcore.aq_min_i(cx1_l, box_x_l + box_w_l)
+    eff_cy1 := hcore.aq_min_i(cy1_l, box_y_l + box_h_l)
+    if eff_cx0 >= eff_cx1 || eff_cy0 >= eff_cy1 { << }
+    dpr := hplat.aq_fb_dpr()
+    fb_w := hplat.aq_fb_phys_w()
+    fb_h := hplat.aq_fb_phys_h()
+    bx := box_x_l * dpr
+    by := box_y_l * dpr
+    bw := box_w_l * dpr
+    bh := box_h_l * dpr
+    tw := hcore.aq_max_i(1, tile_w_l * dpr)
+    th := hcore.aq_max_i(1, tile_h_l * dpr)
+    tox := tile_ox_l * dpr
+    toy := tile_oy_l * dpr
+    brad := rad_l * dpr
+    crad := clip_rad_l * dpr
+    lx0 := br_img_clamp_i(eff_cx0 * dpr, 0, fb_w)
+    ly0 := br_img_clamp_i(eff_cy0 * dpr, 0, fb_h)
+    lx1 := br_img_clamp_i(eff_cx1 * dpr, 0, fb_w)
+    ly1 := br_img_clamp_i(eff_cy1 * dpr, 0, fb_h)
+    cl_x0 := br_img_clamp_i(cx0_l * dpr, 0, fb_w)
+    cl_y0 := br_img_clamp_i(cy0_l * dpr, 0, fb_h)
+    cl_x1 := br_img_clamp_i(cx1_l * dpr, 0, fb_w)
+    cl_y1 := br_img_clamp_i(cy1_l * dpr, 0, fb_h)
+    if lx0 >= lx1 || ly0 >= ly1 { << }
+    base_u := base as usize
+    $src_base_u := usize(0)
+    unsafe { src_base_u = usize(*(spr as *raw u64)) }
+    rep_x := rep_mode == 0 || rep_mode == 4 || rep_mode == 2
+    rep_y := rep_mode == 0 || rep_mode == 4 || rep_mode == 3
+    $py := ly0
+    while py < ly1 {
+        rel_y := py - toy
+        if rep_y || (rel_y >= 0 && rel_y < th) {
+            $ty := rel_y % th
+            if ty < 0 { ty += th }
+            sy := br_img_clamp_i((ty * sh) / th, 0, sh - 1)
+            src_row := src_base_u + usize(sy * sw * 4)
+            $px := lx0
+            unsafe {
+                while px < lx1 {
+                    rel_x := px - tox
+                    if rep_x || (rel_x >= 0 && rel_x < tw) {
+                        $cov := 255
+                        if brad > 0 {
+                            bc := aq_clip_rrect_cov(px, py, bx, by, bx + bw, by + bh, brad)
+                            cov = (cov * bc + 127) >> 8
+                        }
+                        if cov > 0 && crad > 0 {
+                            cc := aq_clip_rrect_cov(px, py, cl_x0, cl_y0, cl_x1, cl_y1, crad)
+                            cov = (cov * cc + 127) >> 8
+                        }
+                        if cov > 0 {
+                            $tx := rel_x % tw
+                            if tx < 0 { tx += tw }
+                            sx := br_img_clamp_i((tx * sw) / tw, 0, sw - 1)
+                            s := *((src_row + usize(sx * 4)) as *raw u32)
+                            sa := int((s >> u32(24)) & u32(255))
+                            $ea := sa
+                            if alpha_mul < 255 { ea = (ea * alpha_mul + 127) >> 8 }
+                            if cov < 255 { ea = (ea * cov + 127) >> 8 }
+                            if ea > 0 {
+                                p := (base_u + usize((py * fb_w + px) * 4)) as *raw u32
+                                if ea >= 255 {
+                                    *p = u32(0xFF000000) | (s & u32(0x00FFFFFF))
+                                } else {
+                                    dst := *p
+                                    ev := u32(ea)
+                                    ia := u32(255 - ea)
+                                    rb := (((s & u32(0x00FF00FF)) * ev + (dst & u32(0x00FF00FF)) * ia + u32(0x007F007F)) >> u32(8)) & u32(0x00FF00FF)
+                                    g := ((((s >> u32(8)) & u32(255)) * ev) + ((dst >> u32(8)) & u32(255)) * ia + u32(127)) & u32(0x0000FF00)
+                                    *p = u32(0xFF000000) | rb | g
+                                }
+                            }
+                        }
+                    }
+                    px += 1
+                }
+            }
+        }
+        py += 1
     }
 }
 
@@ -1202,17 +1389,35 @@ pub fn aq_blit_rgba_sprite_transformed_clipped_ex(
     rad_l int,
     is_opaque bool
 ) {
+    aq_blit_rgba_sprite_transformed_clipped_rc(base, spr, sw, sh, cx_l, cy_l, dw_l, dh_l, angle_deg, alpha_mul, cx0_l, cy0_l, cx1_l, cy1_l, rad_l, is_opaque, 0)
+}
+
+pub fn aq_blit_rgba_sprite_transformed_clipped_rc(
+    base *raw u32,
+    spr &[]u32,
+    sw int,
+    sh int,
+    cx_l f64,
+    cy_l f64,
+    dw_l f64,
+    dh_l f64,
+    angle_deg f64,
+    alpha_mul int,
+    cx0_l int,
+    cy0_l int,
+    cx1_l int,
+    cy1_l int,
+    rad_l int,
+    is_opaque bool,
+    clip_rad_l int
+) {
     if alpha_mul <= 0 || sw <= 0 || sh <= 0 || dw_l <= 0.5 || dh_l <= 0.5 || spr.len < sw * sh { << }
     if math.abs(angle_deg) < 0.05 {
         dx_i := int(cx_l - dw_l * 0.5 + 0.5)
         dy_i := int(cy_l - dh_l * 0.5 + 0.5)
         dw_i := hcore.aq_max_i(1, int(dw_l + 0.5))
         dh_i := hcore.aq_max_i(1, int(dh_l + 0.5))
-        if alpha_mul >= 255 {
-            aq_blit_rgba_sprite_scaled_clipped_r_ex(base, spr, sw, sh, dx_i, dy_i, dw_i, dh_i, cx0_l, cy0_l, cx1_l, cy1_l, rad_l, is_opaque)
-        } else {
-            aq_blit_rgba_sprite_scaled_clipped_r_alpha_ex(base, spr, sw, sh, dx_i, dy_i, dw_i, dh_i, cx0_l, cy0_l, cx1_l, cy1_l, rad_l, br_img_clamp_i(alpha_mul, 0, 255), is_opaque)
-        }
+        aq_blit_rgba_sprite_scaled_clipped_rc(base, spr, sw, sh, dx_i, dy_i, dw_i, dh_i, cx0_l, cy0_l, cx1_l, cy1_l, rad_l, br_img_clamp_i(alpha_mul, 0, 255), is_opaque, clip_rad_l)
         <<
     }
     dpr := hplat.aq_fb_dpr()
@@ -1222,6 +1427,7 @@ pub fn aq_blit_rgba_sprite_transformed_clipped_ex(
     dw := dw_l * s
     dh := dh_l * s
     rad := rad_l * dpr
+    clip_r := clip_rad_l * dpr
     fb_w := hplat.aq_fb_phys_w()
     fb_h := hplat.aq_fb_phys_h()
     lx0 := br_img_clamp_i(cx0_l * dpr, 0, fb_w)
@@ -1298,7 +1504,11 @@ pub fn aq_blit_rgba_sprite_transformed_clipped_ex(
                         w01 := ifx * fy
                         w11 := fx * fy
                         sa_s := (int((c00 >> u32(24)) & u32(255)) * w00 + int((c10 >> u32(24)) & u32(255)) * w10 + int((c01 >> u32(24)) & u32(255)) * w01 + int((c11 >> u32(24)) & u32(255)) * w11 + 32768) >> 16
-                        eff_a := br_img_clamp_i(int((f64(sa_s * a_mul) / 255.0) * cov + 0.5), 0, 255)
+                        $eff_a := br_img_clamp_i(int((f64(sa_s * a_mul) / 255.0) * cov + 0.5), 0, 255)
+                        if eff_a > 0 && clip_r > 0 && (py < ly0 + clip_r || py >= ly1 - clip_r || px < lx0 + clip_r || px >= lx1 - clip_r) {
+                            rcov := aq_clip_rrect_cov(px, py, lx0, ly0, lx1, ly1, clip_r)
+                            eff_a = (eff_a * rcov + 127) >> 8
+                        }
                         if eff_a > 0 {
                             sr := (int((c00 >> u32(16)) & u32(255)) * w00 + int((c10 >> u32(16)) & u32(255)) * w10 + int((c01 >> u32(16)) & u32(255)) * w01 + int((c11 >> u32(16)) & u32(255)) * w11 + 32768) >> 16
                             sg := (int((c00 >> u32(8)) & u32(255)) * w00 + int((c10 >> u32(8)) & u32(255)) * w10 + int((c01 >> u32(8)) & u32(255)) * w01 + int((c11 >> u32(8)) & u32(255)) * w11 + 32768) >> 16

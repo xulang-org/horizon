@@ -809,6 +809,106 @@ pub fn aq_fill_rrect_clipped(base *raw u32, x f64, y f64, w f64, h f64, r f64, r
     aq_fill_rrect_grad_clipped(base, x, y, w, h, r, rgb, rgb, alpha, cl_x0, cl_y0, cl_x1, cl_y1)
 }
 
+fn aq_rrect_clip_cov(px int, py int, cx0 int, cy0 int, cx1 int, cy1 int, cr int) int {
+    if cr <= 0 { << 255 }
+    $r := cr
+    mw := (cx1 - cx0) / 2
+    mh := (cy1 - cy0) / 2
+    if r > mw { r = mw }
+    if r > mh { r = mh }
+    if r <= 0 { << 255 }
+    if py >= cy0 + r && py < cy1 - r { << 255 }
+    if px >= cx0 + r && px < cx1 - r { << 255 }
+    cr_q4 := r * 16
+    hx_q4 := (cx1 - cx0) * 8 - cr_q4
+    hy_q4 := (cy1 - cy0) * 8 - cr_q4
+    cx_q4 := (cx0 + cx1) * 8
+    cy_q4 := (cy0 + cy1) * 8
+    ax_q4 := hcore.aq_abs_i((px * 16 + 8) - cx_q4) - hx_q4
+    ay_q4 := hcore.aq_abs_i((py * 16 + 8) - cy_q4) - hy_q4
+    if ax_q4 <= 0 || ay_q4 <= 0 {
+        d := hcore.aq_max_i(ax_q4, ay_q4) - cr_q4
+        if d <= -8 { << 255 }
+        if d >= 8 { << 0 }
+        << hcore.aq_clamp_i(((8 - d) * 255 + 8) >> 4, 0, 255)
+    }
+    d2 := ax_q4 * ax_q4 + ay_q4 * ay_q4
+    r_in := cr_q4 - 8
+    r_out := cr_q4 + 8
+    r_in2 := r_in * r_in
+    r_out2 := r_out * r_out
+    if d2 <= r_in2 { << 255 }
+    if d2 >= r_out2 { << 0 }
+    band := hcore.aq_max_i(1, r_out2 - r_in2)
+    << hcore.aq_clamp_i(((r_out2 - d2) * 255 + (band >> 1)) / band, 0, 255)
+}
+
+pub fn aq_fill_rrect_clipped_rc(base *raw u32, x_l f64, y_l f64, w_l f64, h_l f64, r_l f64, rgb int, alpha int, cl_x0_l int, cl_y0_l int, cl_x1_l int, cl_y1_l int, clip_rad_l int) {
+    if clip_rad_l <= 0 {
+        aq_fill_rrect_clipped(base, x_l, y_l, w_l, h_l, r_l, rgb, alpha, cl_x0_l, cl_y0_l, cl_x1_l, cl_y1_l)
+        <<
+    }
+    if w_l <= 0.0 || h_l <= 0.0 || alpha <= 0 { << }
+    dpr := hplat.aq_fb_dpr()
+    s := f64(dpr)
+    x := x_l * s
+    y := y_l * s
+    w := w_l * s
+    h := h_l * s
+    r := r_l * s
+    fb_w := hplat.aq_fb_phys_w()
+    fb_h := hplat.aq_fb_phys_h()
+    cx0 := hcore.aq_clamp_i(cl_x0_l * dpr, 0, fb_w)
+    cy0 := hcore.aq_clamp_i(cl_y0_l * dpr, 0, fb_h)
+    cx1 := hcore.aq_clamp_i(cl_x1_l * dpr, 0, fb_w)
+    cy1 := hcore.aq_clamp_i(cl_y1_l * dpr, 0, fb_h)
+    x0 := hcore.aq_clamp_i(int(math.floor(x)), cx0, cx1)
+    y0 := hcore.aq_clamp_i(int(math.floor(y)), cy0, cy1)
+    x1 := hcore.aq_clamp_i(int(math.ceil(x + w)), cx0, cx1)
+    y1 := hcore.aq_clamp_i(int(math.ceil(y + h)), cy0, cy1)
+    if x0 >= x1 || y0 >= y1 { << }
+    cr := math.min(math.max(r, 0.0), math.min(w, h) * 0.5)
+    cr_q4 := int(cr * 16.0 + 0.5)
+    hx_q4 := int((w * 0.5 - cr) * 16.0 + 0.5)
+    hy_q4 := int((h * 0.5 - cr) * 16.0 + 0.5)
+    cx_q4 := int((x + w * 0.5) * 16.0 + 0.5)
+    cy_q4 := int((y + h * 0.5) * 16.0 + 0.5)
+    r_in := hcore.aq_max_i(0, cr_q4 - 8)
+    r_out := cr_q4 + 8
+    r_in2 := r_in * r_in
+    r_out2 := r_out * r_out
+    band := hcore.aq_max_i(1, r_out2 - r_in2)
+    clip_r := clip_rad_l * dpr
+    $py := y0
+    while py < y1 {
+        ay_q4 := hcore.aq_abs_i((py * 16 + 8) - cy_q4) - hy_q4
+        row := py * fb_w
+        $px := x0
+        while px < x1 {
+            ax_q4 := hcore.aq_abs_i((px * 16 + 8) - cx_q4) - hx_q4
+            $cov := 0
+            if ax_q4 <= 0 || ay_q4 <= 0 {
+                d_q4 := hcore.aq_max_i(ax_q4, ay_q4) - cr_q4
+                if d_q4 <= -8 { cov = alpha }
+                else if d_q4 < 8 { cov = (alpha * (8 - d_q4) + 8) >> 4 }
+            } else {
+                d2 := ax_q4 * ax_q4 + ay_q4 * ay_q4
+                if d2 <= r_in2 { cov = alpha }
+                else if d2 < r_out2 { cov = ((r_out2 - d2) * alpha + (band >> 1)) / band }
+            }
+            if cov > 0 {
+                cc := aq_rrect_clip_cov(px, py, cx0, cy0, cx1, cy1, clip_r)
+                if cc < 255 { cov = (cov * cc + 127) >> 8 }
+                if cov > 0 {
+                    aq_blend_at(base, row + px, rgb, cov)
+                }
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
 pub fn aq_fill_rrect(base *raw u32, x f64, y f64, w f64, h f64, r f64, rgb int, alpha int) {
     aq_fill_rrect_grad(base, x, y, w, h, r, rgb, rgb, alpha)
 }
@@ -2113,6 +2213,12 @@ fn aq_ensure_text_gamma_lut() usize {
 pub fn aq_draw_text_span_clipped_fb(base *raw u32, primary &font.FontStack, fallback &font.FontStack, atl $&font.GlyphAtlas,
                              x f64, y f64, size f64, rgb int, alpha int, bold bool,
                              text &string, cx0 int, cy0 int, cx1 int, cy1 int) f64 {
+    << aq_draw_text_span_clipped_fb_ex(base, primary, fallback, atl, x, y, size, rgb, alpha, bold, false, 0.0, text, cx0, cy0, cx1, cy1)
+}
+
+pub fn aq_draw_text_span_clipped_fb_ex(base *raw u32, primary &font.FontStack, fallback &font.FontStack, atl $&font.GlyphAtlas,
+                             x f64, y f64, size f64, rgb int, alpha int, bold bool, italic bool, letter_sp f64,
+                             text &string, cx0 int, cy0 int, cx1 int, cy1 int) f64 {
     if alpha <= 0 || text.len == 0 || size <= 0.0 { << x }
     dpr := hplat.aq_fb_dpr()
     dpr_f := f64(dpr)
@@ -2233,12 +2339,13 @@ pub fn aq_draw_text_span_clipped_fb(base *raw u32, primary &font.FontStack, fall
             gy0 := base_y_i + entry.offset_y
             $bw_lim := entry.w
             if bold { bw_lim = entry.w + 1 }
+            if italic { bw_lim += int(f64(entry.h) * 0.25) + 2 }
             if gx0 + bw_lim > lx0 && gx0 < lx1 && gy0 + entry.h > ly0 && gy0 < ly1 &&
                entry.x >= 0 && entry.y >= 0 && entry.x + entry.w <= atl_w && entry.y + entry.h <= atl_h &&
                atl_plen >= atl_w * atl_h {
                 gy_s := hcore.aq_max_i(0, ly0 - gy0)
                 gy_e := hcore.aq_min_i(entry.h, ly1 - gy0)
-                if !bold {
+                if !bold && !italic {
                     gx_s := hcore.aq_max_i(0, lx0 - gx0)
                     gx_e := hcore.aq_min_i(entry.w, lx1 - gx0)
                     $gy := gy_s
@@ -2305,72 +2412,79 @@ pub fn aq_draw_text_span_clipped_fb(base *raw u32, primary &font.FontStack, fall
                         gy += 1
                     }
                 } else {
-                    gx_s := hcore.aq_max_i(0, lx0 - gx0)
-                    gx_e := hcore.aq_min_i(entry.w + 1, lx1 - gx0)
-                    bold_w := hcore.aq_sel_i(dpr >= 2 || size_p >= 22.0, 185, 128)
+                    bold_w := hcore.aq_sel_i(bold, hcore.aq_sel_i(dpr >= 2 || size_p >= 22.0, 185, 128), 0)
                     $gy := gy_s
                     while gy < gy_e {
-                        $pu := base_u + usize(((gy0 + gy) * fb_w + gx0 + gx_s) * 4)
-                        row_au := atl_pix_u + usize((entry.y + gy) * atl_w + entry.x)
-                        $gx := gx_s
-                        unsafe {
-                            while gx < gx_e {
-                                $c0 := 0
-                                if gx < entry.w {
-                                    c0 = int(*((row_au + usize(gx)) as *raw u8))
-                                }
-                                $c_prev := 0
-                                if gx > 0 {
-                                    c_prev = int(*((row_au + usize(gx - 1)) as *raw u8))
-                                }
-                                if use_stem && stem_u != usize(0) {
-                                    if c0 > 0 { c0 = int(*((stem_u + usize(c0)) as *raw u8)) }
-                                    if c_prev > 0 { c_prev = int(*((stem_u + usize(c_prev)) as *raw u8)) }
-                                }
-                                dil := (c_prev * bold_w) >> 8
-                                $comb := c0 + ((dil * (255 - c0) + 127) >> 8)
-                                if comb > 255 { comb = 255 }
-                                if dark_ink && comb > 0 && comb < 255 {
-                                    comb += (comb * (255 - comb)) >> 9
-                                    if comb > 255 { comb = 255 }
-                                }
-                                if comb > 0 {
-                                    $ea := comb
-                                    if alpha < 255 {
-                                        ea = (comb * alpha + 127) >> 8
+                        shear_x := hcore.aq_sel_i(italic, int(f64(entry.h - 1 - gy) * 0.214 + 0.5), 0)
+                        gx_s := hcore.aq_max_i(0, lx0 - (gx0 + shear_x))
+                        gx_lim := hcore.aq_sel_i(bold, entry.w + 1, entry.w)
+                        gx_e := hcore.aq_min_i(gx_lim, lx1 - (gx0 + shear_x))
+                        if gx_s < gx_e {
+                            $pu := base_u + usize(((gy0 + gy) * fb_w + gx0 + shear_x + gx_s) * 4)
+                            row_au := atl_pix_u + usize((entry.y + gy) * atl_w + entry.x)
+                            $gx := gx_s
+                            unsafe {
+                                while gx < gx_e {
+                                    $c0 := 0
+                                    if gx < entry.w {
+                                        c0 = int(*((row_au + usize(gx)) as *raw u8))
                                     }
-                                    if ea > 0 {
-                                        p := pu as *raw u32
-                                        if ea >= 255 {
-                                            *p = packed
-                                        } else if lut_u != usize(0) {
-                                            dst := *p
-                                            dr_l := int(*((lut_u + usize(((dst >> u32(16)) & u32(255)) * u32(2))) as *raw u16))
-                                            dg_l := int(*((lut_u + usize(((dst >> u32(8)) & u32(255)) * u32(2))) as *raw u16))
-                                            db_l := int(*((lut_u + usize((dst & u32(255)) * u32(2))) as *raw u16))
-                                            ia := 255 - ea
-                                            $or_l := ((sr_l * ea + dr_l * ia) * 257 + 32768) >> 16
-                                            $og_l := ((sg_l * ea + dg_l * ia) * 257 + 32768) >> 16
-                                            $ob_l := ((sb_l * ea + db_l * ia) * 257 + 32768) >> 16
-                                            if or_l > 4095 { or_l = 4095 }
-                                            if og_l > 4095 { og_l = 4095 }
-                                            if ob_l > 4095 { ob_l = 4095 }
-                                            rr := u32(*((lin2s_u + usize(or_l)) as *raw u8))
-                                            gg := u32(*((lin2s_u + usize(og_l)) as *raw u8))
-                                            bb := u32(*((lin2s_u + usize(ob_l)) as *raw u8))
-                                            *p = u32(0xFF000000) | (rr << u32(16)) | (gg << u32(8)) | bb
-                                        } else {
-                                            dst := *p
-                                            ia := u32(255 - ea)
-                                            ev := u32(ea)
-                                            rb := ((s_rb * ev + (dst & u32(0x00FF00FF)) * ia + u32(0x007F007F)) >> u32(8)) & u32(0x00FF00FF)
-                                            g := (sg_u * ev + ((dst >> u32(8)) & u32(255)) * ia + u32(127)) & u32(0x0000FF00)
-                                            *p = u32(0xFF000000) | rb | g
+                                    $c_prev := 0
+                                    if bold && gx > 0 {
+                                        c_prev = int(*((row_au + usize(gx - 1)) as *raw u8))
+                                    }
+                                    if use_stem && stem_u != usize(0) {
+                                        if c0 > 0 { c0 = int(*((stem_u + usize(c0)) as *raw u8)) }
+                                        if c_prev > 0 { c_prev = int(*((stem_u + usize(c_prev)) as *raw u8)) }
+                                    }
+                                    $comb := c0
+                                    if bold {
+                                        dil := (c_prev * bold_w) >> 8
+                                        comb = c0 + ((dil * (255 - c0) + 127) >> 8)
+                                        if comb > 255 { comb = 255 }
+                                    }
+                                    if dark_ink && comb > 0 && comb < 255 {
+                                        comb += (comb * (255 - comb)) >> 9
+                                        if comb > 255 { comb = 255 }
+                                    }
+                                    if comb > 0 {
+                                        $ea := comb
+                                        if alpha < 255 {
+                                            ea = (comb * alpha + 127) >> 8
+                                        }
+                                        if ea > 0 {
+                                            p := pu as *raw u32
+                                            if ea >= 255 {
+                                                *p = packed
+                                            } else if lut_u != usize(0) {
+                                                dst := *p
+                                                dr_l := int(*((lut_u + usize(((dst >> u32(16)) & u32(255)) * u32(2))) as *raw u16))
+                                                dg_l := int(*((lut_u + usize(((dst >> u32(8)) & u32(255)) * u32(2))) as *raw u16))
+                                                db_l := int(*((lut_u + usize((dst & u32(255)) * u32(2))) as *raw u16))
+                                                ia := 255 - ea
+                                                $or_l := ((sr_l * ea + dr_l * ia) * 257 + 32768) >> 16
+                                                $og_l := ((sg_l * ea + dg_l * ia) * 257 + 32768) >> 16
+                                                $ob_l := ((sb_l * ea + db_l * ia) * 257 + 32768) >> 16
+                                                if or_l > 4095 { or_l = 4095 }
+                                                if og_l > 4095 { og_l = 4095 }
+                                                if ob_l > 4095 { ob_l = 4095 }
+                                                rr := u32(*((lin2s_u + usize(or_l)) as *raw u8))
+                                                gg := u32(*((lin2s_u + usize(og_l)) as *raw u8))
+                                                bb := u32(*((lin2s_u + usize(ob_l)) as *raw u8))
+                                                *p = u32(0xFF000000) | (rr << u32(16)) | (gg << u32(8)) | bb
+                                            } else {
+                                                dst := *p
+                                                ia := u32(255 - ea)
+                                                ev := u32(ea)
+                                                rb := ((s_rb * ev + (dst & u32(0x00FF00FF)) * ia + u32(0x007F007F)) >> u32(8)) & u32(0x00FF00FF)
+                                                g := (sg_u * ev + ((dst >> u32(8)) & u32(255)) * ia + u32(127)) & u32(0x0000FF00)
+                                                *p = u32(0xFF000000) | rb | g
+                                            }
                                         }
                                     }
+                                    gx += 1
+                                    pu += usize(4)
                                 }
-                                gx += 1
-                                pu += usize(4)
                             }
                         }
                         gy += 1
@@ -2380,6 +2494,7 @@ pub fn aq_draw_text_span_clipped_fb(base *raw u32, primary &font.FontStack, fall
         }
         $adv := entry.advance_x
         if bold { adv += 0.45 * dpr_f }
+        if letter_sp != 0.0 { adv += letter_sp * dpr_f }
         pen_x += adv
         pos += step
     }
@@ -2389,7 +2504,139 @@ pub fn aq_draw_text_span_clipped_fb(base *raw u32, primary &font.FontStack, fall
 pub fn aq_draw_text_span_clipped(base *raw u32, fstack &font.FontStack, atl $&font.GlyphAtlas,
                              x f64, y f64, size f64, rgb int, alpha int, bold bool,
                              text &string, cx0 int, cy0 int, cx1 int, cy1 int) f64 {
-    << aq_draw_text_span_clipped_fb(base, fstack, fstack, atl, x, y, size, rgb, alpha, bold, text, cx0, cy0, cx1, cy1)
+    << aq_draw_text_span_clipped_fb_ex(base, fstack, fstack, atl, x, y, size, rgb, alpha, bold, false, 0.0, text, cx0, cy0, cx1, cy1)
+}
+
+pub fn aq_draw_text_span_clipped_ex(base *raw u32, fstack &font.FontStack, atl $&font.GlyphAtlas,
+                             x f64, y f64, size f64, rgb int, alpha int, bold bool, italic bool, letter_sp f64,
+                             text &string, cx0 int, cy0 int, cx1 int, cy1 int) f64 {
+    << aq_draw_text_span_clipped_fb_ex(base, fstack, fstack, atl, x, y, size, rgb, alpha, bold, italic, letter_sp, text, cx0, cy0, cx1, cy1)
+}
+
+pub fn aq_draw_text_span_affine_clipped(
+    base *raw u32,
+    primary &font.FontStack,
+    fallback &font.FontStack,
+    atl $&font.GlyphAtlas,
+    local_x f64,
+    local_y f64,
+    m00 f64,
+    m01 f64,
+    m10 f64,
+    m11 f64,
+    m_tx f64,
+    m_ty f64,
+    size f64,
+    rgb int,
+    alpha int,
+    bold bool,
+    italic bool,
+    letter_sp f64,
+    text &string,
+    cx0 int,
+    cy0 int,
+    cx1 int,
+    cy1 int
+) f64 {
+    if alpha <= 0 || text.len == 0 || size <= 0.0 { << local_x }
+    dpr := hplat.aq_fb_dpr()
+    dpr_f := f64(dpr)
+    fb_w := hplat.aq_fb_phys_w()
+    fb_h := hplat.aq_fb_phys_h()
+    lx0 := hcore.aq_clamp_i(cx0 * dpr, 0, fb_w)
+    ly0 := hcore.aq_clamp_i(cy0 * dpr, 0, fb_h)
+    lx1 := hcore.aq_clamp_i(cx1 * dpr, 0, fb_w)
+    ly1 := hcore.aq_clamp_i(cy1 * dpr, 0, fb_h)
+    if lx0 >= lx1 || ly0 >= ly1 { << local_x }
+    use_prim_lm := primary.faces.len > 0 && primary.faces[0].metrics.ascent > 0
+    $lm := font.LineMetrics{ascent: 0.0, descent: 0.0, line_gap: 0.0, line_height: 0.0}
+    if use_prim_lm {
+        lm = primary.line_metrics(size) >>> (err) {
+            _ := err
+            << local_x
+        }
+    } else {
+        lm = fallback.line_metrics(size) >>> (err) {
+            _ := err
+            << local_x
+        }
+    }
+    $pen_x := local_x
+    base_y_l := local_y + lm.ascent
+    l1_base := hplat.aq_glyph_l1_base()
+    atl_u := (atl as *raw font.GlyphAtlas) as usize
+    prim_sig := aq_font_stack_sig(primary)
+    $fb_sig := prim_sig
+    if ((primary as *raw font.FontStack) as usize) != ((fallback as *raw font.FontStack) as usize) {
+        fb_sig = aq_font_stack_sig(fallback)
+    }
+    px_q := aq_quant_px_q(size)
+    $atl_w := atl.width
+    $atl_h := atl.height
+    $atl_plen := atl.pixels.len
+    $atl_pix_u := usize(0)
+    unsafe { atl_pix_u = usize(*((&atl.pixels) as *raw u64)) }
+    $l1_hit := false
+    base_u := base as usize
+    $pos := 0
+    while pos < text.len {
+        b0 := (*text)[pos] & 255
+        $cp := b0
+        $step := 1
+        if b0 >= 128 {
+            cp = aq_utf8_cp(text, pos)
+            step = aq_utf8_w(text, pos)
+            if step < 1 { step = 1 }
+            cp = aq_norm_text_cp(cp)
+            if cp < 32 {
+                pos += step
+                ->
+            }
+        } else if b0 < 32 || b0 == 127 {
+            pos += 1
+            ->
+        }
+        entry := aq_get_cp_l1(primary, fallback, atl, l1_base, atl_u, prim_sig, fb_sig, px_q, cp, size, $&l1_hit) >>> (err) {
+            _ := err
+            pos += step
+            ->
+        }
+        if !l1_hit {
+            atl_w = atl.width
+            atl_h = atl.height
+            atl_plen = atl.pixels.len
+            unsafe { atl_pix_u = usize(*((&atl.pixels) as *raw u64)) }
+        }
+        if entry.has_ink && entry.x >= 0 && entry.y >= 0 && entry.x + entry.w <= atl_w && entry.y + entry.h <= atl_h && atl_plen >= atl_w * atl_h {
+            gx0_l := pen_x + f64(entry.offset_x)
+            gy0_l := base_y_l + f64(entry.offset_y)
+            for gy in 0:entry.h {
+                shear_x := hcore.aq_sel_f(italic, f64(entry.h - 1 - gy) * 0.214, 0.0)
+                ly_pt := gy0_l + f64(gy)
+                for gx in 0:entry.w {
+                    $cov := 0
+                    unsafe { cov = int(*((atl_pix_u + usize((entry.y + gy) * atl_w + entry.x + gx)) as *raw u8)) }
+                    if cov > 0 {
+                        ea := hcore.aq_sel_i(alpha < 255, (cov * alpha + 127) >> 8, cov)
+                        if ea > 0 {
+                            lx_pt := gx0_l + shear_x + f64(gx)
+                            dx_p := int(math.round((m00 * lx_pt + m01 * ly_pt + m_tx) * dpr_f))
+                            dy_p := int(math.round((m10 * lx_pt + m11 * ly_pt + m_ty) * dpr_f))
+                            if dx_p >= lx0 && dx_p < lx1 && dy_p >= ly0 && dy_p < ly1 {
+                                aq_blend_at(base, dy_p * fb_w + dx_p, rgb, ea)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        $adv := entry.advance_x
+        if bold { adv += 0.45 }
+        adv += letter_sp
+        pen_x += adv
+        pos += step
+    }
+    << pen_x
 }
 
 fn aq_xi_icon(cp int) string {

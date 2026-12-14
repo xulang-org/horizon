@@ -8,180 +8,1800 @@ hstyle #"github.com/xulang-org/horizon/style"
 #math
 #ui/font
 
-fn eng_draw_text_auto(
+pub struct EngRenderOpts {
+    pub origin_x int
+    pub origin_y int
+    pub clip_x0 int
+    pub clip_y0 int
+    pub clip_x1 int
+    pub clip_y1 int
+    pub scroll_y int
+    pub page_dark bool
+    pub page_bg int
+    pub page_fg int
+    pub page_bdr int
+    pub page_link int
+    pub anim_ms int
+    pub find_active bool
+    pub find_idx int
+    pub sel_active bool
+    pub sel_r0 int
+    pub sel_c0 int
+    pub sel_r1 int
+    pub sel_c1 int
+    pub draw_canvas_bg bool
+}
+
+pub struct EngRenderStats {
+    pub vis_boxes int
+    pub vis_lines int
+    pub has_anim bool
+    pub ad_y0 int
+    pub ad_y1 int
+}
+
+pub struct EngHitResult {
+    pub hit bool
+    pub kind int
+    pub idx int
+    pub dom_nid int
+    pub href string
+    pub cursor_kind int
+    pub eff_x int
+    pub eff_y int
+}
+
+pub fn eng_sticky_dy(mode int, top_px int, orig_y int, max_y int, scroll_y int) int {
+    if mode == 1 {
+        trig := orig_y - top_px
+        if scroll_y > trig {
+            << hcore.aq_min_i(scroll_y - trig, hcore.aq_max_i(0, max_y - orig_y))
+        }
+        << 0
+    }
+    if mode == 2 { << scroll_y }
+    << 0
+}
+
+pub fn eng_scroll_host_dy(boxes &[]hstyle.AqDomBox, host_bidx int) int {
+    $dy := 0
+    $cur := host_bidx
+    for _ in 0:8 {
+        if cur < 0 || cur >= boxes.len { <- }
+        hb := &boxes[cur]
+        dy += hb.scroll_top - hb.scroll_base_top
+        cur = hb.scroll_host_bidx
+    }
+    << dy
+}
+
+fn eng_scroll_host_clip_y(boxes &[]hstyle.AqDomBox, host_bidx int, origin_y int, scroll_y int, out_y0 $&int, out_y1 $&int) bool {
+    if host_bidx < 0 || host_bidx >= boxes.len { << false }
+    $has_r := false
+    $ry0 := -1000000
+    $ry1 := 10000000
+    $cur := host_bidx
+    for _ in 0:8 {
+        if cur < 0 || cur >= boxes.len { <- }
+        hb := &boxes[cur]
+        hdy_p := eng_scroll_host_dy(boxes, hb.scroll_host_bidx)
+        sdy_h := eng_sticky_dy(hb.sticky_mode, hb.sticky_top, hb.sticky_orig_y, hb.sticky_max_y, scroll_y)
+        hy0 := origin_y + hb.y + sdy_h - scroll_y - hdy_p
+        hy1 := hy0 + hb.h
+        if !has_r {
+            ry0 = hy0
+            ry1 = hy1
+            has_r = true
+        } else {
+            if hy0 > ry0 { ry0 = hy0 }
+            if hy1 < ry1 { ry1 = hy1 }
+        }
+        cur = hb.scroll_host_bidx
+    }
+    *out_y0 = ry0
+    *out_y1 = ry1
+    << has_r
+}
+
+pub fn eng_scroll_container_inplace(boxes $&[]hstyle.AqDomBox, box_idx int, new_scroll_top int) bool {
+    if box_idx < 0 || box_idx >= boxes.len { << false }
+    if !boxes[box_idx].scroll_y_able || boxes[box_idx].scroll_max_y <= 0 { << false }
+    old_st := boxes[box_idx].scroll_top
+    clamped := hcore.aq_clamp_i(new_scroll_top, 0, boxes[box_idx].scroll_max_y)
+    boxes[box_idx].scroll_top = clamped
+    << clamped != old_st
+}
+
+fn eng_push_unique_key(keys $&[]int, last_k $&int, k int) {
+    if k == *last_k { << }
+    *last_k = k
+    for i in 0:keys.len {
+        if keys[i] == k { << }
+    }
+    keys.push(k)
+}
+
+fn eng_collect_paint_keys(
+    boxes &[]hstyle.AqDomBox,
+    bars &[]hstyle.AqDomBar,
+    imgs &[]hstyle.AqDomImg,
+    lines &[]hstyle.AqDomLine
+) []int {
+    $keys := []int{}
+    $last_k := -999999999
+    for i in 0:boxes.len {
+        eng_push_unique_key($&keys, $&last_k, hstyle.br_paint_key(boxes[i].paint_layer, boxes[i].paint_sub))
+    }
+    for i in 0:bars.len {
+        eng_push_unique_key($&keys, $&last_k, hstyle.br_paint_key(bars[i].paint_layer, bars[i].paint_sub))
+    }
+    for i in 0:imgs.len {
+        eng_push_unique_key($&keys, $&last_k, hstyle.br_paint_key(imgs[i].paint_layer, imgs[i].paint_sub))
+    }
+    for i in 0:lines.len {
+        eng_push_unique_key($&keys, $&last_k, hstyle.br_paint_key(lines[i].paint_layer, lines[i].paint_sub))
+    }
+    if keys.len == 0 {
+        keys.push(0)
+        << keys
+    }
+    if keys.len > 1 {
+        for i in 1:keys.len {
+            kv := keys[i]
+            $j := i - 1
+            while j >= 0 && keys[j] > kv {
+                keys[j + 1] = keys[j]
+                j -= 1
+            }
+            keys[j + 1] = kv
+        }
+    }
+    << keys
+}
+
+fn eng_find_wf_stack_idx(wf_fams &[]string, fam &string) int {
+    if fam.len == 0 { << -1 }
+    for i in 0:wf_fams.len {
+        if wf_fams[i] == *fam { << i }
+    }
+    << -1
+}
+
+fn eng_text_width_fam(
+    fstack &font.FontStack,
+    atl $&font.GlyphAtlas,
+    wf_fams &[]string,
+    wf_stacks &[]font.FontStack,
+    fam &string,
+    sz f64,
+    txt &string
+) f64 {
+    wfi := eng_find_wf_stack_idx(wf_fams, fam)
+    if wfi >= 0 && wfi < wf_stacks.len {
+        << hgfx.aq_text_width_fb(&wf_stacks[wfi], fstack, atl, sz, txt)
+    }
+    << hgfx.aq_text_width(fstack, atl, sz, txt)
+}
+
+fn eng_draw_text_span_fam_ex(
     base *raw u32,
     fstack &font.FontStack,
     atl $&font.GlyphAtlas,
-    mfstack &font.FontStack,
-    matl $&font.GlyphAtlas,
-    use_mono bool,
+    wf_fams &[]string,
+    wf_stacks &[]font.FontStack,
+    fam &string,
     tx f64,
     ty f64,
     sz f64,
     fg int,
     alpha int,
     bold bool,
+    italic bool,
+    letter_sp f64,
     txt &string,
     cx0 int,
     cy0 int,
     cx1 int,
     cy1 int
 ) f64 {
-    if use_mono {
-        << hgfx.aq_draw_text_span_clipped(base, mfstack, matl, tx, ty, sz, fg, alpha, bold, txt, cx0, cy0, cx1, cy1)
+    wfi := eng_find_wf_stack_idx(wf_fams, fam)
+    if wfi >= 0 && wfi < wf_stacks.len {
+        << hgfx.aq_draw_text_span_clipped_fb_ex(base, &wf_stacks[wfi], fstack, atl, tx, ty, sz, fg, alpha, bold, italic, letter_sp, txt, cx0, cy0, cx1, cy1)
     }
-    << hgfx.aq_draw_text_span_clipped(base, fstack, atl, tx, ty, sz, fg, alpha, bold, txt, cx0, cy0, cx1, cy1)
+    << hgfx.aq_draw_text_span_clipped_ex(base, fstack, atl, tx, ty, sz, fg, alpha, bold, italic, letter_sp, txt, cx0, cy0, cx1, cy1)
 }
 
-fn eng_text_width_auto(
+fn eng_draw_text_span_affine_fam(
+    base *raw u32,
     fstack &font.FontStack,
     atl $&font.GlyphAtlas,
-    mfstack &font.FontStack,
-    matl $&font.GlyphAtlas,
-    use_mono bool,
+    wf_fams &[]string,
+    wf_stacks &[]font.FontStack,
+    fam &string,
+    lx f64,
+    ly f64,
+    mf &hstyle.BrAnimFrameState,
+    m_tx_scr f64,
+    m_ty_scr f64,
     sz f64,
-    txt &string
+    fg int,
+    alpha int,
+    bold bool,
+    italic bool,
+    letter_sp f64,
+    txt &string,
+    cx0 int,
+    cy0 int,
+    cx1 int,
+    cy1 int
 ) f64 {
-    if use_mono { << hgfx.aq_text_width(mfstack, matl, sz, txt) }
-    << hgfx.aq_text_width(fstack, atl, sz, txt)
+    wfi := eng_find_wf_stack_idx(wf_fams, fam)
+    if wfi >= 0 && wfi < wf_stacks.len {
+        << hgfx.aq_draw_text_span_affine_clipped(base, &wf_stacks[wfi], fstack, atl, lx, ly, mf.m00, mf.m01, mf.m10, mf.m11, m_tx_scr, m_ty_scr, sz, fg, alpha, bold, italic, letter_sp, txt, cx0, cy0, cx1, cy1)
+    }
+    << hgfx.aq_draw_text_span_affine_clipped(base, fstack, fstack, atl, lx, ly, mf.m00, mf.m01, mf.m10, mf.m11, m_tx_scr, m_ty_scr, sz, fg, alpha, bold, italic, letter_sp, txt, cx0, cy0, cx1, cy1)
 }
 
-fn eng_render_line(
+fn eng_compute_item_clip(
+    boxes &[]hstyle.AqDomBox,
+    has_clip bool,
+    cl_x0 int,
+    cl_y0 int,
+    cl_x1 int,
+    cl_y1 int,
+    cl_rad int,
+    scroll_host_bidx int,
+    inner_clip_moves bool,
+    sdy int,
+    hdy int,
+    opts &EngRenderOpts,
+    out_x0 $&int,
+    out_y0 $&int,
+    out_x1 $&int,
+    out_y1 $&int,
+    out_rad $&int
+) {
+    $icx0 := opts.clip_x0
+    $icy0 := opts.clip_y0
+    $icx1 := opts.clip_x1
+    $icy1 := opts.clip_y1
+    $eff_r := 0
+    if has_clip {
+        raw_x0 := opts.origin_x + cl_x0
+        raw_x1 := opts.origin_x + cl_x1
+        clip_hdy := hcore.aq_sel_i(inner_clip_moves, hdy, 0)
+        raw_y0 := opts.origin_y + cl_y0 + sdy - opts.scroll_y - clip_hdy
+        raw_y1 := opts.origin_y + cl_y1 + sdy - opts.scroll_y - clip_hdy
+        if raw_x0 > icx0 { icx0 = raw_x0 }
+        if raw_x1 < icx1 { icx1 = raw_x1 }
+        if raw_y0 > icy0 { icy0 = raw_y0 }
+        if raw_y1 < icy1 { icy1 = raw_y1 }
+        if inner_clip_moves && scroll_host_bidx >= 0 {
+            $hy0 := 0
+            $hy1 := 0
+            if eng_scroll_host_clip_y(boxes, scroll_host_bidx, opts.origin_y, opts.scroll_y, $&hy0, $&hy1) {
+                if hy0 > icy0 { icy0 = hy0 }
+                if hy1 < icy1 { icy1 = hy1 }
+            }
+        }
+        if cl_rad > 0 && icx0 == raw_x0 && icy0 == raw_y0 && icx1 == raw_x1 && icy1 == raw_y1 {
+            eff_r = cl_rad
+        }
+    }
+    *out_x0 = icx0
+    *out_y0 = icy0
+    *out_x1 = icx1
+    *out_y1 = icy1
+    *out_rad = eff_r
+}
+
+fn eng_draw_box_item(
+    base *raw u32,
+    boxes &[]hstyle.AqDomBox,
+    bx &hstyle.AqDomBox,
+    img_cache &[]himg.AqImgCacheEntry,
+    motions &[]hstyle.BrMotionNode,
+    motion_frames &[]hstyle.BrAnimFrameState,
+    opts &EngRenderOpts,
+    canvas_clean $&bool,
+    stats $&EngRenderStats
+) {
+    if bx.h <= 0 || bx.w <= 0 { << }
+    n_mframes := motion_frames.len
+    n_mots := motions.len
+    $anim_dx := 0
+    $anim_dy := 0
+    $eff_alpha := bx.alpha
+    $glow_boost := 0
+    $m_sx := 1.0
+    $m_sy := 1.0
+    $m_rot := 0.0
+    $m_ox := 0.5
+    $m_oy := 0.5
+    $m_has_bg := false
+    $m_bg_rgb := bx.bg
+    $m_bg_a := 255
+    $m_has_bdr := false
+    $m_bdr_rgb := bx.border
+    $m_has_sh := false
+    $m_sh_dx := bx.sh_dx
+    $m_sh_dy := bx.sh_dy
+    $m_sh_blur := bx.sh_blur
+    $m_sh_spr := bx.sh_spread
+    $m_sh_rgb := bx.sh_rgb
+    $m_sh_a := bx.sh_alpha
+    $use_mat := false
+    bx_mid := bx.motion_id
+    if bx_mid >= 0 && bx_mid < n_mframes {
+        mf := &motion_frames[bx_mid]
+        anim_dx += mf.dx
+        anim_dy += mf.dy
+        m_sx = mf.scale_x
+        m_sy = mf.scale_y
+        m_rot = mf.rotate_deg
+        m_ox = mf.ox
+        m_oy = mf.oy
+        use_mat = mf.has_matrix
+        bx_owns := (bx.dom_nid == -2) || (bx.dom_nid >= 0 && bx_mid < n_mots && motions[bx_mid].dom_nid == bx.dom_nid)
+        if bx_owns {
+            eff_alpha = mf.alpha_255
+            if mf.has_bg {
+                m_has_bg = true
+                m_bg_rgb = mf.bg_rgb
+                m_bg_a = mf.bg_a
+            }
+            if mf.has_border {
+                m_has_bdr = true
+                m_bdr_rgb = mf.border_rgb
+            }
+            if mf.has_shadow {
+                m_has_sh = true
+                m_sh_dx = mf.sh_dx
+                m_sh_dy = mf.sh_dy
+                m_sh_blur = mf.sh_blur
+                m_sh_spr = mf.sh_spread
+                m_sh_rgb = mf.sh_rgb
+                m_sh_a = mf.sh_alpha
+            }
+        } else {
+            eff_alpha = hcore.aq_clamp_i(int(f64(bx.alpha) * mf.opacity_ratio + 0.5), 0, 255)
+        }
+    } else if bx.anim_kind != 0 {
+        stats.has_anim = true
+        dur := hcore.aq_max_i(250, bx.anim_ms)
+        $ph := 0.0
+        if dur > 0 { ph = f64(opts.anim_ms % dur) / f64(dur) }
+        wave := 0.5 - 0.5 * math.cos(ph * 6.283185307179586)
+        if bx.anim_kind == 1 {
+            eff_alpha = hcore.aq_clamp_i(int(f64(bx.alpha) * (0.48 + 0.52 * wave) + 0.5), 32, 255)
+        } else if bx.anim_kind == 2 {
+            anim_dy = int((wave - 0.5) * 6.0)
+        } else if bx.anim_kind == 3 {
+            anim_dx = int((wave - 0.5) * 8.0)
+        } else if bx.anim_kind == 4 {
+            glow_boost = int(wave * 34.0 + 0.5)
+        }
+    }
+    if eff_alpha <= 0 { << }
+
+    hdy := eng_scroll_host_dy(boxes, bx.scroll_host_bidx)
+    sdy_b := eng_sticky_dy(bx.sticky_mode, bx.sticky_top, bx.sticky_orig_y, bx.sticky_max_y, opts.scroll_y)
+    $icx0 := 0
+    $icy0 := 0
+    $icx1 := 0
+    $icy1 := 0
+    $eff_clip_rad := 0
+    eng_compute_item_clip(boxes, bx.has_clip, bx.clip_x0, bx.clip_y0, bx.clip_x1, bx.clip_y1, bx.clip_radius, bx.scroll_host_bidx, bx.inner_clip_moves, sdy_b, hdy, opts, $&icx0, $&icy0, $&icx1, $&icy1, $&eff_clip_rad)
+
+    bw_f := f64(bx.w) * m_sx
+    bh_f := f64(bx.h) * m_sy
+    $rx_f := 0.0
+    $ry_f := 0.0
+    $cx_f := 0.0
+    $cy_f := 0.0
+    if use_mat && bx_mid >= 0 && bx_mid < n_mframes {
+        mf := &motion_frames[bx_mid]
+        $tcx := 0.0
+        $tcy := 0.0
+        hstyle.br_motion_transform_pt(mf, f64(bx.x) + f64(bx.w) * 0.5, f64(bx.y) + f64(bx.h) * 0.5, $&tcx, $&tcy)
+        cx_f = f64(opts.origin_x) + tcx
+        cy_f = f64(opts.origin_y + sdy_b - opts.scroll_y - hdy) + tcy
+        rx_f = cx_f - bw_f * 0.5
+        ry_f = cy_f - bh_f * 0.5
+    } else {
+        px0_raw := opts.origin_x + bx.x + anim_dx
+        sy := opts.origin_y + bx.y + sdy_b + anim_dy - opts.scroll_y - hdy
+        rx_f = f64(px0_raw) + f64(bx.w) * m_ox - bw_f * m_ox
+        ry_f = f64(sy) + f64(bx.h) * m_oy - bh_f * m_oy
+        cx_f = rx_f + bw_f * 0.5
+        cy_f = ry_f + bh_f * 0.5
+    }
+
+    has_rot := math.abs(m_rot) > 0.08
+    rot_pad := hcore.aq_sel_i(has_rot, hcore.aq_max_i(bx.w, bx.h) / 2 + 4, 2)
+    $x_pad_l := rot_pad
+    $x_pad_r := rot_pad
+    if bx.has_shadow || m_has_sh || glow_boost > 0 {
+        s_dx_c := hcore.aq_sel_i(m_has_sh, m_sh_dx, hcore.aq_sel_i(bx.has_shadow, bx.sh_dx, 0))
+        s_bl_c := hcore.aq_clamp_i(hcore.aq_sel_i(m_has_sh, m_sh_blur, hcore.aq_sel_i(bx.has_shadow, bx.sh_blur, 10)) + glow_boost / 4, 0, 64)
+        s_sp_c := hcore.aq_sel_i(m_has_sh, m_sh_spr, bx.sh_spread)
+        sh_ext := s_bl_c + s_sp_c + 4
+        x_pad_l = hcore.aq_max_i(x_pad_l, sh_ext - s_dx_c)
+        x_pad_r = hcore.aq_max_i(x_pad_r, sh_ext + s_dx_c)
+    }
+    if !(icx1 > icx0 && icy1 > icy0 && int(ry_f + bh_f) + rot_pad >= icy0 && int(ry_f) - rot_pad < icy1 && int(rx_f + bw_f) + x_pad_r >= icx0 && int(rx_f) - x_pad_l < icx1) {
+        <<
+    }
+    cy0 := hcore.aq_max_i(icy0, int(ry_f) - rot_pad)
+    cy1 := hcore.aq_min_i(icy1, int(ry_f + bh_f) + rot_pad)
+    if cy1 <= cy0 { << }
+
+    stats.vis_boxes += 1
+    px0 := int(rx_f + 0.5)
+    sy_r := int(ry_f + 0.5)
+    bw_r := hcore.aq_max_i(1, int(bw_f + 0.5))
+    bh_r := hcore.aq_max_i(1, int(bh_f + 0.5))
+    draw_bg_rgb := hcore.aq_sel_i(m_has_bg, m_bg_rgb, bx.bg)
+    draw_bg_a := hcore.aq_sel_i(m_has_bg, hcore.aq_clamp_i((eff_alpha * m_bg_a) / 255, 0, 255), eff_alpha)
+    if (bx_mid >= 0 && bx_mid < n_mframes && motion_frames[bx_mid].is_active) || bx.anim_kind != 0 {
+        bx_pad := rot_pad + hcore.aq_max_i(16, hcore.aq_sel_i(bx.has_shadow || m_has_sh, hcore.aq_max_i(bx.sh_blur, m_sh_blur) + 16, 8))
+        ay0_b := int(ry_f) - bx_pad
+        ay1_b := int(ry_f + bh_f) + bx_pad
+        if ay0_b < stats.ad_y0 { stats.ad_y0 = ay0_b }
+        if ay1_b > stats.ad_y1 { stats.ad_y1 = ay1_b }
+    }
+    if bx.has_shadow || m_has_sh || glow_boost > 0 {
+        sh_r := f64(bx.radius) * math.min(m_sx, m_sy)
+        s_dx := hcore.aq_sel_i(m_has_sh, m_sh_dx, bx.sh_dx)
+        s_dy := hcore.aq_sel_i(m_has_sh, m_sh_dy, hcore.aq_sel_i(bx.has_shadow, bx.sh_dy, 0))
+        s_blur := hcore.aq_clamp_i(hcore.aq_sel_i(m_has_sh, m_sh_blur, hcore.aq_sel_i(bx.has_shadow, bx.sh_blur, 10)) + glow_boost / 4, 0, 64)
+        s_spr := hcore.aq_sel_i(m_has_sh, m_sh_spr, bx.sh_spread)
+        s_rgb := hcore.aq_sel_i(m_has_sh, m_sh_rgb, hcore.aq_sel_i(bx.has_shadow, bx.sh_rgb, hcore.aq_sel_i(bx.has_border_l, bx.border_l, 0x38BDF8)))
+        raw_sha := hcore.aq_sel_i(m_has_sh, m_sh_a, bx.sh_alpha)
+        s_base_a := hcore.aq_clamp_i(hcore.aq_sel_i(raw_sha > 0, raw_sha, 44) + glow_boost, 0, 220)
+        opaque_cov := (bx.has_bg || (m_has_bg && m_bg_a >= 255)) && draw_bg_a >= 255 && !has_rot && bx.grad_kind != 2
+        if s_base_a > 0 {
+            hgfx.aq_box_shadow_clipped(base, rx_f, ry_f, bw_f, bh_f, sh_r, s_dx, s_dy, s_blur, s_spr, s_rgb, s_base_a, eff_alpha, opaque_cov, icx0, icy0, icx1, icy1)
+            *canvas_clean = false
+        }
+    }
+    if (bx.has_bg || (m_has_bg && m_bg_a > 0)) && draw_bg_a > 0 {
+        box_r := f64(bx.radius) * math.min(m_sx, m_sy)
+        if has_rot && !bx.has_grad2 {
+            hgfx.aq_fill_rrect_rotated_clipped(base, cx_f, cy_f, bw_f, bh_f, box_r, m_rot, draw_bg_rgb, draw_bg_a, icx0, icy0, icx1, icy1)
+            *canvas_clean = false
+        } else if bx.has_grad2 {
+            *canvas_clean = false
+            if bx.grad_kind == 2 {
+                outer_c := hcore.aq_sel_i(bx.has_grad3, bx.bg_grad3, bx.bg_grad2)
+                hgfx.aq_fill_rrect_clipped(base, rx_f, ry_f, bw_f, bh_f, box_r, outer_c, draw_bg_a, icx0, icy0, icx1, icy1)
+                for gi in 1:7 {
+                    t := f64(gi) / 6.0
+                    ix := (bw_r * gi) / 14
+                    iy := (bh_r * gi) / 14
+                    iw := bw_r - ix * 2
+                    ih := bh_r - iy * 2
+                    if iw > 2 && ih > 2 {
+                        $col_g := draw_bg_rgb
+                        if bx.has_grad3 {
+                            if t < 0.5 { col_g = hcore.aq_lerp_rgb(bx.bg_grad3, bx.bg_grad2, t * 2.0) }
+                            else { col_g = hcore.aq_lerp_rgb(bx.bg_grad2, draw_bg_rgb, (t - 0.5) * 2.0) }
+                        } else {
+                            col_g = hcore.aq_lerp_rgb(bx.bg_grad2, draw_bg_rgb, t)
+                        }
+                        hgfx.aq_fill_rrect_clipped(base, rx_f + f64(ix), ry_f + f64(iy), f64(iw), f64(ih), math.max(0.0, box_r * (1.0 - t * 0.6)), col_g, draw_bg_a, icx0, icy0, icx1, icy1)
+                    }
+                }
+            } else {
+                hgfx.aq_fill_rrect_grad_ex_clipped(base, rx_f, ry_f, bw_f, bh_f, box_r, draw_bg_rgb, bx.bg_grad2, bx.bg_grad3, bx.has_grad3, bx.grad_angle, draw_bg_a, icx0, icy0, icx1, icy1)
+            }
+        } else if !(*canvas_clean && bx.paint_layer == 0 && bx.paint_sub == 0 && draw_bg_a >= 255 && draw_bg_rgb == opts.page_bg && box_r <= 0.5 && eff_clip_rad <= 0) {
+            if eff_clip_rad > 0 {
+                hgfx.aq_fill_rrect_clipped_rc(base, rx_f, ry_f, bw_f, bh_f, box_r, draw_bg_rgb, draw_bg_a, icx0, icy0, icx1, icy1, eff_clip_rad)
+            } else {
+                hgfx.aq_fill_rrect_clipped(base, rx_f, ry_f, bw_f, bh_f, box_r, draw_bg_rgb, draw_bg_a, icx0, icy0, icx1, icy1)
+            }
+            *canvas_clean = false
+        }
+    }
+    if bx.has_rad_glow && bx.rad_glow_alpha > 0 {
+        glow_h := hcore.aq_min_i(bh_r, 540)
+        if sy_r + glow_h > icy0 && sy_r - glow_h < icy1 {
+            hgfx.aq_fill_radial_glow_clipped(base, rx_f, ry_f, bw_f, glow_h, bx.rad_glow_rgb, bx.rad_glow_alpha, eff_alpha, icx0, icy0, icx1, icy1)
+            *canvas_clean = false
+        }
+    }
+    if bx.has_dot_grid && bx.dot_grid_alpha > 0 {
+        st := hcore.aq_clamp_i(bx.dot_grid_step, 8, 64)
+        dot_a := hcore.aq_clamp_i((bx.dot_grid_alpha * eff_alpha) / 255, 1, 96)
+        gx_s := hcore.aq_max_i(icx0, px0)
+        gx_e := hcore.aq_min_i(icx1, px0 + bw_r)
+        gy_s := hcore.aq_max_i(icy0, sy_r)
+        gy_e := hcore.aq_min_i(icy1, sy_r + bh_r)
+        if st > 0 && dot_a >= 1 && gx_s < gx_e && gy_s < gy_e {
+            *canvas_clean = false
+            $ox := ((gx_s - px0) / st) * st + px0 + st / 2
+            if ox < gx_s { ox += st }
+            $oy := ((gy_s - sy_r) / st) * st + sy_r + st / 2
+            if oy < gy_s { oy += st }
+            $gy_d := oy
+            dpr_dot := hplat.aq_fb_dpr()
+            phys_w_dot := hplat.aq_fb_phys_w()
+            while gy_d < gy_e {
+                $py_o := 0
+                while py_o < dpr_dot {
+                    row_d := (gy_d * dpr_dot + py_o) * phys_w_dot
+                    $gx_d := ox
+                    while gx_d < gx_e {
+                        $px_o := 0
+                        while px_o < dpr_dot {
+                            hgfx.aq_blend_at(base, row_d + gx_d * dpr_dot + px_o, bx.dot_grid_rgb, dot_a)
+                            px_o += 1
+                        }
+                        gx_d += st
+                    }
+                    py_o += 1
+                }
+                gy_d += st
+            }
+        }
+    }
+    if bx.bg_img_cidx >= 0 && bx.bg_img_cidx < img_cache.len && bx.bg_img_w > 0 && bx.bg_img_h > 0 && eff_alpha > 0 {
+        bgi_c := bx.bg_img_cidx
+        if img_cache[bgi_c].ok {
+            bg_cx0 := hcore.aq_max_i(icx0, px0)
+            bg_cy0 := hcore.aq_max_i(icy0, sy_r)
+            bg_cx1 := hcore.aq_min_i(icx1, px0 + bw_r)
+            bg_cy1 := hcore.aq_min_i(icy1, sy_r + bh_r)
+            if bg_cx0 < bg_cx1 && bg_cy0 < bg_cy1 {
+                bg_dw0 := f64(bx.bg_img_w)
+                bg_dh0 := f64(bx.bg_img_h)
+                bg_dws := bg_dw0 * m_sx
+                bg_dhs := bg_dh0 * m_sy
+                $bg_rx := 0.0
+                $bg_ry := 0.0
+                if use_mat && bx_mid >= 0 && bx_mid < n_mframes {
+                    mf := &motion_frames[bx_mid]
+                    $tcx_b := 0.0
+                    $tcy_b := 0.0
+                    hstyle.br_motion_transform_pt(mf, f64(bx.bg_img_x) + bg_dw0 * 0.5, f64(bx.bg_img_y) + bg_dh0 * 0.5, $&tcx_b, $&tcy_b)
+                    bg_rx = f64(opts.origin_x) + tcx_b - bg_dws * 0.5
+                    bg_ry = f64(opts.origin_y + sdy_b - opts.scroll_y - hdy) + tcy_b - bg_dhs * 0.5
+                } else {
+                    bg_rx = f64(opts.origin_x + bx.bg_img_x + anim_dx) + bg_dw0 * m_ox - bg_dws * m_ox
+                    bg_ry = f64(opts.origin_y + bx.bg_img_y + sdy_b + anim_dy - opts.scroll_y - hdy) + bg_dh0 * m_oy - bg_dhs * m_oy
+                }
+                if !has_rot && (bx.bg_repeat == 2 || bx.bg_repeat == 3 || bx.bg_repeat == 4) {
+                    himg.aq_blit_rgba_tiled_clipped(
+                        base, &img_cache[bgi_c].pixels, img_cache[bgi_c].w, img_cache[bgi_c].h,
+                        px0, sy_r, bw_r, bh_r,
+                        int(bg_rx + 0.5), int(bg_ry + 0.5), bx.bg_img_w, bx.bg_img_h,
+                        bx.bg_repeat, bx.radius, eff_alpha,
+                        icx0, icy0, icx1, icy1, eff_clip_rad
+                    )
+                } else {
+                    himg.aq_blit_rgba_sprite_transformed_clipped_rc(
+                        base,
+                        &img_cache[bgi_c].pixels,
+                        img_cache[bgi_c].w,
+                        img_cache[bgi_c].h,
+                        bg_rx + bg_dws * 0.5,
+                        bg_ry + bg_dhs * 0.5,
+                        bg_dws,
+                        bg_dhs,
+                        m_rot,
+                        eff_alpha,
+                        bg_cx0,
+                        bg_cy0,
+                        bg_cx1,
+                        bg_cy1,
+                        bx.radius,
+                        img_cache[bgi_c].is_opaque,
+                        eff_clip_rad
+                    )
+                }
+                *canvas_clean = false
+            }
+        }
+    }
+    bdr_a := hcore.aq_clamp_i((220 * eff_alpha) / 255 + glow_boost, 16, 255)
+    acc_a := hcore.aq_clamp_i(eff_alpha, 24, 255)
+    draw_bdr_rgb := hcore.aq_sel_i(m_has_bdr, m_bdr_rgb, bx.border)
+    bw_t_px := hcore.aq_sel_i((bx.border_widths & 15) > 0, bx.border_widths & 15, 1)
+    bw_l_px := hcore.aq_sel_i(((bx.border_widths >> 4) & 15) > 0, (bx.border_widths >> 4) & 15, 3)
+    bw_b_px := hcore.aq_sel_i(((bx.border_widths >> 8) & 15) > 0, (bx.border_widths >> 8) & 15, 1)
+    bw_r_px := hcore.aq_sel_i(((bx.border_widths >> 12) & 15) > 0, (bx.border_widths >> 12) & 15, 1)
+    dim_diff := hcore.aq_sel_i(bx.w > bx.h, bx.w - bx.h, bx.h - bx.w)
+    is_spinner := bx.has_border && bx.has_border_t && bx.w >= 8 && bx.h >= 8 && bx.radius >= hcore.aq_min_i(bx.w, bx.h) / 2 - 1 && dim_diff <= 4
+    if is_spinner && bx_mid >= 0 {
+        *canvas_clean = false
+        hgfx.aq_stroke_spinner_ring_clipped(
+            base, cx_f, cy_f, math.min(bw_f, bh_f) * 0.5, f64(bw_t_px),
+            draw_bdr_rgb, bx.border_t, m_rot, bdr_a, icx0, icy0, icx1, icy1
+        )
+    } else if has_rot {
+        if bx.has_border || m_has_bdr {
+            *canvas_clean = false
+            hgfx.aq_stroke_rrect_rotated_clipped(
+                base, cx_f, cy_f, bw_f, bh_f, f64(bx.radius) * math.min(m_sx, m_sy), f64(bw_t_px), m_rot,
+                draw_bdr_rgb, bdr_a, icx0, icy0, icx1, icy1
+            )
+        }
+    } else {
+        if bx.has_border || m_has_bdr {
+            *canvas_clean = false
+            if bx.border_dashed {
+                $dx := px0
+                while dx < px0 + bw_r {
+                    seg := hcore.aq_min_i(6, px0 + bw_r - dx)
+                    if sy_r >= icy0 && sy_r < icy1 { hgfx.aq_fill_rrect_clipped(base, f64(dx), f64(sy_r), f64(seg), 1.0, 0.0, draw_bdr_rgb, bdr_a, icx0, icy0, icx1, icy1) }
+                    if sy_r + bh_r - 1 >= icy0 && sy_r + bh_r <= icy1 { hgfx.aq_fill_rrect_clipped(base, f64(dx), f64(sy_r + bh_r - 1), f64(seg), 1.0, 0.0, draw_bdr_rgb, bdr_a, icx0, icy0, icx1, icy1) }
+                    dx += 10
+                }
+                $dy := hcore.aq_max_i(icy0, sy_r)
+                dy_end := hcore.aq_min_i(icy1, sy_r + bh_r)
+                while dy < dy_end {
+                    seg := hcore.aq_min_i(6, dy_end - dy)
+                    hgfx.aq_fill_rrect_clipped(base, f64(px0), f64(dy), 1.0, f64(seg), 0.0, draw_bdr_rgb, bdr_a, icx0, icy0, icx1, icy1)
+                    hgfx.aq_fill_rrect_clipped(base, f64(px0 + bw_r - 1), f64(dy), 1.0, f64(seg), 0.0, draw_bdr_rgb, bdr_a, icx0, icy0, icx1, icy1)
+                    dy += 10
+                }
+            } else if bx.border_dotted {
+                $dx := px0
+                while dx < px0 + bw_r {
+                    if sy_r >= icy0 && sy_r < icy1 { hgfx.aq_fill_rrect_clipped(base, f64(dx), f64(sy_r), 2.0, 1.5, 0.0, draw_bdr_rgb, bdr_a, icx0, icy0, icx1, icy1) }
+                    if sy_r + bh_r - 1 >= icy0 && sy_r + bh_r <= icy1 { hgfx.aq_fill_rrect_clipped(base, f64(dx), f64(sy_r + bh_r - 1), 2.0, 1.5, 0.0, draw_bdr_rgb, bdr_a, icx0, icy0, icx1, icy1) }
+                    dx += 4
+                }
+                $dy := hcore.aq_max_i(icy0, sy_r)
+                dy_end := hcore.aq_min_i(icy1, sy_r + bh_r)
+                while dy < dy_end {
+                    hgfx.aq_fill_rrect_clipped(base, f64(px0), f64(dy), 1.5, 2.0, 0.0, draw_bdr_rgb, bdr_a, icx0, icy0, icx1, icy1)
+                    hgfx.aq_fill_rrect_clipped(base, f64(px0 + bw_r - 1), f64(dy), 1.5, 2.0, 0.0, draw_bdr_rgb, bdr_a, icx0, icy0, icx1, icy1)
+                    dy += 4
+                }
+            } else {
+                hgfx.aq_stroke_rrect_clipped(base, rx_f, ry_f, bw_f, bh_f, f64(bx.radius) * math.min(m_sx, m_sy), f64(bw_t_px), draw_bdr_rgb, bdr_a, icx0, icy0, icx1, icy1)
+            }
+        }
+        if bx.has_border_t {
+            bt_ins := hcore.aq_min_i(bx.radius / 2, 4)
+            hgfx.aq_fill_rrect_clipped(base, rx_f + f64(bt_ins), ry_f, f64(hcore.aq_max_i(4, bw_r - bt_ins * 2)), f64(bw_t_px), hstyle.br_sel_f(bw_t_px >= 2, 1.5, 0.0), bx.border_t, acc_a, icx0, icy0, icx1, icy1)
+            *canvas_clean = false
+        }
+        if bx.has_border_l {
+            bl_ins := hcore.aq_min_i(bx.radius / 2, 4)
+            hgfx.aq_fill_rrect_clipped(base, rx_f, ry_f + f64(bl_ins), f64(bw_l_px), f64(hcore.aq_max_i(4, bh_r - bl_ins * 2)), hstyle.br_sel_f(bw_l_px >= 2, 1.5, 0.0), bx.border_l, acc_a, icx0, icy0, icx1, icy1)
+            *canvas_clean = false
+        }
+        if bx.has_border_r {
+            br_ins := hcore.aq_min_i(bx.radius / 2, 4)
+            hgfx.aq_fill_rrect_clipped(base, rx_f + bw_f - f64(bw_r_px), ry_f + f64(br_ins), f64(bw_r_px), f64(hcore.aq_max_i(4, bh_r - br_ins * 2)), hstyle.br_sel_f(bw_r_px >= 2, 1.5, 0.0), bx.border_r, acc_a, icx0, icy0, icx1, icy1)
+            *canvas_clean = false
+        }
+        if bx.has_border_b {
+            bb_ins := hcore.aq_min_i(bx.radius / 2, 4)
+            hgfx.aq_fill_rrect_clipped(base, rx_f + f64(bb_ins), ry_f + bh_f - f64(bw_b_px), f64(hcore.aq_max_i(4, bw_r - bb_ins * 2)), f64(bw_b_px), 0.0, bx.border_b, bdr_a, icx0, icy0, icx1, icy1)
+            *canvas_clean = false
+        }
+    }
+    if !has_rot && bx.scroll_y_able && bx.scroll_max_y > 0 && bw_r >= 24 && bh_r >= 24 && eff_alpha > 0 {
+        sb_track_h := hcore.aq_max_i(8, bh_r - 6)
+        $sb_den1 := hcore.aq_max_i(bh_r + 1, bh_r + bx.scroll_max_y)
+        if sb_den1 <= 0 { sb_den1 = 1 }
+        sb_th_h := hcore.aq_clamp_i((sb_track_h * bh_r) / sb_den1, 14, sb_track_h)
+        sb_span := hcore.aq_max_i(0, sb_track_h - sb_th_h)
+        $sb_den2 := hcore.aq_max_i(1, bx.scroll_max_y)
+        if sb_den2 <= 0 { sb_den2 = 1 }
+        sb_th_y := sy_r + 3 + (sb_span * hcore.aq_clamp_i(bx.scroll_top, 0, bx.scroll_max_y)) / sb_den2
+        sb_x := px0 + bw_r - 6
+        sb_rgb := hcore.aq_sel_i(opts.page_dark, 0xA1A1AA, 0x64748B)
+        sb_a := hcore.aq_clamp_i((120 * eff_alpha) / 255, 16, 200)
+        hgfx.aq_fill_rrect_clipped(base, f64(sb_x), f64(sb_th_y), 4.0, f64(sb_th_h), 2.0, sb_rgb, sb_a, icx0, icy0, icx1, icy1)
+        *canvas_clean = false
+    }
+}
+
+fn eng_draw_bar_item(
+    base *raw u32,
+    boxes &[]hstyle.AqDomBox,
+    br &hstyle.AqDomBar,
+    motion_frames &[]hstyle.BrAnimFrameState,
+    opts &EngRenderOpts,
+    canvas_clean $&bool,
+    stats $&EngRenderStats
+) {
+    if br.w <= 0 || br.h <= 0 { << }
+    $br_dx := 0
+    $br_dy := 0
+    $br_a := 255
+    br_mid := br.motion_id
+    if br_mid >= 0 && br_mid < motion_frames.len {
+        mf_b := &motion_frames[br_mid]
+        br_dx = mf_b.dx
+        br_dy = mf_b.dy
+        br_a = mf_b.alpha_255
+    }
+    if br_a <= 0 { << }
+    hdy := eng_scroll_host_dy(boxes, br.scroll_host_bidx)
+    sdy_br := eng_sticky_dy(br.sticky_mode, br.sticky_top, br.sticky_orig_y, br.sticky_max_y, opts.scroll_y)
+    sy := opts.origin_y + br.y + sdy_br + br_dy - opts.scroll_y - hdy
+    $bcx0 := 0
+    $bcy0 := 0
+    $bcx1 := 0
+    $bcy1 := 0
+    $eff_r := 0
+    eng_compute_item_clip(boxes, br.has_clip, br.clip_x0, br.clip_y0, br.clip_x1, br.clip_y1, br.clip_radius, br.scroll_host_bidx, br.inner_clip_moves, sdy_br, hdy, opts, $&bcx0, $&bcy0, $&bcx1, $&bcy1, $&eff_r)
+    if bcx1 <= bcx0 || bcy1 <= bcy0 || sy + br.h < bcy0 || sy >= bcy1 { << }
+
+    if br_mid >= 0 && br_mid < motion_frames.len && motion_frames[br_mid].is_active {
+        if sy - 4 < stats.ad_y0 { stats.ad_y0 = sy - 4 }
+        if sy + br.h + 4 > stats.ad_y1 { stats.ad_y1 = sy + br.h + 4 }
+    }
+    bx := opts.origin_x + br.x + br_dx
+    trk_a := hcore.aq_clamp_i((235 * br_a) / 255, 1, 255)
+    hgfx.aq_fill_rrect_clipped_rc(base, f64(bx), f64(sy), f64(br.w), f64(br.h), 4.0, br.track_rgb, trk_a, bcx0, bcy0, bcx1, bcy1, eff_r)
+    fw := hcore.aq_clamp_i(int(f64(br.w) * br.pct / 100.0 + 0.5), 4, br.w)
+    hgfx.aq_fill_rrect_clipped_rc(base, f64(bx), f64(sy), f64(fw), f64(br.h), 4.0, br.fill_rgb, br_a, bcx0, bcy0, bcx1, bcy1, eff_r)
+    if br.dom_nid >= 0 {
+        hgfx.aq_fill_circle(base, f64(bx + fw), f64(sy) + f64(br.h) * 0.5, 5.5, 0xFFFFFF, hcore.aq_clamp_i((245 * br_a) / 255, 1, 255))
+    } else if br.parity_pct > 1.0 && br.parity_pct < 99.0 {
+        px_tick := bx + int(f64(br.w) * br.parity_pct / 100.0 + 0.5)
+        hgfx.aq_fill_rrect_clipped(base, f64(px_tick), f64(sy - 2), 1.5, f64(br.h + 4), 0.5, opts.page_fg, hcore.aq_clamp_i((160 * br_a) / 255, 1, 255), bcx0, bcy0, bcx1, bcy1)
+    }
+    *canvas_clean = false
+}
+
+fn eng_draw_img_item(
+    base *raw u32,
+    boxes &[]hstyle.AqDomBox,
+    im &hstyle.AqDomImg,
+    img_cache &[]himg.AqImgCacheEntry,
+    motion_frames &[]hstyle.BrAnimFrameState,
+    opts &EngRenderOpts,
+    canvas_clean $&bool,
+    stats $&EngRenderStats
+) {
+    cidx := im.cache_idx
+    if cidx < 0 || cidx >= img_cache.len || !img_cache[cidx].ok { << }
+    $im_dx := 0
+    $im_dy := 0
+    $im_sx := 1.0
+    $im_sy := 1.0
+    $im_rot := 0.0
+    $im_ox := 0.5
+    $im_oy := 0.5
+    $im_a := 255
+    $use_mat := false
+    im_mid := im.motion_id
+    if im_mid >= 0 && im_mid < motion_frames.len {
+        mf_i := &motion_frames[im_mid]
+        im_dx = mf_i.dx
+        im_dy = mf_i.dy
+        im_sx = mf_i.scale_x
+        im_sy = mf_i.scale_y
+        im_rot = mf_i.rotate_deg
+        im_ox = mf_i.ox
+        im_oy = mf_i.oy
+        im_a = mf_i.alpha_255
+        use_mat = mf_i.has_matrix
+    }
+    if im_a <= 0 { << }
+
+    hdy := eng_scroll_host_dy(boxes, im.scroll_host_bidx)
+    sdy_im := eng_sticky_dy(im.sticky_mode, im.sticky_top, im.sticky_orig_y, im.sticky_max_y, opts.scroll_y)
+    $mcx0 := 0
+    $mcy0 := 0
+    $mcx1 := 0
+    $mcy1 := 0
+    $eff_clip_rad := 0
+    eng_compute_item_clip(boxes, im.has_clip, im.clip_x0, im.clip_y0, im.clip_x1, im.clip_y1, im.clip_radius, im.scroll_host_bidx, im.inner_clip_moves, sdy_im, hdy, opts, $&mcx0, $&mcy0, $&mcx1, $&mcy1, $&eff_clip_rad)
+    if mcx1 <= mcx0 || mcy1 <= mcy0 { << }
+
+    dw0 := f64(hcore.aq_sel_i(im.w > 0, im.w, img_cache[cidx].w))
+    dh0 := f64(hcore.aq_sel_i(im.h > 0, im.h, img_cache[cidx].h))
+    if dw0 <= 0.0 || dh0 <= 0.0 { << }
+    dw_s := dw0 * im_sx
+    dh_s := dh0 * im_sy
+    $cx_i := 0.0
+    $cy_i := 0.0
+    if use_mat && im_mid >= 0 && im_mid < motion_frames.len {
+        mf_i := &motion_frames[im_mid]
+        $tcx := 0.0
+        $tcy := 0.0
+        hstyle.br_motion_transform_pt(mf_i, f64(im.x) + dw0 * 0.5, f64(im.y) + dh0 * 0.5, $&tcx, $&tcy)
+        cx_i = f64(opts.origin_x) + tcx
+        cy_i = f64(opts.origin_y + sdy_im - opts.scroll_y - hdy) + tcy
+    } else {
+        sy := opts.origin_y + im.y + sdy_im + im_dy - opts.scroll_y - hdy
+        ix_raw := f64(opts.origin_x + im.x + im_dx)
+        iy_raw := f64(sy)
+        ox_px := ix_raw + dw0 * im_ox
+        oy_px := iy_raw + dh0 * im_oy
+        cx_i = ox_px - dw_s * im_ox + dw_s * 0.5
+        cy_i = oy_px - dh_s * im_oy + dh_s * 0.5
+    }
+    im_rpad := hcore.aq_sel_i(math.abs(im_rot) > 0.08, int(math.max(dw_s, dh_s) * 0.5) + 4, 2)
+    if int(cy_i + dh_s * 0.5) + im_rpad < mcy0 || int(cy_i - dh_s * 0.5) - im_rpad >= mcy1 || int(cx_i + dw_s * 0.5) + im_rpad < mcx0 || int(cx_i - dw_s * 0.5) - im_rpad >= mcx1 {
+        <<
+    }
+    if im_mid >= 0 && im_mid < motion_frames.len && motion_frames[im_mid].is_active {
+        ay0_i := int(cy_i - dh_s * 0.5) - im_rpad - 4
+        ay1_i := int(cy_i + dh_s * 0.5) + im_rpad + 4
+        if ay0_i < stats.ad_y0 { stats.ad_y0 = ay0_i }
+        if ay1_i > stats.ad_y1 { stats.ad_y1 = ay1_i }
+    }
+    himg.aq_blit_rgba_sprite_transformed_clipped_rc(
+        base,
+        &img_cache[cidx].pixels,
+        img_cache[cidx].w,
+        img_cache[cidx].h,
+        cx_i,
+        cy_i,
+        dw_s,
+        dh_s,
+        im_rot,
+        im_a,
+        mcx0,
+        mcy0,
+        mcx1,
+        mcy1,
+        im.radius,
+        img_cache[cidx].is_opaque,
+        eff_clip_rad
+    )
+    *canvas_clean = false
+}
+
+fn eng_draw_rich_line_ex(
     base *raw u32,
     fstack &font.FontStack,
     atl $&font.GlyphAtlas,
     mfstack &font.FontStack,
     matl $&font.GlyphAtlas,
-    ln $&hstyle.AqDomLine,
-    scroll_y int,
-    page_dark bool,
-    page_fg int,
-    page_bdr int,
-    page_link int,
-    vw int,
-    vh int
+    wf_fams &[]string,
+    wf_stacks &[]font.FontStack,
+    ln &hstyle.AqDomLine,
+    tx_line f64,
+    ty f64,
+    doc_tx_line f64,
+    doc_ty f64,
+    default_fg int,
+    link_c int,
+    hov_href &string,
+    is_mono bool,
+    line_alpha int,
+    mf_opt &hstyle.BrAnimFrameState,
+    use_affine bool,
+    m_tx_scr f64,
+    m_ty_scr f64,
+    cx0 int,
+    cy0 int,
+    cx1 int,
+    cy1 int,
+    out_link_px0 $&[]int,
+    out_link_px1 $&[]int
 ) {
-    sy := ln.y - scroll_y
-    if sy + ln.h < 0 || sy >= vh { << }
-    $cx0 := 0
-    $cy0 := 0
-    $cx1 := vw
-    $cy1 := vh
-    if ln.has_clip {
-        cx0 = hcore.aq_max_i(cx0, ln.clip_x0)
-        cx1 = hcore.aq_min_i(cx1, ln.clip_x1)
-        cy0 = hcore.aq_max_i(cy0, ln.clip_y0 - scroll_y)
-        cy1 = hcore.aq_min_i(cy1, ln.clip_y1 - scroll_y)
-    }
-    if cx1 <= cx0 || cy1 <= cy0 { << }
-
-    if ln.box_pos > 0 && ln.has_bg {
-        rad := hstyle.br_sel_f(ln.box_pos == 1, f64(ln.radius), 0.0)
-        hgfx.aq_fill_rrect_clipped(base, f64(ln.x), f64(sy), f64(ln.w), f64(ln.h), rad, ln.box_bg, 245, cx0, cy0, cx1, cy1)
-        if ln.has_border && ln.box_pos == 1 {
-            hgfx.aq_stroke_rrect_clipped(base, f64(ln.x), f64(sy), f64(ln.w), f64(ln.h), f64(ln.radius), 1.0, ln.box_border, 220, cx0, cy0, cx1, cy1)
-        }
-    }
-
-    if ln.kind == hcore.BR_LINE_HR {
-        hy := sy + ln.h / 2
-        if hy >= cy0 && hy < cy1 {
-            hgfx.aq_fill_rrect_clipped(base, f64(ln.x), f64(hy), f64(ln.w), 1.0, 0.0, page_bdr, 220, cx0, cy0, cx1, cy1)
-        }
-        <<
-    }
-
+    if line_alpha <= 0 { << }
     txt := &ln.text
-    if txt.len == 0 { << }
+    n := txt.len
+    if n == 0 { << }
+    eff_la := hcore.aq_clamp_i(line_alpha, 0, 255)
+    sh_a := hcore.aq_clamp_i((120 * eff_la) / 255, 0, 255)
+    ul_a := hcore.aq_clamp_i((210 * eff_la) / 255, 0, 255)
+    ul_lk_a := hcore.aq_clamp_i((220 * eff_la) / 255, 0, 255)
+    pill_bg_a := hcore.aq_clamp_i((238 * eff_la) / 255, 0, 255)
+    pill_bdr_a := hcore.aq_clamp_i((220 * eff_la) / 255, 0, 255)
+    deco := ln.text_deco & 3
+    line_mono := is_mono || ((ln.text_deco & 16) != 0)
+    line_shadow := (ln.text_deco & 32) != 0
+    line_lsp := f64(ln.letter_sp)
 
-    is_mono := ln.kind == hcore.BR_LINE_CODE || ((ln.text_deco & 16) != 0)
-    $tx_line := ln.x + ln.x_pad
-    if ln.align == 1 || ln.align == 2 {
-        tw := int(eng_text_width_auto(fstack, atl, mfstack, matl, is_mono, ln.font_sz, txt) + 0.5)
-        avail := ln.w - ln.x_pad - ln.r_pad
-        if ln.align == 1 {
-            tx_line = ln.x + ln.x_pad + hcore.aq_max_i(0, (avail - tw) / 2)
-        } else {
-            tx_line = ln.x + ln.x_pad + hcore.aq_max_i(0, avail - tw)
-        }
-    }
-
-    $txt_fg := page_fg
-    if ln.has_fg { txt_fg = ln.fg }
-    else if ln.kind == hcore.BR_LINE_H1 { txt_fg = hcore.aq_sel_i(page_dark, 0xFFFFFF, 0x09090B) }
-    else if ln.kind == hcore.BR_LINE_H2 { txt_fg = hcore.aq_sel_i(page_dark, hcore.XU_SKY, 0x0F172A) }
-    else if ln.kind == hcore.BR_LINE_CODE { txt_fg = hcore.aq_sel_i(page_dark, hcore.XU_MINT, 0x0F172A) }
-
-    ty := f64(sy + (ln.h - int(ln.font_sz * 1.25)) / 2)
-    $cur_x := f64(tx_line)
-
-    if ln.spans.len == 0 && ln.links.len == 0 {
-        _ := eng_draw_text_auto(base, fstack, atl, mfstack, matl, is_mono, cur_x, ty, ln.font_sz, txt_fg, 255, ln.bold, txt, cx0, cy0, cx1, cy1)
-        <<
-    }
-
-    $pos := 0
-    $si := 0
-    $ki := 0
-    while pos < txt.len {
-        while si < ln.spans.len && ln.spans[si].x1 <= pos { si += 1 }
-        while ki < ln.links.len && ln.links[ki].x1 <= pos { ki += 1 }
-        $next := txt.len
-        $seg_fg := txt_fg
-        $seg_bold := ln.bold
-        $seg_mono := is_mono
-        $seg_bg := 0
-        $seg_has_bg := false
-        $is_link := false
-        $link_idx := -1
-        if si < ln.spans.len {
-            sp := &ln.spans[si]
-            if pos < sp.x0 {
-                if sp.x0 < next { next = sp.x0 }
+    if ln.links.len == 0 && ln.spans.len == 0 {
+        $end_x := tx_line
+        if use_affine {
+            if line_mono {
+                end_x = hgfx.aq_draw_text_span_affine_clipped(base, mfstack, mfstack, matl, doc_tx_line, doc_ty, mf_opt.m00, mf_opt.m01, mf_opt.m10, mf_opt.m11, m_tx_scr, m_ty_scr, ln.font_sz, default_fg, eff_la, ln.bold, ln.is_italic, line_lsp, txt, cx0, cy0, cx1, cy1)
             } else {
-                if sp.x1 < next { next = sp.x1 }
-                if sp.has_fg { seg_fg = sp.fg }
-                if sp.bold { seg_bold = true }
-                if sp.is_mono { seg_mono = true }
-                if sp.has_bg {
-                    seg_bg = sp.bg
-                    seg_has_bg = true
+                end_x = eng_draw_text_span_affine_fam(base, fstack, atl, wf_fams, wf_stacks, &ln.font_fam, doc_tx_line, doc_ty, mf_opt, m_tx_scr, m_ty_scr, ln.font_sz, default_fg, eff_la, ln.bold, ln.is_italic, line_lsp, txt, cx0, cy0, cx1, cy1)
+            }
+            <<
+        }
+        if line_mono {
+            if line_shadow {
+                _ := hgfx.aq_draw_text_span_clipped_ex(base, mfstack, matl, tx_line + 1.0, ty + 1.0, ln.font_sz, 0x000000, sh_a, ln.bold, ln.is_italic, line_lsp, txt, cx0, cy0, cx1, cy1)
+            }
+            end_x = hgfx.aq_draw_text_span_clipped_ex(base, mfstack, matl, tx_line, ty, ln.font_sz, default_fg, eff_la, ln.bold, ln.is_italic, line_lsp, txt, cx0, cy0, cx1, cy1)
+        } else {
+            if line_shadow {
+                _ := eng_draw_text_span_fam_ex(base, fstack, atl, wf_fams, wf_stacks, &ln.font_fam, tx_line + 1.0, ty + 1.0, ln.font_sz, 0x000000, sh_a, ln.bold, ln.is_italic, line_lsp, txt, cx0, cy0, cx1, cy1)
+            }
+            end_x = eng_draw_text_span_fam_ex(base, fstack, atl, wf_fams, wf_stacks, &ln.font_fam, tx_line, ty, ln.font_sz, default_fg, eff_la, ln.bold, ln.is_italic, line_lsp, txt, cx0, cy0, cx1, cy1)
+        }
+        w_fast := end_x - tx_line
+        if w_fast > 0.0 {
+            if deco == 1 {
+                ul_y := int(ty) + int(ln.font_sz) + 2
+                if ul_y >= cy0 && ul_y < cy1 {
+                    hgfx.aq_fill_rrect_clipped(base, tx_line, f64(ul_y), w_fast, 1.0, 0.0, default_fg, ul_a, cx0, cy0, cx1, cy1)
+                }
+            } else if deco == 2 {
+                st_y := int(ty) + int(ln.font_sz * 0.56)
+                if st_y >= cy0 && st_y < cy1 {
+                    hgfx.aq_fill_rrect_clipped(base, tx_line, f64(st_y), w_fast, 1.2, 0.0, default_fg, ul_a, cx0, cy0, cx1, cy1)
                 }
             }
         }
-        if ki < ln.links.len {
-            lk := &ln.links[ki]
-            if pos < lk.x0 {
-                if lk.x0 < next { next = lk.x0 }
-            } else {
-                if lk.x1 < next { next = lk.x1 }
-                is_link = true
-                link_idx = ki
-                if !seg_has_bg { seg_fg = page_link }
-            }
-        }
-        if next <= pos { next = txt.len }
-        sub := (*txt)[pos:next]
-        $draw_w := 0.0
-        if seg_has_bg {
-            w0 := eng_text_width_auto(fstack, atl, mfstack, matl, seg_mono, ln.font_sz, &sub)
-            hgfx.aq_fill_rrect_clipped(base, cur_x, ty - 2.0, w0 + 4.0, ln.font_sz + 4.0, 4.0, seg_bg, 238, cx0, cy0, cx1, cy1)
-            cur_x += 2.0
-            draw_w = eng_draw_text_auto(base, fstack, atl, mfstack, matl, seg_mono, cur_x, ty, ln.font_sz, seg_fg, 255, seg_bold, &sub, cx0, cy0, cx1, cy1)
-            cur_x += 2.0
-        } else {
-            draw_w = eng_draw_text_auto(base, fstack, atl, mfstack, matl, seg_mono, cur_x, ty, ln.font_sz, seg_fg, 255, seg_bold, &sub, cx0, cy0, cx1, cy1)
-        }
-        if is_link {
-            hgfx.aq_fill_rrect_clipped(base, cur_x, ty + ln.font_sz + 1.0, math.max(1.0, draw_w), 1.0, 0.0, seg_fg, 210, cx0, cy0, cx1, cy1)
-            if link_idx >= 0 && link_idx < ln.links.len {
-                ln.links[link_idx].px0 = int(cur_x) - tx_line
-                ln.links[link_idx].px1 = int(cur_x + draw_w) - tx_line
-            }
-        }
-        cur_x += draw_w
-        pos = next
+        <<
     }
+
+    if ln.links.len == 1 && ln.spans.len == 0 && ln.links[0].x0 == 0 && ln.links[0].x1 >= n {
+        lk0 := &ln.links[0]
+        seg_hov := (*hov_href).len > 0 && *hov_href == lk0.href
+        is_ctrl_lk := hcore.aq_starts_with(&lk0.href, "xjs-input:") || hcore.aq_starts_with(&lk0.href, "xjs-click:")
+        is_btn_or_nav := ln.kind == hcore.BR_LINE_BTN_PRI || ln.kind == hcore.BR_LINE_BTN_GHOST || ln.kind == hcore.BR_LINE_NAV_TAB || is_ctrl_lk
+        has_css_fg := ln.has_fg
+        seg_fg := hcore.aq_sel_i(seg_hov && !is_btn_or_nav, hcore.XU_BRAND_GLOW, hcore.aq_sel_i(is_btn_or_nav || has_css_fg, default_fg, link_c))
+        seg_bold := hcore.aq_sel_i(is_btn_or_nav || has_css_fg, hcore.aq_sel_i(ln.bold, 1, 0), 1) != 0
+        $end_x := tx_line
+        if use_affine {
+            if line_mono {
+                end_x = hgfx.aq_draw_text_span_affine_clipped(base, mfstack, mfstack, matl, doc_tx_line, doc_ty, mf_opt.m00, mf_opt.m01, mf_opt.m10, mf_opt.m11, m_tx_scr, m_ty_scr, ln.font_sz, seg_fg, eff_la, seg_bold, ln.is_italic, line_lsp, txt, cx0, cy0, cx1, cy1)
+            } else {
+                end_x = eng_draw_text_span_affine_fam(base, fstack, atl, wf_fams, wf_stacks, &ln.font_fam, doc_tx_line, doc_ty, mf_opt, m_tx_scr, m_ty_scr, ln.font_sz, seg_fg, eff_la, seg_bold, ln.is_italic, line_lsp, txt, cx0, cy0, cx1, cy1)
+            }
+            if lk0.px1 <= lk0.px0 {
+                out_link_px0.push(int(tx_line))
+                out_link_px1.push(int(tx_line + eng_text_width_fam(fstack, atl, wf_fams, wf_stacks, &ln.font_fam, ln.font_sz, txt)))
+            }
+            <<
+        }
+        if line_mono {
+            if line_shadow {
+                _ := hgfx.aq_draw_text_span_clipped_ex(base, mfstack, matl, tx_line + 1.0, ty + 1.0, ln.font_sz, 0x000000, sh_a, seg_bold, ln.is_italic, line_lsp, txt, cx0, cy0, cx1, cy1)
+            }
+            end_x = hgfx.aq_draw_text_span_clipped_ex(base, mfstack, matl, tx_line, ty, ln.font_sz, seg_fg, eff_la, seg_bold, ln.is_italic, line_lsp, txt, cx0, cy0, cx1, cy1)
+        } else {
+            if line_shadow {
+                _ := eng_draw_text_span_fam_ex(base, fstack, atl, wf_fams, wf_stacks, &ln.font_fam, tx_line + 1.0, ty + 1.0, ln.font_sz, 0x000000, sh_a, seg_bold, ln.is_italic, line_lsp, txt, cx0, cy0, cx1, cy1)
+            }
+            end_x = eng_draw_text_span_fam_ex(base, fstack, atl, wf_fams, wf_stacks, &ln.font_fam, tx_line, ty, ln.font_sz, seg_fg, eff_la, seg_bold, ln.is_italic, line_lsp, txt, cx0, cy0, cx1, cy1)
+        }
+        if lk0.px1 <= lk0.px0 {
+            out_link_px0.push(int(tx_line))
+            out_link_px1.push(int(end_x))
+        }
+        w_fast := end_x - tx_line
+        if w_fast > 0.0 {
+            $drew_ul := false
+            if !is_btn_or_nav && (deco != 3 || seg_hov) {
+                ul_y := int(ty) + int(ln.font_sz) + 2
+                if ul_y >= cy0 && ul_y < cy1 {
+                    hgfx.aq_fill_rrect_clipped(base, tx_line, f64(ul_y), w_fast, hstyle.br_sel_f(seg_hov, 1.8, 1.0), 0.0, seg_fg, ul_lk_a, cx0, cy0, cx1, cy1)
+                    drew_ul = true
+                }
+            }
+            if deco == 1 && !drew_ul {
+                ul_y := int(ty) + int(ln.font_sz) + 2
+                if ul_y >= cy0 && ul_y < cy1 {
+                    hgfx.aq_fill_rrect_clipped(base, tx_line, f64(ul_y), w_fast, 1.0, 0.0, seg_fg, ul_a, cx0, cy0, cx1, cy1)
+                }
+            } else if deco == 2 {
+                st_y := int(ty) + int(ln.font_sz * 0.56)
+                if st_y >= cy0 && st_y < cy1 {
+                    hgfx.aq_fill_rrect_clipped(base, tx_line, f64(st_y), w_fast, 1.2, 0.0, seg_fg, ul_a, cx0, cy0, cx1, cy1)
+                }
+            }
+        }
+        <<
+    }
+
+    $all_links_cached := true
+    for lki in 0:ln.links.len {
+        if ln.links[lki].px1 <= ln.links[lki].px0 {
+            all_links_cached = false
+            <-
+        }
+    }
+    if !all_links_cached {
+        for lki in 0:ln.links.len {
+            out_link_px0.push(999999)
+            out_link_px1.push(-1)
+        }
+    }
+
+    $pos := 0
+    $cur_x := tx_line
+    $doc_cur_x := doc_tx_line
+    while pos < n {
+        if !use_affine && cur_x > f64(cx1) && (ln.links.len == 0 || all_links_cached) { <- }
+        $next_p := n
+        $seg_fg := default_fg
+        $seg_bg := 0
+        $seg_has_bg := false
+        $seg_bdr := 0
+        $seg_has_bdr := false
+        $seg_pad_x := 0
+        $seg_rad := 0
+        $seg_bold := ln.bold
+        $seg_italic := ln.is_italic
+        $seg_mono := line_mono
+        $seg_deco := deco
+        $seg_fs := ln.font_sz
+        $seg_fam_spi := -1
+        $seg_lk := -1
+        $seg_hov := false
+        $seg_lk_is_ctrl := false
+
+        for lki in 0:ln.links.len {
+            lk := &ln.links[lki]
+            if lk.x0 > pos && lk.x0 < next_p { next_p = lk.x0 }
+            if lk.x1 > pos && lk.x1 < next_p { next_p = lk.x1 }
+            if pos >= lk.x0 && pos < lk.x1 {
+                seg_lk = lki
+                seg_hov = *hov_href == lk.href && (*hov_href).len > 0
+                lk_ctrl := hcore.aq_starts_with(&lk.href, "xjs-input:") || hcore.aq_starts_with(&lk.href, "xjs-click:")
+                seg_lk_is_ctrl = lk_ctrl
+                if !lk_ctrl && ln.kind != hcore.BR_LINE_BTN_PRI && ln.kind != hcore.BR_LINE_BTN_GHOST && ln.kind != hcore.BR_LINE_NAV_TAB {
+                    if seg_hov { seg_fg = hcore.XU_BRAND_GLOW }
+                    else if !ln.has_fg {
+                        seg_fg = link_c
+                        seg_bold = true
+                    }
+                }
+            }
+        }
+        for spi in 0:ln.spans.len {
+            sp := &ln.spans[spi]
+            if sp.x0 > pos && sp.x0 < next_p { next_p = sp.x0 }
+            if sp.x1 > pos && sp.x1 < next_p { next_p = sp.x1 }
+            if pos >= sp.x0 && pos < sp.x1 {
+                if sp.has_fg { seg_fg = sp.fg }
+                if sp.has_bg {
+                    seg_has_bg = true
+                    seg_bg = sp.bg
+                }
+                if sp.has_border {
+                    seg_has_bdr = true
+                    seg_bdr = sp.border
+                }
+                if sp.pad_x > seg_pad_x { seg_pad_x = sp.pad_x }
+                if sp.radius > seg_rad { seg_rad = sp.radius }
+                if sp.bold { seg_bold = true }
+                if sp.is_italic { seg_italic = true }
+                if sp.is_mono { seg_mono = true }
+                if (sp.text_deco & 3) != 0 { seg_deco = sp.text_deco & 3 }
+                if sp.font_sz > 0.0 { seg_fs = sp.font_sz }
+                if sp.font_fam.len > 0 { seg_fam_spi = spi }
+            }
+        }
+
+        s0 := hstyle.br_utf8_safe_cut(txt, pos)
+        $s1 := hstyle.br_utf8_safe_cut(txt, hcore.aq_clamp_i(next_p, s0 + 1, n))
+        if s1 <= s0 { s1 = hcore.aq_min_i(n, s0 + 1) }
+        sub := (*txt)[s0:s1]
+
+        draw_x := cur_x + f64(seg_pad_x)
+        seg_ty := ty + (ln.font_sz - seg_fs) * 0.80
+        pill_off := hstyle.br_sel_f(seg_pad_x > 0, 0.0, 2.0)
+        pill_pad := f64(hcore.aq_sel_i(seg_pad_x > 0, seg_pad_x * 2, 4))
+        rad_p := f64(hcore.aq_sel_i(seg_rad > 0, seg_rad, 4))
+        $next_x := draw_x
+        if use_affine {
+            doc_draw_x := doc_cur_x + f64(seg_pad_x)
+            doc_seg_ty := doc_ty + (ln.font_sz - seg_fs) * 0.80
+            $aff_end := doc_draw_x
+            if seg_mono {
+                aff_end = hgfx.aq_draw_text_span_affine_clipped(base, mfstack, mfstack, matl, doc_draw_x, doc_seg_ty, mf_opt.m00, mf_opt.m01, mf_opt.m10, mf_opt.m11, m_tx_scr, m_ty_scr, seg_fs, seg_fg, eff_la, seg_bold, seg_italic, line_lsp, &sub, cx0, cy0, cx1, cy1)
+            } else if seg_fam_spi >= 0 {
+                aff_end = eng_draw_text_span_affine_fam(base, fstack, atl, wf_fams, wf_stacks, &ln.spans[seg_fam_spi].font_fam, doc_draw_x, doc_seg_ty, mf_opt, m_tx_scr, m_ty_scr, seg_fs, seg_fg, eff_la, seg_bold, seg_italic, line_lsp, &sub, cx0, cy0, cx1, cy1)
+            } else {
+                aff_end = eng_draw_text_span_affine_fam(base, fstack, atl, wf_fams, wf_stacks, &ln.font_fam, doc_draw_x, doc_seg_ty, mf_opt, m_tx_scr, m_ty_scr, seg_fs, seg_fg, eff_la, seg_bold, seg_italic, line_lsp, &sub, cx0, cy0, cx1, cy1)
+            }
+            seg_w_a := hcore.aq_sel_f(aff_end > doc_draw_x, aff_end - doc_draw_x, hgfx.aq_text_width(fstack, atl, seg_fs, &sub))
+            next_x = draw_x + seg_w_a
+            doc_cur_x = doc_draw_x + seg_w_a + f64(seg_pad_x)
+        } else if seg_mono {
+            if seg_has_bg || seg_has_bdr {
+                bg_w := hgfx.aq_text_width(mfstack, matl, seg_fs, &sub)
+                if bg_w > 0.0 && int(seg_ty) + int(seg_fs) + 3 > cy0 && int(seg_ty) - 2 < cy1 {
+                    if seg_has_bg { hgfx.aq_fill_rrect_clipped(base, cur_x - pill_off, seg_ty - 2.0, bg_w + pill_pad, seg_fs + 5.0, rad_p, seg_bg, pill_bg_a, cx0, cy0, cx1, cy1) }
+                    if seg_has_bdr { hgfx.aq_stroke_rrect_clipped(base, cur_x - pill_off, seg_ty - 2.0, bg_w + pill_pad, seg_fs + 5.0, rad_p, 1.0, seg_bdr, pill_bdr_a, cx0, cy0, cx1, cy1) }
+                }
+            }
+            if line_shadow {
+                _ := hgfx.aq_draw_text_span_clipped_ex(base, mfstack, matl, draw_x + 1.0, seg_ty + 1.0, seg_fs, 0x000000, sh_a, seg_bold, seg_italic, line_lsp, &sub, cx0, cy0, cx1, cy1)
+            }
+            next_x = hgfx.aq_draw_text_span_clipped_ex(base, mfstack, matl, draw_x, seg_ty, seg_fs, seg_fg, eff_la, seg_bold, seg_italic, line_lsp, &sub, cx0, cy0, cx1, cy1)
+        } else {
+            $eff_fam := ln.font_fam + ""
+            if seg_fam_spi >= 0 && seg_fam_spi < ln.spans.len { eff_fam = ln.spans[seg_fam_spi].font_fam + "" }
+            if seg_has_bg || seg_has_bdr {
+                bg_w := eng_text_width_fam(fstack, atl, wf_fams, wf_stacks, &eff_fam, seg_fs, &sub)
+                if bg_w > 0.0 && int(seg_ty) + int(seg_fs) + 3 > cy0 && int(seg_ty) - 2 < cy1 {
+                    if seg_has_bg { hgfx.aq_fill_rrect_clipped(base, cur_x - pill_off, seg_ty - 2.0, bg_w + pill_pad, seg_fs + 5.0, rad_p, seg_bg, pill_bg_a, cx0, cy0, cx1, cy1) }
+                    if seg_has_bdr { hgfx.aq_stroke_rrect_clipped(base, cur_x - pill_off, seg_ty - 2.0, bg_w + pill_pad, seg_fs + 5.0, rad_p, 1.0, seg_bdr, pill_bdr_a, cx0, cy0, cx1, cy1) }
+                }
+            }
+            if line_shadow {
+                _ := eng_draw_text_span_fam_ex(base, fstack, atl, wf_fams, wf_stacks, &eff_fam, draw_x + 1.0, seg_ty + 1.0, seg_fs, 0x000000, sh_a, seg_bold, seg_italic, line_lsp, &sub, cx0, cy0, cx1, cy1)
+            }
+            next_x = eng_draw_text_span_fam_ex(base, fstack, atl, wf_fams, wf_stacks, &eff_fam, draw_x, seg_ty, seg_fs, seg_fg, eff_la, seg_bold, seg_italic, line_lsp, &sub, cx0, cy0, cx1, cy1)
+        }
+        w_px := next_x - draw_x
+
+        $drew_ul := false
+        if seg_lk >= 0 {
+            if seg_lk < out_link_px0.len {
+                p0 := int(cur_x)
+                p1 := int(next_x + f64(seg_pad_x))
+                if p0 < out_link_px0[seg_lk] { out_link_px0[seg_lk] = p0 }
+                if p1 > out_link_px1[seg_lk] { out_link_px1[seg_lk] = p1 }
+            }
+            if !use_affine && !seg_lk_is_ctrl && ln.kind != hcore.BR_LINE_BTN_PRI && ln.kind != hcore.BR_LINE_BTN_GHOST && ln.kind != hcore.BR_LINE_NAV_TAB && (seg_deco != 3 || seg_hov) {
+                ul_y := int(seg_ty) + int(seg_fs) + 2
+                if ul_y >= cy0 && ul_y < cy1 && w_px > 0.0 {
+                    hgfx.aq_fill_rrect_clipped(base, draw_x, f64(ul_y), w_px, hstyle.br_sel_f(seg_hov, 1.8, 1.0), 0.0, seg_fg, ul_lk_a, cx0, cy0, cx1, cy1)
+                    drew_ul = true
+                }
+            }
+        }
+        if !use_affine && w_px > 0.0 {
+            if seg_deco == 1 && !drew_ul {
+                ul_y := int(seg_ty) + int(seg_fs) + 2
+                if ul_y >= cy0 && ul_y < cy1 {
+                    hgfx.aq_fill_rrect_clipped(base, draw_x, f64(ul_y), w_px, 1.0, 0.0, seg_fg, ul_a, cx0, cy0, cx1, cy1)
+                }
+            } else if seg_deco == 2 {
+                st_y := int(seg_ty) + int(seg_fs * 0.56)
+                if st_y >= cy0 && st_y < cy1 {
+                    hgfx.aq_fill_rrect_clipped(base, draw_x, f64(st_y), w_px, 1.2, 0.0, seg_fg, ul_a, cx0, cy0, cx1, cy1)
+                }
+            }
+        }
+        cur_x = next_x + f64(seg_pad_x)
+        pos = s1
+    }
+}
+
+fn eng_find_match_pos(find_matches &[]int, li int) int {
+    $lo := 0
+    $hi := find_matches.len - 1
+    while lo <= hi {
+        mid := (lo + hi) / 2
+        mv := find_matches[mid]
+        if mv == li { << mid }
+        if mv < li { lo = mid + 1 }
+        else { hi = mid - 1 }
+    }
+    << -1
+}
+
+fn eng_draw_line_item(
+    base *raw u32,
+    fstack &font.FontStack,
+    atl $&font.GlyphAtlas,
+    mfstack &font.FontStack,
+    matl $&font.GlyphAtlas,
+    wf_fams &[]string,
+    wf_stacks &[]font.FontStack,
+    boxes &[]hstyle.AqDomBox,
+    lines $&[]hstyle.AqDomLine,
+    li int,
+    motions &[]hstyle.BrMotionNode,
+    motion_frames &[]hstyle.BrAnimFrameState,
+    fq_low &string,
+    find_q &string,
+    find_matches &[]int,
+    hov_href &string,
+    sr0 int,
+    sc0 int,
+    sr1 int,
+    sc1 int,
+    opts &EngRenderOpts,
+    canvas_clean $&bool,
+    stats $&EngRenderStats
+) {
+    ln_mid := lines[li].motion_id
+    ln_dnid := lines[li].dom_nid
+    $ln_dx := 0
+    $ln_dy := 0
+    $ln_alpha := 255
+    $ln_has_anim_fg := false
+    $ln_anim_fg := 0
+    $use_mat := false
+    $m_rot := 0.0
+    if ln_mid >= 0 && ln_mid < motion_frames.len {
+        mf_l := &motion_frames[ln_mid]
+        ln_dx = mf_l.dx
+        ln_dy = mf_l.dy
+        ln_alpha = mf_l.alpha_255
+        use_mat = mf_l.has_matrix
+        m_rot = mf_l.rotate_deg
+        if mf_l.has_fg && (ln_dnid == -2 || (ln_dnid >= 0 && ln_mid < motions.len && motions[ln_mid].dom_nid == ln_dnid)) {
+            ln_has_anim_fg = true
+            ln_anim_fg = mf_l.fg_rgb
+        }
+    }
+    if ln_alpha <= 0 { << }
+
+    ln_y := lines[li].y
+    ln_h := lines[li].h
+    ln_x := lines[li].x
+    ln_w := lines[li].w
+    hdy := eng_scroll_host_dy(boxes, lines[li].scroll_host_bidx)
+    sdy_ln := eng_sticky_dy(lines[li].sticky_mode, lines[li].sticky_top, lines[li].sticky_orig_y, lines[li].sticky_max_y, opts.scroll_y)
+
+    $lcx0 := 0
+    $lcy0 := 0
+    $lcx1 := 0
+    $lcy1 := 0
+    $eff_r := 0
+    eng_compute_item_clip(boxes, lines[li].has_clip, lines[li].clip_x0, lines[li].clip_y0, lines[li].clip_x1, lines[li].clip_y1, lines[li].clip_radius, lines[li].scroll_host_bidx, lines[li].inner_clip_moves, sdy_ln, hdy, opts, $&lcx0, $&lcy0, $&lcx1, $&lcy1, $&eff_r)
+
+    $sy := opts.origin_y + ln_y + sdy_ln + ln_dy - opts.scroll_y - hdy
+    $box_x := opts.origin_x + ln_x + ln_dx
+    if use_mat && ln_mid >= 0 && ln_mid < motion_frames.len {
+        mf_l := &motion_frames[ln_mid]
+        $tcx := 0.0
+        $tcy := 0.0
+        hstyle.br_motion_transform_pt(mf_l, f64(ln_x) + f64(ln_w) * 0.5, f64(ln_y) + f64(ln_h) * 0.5, $&tcx, $&tcy)
+        box_x = opts.origin_x + int(tcx - f64(ln_w) * 0.5 + 0.5)
+        sy = opts.origin_y + sdy_ln - opts.scroll_y - hdy + int(tcy - f64(ln_h) * 0.5 + 0.5)
+    }
+
+    has_rot := math.abs(m_rot) > 0.08
+    rot_pad := hcore.aq_sel_i(has_rot, hcore.aq_max_i(ln_w, ln_h) + 8, 16)
+    x_vis_ln := ln_w <= 0 || (box_x + ln_w + rot_pad >= lcx0 && box_x - rot_pad < lcx1)
+    y_vis_ln := (sy + ln_h + hcore.aq_sel_i(has_rot, rot_pad, 0) >= lcy0) && (sy - hcore.aq_sel_i(has_rot, rot_pad, 0) < lcy1)
+    if !(x_vis_ln && lcx1 > lcx0 && lcy1 > lcy0 && y_vis_ln) { << }
+
+    stats.vis_lines += 1
+    *canvas_clean = false
+    if ln_mid >= 0 && ln_mid < motion_frames.len && motion_frames[ln_mid].is_active {
+        if sy - 4 < stats.ad_y0 { stats.ad_y0 = sy - 4 }
+        if sy + ln_h + 4 > stats.ad_y1 { stats.ad_y1 = sy + ln_h + 4 }
+    }
+
+    ln_kind := lines[li].kind
+    ln_xpad := lines[li].x_pad
+    ln_rpad := lines[li].r_pad
+    ln_fsz := lines[li].font_sz
+    ln_bold := lines[li].bold
+    ln_align := lines[li].align
+    ln_fg := lines[li].fg
+    ln_has_fg := lines[li].has_fg
+    ln_bpos := lines[li].box_pos
+    ln_b_bg := lines[li].box_bg
+    ln_has_bg := lines[li].has_bg
+    ln_b_bdr := lines[li].box_border
+    ln_has_bdr := lines[li].has_border
+    ln_b_bdr_l := lines[li].box_border_l
+    ln_has_bdr_l := lines[li].has_border_l
+    ln_rad := lines[li].radius
+
+    cy0 := hcore.aq_max_i(lcy0, sy)
+    cy1 := hcore.aq_min_i(lcy1, sy + ln_h)
+    box_w := ln_w
+
+    $fm_idx := -1
+    if opts.find_active && cy1 > cy0 {
+        fm_idx = eng_find_match_pos(find_matches, li)
+        if fm_idx >= 0 {
+            f_cur := fm_idx == opts.find_idx
+            hgfx.aq_fill_rrect_clipped(base, f64(box_x), f64(cy0), f64(box_w), f64(cy1 - cy0), 3.0, hcore.aq_sel_i(f_cur, hcore.XU_AMBER, hcore.XU_SKY), hcore.aq_sel_i(f_cur, 64, 28), lcx0, lcy0, lcx1, lcy1)
+            if f_cur {
+                hgfx.aq_fill_rrect_clipped(base, f64(box_x), f64(cy0), 3.0, f64(cy1 - cy0), 1.0, hcore.XU_AMBER, 240, lcx0, lcy0, lcx1, lcy1)
+            }
+        }
+    }
+
+    if ln_bpos > 0 && cy1 > cy0 {
+        $b_bg := ln_b_bg
+        $has_b := ln_has_bg
+        if !has_b && ln_kind == hcore.BR_LINE_QUOTE {
+            b_bg = hcore.aq_sel_i(opts.page_dark, 0x161422, 0xF8FAFC)
+            has_b = true
+        }
+        if has_b {
+            rad := hstyle.br_sel_f(ln_bpos == 1, f64(ln_rad), 0.0)
+            b_alpha := hcore.aq_clamp_i((hcore.aq_sel_i(ln_kind == hcore.BR_LINE_NAV_TAB, 42, 245) * ln_alpha) / 255, 1, 255)
+            hgfx.aq_fill_rrect_clipped(base, f64(box_x), f64(sy), f64(box_w), f64(ln_h), rad, b_bg, b_alpha, lcx0, lcy0, lcx1, lcy1)
+        }
+        if ln_has_bdr && cy0 < cy1 {
+            lb_a := hcore.aq_clamp_i((220 * ln_alpha) / 255, 1, 255)
+            if ln_bpos == 1 {
+                hgfx.aq_stroke_rrect_clipped(base, f64(box_x), f64(sy), f64(box_w), f64(ln_h), f64(ln_rad), 1.0, ln_b_bdr, lb_a, lcx0, lcy0, lcx1, lcy1)
+            } else {
+                hgfx.aq_fill_rrect_clipped(base, f64(box_x), f64(cy0), 1.0, f64(cy1 - cy0), 0.0, ln_b_bdr, lb_a, lcx0, lcy0, lcx1, lcy1)
+                hgfx.aq_fill_rrect_clipped(base, f64(box_x + box_w - 1), f64(cy0), 1.0, f64(cy1 - cy0), 0.0, ln_b_bdr, lb_a, lcx0, lcy0, lcx1, lcy1)
+                if ln_bpos == 2 {
+                    hgfx.aq_fill_rrect_clipped(base, f64(box_x), f64(sy), f64(box_w), 1.0, 0.0, ln_b_bdr, lb_a, lcx0, lcy0, lcx1, lcy1)
+                } else if ln_bpos == 4 {
+                    hgfx.aq_fill_rrect_clipped(base, f64(box_x), f64(sy + ln_h - 1), f64(box_w), 1.0, 0.0, ln_b_bdr, lb_a, lcx0, lcy0, lcx1, lcy1)
+                }
+            }
+        }
+        if ln_has_bdr_l {
+            hgfx.aq_fill_rrect_clipped(base, f64(box_x), f64(cy0), 3.5, f64(cy1 - cy0), 1.0, ln_b_bdr_l, ln_alpha, lcx0, lcy0, lcx1, lcy1)
+        }
+    }
+
+    if ln_kind == hcore.BR_LINE_HR {
+        hy := sy + ln_h / 2
+        if hy >= lcy0 && hy < lcy1 {
+            hgfx.aq_fill_rrect_clipped(base, f64(box_x), f64(hy), f64(box_w), 1.0, 0.0, opts.page_bdr, hcore.aq_clamp_i((220 * ln_alpha) / 255, 1, 255), lcx0, lcy0, lcx1, lcy1)
+        }
+        <<
+    }
+    if ln_kind == hcore.BR_LINE_TABLE_HDR || ln_kind == hcore.BR_LINE_TABLE_ROW {
+        n_cells := lines[li].cells.len
+        ncols := hcore.aq_max_i(1, n_cells)
+        tw_tbl := box_w
+        eq_col_w := int(f64(tw_tbl) / f64(ncols))
+        has_prop_cols := lines[li].spans.len == n_cells
+        if ln_kind == hcore.BR_LINE_TABLE_HDR {
+            hgfx.aq_fill_rrect_clipped(base, f64(box_x), f64(cy0), f64(tw_tbl), f64(cy1 - cy0), 0.0, hcore.aq_sel_i(opts.page_dark, 0x1D1B2B, 0xE2E8F0), hcore.aq_clamp_i((245 * ln_alpha) / 255, 1, 255), lcx0, lcy0, lcx1, lcy1)
+        } else if (li & 1) == 1 {
+            hgfx.aq_fill_rrect_clipped(base, f64(box_x), f64(cy0), f64(tw_tbl), f64(cy1 - cy0), 0.0, hcore.aq_sel_i(opts.page_dark, 0x15141F, 0xF1F5F9), hcore.aq_clamp_i((150 * ln_alpha) / 255, 1, 255), lcx0, lcy0, lcx1, lcy1)
+        }
+        if sy + ln_h - 1 >= lcy0 && sy + ln_h - 1 < lcy1 {
+            hgfx.aq_fill_rrect_clipped(base, f64(box_x), f64(sy + ln_h - 1), f64(tw_tbl), 1.0, 0.0, opts.page_bdr, hcore.aq_clamp_i((200 * ln_alpha) / 255, 1, 255), lcx0, lcy0, lcx1, lcy1)
+        }
+        for ci in 0:n_cells {
+            $cx := box_x + ci * eq_col_w
+            $col_w := eq_col_w
+            if has_prop_cols {
+                cx = box_x + lines[li].spans[ci].x0
+                col_w = lines[li].spans[ci].x1
+            }
+            if ci > 0 {
+                hgfx.aq_fill_rrect_clipped(base, f64(cx), f64(cy0), 1.0, f64(cy1 - cy0), 0.0, opts.page_bdr, hcore.aq_clamp_i((165 * ln_alpha) / 255, 1, 255), lcx0, lcy0, lcx1, lcy1)
+            }
+            $c_fg := hcore.aq_sel_i(ln_kind == hcore.BR_LINE_TABLE_HDR, opts.page_link, opts.page_fg)
+            $c_bold := ln_bold
+            n_tlks := lines[li].links.len
+            for tli in 0:n_tlks {
+                if lines[li].links[tli].x0 == ci {
+                    is_thov := (*hov_href).len > 0 && *hov_href == lines[li].links[tli].href
+                    c_fg = hcore.aq_sel_i(is_thov, hcore.XU_BRAND_GLOW, opts.page_link)
+                    c_bold = true
+                    if lines[li].links[tli].px1 <= lines[li].links[tli].px0 {
+                        cw_px := int(hgfx.aq_text_width(fstack, atl, ln_fsz, &lines[li].cells[ci]))
+                        p0 := (cx + 8) - (box_x + ln_xpad)
+                        lines[li].links[tli].px0 = p0
+                        lines[li].links[tli].px1 = p0 + hcore.aq_max_i(24, cw_px)
+                    }
+                }
+            }
+            hgfx.aq_draw_text_clipped(base, fstack, atl, f64(cx + 8), f64(sy + 5), ln_fsz, c_fg, ln_alpha, c_bold, &lines[li].cells[ci], hcore.aq_max_i(lcx0, cx + 4), lcy0, hcore.aq_min_i(lcx1, cx + col_w - 4), lcy1)
+        }
+        <<
+    }
+
+    is_mono := ln_kind == hcore.BR_LINE_CODE
+    $tx_line := box_x + ln_xpad
+    $doc_tx_line := ln_x + ln_xpad
+    if ln_align == 1 || ln_align == 2 {
+        cw_cached := lines[li].cached_text_w
+        $est_w := cw_cached
+        if cw_cached <= 0 {
+            ln_txt_ref := &lines[li].text
+            if is_mono || (lines[li].text_deco & 16) != 0 {
+                est_w = int(hgfx.aq_text_width(mfstack, matl, ln_fsz, ln_txt_ref) + 0.5)
+            } else {
+                est_w = int(hgfx.aq_text_width(fstack, atl, ln_fsz, ln_txt_ref) + 0.5)
+            }
+            for spi in 0:lines[li].spans.len {
+                est_w += lines[li].spans[spi].pad_x * 2
+            }
+            lines[li].cached_text_w = hcore.aq_max_i(1, est_w)
+        }
+        avail := box_w - ln_xpad - ln_rpad
+        if ln_align == 1 {
+            al_off := hcore.aq_max_i(0, (avail - est_w) / 2)
+            tx_line = box_x + ln_xpad + al_off
+            doc_tx_line = ln_x + ln_xpad + al_off
+        } else {
+            al_off := hcore.aq_max_i(0, avail - est_w)
+            tx_line = box_x + ln_xpad + al_off
+            doc_tx_line = ln_x + ln_xpad + al_off
+        }
+    }
+
+    if fm_idx >= 0 && lines[li].text.len > 0 && find_q.len > 0 {
+        f_cur := fm_idx == opts.find_idx
+        fl_ref := &lines[li].text
+        $fpos := 0
+        for _ in 0:8 {
+            m0 := hcore.br_index_of_ci(fl_ref, *fq_low + "", fpos)
+            if m0 < 0 { <- }
+            m1 := hcore.aq_min_i(fl_ref.len, m0 + find_q.len)
+            pre_f := (*fl_ref)[0:m0]
+            mid_f := (*fl_ref)[m0:m1]
+            $fx0 := tx_line
+            $fw_px := 6
+            if is_mono {
+                fx0 = tx_line + int(hgfx.aq_text_width(mfstack, matl, ln_fsz, &pre_f))
+                fw_px = hcore.aq_max_i(6, int(hgfx.aq_text_width(mfstack, matl, ln_fsz, &mid_f)))
+            } else {
+                fx0 = tx_line + int(hgfx.aq_text_width(fstack, atl, ln_fsz, &pre_f))
+                fw_px = hcore.aq_max_i(6, int(hgfx.aq_text_width(fstack, atl, ln_fsz, &mid_f)))
+            }
+            hgfx.aq_fill_rrect_clipped(base, f64(fx0 - 1), f64(cy0), f64(fw_px + 2), f64(cy1 - cy0), 3.0, hcore.aq_sel_i(f_cur, hcore.XU_AMBER, hcore.XU_SKY), hcore.aq_sel_i(f_cur, 200, 115), lcx0, lcy0, lcx1, lcy1)
+            fpos = m1
+        }
+    }
+
+    if opts.sel_active && li >= sr0 && li <= sr1 && lines[li].text.len > 0 {
+        ln_ref := &lines[li].text
+        c_s := hstyle.br_utf8_safe_cut(ln_ref, hcore.aq_clamp_i(hcore.aq_sel_i(li == sr0, sc0, 0), 0, ln_ref.len))
+        c_e := hstyle.br_utf8_safe_cut(ln_ref, hcore.aq_clamp_i(hcore.aq_sel_i(li == sr1, sc1, ln_ref.len), 0, ln_ref.len))
+        if c_e > c_s {
+            pre_sel := (*ln_ref)[0:c_s]
+            mid_sel := (*ln_ref)[c_s:c_e]
+            $sx0 := tx_line
+            $sw_px := 4
+            if is_mono {
+                sx0 = tx_line + int(hgfx.aq_text_width(mfstack, matl, ln_fsz, &pre_sel))
+                sw_px = hcore.aq_max_i(4, int(hgfx.aq_text_width(mfstack, matl, ln_fsz, &mid_sel)))
+            } else {
+                sx0 = tx_line + int(hgfx.aq_text_width(fstack, atl, ln_fsz, &pre_sel))
+                sw_px = hcore.aq_max_i(4, int(hgfx.aq_text_width(fstack, atl, ln_fsz, &mid_sel)))
+            }
+            hgfx.aq_fill_rrect_clipped(base, f64(sx0), f64(cy0), f64(sw_px), f64(cy1 - cy0), 3.0, hcore.XU_BRAND_500, 138, lcx0, lcy0, lcx1, lcy1)
+        }
+    }
+
+    $txt_fg := opts.page_fg
+    if ln_has_anim_fg { txt_fg = ln_anim_fg }
+    else if ln_has_fg { txt_fg = ln_fg }
+    else if ln_kind == hcore.BR_LINE_H1 { txt_fg = hcore.aq_sel_i(opts.page_dark, 0xFFFFFF, 0x09090B) }
+    else if ln_kind == hcore.BR_LINE_H2 { txt_fg = hcore.aq_sel_i(opts.page_dark, hcore.XU_SKY, 0x0F172A) }
+    else if ln_kind == hcore.BR_LINE_CODE { txt_fg = hcore.aq_sel_i(opts.page_dark, hcore.XU_MINT, 0x0F172A) }
+
+    ty_off := (ln_h - int(ln_fsz * 1.25)) / 2
+    $lpx0 := []int{}
+    $lpx1 := []int{}
+    use_aff := use_mat && has_rot && ln_mid >= 0 && ln_mid < motion_frames.len
+    $mf_tmp := hstyle.BrAnimFrameState{
+        dx: 0, dy: 0, scale_x: 1.0, scale_y: 1.0, rotate_deg: 0.0, ox: 0.5, oy: 0.5,
+        alpha_255: 255, has_bg: false, bg_rgb: 0, bg_a: 255,
+        has_fg: false, fg_rgb: 0, has_border: false, border_rgb: 0,
+        has_shadow: false, sh_dx: 0, sh_dy: 0, sh_blur: 0, sh_spread: 0, sh_rgb: 0, sh_alpha: 0,
+        opacity_ratio: 1.0, is_active: false,
+        has_matrix: false, m00: 1.0, m01: 0.0, m10: 0.0, m11: 1.0, m_tx: 0.0, m_ty: 0.0
+    }
+    $m_tx_scr := 0.0
+    $m_ty_scr := 0.0
+    if use_aff {
+        mf_tmp = motion_frames[ln_mid]
+        m_tx_scr = mf_tmp.m_tx + f64(opts.origin_x)
+        m_ty_scr = mf_tmp.m_ty + f64(opts.origin_y + sdy_ln - opts.scroll_y - hdy)
+    }
+    ln_ref := &lines[li]
+    eng_draw_rich_line_ex(
+        base, fstack, atl, mfstack, matl, wf_fams, wf_stacks, ln_ref,
+        f64(tx_line), f64(sy + ty_off),
+        f64(doc_tx_line), f64(ln_y + ty_off),
+        txt_fg, opts.page_link, hov_href, is_mono,
+        ln_alpha, &mf_tmp, use_aff, m_tx_scr, m_ty_scr,
+        lcx0, lcy0, lcx1, lcy1,
+        $&lpx0, $&lpx1
+    )
+    if lpx0.len > 0 {
+        for lki in 0:lpx0.len {
+            if lki < lines[li].links.len && lpx1[lki] > lpx0[lki] {
+                lines[li].links[lki].px0 = lpx0[lki] - tx_line
+                lines[li].links[lki].px1 = lpx1[lki] - tx_line
+            }
+        }
+    }
+}
+
+pub fn eng_render_display_list(
+    base *raw u32,
+    fstack &font.FontStack,
+    atl $&font.GlyphAtlas,
+    mfstack &font.FontStack,
+    matl $&font.GlyphAtlas,
+    wf_fams &[]string,
+    wf_stacks &[]font.FontStack,
+    boxes &[]hstyle.AqDomBox,
+    bars &[]hstyle.AqDomBar,
+    imgs &[]hstyle.AqDomImg,
+    lines $&[]hstyle.AqDomLine,
+    img_cache &[]himg.AqImgCacheEntry,
+    motions &[]hstyle.BrMotionNode,
+    motion_frames &[]hstyle.BrAnimFrameState,
+    find_q &string,
+    find_matches &[]int,
+    hov_href &string,
+    opts &EngRenderOpts
+) EngRenderStats {
+    $stats := EngRenderStats{vis_boxes: 0, vis_lines: 0, has_anim: false, ad_y0: hplat.aq_fb_h(), ad_y1: 0}
+    $canvas_clean := true
+    if opts.draw_canvas_bg && opts.clip_x1 > opts.clip_x0 && opts.clip_y1 > opts.clip_y0 {
+        hgfx.aq_fill_rrect(base, f64(opts.clip_x0), f64(opts.clip_y0), f64(opts.clip_x1 - opts.clip_x0), f64(opts.clip_y1 - opts.clip_y0), 0.0, opts.page_bg, 255)
+    }
+
+    $sr0 := opts.sel_r0
+    $sc0 := opts.sel_c0
+    $sr1 := opts.sel_r1
+    $sc1 := opts.sel_c1
+    if sr0 > sr1 || (sr0 == sr1 && sc0 > sc1) {
+        tr := sr0
+        tc := sc0
+        sr0 = sr1
+        sc0 = sc1
+        sr1 = tr
+        sc1 = tc
+    }
+    fq_low := hcore.aq_sel_s(opts.find_active && find_q.len > 0, hcore.br_to_lower_ascii(find_q), "")
+
+    pkeys := eng_collect_paint_keys(boxes, bars, imgs, lines)
+    nb := boxes.len
+    nbr := bars.len
+    nim := imgs.len
+    nln := lines.len
+
+    for pk_idx in 0:pkeys.len {
+        cur_lyr := pkeys[pk_idx]
+        $bi := 0
+        $bri := 0
+        $ii := 0
+        $li := 0
+        for {
+            while bi < nb && hstyle.br_paint_key(boxes[bi].paint_layer, boxes[bi].paint_sub) != cur_lyr { bi += 1 }
+            while bri < nbr && hstyle.br_paint_key(bars[bri].paint_layer, bars[bri].paint_sub) != cur_lyr { bri += 1 }
+            while ii < nim && hstyle.br_paint_key(imgs[ii].paint_layer, imgs[ii].paint_sub) != cur_lyr { ii += 1 }
+            while li < nln && hstyle.br_paint_key(lines[li].paint_layer, lines[li].paint_sub) != cur_lyr { li += 1 }
+
+            $best_t := 0
+            $best_seq := 2147483647
+            if bi < nb {
+                best_t = 1
+                best_seq = boxes[bi].paint_seq
+            }
+            if bri < nbr && bars[bri].paint_seq < best_seq {
+                best_t = 2
+                best_seq = bars[bri].paint_seq
+            }
+            if ii < nim && imgs[ii].paint_seq < best_seq {
+                best_t = 3
+                best_seq = imgs[ii].paint_seq
+            }
+            if li < nln && lines[li].paint_seq < best_seq {
+                best_t = 4
+            }
+            if best_t == 0 { <- }
+            if best_t == 1 {
+                eng_draw_box_item(base, boxes, &boxes[bi], img_cache, motions, motion_frames, opts, $&canvas_clean, $&stats)
+                bi += 1
+            } else if best_t == 2 {
+                eng_draw_bar_item(base, boxes, &bars[bri], motion_frames, opts, $&canvas_clean, $&stats)
+                bri += 1
+            } else if best_t == 3 {
+                eng_draw_img_item(base, boxes, &imgs[ii], img_cache, motion_frames, opts, $&canvas_clean, $&stats)
+                ii += 1
+            } else {
+                eng_draw_line_item(base, fstack, atl, mfstack, matl, wf_fams, wf_stacks, boxes, lines, li, motions, motion_frames, &fq_low, find_q, find_matches, hov_href, sr0, sc0, sr1, sc1, opts, $&canvas_clean, $&stats)
+                li += 1
+            }
+        }
+    }
+    << stats
+}
+
+fn eng_hit_clip_ok(
+    boxes &[]hstyle.AqDomBox,
+    has_clip bool,
+    cx0 int,
+    cy0 int,
+    cx1 int,
+    cy1 int,
+    scroll_host_bidx int,
+    inner_clip_moves bool,
+    doc_x int,
+    doc_y int,
+    sdy int,
+    hdy int,
+    scroll_y int
+) bool {
+    if has_clip {
+        clip_hdy := hcore.aq_sel_i(inner_clip_moves, hdy, 0)
+        edy_c := doc_y - sdy + clip_hdy
+        if doc_x < cx0 || doc_x >= cx1 || edy_c < cy0 || edy_c >= cy1 { << false }
+    }
+    if inner_clip_moves && scroll_host_bidx >= 0 {
+        $hy0 := 0
+        $hy1 := 0
+        if eng_scroll_host_clip_y(boxes, scroll_host_bidx, 0, scroll_y, $&hy0, $&hy1) {
+            if doc_y - scroll_y < hy0 || doc_y - scroll_y >= hy1 { << false }
+        }
+    }
+    << true
+}
+
+fn eng_hit_map_local(
+    motion_frames &[]hstyle.BrAnimFrameState,
+    mid int,
+    doc_x int,
+    edy_s int,
+    out_x $&f64,
+    out_y $&f64
+) bool {
+    if mid >= 0 && mid < motion_frames.len {
+        mf := &motion_frames[mid]
+        if mf.has_matrix {
+            << hstyle.br_motion_inv_transform_pt(mf, f64(doc_x), f64(edy_s), out_x, out_y)
+        }
+        *out_x = f64(doc_x - mf.dx)
+        *out_y = f64(edy_s - mf.dy)
+        << true
+    }
+    *out_x = f64(doc_x)
+    *out_y = f64(edy_s)
+    << true
+}
+
+fn eng_line_href_at(ln &hstyle.AqDomLine, lx_local int) string {
+    ch_e := hstyle.br_est_char_px(ln.font_sz, ln.bold, ln.kind == hcore.BR_LINE_CODE)
+    $lx_e := ln.x + ln.x_pad
+    if ln.align == 1 || ln.align == 2 {
+        ew_e := int(f64(hcore.br_visual_cols(&ln.text, 0, ln.text.len)) * ch_e)
+        av_e := ln.w - ln.x_pad - ln.r_pad
+        if ln.align == 1 { lx_e = ln.x + ln.x_pad + hcore.aq_max_i(0, (av_e - ew_e) / 2) }
+        else { lx_e = ln.x + ln.x_pad + hcore.aq_max_i(0, av_e - ew_e) }
+    }
+    rx_e := lx_local - lx_e
+    for lki in 0:ln.links.len {
+        lk := &ln.links[lki]
+        if lk.px1 > lk.px0 {
+            if rx_e >= lk.px0 - 4 && rx_e <= lk.px1 + 4 { << lk.href + "" }
+        } else {
+            lx0 := int(f64(hcore.br_visual_cols(&ln.text, 0, lk.x0)) * ch_e) - 3
+            lx1 := int(f64(hcore.br_visual_cols(&ln.text, 0, lk.x1)) * ch_e) + 6
+            if rx_e >= lx0 && rx_e <= lx1 { << lk.href + "" }
+        }
+    }
+    << ""
+}
+
+pub fn eng_hit_test_display_list(
+    boxes &[]hstyle.AqDomBox,
+    bars &[]hstyle.AqDomBar,
+    imgs &[]hstyle.AqDomImg,
+    lines &[]hstyle.AqDomLine,
+    motion_frames &[]hstyle.BrAnimFrameState,
+    scroll_y int,
+    doc_x int,
+    doc_y int,
+    has_open_dialog bool
+) EngHitResult {
+    pkeys := eng_collect_paint_keys(boxes, bars, imgs, lines)
+    $pk_idx := pkeys.len - 1
+    while pk_idx >= 0 {
+        cur_lyr := pkeys[pk_idx]
+        pk_idx -= 1
+        if has_open_dialog && cur_lyr <= 0 {
+            << EngHitResult{hit: true, kind: 1, idx: -1, dom_nid: -1, href: "", cursor_kind: 0, eff_x: doc_x, eff_y: doc_y}
+        }
+        $bi := boxes.len - 1
+        $bri := bars.len - 1
+        $ii := imgs.len - 1
+        $li := lines.len - 1
+        for {
+            while bi >= 0 && hstyle.br_paint_key(boxes[bi].paint_layer, boxes[bi].paint_sub) != cur_lyr { bi -= 1 }
+            while bri >= 0 && hstyle.br_paint_key(bars[bri].paint_layer, bars[bri].paint_sub) != cur_lyr { bri -= 1 }
+            while ii >= 0 && hstyle.br_paint_key(imgs[ii].paint_layer, imgs[ii].paint_sub) != cur_lyr { ii -= 1 }
+            while li >= 0 && hstyle.br_paint_key(lines[li].paint_layer, lines[li].paint_sub) != cur_lyr { li -= 1 }
+
+            $best_t := 0
+            $best_seq := -2147483647
+            if li >= 0 {
+                best_t = 4
+                best_seq = lines[li].paint_seq
+            }
+            if ii >= 0 && imgs[ii].paint_seq > best_seq {
+                best_t = 3
+                best_seq = imgs[ii].paint_seq
+            }
+            if bri >= 0 && bars[bri].paint_seq > best_seq {
+                best_t = 2
+                best_seq = bars[bri].paint_seq
+            }
+            if bi >= 0 && boxes[bi].paint_seq > best_seq {
+                best_t = 1
+            }
+            if best_t == 0 { <- }
+
+            if best_t == 4 {
+                ln := &lines[li]
+                if ln.dom_nid > -2 {
+                    sdy := eng_sticky_dy(ln.sticky_mode, ln.sticky_top, ln.sticky_orig_y, ln.sticky_max_y, scroll_y)
+                    hdy := eng_scroll_host_dy(boxes, ln.scroll_host_bidx)
+                    if eng_hit_clip_ok(boxes, ln.has_clip, ln.clip_x0, ln.clip_y0, ln.clip_x1, ln.clip_y1, ln.scroll_host_bidx, ln.inner_clip_moves, doc_x, doc_y, sdy, hdy, scroll_y) {
+                        $lx := 0.0
+                        $ly := 0.0
+                        if eng_hit_map_local(motion_frames, ln.motion_id, doc_x, doc_y - sdy + hdy, $&lx, $&ly) {
+                            ilx := int(math.round(lx))
+                            ily := int(math.round(ly))
+                            if ily >= ln.y && ily < ln.y + ln.h && ilx >= ln.x && ilx <= ln.x + ln.w {
+                                lhref := eng_line_href_at(ln, ilx)
+                                if ln.dom_nid >= 0 || lhref.len > 0 {
+                                    << EngHitResult{hit: true, kind: 4, idx: li, dom_nid: ln.dom_nid, href: lhref, cursor_kind: ln.cursor_kind, eff_x: ilx, eff_y: ily}
+                                }
+                            }
+                        }
+                    }
+                }
+                li -= 1
+            } else if best_t == 3 {
+                im := &imgs[ii]
+                if im.dom_nid > -2 {
+                    sdy := eng_sticky_dy(im.sticky_mode, im.sticky_top, im.sticky_orig_y, im.sticky_max_y, scroll_y)
+                    hdy := eng_scroll_host_dy(boxes, im.scroll_host_bidx)
+                    if eng_hit_clip_ok(boxes, im.has_clip, im.clip_x0, im.clip_y0, im.clip_x1, im.clip_y1, im.scroll_host_bidx, im.inner_clip_moves, doc_x, doc_y, sdy, hdy, scroll_y) {
+                        $lx := 0.0
+                        $ly := 0.0
+                        if eng_hit_map_local(motion_frames, im.motion_id, doc_x, doc_y - sdy + hdy, $&lx, $&ly) {
+                            ilx := int(math.round(lx))
+                            ily := int(math.round(ly))
+                            if ilx >= im.x && ilx <= im.x + im.w && ily >= im.y && ily <= im.y + im.h {
+                                if im.dom_nid >= 0 || im.href.len > 0 {
+                                    << EngHitResult{hit: true, kind: 3, idx: ii, dom_nid: im.dom_nid, href: im.href + "", cursor_kind: im.cursor_kind, eff_x: ilx, eff_y: ily}
+                                }
+                            }
+                        }
+                    }
+                }
+                ii -= 1
+            } else if best_t == 2 {
+                br := &bars[bri]
+                if br.dom_nid >= 0 {
+                    sdy := eng_sticky_dy(br.sticky_mode, br.sticky_top, br.sticky_orig_y, br.sticky_max_y, scroll_y)
+                    hdy := eng_scroll_host_dy(boxes, br.scroll_host_bidx)
+                    if eng_hit_clip_ok(boxes, br.has_clip, br.clip_x0, br.clip_y0, br.clip_x1, br.clip_y1, br.scroll_host_bidx, br.inner_clip_moves, doc_x, doc_y, sdy, hdy, scroll_y) {
+                        $lx := 0.0
+                        $ly := 0.0
+                        if eng_hit_map_local(motion_frames, br.motion_id, doc_x, doc_y - sdy + hdy, $&lx, $&ly) {
+                            ilx := int(math.round(lx))
+                            ily := int(math.round(ly))
+                            if ilx >= br.x - 4 && ilx <= br.x + br.w + 4 && ily >= br.y - 6 && ily <= br.y + br.h + 6 {
+                                << EngHitResult{hit: true, kind: 2, idx: bri, dom_nid: br.dom_nid, href: "", cursor_kind: br.cursor_kind, eff_x: ilx, eff_y: ily}
+                            }
+                        }
+                    }
+                }
+                bri -= 1
+            } else {
+                bx := &boxes[bi]
+                if bx.dom_nid > -2 && bx.w > 0 && bx.h > 0 {
+                    sdy := eng_sticky_dy(bx.sticky_mode, bx.sticky_top, bx.sticky_orig_y, bx.sticky_max_y, scroll_y)
+                    hdy := eng_scroll_host_dy(boxes, bx.scroll_host_bidx)
+                    if eng_hit_clip_ok(boxes, bx.has_clip, bx.clip_x0, bx.clip_y0, bx.clip_x1, bx.clip_y1, bx.scroll_host_bidx, bx.inner_clip_moves, doc_x, doc_y, sdy, hdy, scroll_y) {
+                        $lx := 0.0
+                        $ly := 0.0
+                        if eng_hit_map_local(motion_frames, bx.motion_id, doc_x, doc_y - sdy + hdy, $&lx, $&ly) {
+                            ilx := int(math.round(lx))
+                            ily := int(math.round(ly))
+                            if ilx >= bx.x && ilx <= bx.x + bx.w && ily >= bx.y && ily <= bx.y + bx.h {
+                                if bx.dom_nid >= 0 || bx.href.len > 0 {
+                                    << EngHitResult{hit: true, kind: 1, idx: bi, dom_nid: bx.dom_nid, href: bx.href + "", cursor_kind: bx.cursor_kind, eff_x: ilx, eff_y: ily}
+                                }
+                                if cur_lyr > 0 && ((bx.has_bg && bx.alpha > 0) || bx.has_border || bx.has_border_t || bx.has_border_b || bx.has_border_l || bx.has_border_r) {
+                                    << EngHitResult{hit: true, kind: 1, idx: bi, dom_nid: -1, href: "", cursor_kind: bx.cursor_kind, eff_x: ilx, eff_y: ily}
+                                }
+                            }
+                        }
+                    }
+                }
+                bi -= 1
+            }
+        }
+    }
+    << EngHitResult{hit: false, kind: 0, idx: -1, dom_nid: -1, href: "", cursor_kind: 0, eff_x: doc_x, eff_y: doc_y}
 }
 
 pub fn (v $&WebView) render_to_buffer(
@@ -192,6 +1812,23 @@ pub fn (v $&WebView) render_to_buffer(
     matl $&font.GlyphAtlas
 ) {
     v.layout()
+    if !hstyle.br_font_metrics_calibrated() {
+        hstyle.br_calibrate_font_metrics(fstack, atl, mfstack, matl)
+    }
+    if v.motions.len > 0 {
+        $mframes := []hstyle.BrAnimFrameState{}
+        $snaps := []hstyle.BrNodeStyleSnap{}
+        $evs := []hstyle.BrMotionEvent{}
+        unsafe {
+            hcore.wasm_swap_desc((&mframes) as *raw u64, (&v.motion_frames) as *raw u64)
+            hcore.wasm_swap_desc((&snaps) as *raw u64, (&v.node_snaps) as *raw u64)
+        }
+        _ := hstyle.br_motion_eval_all(&v.motions, &v.keyframes, $&snaps, $&mframes, 0, $&evs)
+        unsafe {
+            hcore.wasm_swap_desc((&v.motion_frames) as *raw u64, (&mframes) as *raw u64)
+            hcore.wasm_swap_desc((&v.node_snaps) as *raw u64, (&snaps) as *raw u64)
+        }
+    }
     vw := hcore.aq_max_i(64, v.cfg.viewport_w)
     vh := hcore.aq_max_i(64, v.cfg.viewport_h)
     prev_w := hplat.aq_fb_w()
@@ -212,110 +1849,23 @@ pub fn (v $&WebView) render_to_buffer(
     page_bdr := hcore.aq_sel_i(page_dark, hcore.XU_DARK_BORDER, 0xCBD5E1)
     page_link := hcore.aq_sel_i(page_dark, 0x60A5FA, 0x2563EB)
 
-    hgfx.aq_fill_rrect(base, 0.0, 0.0, f64(vw), f64(vh), 0.0, page_bg, 255)
-
-    for bi in 0:v.boxes.len {
-        bx := &v.boxes[bi]
-        if bx.w <= 0 || bx.h <= 0 || bx.alpha <= 0 { -> }
-        sy := bx.y - v.scroll_y
-        if sy + bx.h < -32 || sy >= vh + 32 || bx.x + bx.w < 0 || bx.x >= vw { -> }
-        $cx0 := 0
-        $cy0 := 0
-        $cx1 := vw
-        $cy1 := vh
-        if bx.has_clip {
-            cx0 = hcore.aq_max_i(cx0, bx.clip_x0)
-            cx1 = hcore.aq_min_i(cx1, bx.clip_x1)
-            cy0 = hcore.aq_max_i(cy0, bx.clip_y0 - v.scroll_y)
-            cy1 = hcore.aq_min_i(cy1, bx.clip_y1 - v.scroll_y)
-        }
-        if cx1 <= cx0 || cy1 <= cy0 { -> }
-        if bx.has_shadow && bx.sh_alpha > 0 {
-            hgfx.aq_box_shadow_clipped(
-                base, f64(bx.x), f64(sy), f64(bx.w), f64(bx.h),
-                f64(bx.radius), bx.sh_dx, bx.sh_dy,
-                hcore.aq_clamp_i(bx.sh_blur, 0, 64), bx.sh_spread,
-                bx.sh_rgb, hcore.aq_clamp_i(bx.sh_alpha, 0, 220),
-                bx.alpha, bx.has_bg && bx.alpha >= 255, cx0, cy0, cx1, cy1
-            )
-        }
-        if bx.has_bg {
-            if bx.has_grad2 {
-                hgfx.aq_fill_rrect_grad_ex_clipped(
-                    base, f64(bx.x), f64(sy), f64(bx.w), f64(bx.h),
-                    f64(bx.radius), bx.bg, bx.bg_grad2, bx.bg_grad3, bx.has_grad3,
-                    bx.grad_angle, bx.alpha, cx0, cy0, cx1, cy1
-                )
-            } else {
-                hgfx.aq_fill_rrect_clipped(base, f64(bx.x), f64(sy), f64(bx.w), f64(bx.h), f64(bx.radius), bx.bg, bx.alpha, cx0, cy0, cx1, cy1)
-            }
-        }
-        if bx.bg_img_cidx >= 0 && bx.bg_img_cidx < v.img_cache.len && bx.bg_img_w > 0 && bx.bg_img_h > 0 {
-            bgi := bx.bg_img_cidx
-            c := &v.img_cache[bgi]
-            if c.ok {
-                bg_y := bx.bg_img_y - v.scroll_y
-                himg.aq_blit_rgba_sprite_transformed_clipped_ex(
-                    base, &c.pixels, c.w, c.h,
-                    f64(bx.bg_img_x) + f64(bx.bg_img_w) * 0.5,
-                    f64(bg_y) + f64(bx.bg_img_h) * 0.5,
-                    f64(bx.bg_img_w), f64(bx.bg_img_h),
-                    0.0, bx.alpha,
-                    hcore.aq_max_i(cx0, bx.x), hcore.aq_max_i(cy0, sy),
-                    hcore.aq_min_i(cx1, bx.x + bx.w), hcore.aq_min_i(cy1, sy + bx.h),
-                    bx.radius, c.is_opaque
-                )
-            }
-        }
-        if bx.has_border {
-            bw_t := hcore.aq_sel_i((bx.border_widths & 15) > 0, bx.border_widths & 15, 1)
-            hgfx.aq_stroke_rrect_clipped(base, f64(bx.x), f64(sy), f64(bx.w), f64(bx.h), f64(bx.radius), f64(bw_t), bx.border, hcore.aq_clamp_i(bx.alpha, 16, 255), cx0, cy0, cx1, cy1)
-        }
+    opts := EngRenderOpts{
+        origin_x: 0, origin_y: 0,
+        clip_x0: 0, clip_y0: 0, clip_x1: vw, clip_y1: vh,
+        scroll_y: v.scroll_y,
+        page_dark: page_dark, page_bg: page_bg, page_fg: page_fg, page_bdr: page_bdr, page_link: page_link,
+        anim_ms: 0,
+        find_active: false, find_idx: 0,
+        sel_active: false, sel_r0: 0, sel_c0: 0, sel_r1: 0, sel_c1: 0,
+        draw_canvas_bg: true
     }
-
-    for bri in 0:v.bars.len {
-        br := &v.bars[bri]
-        sy := br.y - v.scroll_y
-        if sy + br.h < 0 || sy >= vh || br.w <= 0 || br.h <= 0 { -> }
-        hgfx.aq_fill_rrect_clipped(base, f64(br.x), f64(sy), f64(br.w), f64(br.h), f64(br.h) * 0.5, br.track_rgb, 255, 0, 0, vw, vh)
-        fw := int(f64(br.w) * math.max(0.0, math.min(1.0, br.pct / 100.0)))
-        if fw > 0 {
-            hgfx.aq_fill_rrect_clipped(base, f64(br.x), f64(sy), f64(fw), f64(br.h), f64(br.h) * 0.5, br.fill_rgb, 255, 0, 0, vw, vh)
-        }
-    }
-
-    for ii in 0:v.imgs.len {
-        im := &v.imgs[ii]
-        sy := im.y - v.scroll_y
-        cidx := im.cache_idx
-        if cidx < 0 || cidx >= v.img_cache.len || !v.img_cache[cidx].ok { -> }
-        c := &v.img_cache[cidx]
-        dw := hcore.aq_sel_i(im.w > 0, im.w, c.w)
-        dh := hcore.aq_sel_i(im.h > 0, im.h, c.h)
-        if dw <= 0 || dh <= 0 || sy + dh < 0 || sy >= vh { -> }
-        $cx0 := 0
-        $cy0 := 0
-        $cx1 := vw
-        $cy1 := vh
-        if im.has_clip {
-            cx0 = hcore.aq_max_i(cx0, im.clip_x0)
-            cx1 = hcore.aq_min_i(cx1, im.clip_x1)
-            cy0 = hcore.aq_max_i(cy0, im.clip_y0 - v.scroll_y)
-            cy1 = hcore.aq_min_i(cy1, im.clip_y1 - v.scroll_y)
-        }
-        if cx1 > cx0 && cy1 > cy0 {
-            himg.aq_blit_rgba_sprite_transformed_clipped_ex(
-                base, &c.pixels, c.w, c.h,
-                f64(im.x) + f64(dw) * 0.5, f64(sy) + f64(dh) * 0.5,
-                f64(dw), f64(dh), 0.0, 255,
-                cx0, cy0, cx1, cy1, im.radius, c.is_opaque
-            )
-        }
-    }
-
-    for li in 0:v.lines.len {
-        eng_render_line(base, fstack, atl, mfstack, matl, $&v.lines[li], v.scroll_y, page_dark, page_fg, page_bdr, page_link, vw, vh)
-    }
+    _ := eng_render_display_list(
+        base, fstack, atl, mfstack, matl,
+        &[]string{}, &[]font.FontStack{},
+        &v.boxes, &v.bars, &v.imgs, $&v.lines,
+        &v.img_cache, &v.motions, &v.motion_frames,
+        &"", &[]int{}, &"", &opts
+    )
 
     hplat.aq_set_fb_size(prev_w, prev_h)
     hplat.aq_set_fb_dpr(prev_dpr)

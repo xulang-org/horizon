@@ -177,6 +177,13 @@ pub struct BrAnimFrameState {
     pub sh_alpha int
     pub opacity_ratio f64
     pub is_active bool
+    pub has_matrix bool
+    pub m00 f64
+    pub m01 f64
+    pub m10 f64
+    pub m11 f64
+    pub m_tx f64
+    pub m_ty f64
 }
 
 pub struct BrMotionEvent {
@@ -295,8 +302,34 @@ pub fn br_anim_frame_identity() BrAnimFrameState {
         has_fg: false, fg_rgb: 0,
         has_border: false, border_rgb: 0,
         has_shadow: false, sh_dx: 0, sh_dy: 0, sh_blur: 0, sh_spread: 0, sh_rgb: 0, sh_alpha: 0,
-        opacity_ratio: 1.0, is_active: false
+        opacity_ratio: 1.0, is_active: false,
+        has_matrix: false, m00: 1.0, m01: 0.0, m10: 0.0, m11: 1.0, m_tx: 0.0, m_ty: 0.0
     }
+}
+
+pub fn br_motion_transform_pt(mf &BrAnimFrameState, x f64, y f64, out_x $&f64, out_y $&f64) {
+    if !mf.has_matrix {
+        *out_x = x + f64(mf.dx)
+        *out_y = y + f64(mf.dy)
+        <<
+    }
+    *out_x = mf.m00 * x + mf.m01 * y + mf.m_tx
+    *out_y = mf.m10 * x + mf.m11 * y + mf.m_ty
+}
+
+pub fn br_motion_inv_transform_pt(mf &BrAnimFrameState, x f64, y f64, out_x $&f64, out_y $&f64) bool {
+    if !mf.has_matrix {
+        *out_x = x - f64(mf.dx)
+        *out_y = y - f64(mf.dy)
+        << true
+    }
+    det := mf.m00 * mf.m11 - mf.m01 * mf.m10
+    if math.abs(det) < 0.000001 { << false }
+    rx := x - mf.m_tx
+    ry := y - mf.m_ty
+    *out_x = (mf.m11 * rx - mf.m01 * ry) / det
+    *out_y = (mf.m00 * ry - mf.m10 * rx) / det
+    << true
 }
 
 fn br_anim_clamp01(v f64) f64 {
@@ -1713,8 +1746,10 @@ pub fn br_motion_eval_all(
         base_px_dy := m.base.tx_dy + f64(m.bh) * m.base.tx_dy_pct / 100.0
         cur_px_dx := cur_p.tx_dx + f64(m.bw) * cur_p.tx_dx_pct / 100.0
         cur_px_dy := cur_p.tx_dy + f64(m.bh) * cur_p.tx_dy_pct / 100.0
-        $delta_dx := int(math.round(cur_px_dx - base_px_dx))
-        $delta_dy := int(math.round(cur_px_dy - base_px_dy))
+        loc_tx := cur_px_dx - base_px_dx
+        loc_ty := cur_px_dy - base_px_dy
+        $delta_dx := int(math.round(loc_tx))
+        $delta_dy := int(math.round(loc_ty))
 
         $sx := hcore.aq_sel_f(cur_p.has_scale, cur_p.scale_x, 1.0)
         $sy := hcore.aq_sel_f(cur_p.has_scale, cur_p.scale_y, 1.0)
@@ -1727,18 +1762,50 @@ pub fn br_motion_eval_all(
             op_ratio = br_anim_clamp01(cur_p.opacity)
         }
 
-        // Compose ancestor delta motion & opacity modulation
+        // Local 2D affine matrix L = T(loc_tx, loc_ty) * T(px, py) * R(rot) * S(sx, sy) * T(-px, -py)
+        px := f64(m.bx) + f64(m.bw) * m.origin_x_pct
+        py := f64(m.by) + f64(m.bh) * m.origin_y_pct
+        rad := rot * (3.14159265358979323846 / 180.0)
+        cs := math.cos(rad)
+        sn := math.sin(rad)
+        $m00 := cs * sx
+        $m01 := -sn * sy
+        $m10 := sn * sx
+        $m11 := cs * sy
+        $m_tx := loc_tx + px - (m00 * px + m01 * py)
+        $m_ty := loc_ty + py - (m10 * px + m11 * py)
+
+        // Compose ancestor 2D affine transform & opacity modulation (M = P * L)
         par_fid := m.parent_id
         if par_fid >= 0 && par_fid < i {
             pf := &frames[par_fid]
-            delta_dx += pf.dx
-            delta_dy += pf.dy
+            n00 := pf.m00 * m00 + pf.m01 * m10
+            n01 := pf.m00 * m01 + pf.m01 * m11
+            n10 := pf.m10 * m00 + pf.m11 * m10
+            n11 := pf.m10 * m01 + pf.m11 * m11
+            ntx := pf.m00 * m_tx + pf.m01 * m_ty + pf.m_tx
+            nty := pf.m10 * m_tx + pf.m11 * m_ty + pf.m_ty
+            m00 = n00
+            m01 = n01
+            m10 = n10
+            m11 = n11
+            m_tx = ntx
+            m_ty = nty
+            cx := f64(m.bx) + f64(m.bw) * 0.5
+            cy := f64(m.by) + f64(m.bh) * 0.5
+            tx_c := m00 * cx + m01 * cy + m_tx
+            ty_c := m10 * cx + m11 * cy + m_ty
+            delta_dx = int(math.round(tx_c - cx))
+            delta_dy = int(math.round(ty_c - cy))
             sx = sx * pf.scale_x
             sy = sy * pf.scale_y
             rot += pf.rotate_deg
             eff_op = br_anim_clamp01(eff_op * pf.opacity_ratio)
             op_ratio = op_ratio * pf.opacity_ratio
         }
+        has_mat := math.abs(m00 - 1.0) > 0.0001 || math.abs(m11 - 1.0) > 0.0001 ||
+            math.abs(m01) > 0.0001 || math.abs(m10) > 0.0001 ||
+            math.abs(m_tx) > 0.05 || math.abs(m_ty) > 0.05
 
         $sh_a_i := int(cur_p.sh_alpha + 0.5)
         st := BrAnimFrameState{
@@ -1755,7 +1822,8 @@ pub fn br_motion_eval_all(
             sh_spread: hcore.aq_clamp_i(int(math.round(cur_p.sh_spread)), -32, 24),
             sh_rgb: cur_p.sh_rgb, sh_alpha: hcore.aq_clamp_i(sh_a_i, 0, 255),
             opacity_ratio: op_ratio,
-            is_active: node_active || delta_dx != 0 || delta_dy != 0 || math.abs(sx - 1.0) > 0.002 || math.abs(sy - 1.0) > 0.002 || math.abs(rot) > 0.1
+            is_active: node_active || delta_dx != 0 || delta_dy != 0 || has_mat || math.abs(sx - 1.0) > 0.002 || math.abs(sy - 1.0) > 0.002 || math.abs(rot) > 0.1,
+            has_matrix: has_mat, m00: m00, m01: m01, m10: m10, m11: m11, m_tx: m_tx, m_ty: m_ty
         }
         if reuse {
             frames[i] = st
