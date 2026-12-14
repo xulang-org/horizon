@@ -3699,6 +3699,9 @@ fn js_call_native_web_env(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&bool)
     if *nm == "performance.now" {
         << jv_num(js_perf_now_ms(vm))
     }
+    if hcore.aq_starts_with(nm, "perf.") || hcore.aq_starts_with(nm, "po.") || hcore.aq_starts_with(nm, "po_list.") {
+        << js_perf_dispatch(vm, nm, aux, args)
+    }
     if *nm == "crypto.getRandomValues" {
         if args.len < 1 {
             << js_throw_error(vm, "TypeError", "Failed to execute 'getRandomValues' on 'Crypto': 1 argument required.")
@@ -3947,6 +3950,12 @@ fn js_call_native_web_env(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&bool)
         if aux == 2 && args.len >= 1 && js_is_callable_vm(vm, &args[0]) {
             << jv_obj(js_ro_construct(vm, jv_clone(&args[0])))
         }
+        if aux == 3 {
+            if args.len >= 1 && js_is_callable_vm(vm, &args[0]) {
+                << jv_obj(js_perf_obs_construct(vm, jv_clone(&args[0])))
+            }
+            << js_throw_error(vm, "TypeError", "PerformanceObserver requires a callback function")
+        }
         ob := js_new_obj(vm, -1)
         js_obj_set(vm, ob, "__recs", jv_arr(js_new_arr(vm, []JsVal{})))
         js_obj_set(vm, ob, "observe", jv_native("noop", 0))
@@ -4028,29 +4037,24 @@ fn js_call_native_web_env(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&bool)
         << jv_undef()
     }
     if *nm == "Worker" {
-        $wurl := ""
-        if args.len >= 1 {
-            ru := js_to_str(vm, &args[0])
-            wurl = hcore.br_resolve_url(&vm.url, &ru)
-        }
-        wk := js_new_obj(vm, -1)
-        lst := js_new_arr(vm, []JsVal{})
-        err_lst := js_new_arr(vm, []JsVal{})
-        js_obj_set(vm, wk, "__url", jv_str(wurl))
-        js_obj_set(vm, wk, "__listeners", jv_arr(lst))
-        js_obj_set(vm, wk, "__err_listeners", jv_arr(err_lst))
-        js_obj_set(vm, wk, "__sid", jv_num(-1.0))
-        js_obj_set(vm, wk, "__mid", jv_num(-1.0))
-        js_obj_set(vm, wk, "__terminated", jv_bool(false))
-        js_obj_set(vm, wk, "postMessage", jv_native("worker.postMessage", wk))
-        js_obj_set(vm, wk, "terminate", jv_native("worker.terminate", wk))
-        js_obj_set(vm, wk, "addEventListener", jv_native("worker.addEventListener", wk))
-        js_obj_set(vm, wk, "removeEventListener", jv_native("worker.removeEventListener", wk))
-        << jv_obj(wk)
+        << js_worker_construct(vm, args)
+    }
+    if hcore.aq_starts_with(nm, "worker.self.") {
+        << js_worker_self_dispatch(vm, nm, aux, args)
+    }
+    if *nm == "BroadcastChannel" {
+        << js_bc_construct(vm, args)
+    }
+    if hcore.aq_starts_with(nm, "bc.") {
+        << js_bc_dispatch(vm, nm, aux, args)
     }
     if *nm == "worker.terminate" {
         if aux >= 0 && aux < vm.objs.len {
             js_obj_set(vm, aux, "__terminated", jv_bool(true))
+            wid := int(js_obj_get(vm, aux, &"__wid").n)
+            if wid >= 0 && wid < vm.js_workers.len {
+                vm.js_workers[wid].terminated = true
+            }
             sid := int(js_obj_get(vm, aux, &"__sid").n)
             if sid >= 0 && sid < vm.pg_sessions.len {
                 vm.pg_sessions[sid].prepared = false
@@ -4089,10 +4093,23 @@ fn js_call_native_web_env(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&bool)
         }
         << jv_undef()
     }
-    if *nm == "worker.postMessage" && args.len >= 1 && args[0].kind == JS_OBJ {
+    if *nm == "worker.postMessage" && args.len >= 1 {
         if aux < 0 || aux >= vm.objs.len || js_obj_get(vm, aux, &"__terminated").b {
             << jv_undef()
         }
+        if !js_obj_get(vm, aux, &"__pg_mode").b {
+            wid := int(js_obj_get(vm, aux, &"__wid").n)
+            if wid >= 0 && wid < vm.js_workers.len && vm.js_workers[wid].is_js_worker {
+                cloned := js_structured_clone(vm, &args[0], 0)
+                js_enqueue_microtask(vm, JsMicrotask{
+                    kind: 5, np: 20, cb: jv_undef(),
+                    arg: jv_num(f64(wid)), arg2: cloned,
+                    is_rej: false, is_fin: false
+                })
+                << jv_undef()
+            }
+        }
+        if args[0].kind != JS_OBJ { << jv_undef() }
         msg_id := args[0].id
         mtype := js_to_str(vm, &js_obj_get(vm, msg_id, &"type"))
         if mtype == "init" {
@@ -7414,79 +7431,11 @@ fn js_call_native_media_idb_et(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&
         }
         << jv_undef()
     }
-    if *nm == "idb.deleteDatabase" {
-        req := js_new_obj(vm, -1)
-        js_obj_set(vm, req, "__idb_req", jv_str("del"))
-        js_obj_set(vm, req, "result", jv_undef())
-        << jv_obj(req)
+    if hcore.aq_starts_with(nm, "caches.") || hcore.aq_starts_with(nm, "cache.") {
+        << js_cache_dispatch(vm, nm, aux, args)
     }
-    if *nm == "idb.open" {
-        stores := js_new_obj(vm, -1)
-        db := js_new_obj(vm, -1)
-        js_obj_set(vm, db, "__stores", jv_obj(stores))
-        js_obj_set(vm, db, "createObjectStore", jv_native("idb.createObjectStore", db))
-        js_obj_set(vm, db, "transaction", jv_native("idb.transaction", db))
-        js_obj_set(vm, db, "close", jv_native("noop", 0))
-        req := js_new_obj(vm, -1)
-        js_obj_set(vm, req, "__idb_req", jv_str("open"))
-        js_obj_set(vm, req, "result", jv_obj(db))
-        << jv_obj(req)
-    }
-    if *nm == "idb.createObjectStore" {
-        sname := js_arg_str(vm, args, 0, "store")
-        data_o := js_new_obj(vm, -1)
-        st_o := js_new_obj(vm, -1)
-        js_obj_set(vm, st_o, "__data", jv_obj(data_o))
-        js_obj_set(vm, st_o, "put", jv_native("idb.put", data_o))
-        js_obj_set(vm, st_o, "get", jv_native("idb.get", data_o))
-        js_obj_set(vm, st_o, "delete", jv_native("noop", 0))
-        if aux >= 0 && aux < vm.objs.len {
-            sk := "__stores"
-            sv := js_obj_get(vm, aux, &sk)
-            if sv.kind == JS_OBJ { js_obj_set(vm, sv.id, sname, jv_obj(st_o)) }
-        }
-        << jv_obj(st_o)
-    }
-    if *nm == "idb.transaction" {
-        tx := js_new_obj(vm, -1)
-        js_obj_set(vm, tx, "objectStore", jv_native("idb.objectStore", aux))
-        << jv_obj(tx)
-    }
-    if *nm == "idb.objectStore" {
-        sname := js_arg_str(vm, args, 0, "store")
-        if aux >= 0 && aux < vm.objs.len {
-            sk := "__stores"
-            sv := js_obj_get(vm, aux, &sk)
-            if sv.kind == JS_OBJ {
-                found := js_obj_get(vm, sv.id, &sname)
-                if found.kind == JS_OBJ { << found }
-            }
-        }
-        data_o := js_new_obj(vm, -1)
-        st_o := js_new_obj(vm, -1)
-        js_obj_set(vm, st_o, "__data", jv_obj(data_o))
-        js_obj_set(vm, st_o, "put", jv_native("idb.put", data_o))
-        js_obj_set(vm, st_o, "get", jv_native("idb.get", data_o))
-        << jv_obj(st_o)
-    }
-    if *nm == "idb.put" {
-        if aux >= 0 && aux < vm.objs.len && args.len >= 2 {
-            k := js_to_str(vm, &args[1])
-            js_obj_set(vm, aux, k, jv_clone(&args[0]))
-        }
-        req := js_new_obj(vm, -1)
-        js_obj_set(vm, req, "__idb_req", jv_str("del"))
-        if args.len >= 2 { js_obj_set(vm, req, "result", jv_clone(&args[1])) }
-        << jv_obj(req)
-    }
-    if *nm == "idb.get" {
-        req := js_new_obj(vm, -1)
-        js_obj_set(vm, req, "__idb_req", jv_str("del"))
-        if aux >= 0 && aux < vm.objs.len && args.len >= 1 {
-            k := js_to_str(vm, &args[0])
-            js_obj_set(vm, req, "result", js_obj_get(vm, aux, &k))
-        }
-        << jv_obj(req)
+    if hcore.aq_starts_with(nm, "idb.") || hcore.aq_starts_with(nm, "dsl.") {
+        << js_idb_dispatch(vm, nm, aux, args)
     }
     if *nm == "AudioContext" {
         ac := js_new_obj(vm, -1)

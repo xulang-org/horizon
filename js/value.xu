@@ -376,6 +376,7 @@ pub struct JsEnv {
     pub is_fn_scope bool
     pub is_strict bool
     pub with_obj int
+    pub is_isolated bool
     pub live_env []int
     pub live_key []string
 }
@@ -461,6 +462,78 @@ pub struct JsWasmGlobal {
     pub val JsVal
     pub inst_ids []int
     pub inst_gidxs []int
+}
+
+pub struct JsPerfEntry {
+    pub name string
+    pub entry_type string
+    pub start_time f64
+    pub duration f64
+    pub detail JsVal
+}
+
+pub struct JsPerfObs {
+    pub oid int
+    pub cb JsVal
+    pub entry_types []string
+    pub pending []int
+    pub active bool
+}
+
+pub struct JsCacheEntry {
+    pub url string
+    pub status int
+    pub status_text string
+    pub hdr_keys []string
+    pub hdr_vals []string
+    pub body string
+}
+
+pub struct JsCacheBucket {
+    pub name string
+    pub entries []JsCacheEntry
+}
+
+pub struct JsIdbIndex {
+    pub name string
+    pub key_path string
+    pub unique bool
+}
+
+pub struct JsIdbStore {
+    pub name string
+    pub key_path string
+    pub auto_inc bool
+    pub next_key int
+    pub keys []string
+    pub vals []string
+    pub indexes []JsIdbIndex
+}
+
+pub struct JsIdbDb {
+    pub name string
+    pub version int
+    pub stores []JsIdbStore
+}
+
+pub struct JsWorkerRec {
+    pub oid int
+    pub self_oid int
+    pub env_id int
+    pub url string
+    pub is_js_worker bool
+    pub terminated bool
+    pub listeners_aid int
+    pub err_listeners_aid int
+    pub self_listeners_aid int
+}
+
+pub struct JsBroadcastRec {
+    pub oid int
+    pub name string
+    pub origin string
+    pub closed bool
+    pub listeners_aid int
 }
 
 pub struct JsGenOp {
@@ -844,6 +917,13 @@ pub struct JsVm {
     pub wasm_host_fns []JsVal
     pub wasm_inst_mem_ids []int
     pub wasm_inst_tbl_ids []int
+    pub perf_entries []JsPerfEntry
+    pub perf_obs []JsPerfObs
+    pub cache_buckets []JsCacheBucket
+    pub idb_dbs []JsIdbDb
+    pub idb_loaded bool
+    pub js_workers []JsWorkerRec
+    pub bc_channels []JsBroadcastRec
 }
 
 fn jv_undef() JsVal { << JsVal{kind: JS_UNDEF, b: false, n: 0.0, s: "", extra: "", id: 0, aux: 0} }
@@ -2392,6 +2472,7 @@ fn js_new_env_ex(vm $&JsVm, parent int, is_fn bool, with_oid int) int {
             vm.envs[id].is_fn_scope = is_fn
             vm.envs[id].is_strict = p_strict
             vm.envs[id].with_obj = with_oid
+            vm.envs[id].is_isolated = false
             vm.envs[id].live_env = []int{}
             vm.envs[id].live_key = []string{}
             << id
@@ -2401,7 +2482,7 @@ fn js_new_env_ex(vm $&JsVm, parent int, is_fn bool, with_oid int) int {
     vm.envs.push(JsEnv{
         parent: parent, keys: []string{}, vals: []JsVal{},
         consts: []bool{}, silent_ro: []bool{}, uninit: []bool{}, is_lex: []bool{},
-        ht: []int{}, is_fn_scope: is_fn, is_strict: p_strict, with_obj: with_oid,
+        ht: []int{}, is_fn_scope: is_fn, is_strict: p_strict, with_obj: with_oid, is_isolated: false,
         live_env: []int{}, live_key: []string{}
     })
     << id
@@ -3328,6 +3409,10 @@ fn js_env_define_var(vm $&JsVm, eid int, key string, val JsVal) {
     for g in 0:64 {
         if cur < 0 || cur >= vm.envs.len { <- }
         if vm.envs[cur].is_fn_scope {
+            if vm.envs[cur].is_isolated && vm.envs[cur].with_obj >= 0 {
+                js_obj_set(vm, vm.envs[cur].with_obj, key + "", jv_clone(&val))
+                <<
+            }
             if cur == vm.global_env && vm.window_obj >= 0 {
                 js_obj_set(vm, vm.window_obj, key + "", jv_clone(&val))
             }
@@ -3347,6 +3432,12 @@ fn js_env_define_var_init(vm $&JsVm, eid int, key string) {
     for g in 0:64 {
         if cur < 0 || cur >= vm.envs.len { <- }
         if vm.envs[cur].is_fn_scope {
+            if vm.envs[cur].is_isolated && vm.envs[cur].with_obj >= 0 {
+                if !js_obj_has(vm, vm.envs[cur].with_obj, &key) {
+                    js_obj_set(vm, vm.envs[cur].with_obj, key + "", jv_undef())
+                }
+                <<
+            }
             if cur == vm.global_env && vm.window_obj >= 0 && !js_obj_has(vm, vm.window_obj, &key) {
                 js_obj_set(vm, vm.window_obj, key + "", jv_undef())
             }
@@ -3360,8 +3451,10 @@ fn js_env_define_var_init(vm $&JsVm, eid int, key string) {
 
 fn js_env_set(vm $&JsVm, eid int, key string, val JsVal) {
     $cur := eid
+    $iso_env := -1
     for g in 0:512 {
         if cur < 0 || cur >= vm.envs.len { <- }
+        if vm.envs[cur].is_isolated { iso_env = cur }
         woid := vm.envs[cur].with_obj
         if woid >= 0 && woid < vm.objs.len && js_obj_has(vm, woid, &key) {
             _ := js_set_prop_checked(vm, jv_obj(woid), key, val)
@@ -3394,6 +3487,19 @@ fn js_env_set(vm $&JsVm, eid int, key string, val JsVal) {
             <<
         }
         cur = vm.envs[cur].parent
+    }
+    if iso_env >= 0 {
+        if js_env_is_strict(vm, eid) {
+            _ := js_throw_error(vm, "ReferenceError", key + " is not defined")
+            <<
+        }
+        iwoid := vm.envs[iso_env].with_obj
+        if iwoid >= 0 && iwoid < vm.objs.len {
+            js_obj_set(vm, iwoid, key + "", jv_clone(&val))
+        } else {
+            js_env_define(vm, iso_env, key + "", jv_clone(&val))
+        }
+        <<
     }
     if vm.window_obj >= 0 && js_obj_has(vm, vm.window_obj, &key) {
         _ := js_set_prop_checked(vm, jv_obj(vm.window_obj), key, val)
@@ -3440,8 +3546,10 @@ fn js_env_get_checked(vm $&JsVm, eid int, key &string, throw_missing bool, out_w
     *out_with_oid = -1
     kh := hcore.br_fnv1a_hash(key)
     $cur := eid
+    $iso_env := -1
     for g in 0:512 {
         if cur < 0 || cur >= vm.envs.len { <- }
+        if vm.envs[cur].is_isolated { iso_env = cur }
         woid := vm.envs[cur].with_obj
         if woid >= 0 && woid < vm.objs.len && js_obj_has(vm, woid, key) {
             *out_with_oid = woid
@@ -3451,7 +3559,7 @@ fn js_env_get_checked(vm $&JsVm, eid int, key &string, throw_missing bool, out_w
         if i >= 0 { << js_env_read_slot(vm, cur, i, key) }
         cur = vm.envs[cur].parent
     }
-    if vm.window_obj >= 0 && js_obj_has(vm, vm.window_obj, key) {
+    if iso_env < 0 && vm.window_obj >= 0 && js_obj_has(vm, vm.window_obj, key) {
         << jv_clone(&js_obj_get(vm, vm.window_obj, key))
     }
     if throw_missing {
@@ -3480,8 +3588,10 @@ fn js_env_get_ast_ident(vm $&JsVm, ast_idx int, nid int, eid int, out_with_oid $
     key := &vm.asts[ast_idx].nodes[nid].text
     kh := js_ast_sym_hash(vm, ast_idx, nid, key)
     $cur := eid
+    $iso_env := -1
     for g in 0:512 {
         if cur < 0 || cur >= vm.envs.len { <- }
+        if vm.envs[cur].is_isolated { iso_env = cur }
         woid := vm.envs[cur].with_obj
         if woid >= 0 && woid < vm.objs.len && js_obj_has(vm, woid, key) {
             *out_with_oid = woid
@@ -3491,7 +3601,7 @@ fn js_env_get_ast_ident(vm $&JsVm, ast_idx int, nid int, eid int, out_with_oid $
         if i >= 0 { << js_env_read_slot(vm, cur, i, key) }
         cur = vm.envs[cur].parent
     }
-    if vm.window_obj >= 0 && js_obj_has(vm, vm.window_obj, key) {
+    if iso_env < 0 && vm.window_obj >= 0 && js_obj_has(vm, vm.window_obj, key) {
         << jv_clone(&js_obj_get(vm, vm.window_obj, key))
     }
     _ := js_throw_error(vm, "ReferenceError", *key + " is not defined")

@@ -165,7 +165,14 @@ pub fn js_vm_bare() JsVm {
         wasm_globals: []JsWasmGlobal{},
         wasm_host_fns: []JsVal{},
         wasm_inst_mem_ids: []int{},
-        wasm_inst_tbl_ids: []int{}
+        wasm_inst_tbl_ids: []int{},
+        perf_entries: []JsPerfEntry{},
+        perf_obs: []JsPerfObs{},
+        cache_buckets: []JsCacheBucket{},
+        idb_dbs: []JsIdbDb{},
+        idb_loaded: false,
+        js_workers: []JsWorkerRec{},
+        bc_channels: []JsBroadcastRec{}
     }
 }
 
@@ -344,8 +351,18 @@ pub fn js_vm_new_ex(url string, html &string, page_dark bool, is_private bool) J
         wasm_globals: []JsWasmGlobal{},
         wasm_host_fns: []JsVal{},
         wasm_inst_mem_ids: []int{},
-        wasm_inst_tbl_ids: []int{}
+        wasm_inst_tbl_ids: []int{},
+        perf_entries: []JsPerfEntry{},
+        perf_obs: []JsPerfObs{},
+        cache_buckets: []JsCacheBucket{},
+        idb_dbs: []JsIdbDb{},
+        idb_loaded: false,
+        js_workers: []JsWorkerRec{},
+        bc_channels: []JsBroadcastRec{}
     }
+    vm.perf_entries.push(JsPerfEntry{
+        name: url + "", entry_type: "navigation", start_time: 0.0, duration: 0.0, detail: jv_null()
+    })
     $uh_i := 0
     while uh_i < url.len {
         if url[uh_i] == 35 {
@@ -651,6 +668,14 @@ pub fn js_vm_new_ex(url string, html &string, page_dark bool, is_private bool) J
     perf := js_new_obj($&vm, -1)
     js_obj_set($&vm, perf, "now", jv_native("performance.now", 0))
     js_obj_set($&vm, perf, "timeOrigin", jv_num(vm.perf_origin_epoch_ms))
+    js_obj_set($&vm, perf, "mark", jv_native("perf.mark", 0))
+    js_obj_set($&vm, perf, "measure", jv_native("perf.measure", 0))
+    js_obj_set($&vm, perf, "getEntries", jv_native("perf.getEntries", 0))
+    js_obj_set($&vm, perf, "getEntriesByName", jv_native("perf.getEntriesByName", 0))
+    js_obj_set($&vm, perf, "getEntriesByType", jv_native("perf.getEntriesByType", 0))
+    js_obj_set($&vm, perf, "clearMarks", jv_native("perf.clearMarks", 0))
+    js_obj_set($&vm, perf, "clearMeasures", jv_native("perf.clearMeasures", 0))
+    js_obj_set($&vm, perf, "toJSON", jv_native("perf.toJSON", 0))
 
     subtle := js_new_obj($&vm, -1)
     js_obj_set($&vm, subtle, "digest", jv_native("crypto.subtle.digest", 0))
@@ -1015,7 +1040,7 @@ pub fn js_vm_new_ex(url string, html &string, page_dark bool, is_private bool) J
     js_bind_global($&vm, win, genv, "applicationCache", jv_obj(app_c))
     js_obj_set($&vm, win, "onerror", jv_null())
     js_bind_global($&vm, win, genv, "Notification", jv_native("Event", 0))
-    js_bind_global($&vm, win, genv, "BroadcastChannel", jv_native("Worker", 0))
+    js_bind_global($&vm, win, genv, "BroadcastChannel", jv_native("BroadcastChannel", 0))
     js_bind_global($&vm, win, genv, "MessageChannel", jv_native("MessageChannel", 0))
     js_bind_global($&vm, win, genv, "postMessage", jv_native("win.postMessage", 0))
     js_bind_global($&vm, win, genv, "PerformanceObserver", jv_native("Observer", 3))
@@ -1028,10 +1053,14 @@ pub fn js_vm_new_ex(url string, html &string, page_dark bool, is_private bool) J
     idb := js_new_obj($&vm, -1)
     js_obj_set($&vm, idb, "open", jv_native("idb.open", 0))
     js_obj_set($&vm, idb, "deleteDatabase", jv_native("idb.deleteDatabase", 0))
+    js_obj_set($&vm, idb, "databases", jv_native("idb.databases", 0))
     js_bind_global($&vm, win, genv, "indexedDB", jv_obj(idb))
     csh := js_new_obj($&vm, -1)
-    js_obj_set($&vm, csh, "open", jv_native("Promise.resolve", 0))
-    js_obj_set($&vm, csh, "match", jv_native("Promise.resolve", 0))
+    js_obj_set($&vm, csh, "open", jv_native("caches.open", 0))
+    js_obj_set($&vm, csh, "match", jv_native("caches.match", 0))
+    js_obj_set($&vm, csh, "has", jv_native("caches.has", 0))
+    js_obj_set($&vm, csh, "delete", jv_native("caches.delete", 0))
+    js_obj_set($&vm, csh, "keys", jv_native("caches.keys", 0))
     js_bind_global($&vm, win, genv, "caches", jv_obj(csh))
     cel := js_new_obj($&vm, -1)
     ce_reg := js_new_obj($&vm, -2)
@@ -1166,7 +1195,7 @@ pub fn js_vm_clone(src &JsVm) JsVm {
         envs_c.push(JsEnv{
             parent: e.parent, keys: ks, vals: vs, consts: cs, silent_ro: srs,
             uninit: uis, is_lex: ils, ht: eht, is_fn_scope: e.is_fn_scope,
-            is_strict: e.is_strict, with_obj: e.with_obj, live_env: les, live_key: lks
+            is_strict: e.is_strict, with_obj: e.with_obj, is_isolated: e.is_isolated, live_env: les, live_key: lks
         })
     }
     $clogs := []string{}
@@ -1606,7 +1635,14 @@ pub fn js_vm_clone(src &JsVm) JsVm {
         wasm_globals: wgbs_c,
         wasm_host_fns: whfns_c,
         wasm_inst_mem_ids: wimem_c,
-        wasm_inst_tbl_ids: witbl_c
+        wasm_inst_tbl_ids: witbl_c,
+        perf_entries: []JsPerfEntry{},
+        perf_obs: []JsPerfObs{},
+        cache_buckets: []JsCacheBucket{},
+        idb_dbs: []JsIdbDb{},
+        idb_loaded: false,
+        js_workers: []JsWorkerRec{},
+        bc_channels: []JsBroadcastRec{}
     }
 }
 
@@ -3226,6 +3262,9 @@ fn js_get_prop_recv_impl(vm $&JsVm, obj JsVal, key &string, receiver JsVal) JsVa
         if obj.kind == JS_NATIVE && obj.s == "Response" {
             if *key == "json" { << jv_native("Response.json", 0) }
             if *key == "error" { << jv_native("Response.error", 0) }
+        }
+        if obj.kind == JS_NATIVE && obj.s == "Observer" && obj.aux == 3 && *key == "supportedEntryTypes" {
+            << jv_arr(js_new_arr(vm, [jv_str("navigation"), jv_str("mark"), jv_str("measure")]))
         }
         if obj.kind == JS_NATIVE && *key == "prototype" {
             if obj.s == "Error" || obj.s == "TypeError" || obj.s == "ReferenceError" ||
@@ -5279,6 +5318,13 @@ pub fn js_vm_release(vm $&JsVm) {
     vm.wasm_host_fns = []JsVal{}
     vm.wasm_inst_mem_ids = []int{}
     vm.wasm_inst_tbl_ids = []int{}
+    vm.perf_entries = []JsPerfEntry{}
+    vm.perf_obs = []JsPerfObs{}
+    vm.cache_buckets = []JsCacheBucket{}
+    vm.idb_dbs = []JsIdbDb{}
+    vm.idb_loaded = false
+    vm.js_workers = []JsWorkerRec{}
+    vm.bc_channels = []JsBroadcastRec{}
     vm.wasm_mod_keys = []string{}
     vm.wasm_url_keys = []string{}
     vm.wasm_url_mids = []int{}

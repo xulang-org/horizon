@@ -14241,6 +14241,203 @@ fn suite_m21_webfonts_svg_canvas_media_wasm_engine(fails $&int) {
     t_check("m21.engine_webview_unification_parity", eng_ok, fails)
 }
 
+fn suite_m22_storage_cache_perf_workers(fails $&int) {
+    // 1. Real Cache API (CacheStorage + Cache put/match/matchAll/add/delete/keys + ignoreSearch + independent clones)
+    $vm_c := hjs.js_vm_new("https://m22.example.com/app", &"", false)
+    vm_c.mod_route_urls.push("https://m22.example.com/hello.txt")
+    vm_c.mod_route_bodies.push("route-hello")
+    c_js := "window.__cRes = null;\n" +
+        "caches.open('v1').then(async function(cache) {\n" +
+        "  var r1 = new Response(JSON.stringify({ msg: 'ok', n: 7 }), { status: 200, headers: { 'Content-Type': 'application/json' } });\n" +
+        "  await cache.put('/api/data?v=1', r1);\n" +
+        "  await cache.add('/hello.txt');\n" +
+        "  var m1 = await cache.match('/api/data?v=1');\n" +
+        "  var m2 = await cache.match('/api/data?v=2', { ignoreSearch: true });\n" +
+        "  var d1 = await m1.json();\n" +
+        "  var d2 = await m2.json();\n" +
+        "  var added = await caches.match('/hello.txt');\n" +
+        "  var addedTxt = await added.text();\n" +
+        "  var all = await cache.matchAll('/api/data', { ignoreSearch: true });\n" +
+        "  var ks = await cache.keys();\n" +
+        "  var has1 = await caches.has('v1');\n" +
+        "  var cnames = await caches.keys();\n" +
+        "  var delEntry = await cache.delete('/hello.txt');\n" +
+        "  var mAfter = await caches.match('/hello.txt');\n" +
+        "  var delBucket = await caches.delete('v1');\n" +
+        "  var hasAfter = await caches.has('v1');\n" +
+        "  window.__cRes = { d1: d1.n, d2: d2.msg, added: addedTxt, all: all.length, ks: ks.length, has1: has1, cn: cnames[0], de: delEntry, ma: mAfter === undefined, db: delBucket, ha: hasAfter };\n" +
+        "});"
+    _ := hjs.js_eval_script($&vm_c, &c_js)
+    hjs.js_drain_microtasks($&vm_c)
+    c_out := hjs.js_to_str(&vm_c, &hjs.js_eval_script($&vm_c, &"(window.__cRes && window.__cRes.d1 === 7 && window.__cRes.d2 === 'ok' && window.__cRes.added === 'route-hello' && window.__cRes.all === 1 && window.__cRes.ks === 2 && window.__cRes.has1 === true && window.__cRes.cn === 'v1' && window.__cRes.de === true && window.__cRes.ma === true && window.__cRes.db === true && window.__cRes.ha === false) ? 'OK' : JSON.stringify(window.__cRes)"))
+    if c_out != "OK" {
+        println("[DIAG m22.cache] c_out=" + c_out + " err=" + vm_c.last_err)
+    }
+    hjs.js_vm_release($&vm_c)
+    t_check("m22.cache_api_storage_and_isolation", c_out == "OK", fails)
+
+    // 2. Real Asynchronous Origin-Scoped IndexedDB (open/upgrade/CRUD/index/cursor/readonly/constraint/persistence + cross-origin isolation)
+    orig_idb1 := "https://idb.m22.example"
+    orig_idb2 := "https://other.m22.example"
+    hnet.br_idb_clear_origin(&orig_idb1)
+    hnet.br_idb_clear_origin(&orig_idb2)
+
+    $vm_idb1 := hjs.js_vm_new("https://idb.m22.example/app", &"", false)
+    idb_js1 := "window.__idb1 = null;\n" +
+        "var req = indexedDB.open('appdb', 1);\n" +
+        "req.onupgradeneeded = function(ev) {\n" +
+        "  var db = ev.target.result;\n" +
+        "  var st = db.createObjectStore('items', { keyPath: 'id' });\n" +
+        "  st.createIndex('by_tag', 'tag', { unique: false });\n" +
+        "};\n" +
+        "req.onsuccess = function(ev) {\n" +
+        "  var db = ev.target.result;\n" +
+        "  var tx = db.transaction('items', 'readwrite');\n" +
+        "  var st = tx.objectStore('items');\n" +
+        "  st.put({ id: 1, tag: 'a', val: 'alpha' });\n" +
+        "  st.put({ id: 2, tag: 'b', val: 'beta' });\n" +
+        "  st.add({ id: 3, tag: 'a', val: 'gamma' });\n" +
+        "  var dupErr = false;\n" +
+        "  var dreq = st.add({ id: 1, tag: 'x', val: 'dup' });\n" +
+        "  dreq.onerror = function(e) { dupErr = e.target.error && e.target.error.name === 'ConstraintError'; };\n" +
+        "  tx.oncomplete = function() {\n" +
+        "    var rtx = db.transaction(['items'], 'readonly');\n" +
+        "    var rst = rtx.objectStore('items');\n" +
+        "    var roErr = false;\n" +
+        "    try { rst.put({ id: 9, tag: 'z', val: 'no' }); } catch (e) { roErr = e.name === 'ReadOnlyError'; }\n" +
+        "    var got1 = null; rst.get(2).onsuccess = function(e) { got1 = e.target.result; };\n" +
+        "    var idxHit = null; rst.index('by_tag').get('a').onsuccess = function(e) { idxHit = e.target.result; };\n" +
+        "    var curLog = [];\n" +
+        "    rst.openCursor().onsuccess = function(e) {\n" +
+        "      var c = e.target.result;\n" +
+        "      if (c) { curLog.push(c.key + ':' + c.value.val); c.continue(); }\n" +
+        "    };\n" +
+        "    rtx.oncomplete = function() {\n" +
+        "      window.__idb1 = { hasStore: db.objectStoreNames.contains('items'), dupErr: dupErr, roErr: roErr, g2: got1 && got1.val, idx: idxHit && idxHit.id, cur: curLog.join('|') };\n" +
+        "    };\n" +
+        "  };\n" +
+        "};"
+    _ := hjs.js_eval_script($&vm_idb1, &idb_js1)
+    hjs.js_drain_microtasks($&vm_idb1)
+    idb1_out := hjs.js_to_str(&vm_idb1, &hjs.js_eval_script($&vm_idb1, &"(window.__idb1 && window.__idb1.hasStore && window.__idb1.dupErr && window.__idb1.roErr && window.__idb1.g2 === 'beta' && window.__idb1.idx === 1 && window.__idb1.cur === '1:alpha|2:beta|3:gamma') ? 'OK' : JSON.stringify(window.__idb1)"))
+    if idb1_out != "OK" {
+        println("[DIAG m22.idb1] out=" + idb1_out + " err=" + vm_idb1.last_err)
+    }
+    hjs.js_vm_release($&vm_idb1)
+
+    // Reopen in fresh same-origin VM to prove disk persistence, and check cross-origin isolation
+    $vm_idb2 := hjs.js_vm_new("https://idb.m22.example/next", &"", false)
+    idb_js2 := "window.__idb2 = null;\n" +
+        "indexedDB.databases().then(function(dbs) {\n" +
+        "  var r2 = indexedDB.open('appdb');\n" +
+        "  r2.onsuccess = function(ev) {\n" +
+        "    var db = ev.target.result;\n" +
+        "    var tx = db.transaction('items', 'readonly');\n" +
+        "    tx.objectStore('items').get(3).onsuccess = function(ge) {\n" +
+        "      var v3 = ge.target.result;\n" +
+        "      window.__idb2 = { nDbs: dbs.length, d0: dbs[0] && dbs[0].name, v3: v3 && v3.val };\n" +
+        "    };\n" +
+        "  };\n" +
+        "});"
+    _ := hjs.js_eval_script($&vm_idb2, &idb_js2)
+    hjs.js_drain_microtasks($&vm_idb2)
+    idb2_out := hjs.js_to_str(&vm_idb2, &hjs.js_eval_script($&vm_idb2, &"(window.__idb2 && window.__idb2.nDbs === 1 && window.__idb2.d0 === 'appdb' && window.__idb2.v3 === 'gamma') ? 'OK' : JSON.stringify(window.__idb2)"))
+    if idb2_out != "OK" {
+        println("[DIAG m22.idb2] out=" + idb2_out + " err=" + vm_idb2.last_err)
+    }
+    _ := hjs.js_eval_script($&vm_idb2, &"indexedDB.deleteDatabase('appdb');")
+    hjs.js_drain_microtasks($&vm_idb2)
+    hjs.js_vm_release($&vm_idb2)
+
+    $vm_idb3 := hjs.js_vm_new("https://other.m22.example/app", &"", false)
+    _ := hjs.js_eval_script($&vm_idb3, &"window.__cnt3 = -1; indexedDB.databases().then(function(dbs){ window.__cnt3 = dbs.length; });")
+    hjs.js_drain_microtasks($&vm_idb3)
+    idb3_out := hjs.js_to_str(&vm_idb3, &hjs.js_eval_script($&vm_idb3, &"window.__cnt3 === 0 ? 'OK' : String(window.__cnt3)"))
+    hjs.js_vm_release($&vm_idb3)
+    hnet.br_idb_clear_origin(&orig_idb1)
+    hnet.br_idb_clear_origin(&orig_idb2)
+    t_check("m22.indexeddb_async_events_crud_cursor_index_persist", idb1_out == "OK" && idb2_out == "OK" && idb3_out == "OK", fails)
+
+    // 3. Performance Timeline (mark/measure/getEntries*) & PerformanceObserver
+    $vm_p := hjs.js_vm_new("https://perf.m22.example/", &"", false)
+    p_js := "window.__obsLog = []; window.__bufLog = [];\n" +
+        "var po = new PerformanceObserver(function(list, obs) {\n" +
+        "  var es = list.getEntries();\n" +
+        "  for (var i = 0; i < es.length; i++) window.__obsLog.push(es[i].entryType + ':' + es[i].name);\n" +
+        "});\n" +
+        "po.observe({ entryTypes: ['mark', 'measure'] });\n" +
+        "performance.mark('m1', { detail: { step: 1 } });\n" +
+        "performance.mark('m2');\n" +
+        "var ms = performance.measure('work', 'm1', 'm2');\n" +
+        "var poBuf = new PerformanceObserver(function(list) {\n" +
+        "  var es = list.getEntriesByType('mark');\n" +
+        "  for (var i = 0; i < es.length; i++) window.__bufLog.push(es[i].name);\n" +
+        "});\n" +
+        "poBuf.observe({ type: 'mark', buffered: true });\n"
+    _ := hjs.js_eval_script($&vm_p, &p_js)
+    hjs.js_drain_microtasks($&vm_p)
+    p_chk := hjs.js_to_str(&vm_p, &hjs.js_eval_script($&vm_p, &"(Array.isArray(PerformanceObserver.supportedEntryTypes) && PerformanceObserver.supportedEntryTypes.indexOf('mark') >= 0 && window.__obsLog.join('|') === 'mark:m1|mark:m2|measure:work' && window.__bufLog.join(',') === 'm1,m2' && performance.getEntriesByName('work', 'measure').length === 1 && performance.getEntriesByType('mark')[0].detail.step === 1) ? 'OK' : JSON.stringify({sup:PerformanceObserver.supportedEntryTypes,obs:window.__obsLog,buf:window.__bufLog})"))
+    if p_chk != "OK" {
+        println("[DIAG m22.perf] p_chk=" + p_chk + " err=" + vm_p.last_err)
+    }
+    hjs.js_vm_release($&vm_p)
+    t_check("m22.performance_timeline_and_observer", p_chk == "OK", fails)
+
+    // 4. Real JS Worker (isolated scope, postMessage structured clone, importScripts, onerror, terminate)
+    $vm_w := hjs.js_vm_new("https://worker.m22.example/app", &"", false)
+    helper_js := "function workerMul(x) { return x * 3; }"
+    helper_uri := "data:application/javascript;base64," + base64.encode_to_string(helper_js + "")
+    worker_js := "importScripts('" + helper_uri + "');\n" +
+        "self.onmessage = function(ev) {\n" +
+        "  if (ev.data && ev.data.boom) throw new Error('boom-in-worker');\n" +
+        "  var iso = (typeof window === 'undefined') && (typeof document === 'undefined') && (typeof localStorage === 'undefined') && (typeof __hostSecret === 'undefined');\n" +
+        "  var arr = ev.data.arr; arr.push(99);\n" +
+        "  self.postMessage({ out: workerMul(ev.data.n), iso: iso, lenInWorker: arr.length });\n" +
+        "};"
+    worker_uri := "data:application/javascript;base64," + base64.encode_to_string(worker_js + "")
+    host_w_js := "window.__hostSecret = 'secret-42'; window.__wMsgs = []; window.__wErr = '';\n" +
+        "var srcArr = [1, 2];\n" +
+        "var w = new Worker('" + worker_uri + "');\n" +
+        "w.onmessage = function(ev) { window.__wMsgs.push(ev.data); };\n" +
+        "w.onerror = function(ev) { window.__wErr = ev.message; };\n" +
+        "w.postMessage({ n: 7, arr: srcArr });\n"
+    _ := hjs.js_eval_script($&vm_w, &host_w_js)
+    hjs.js_drain_microtasks($&vm_w)
+    _ := hjs.js_eval_script($&vm_w, &"w.postMessage({ boom: true });")
+    hjs.js_drain_microtasks($&vm_w)
+    _ := hjs.js_eval_script($&vm_w, &"w.terminate(); w.postMessage({ n: 100, arr: [5] });")
+    hjs.js_drain_microtasks($&vm_w)
+    w_chk := hjs.js_to_str(&vm_w, &hjs.js_eval_script($&vm_w, &"(window.__wMsgs.length === 1 && window.__wMsgs[0].out === 21 && window.__wMsgs[0].iso === true && window.__wMsgs[0].lenInWorker === 3 && srcArr.length === 2 && window.__wErr.indexOf('boom-in-worker') >= 0) ? 'OK' : JSON.stringify({msgs:window.__wMsgs,srcLen:srcArr.length,werr:window.__wErr})"))
+    if w_chk != "OK" {
+        println("[DIAG m22.worker] w_chk=" + w_chk + " err=" + vm_w.last_err)
+    }
+    hjs.js_vm_release($&vm_w)
+    t_check("m22.js_worker_isolation_clone_importscripts_errors", w_chk == "OK", fails)
+
+    // 5. Real BroadcastChannel (multicast excluding sender, close(), cross-origin isolation)
+    $vm_bc1 := hjs.js_vm_new("https://bc.m22.example/p1", &"", false)
+    bc_js1 := "window.__bcA = []; window.__bcB = []; window.__bcC = [];\n" +
+        "var a = new BroadcastChannel('room1');\n" +
+        "var b = new BroadcastChannel('room1');\n" +
+        "var c = new BroadcastChannel('room1');\n" +
+        "var otherRoom = new BroadcastChannel('room2'); window.__otherRoomHit = false;\n" +
+        "a.onmessage = function(e) { window.__bcA.push(e.data.k); };\n" +
+        "b.addEventListener('message', function(e) { window.__bcB.push(e.data.k); });\n" +
+        "c.onmessage = function(e) { window.__bcC.push(e.data.k); };\n" +
+        "otherRoom.onmessage = function() { window.__otherRoomHit = true; };\n" +
+        "a.postMessage({ k: 'm1' });\n"
+    _ := hjs.js_eval_script($&vm_bc1, &bc_js1)
+    hjs.js_drain_microtasks($&vm_bc1)
+    _ := hjs.js_eval_script($&vm_bc1, &"c.close(); var closedErr = false; try { c.postMessage({ k: 'x' }); } catch (e) { closedErr = e.name === 'InvalidStateError'; } a.postMessage({ k: 'm2' }); window.__closedErr = closedErr;")
+    hjs.js_drain_microtasks($&vm_bc1)
+    bc_chk := hjs.js_to_str(&vm_bc1, &hjs.js_eval_script($&vm_bc1, &"(window.__bcA.length === 0 && window.__bcB.join(',') === 'm1,m2' && window.__bcC.join(',') === 'm1' && !window.__otherRoomHit && window.__closedErr === true) ? 'OK' : JSON.stringify({a:window.__bcA,b:window.__bcB,c:window.__bcC,o:window.__otherRoomHit,ce:window.__closedErr})"))
+    if bc_chk != "OK" {
+        println("[DIAG m22.bc] bc_chk=" + bc_chk + " err=" + vm_bc1.last_err)
+    }
+    hjs.js_vm_release($&vm_bc1)
+    t_check("m22.broadcast_channel_multicast_and_close", bc_chk == "OK", fails)
+}
+
 fn main() int {
     $fails := 0
     suite_security_and_cookies($&fails)
@@ -14333,6 +14530,7 @@ fn main() int {
     suite_m19_layout_paint_and_compositing($&fails)
     suite_m20_js_esm_async_observers_gc($&fails)
     suite_m21_webfonts_svg_canvas_media_wasm_engine($&fails)
+    suite_m22_storage_cache_perf_workers($&fails)
     println("Total failed assertions: " + str(fails))
     if fails > 0 { << 1 }
     << 0
