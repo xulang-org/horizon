@@ -103,11 +103,36 @@ fn eng_scroll_host_clip_y(boxes &[]hstyle.AqDomBox, host_bidx int, origin_y int,
     << has_r
 }
 
+pub fn eng_snap_scroll_target(snap_type int, view_h int, max_y int, snap_pts &[]int, raw_y int) int {
+    clamped := hcore.aq_clamp_i(raw_y, 0, hcore.aq_max_i(0, max_y))
+    // snap_type: 1,2=x; 3,4=y (3=mandatory, 4=proximity); 5,6=both (5=mandatory, 6=proximity)
+    if snap_type < 3 || snap_pts.len == 0 || max_y <= 0 { << clamped }
+    is_mand := snap_type == 3 || snap_type == 5
+    $best_pt := clamped
+    $best_d := 2147483647
+    for i in 0:snap_pts.len {
+        pt := hcore.aq_clamp_i(snap_pts[i], 0, max_y)
+        $d := clamped - pt
+        if d < 0 { d = -d }
+        if d < best_d {
+            best_d = d
+            best_pt = pt
+        }
+    }
+    if is_mand { << best_pt }
+    prox_th := hcore.aq_max_i(40, hcore.aq_max_i(1, view_h) / 3)
+    if best_d <= prox_th { << best_pt }
+    << clamped
+}
+
 pub fn eng_scroll_container_inplace(boxes $&[]hstyle.AqDomBox, box_idx int, new_scroll_top int) bool {
     if box_idx < 0 || box_idx >= boxes.len { << false }
     if !boxes[box_idx].scroll_y_able || boxes[box_idx].scroll_max_y <= 0 { << false }
     old_st := boxes[box_idx].scroll_top
-    clamped := hcore.aq_clamp_i(new_scroll_top, 0, boxes[box_idx].scroll_max_y)
+    $clamped := hcore.aq_clamp_i(new_scroll_top, 0, boxes[box_idx].scroll_max_y)
+    if boxes[box_idx].scroll_snap_type >= 3 && boxes[box_idx].scroll_snap_points.len > 0 {
+        clamped = eng_snap_scroll_target(boxes[box_idx].scroll_snap_type, boxes[box_idx].h, boxes[box_idx].scroll_max_y, &boxes[box_idx].scroll_snap_points, clamped)
+    }
     boxes[box_idx].scroll_top = clamped
     << clamped != old_st
 }
@@ -455,7 +480,41 @@ fn eng_draw_box_item(
     bw_r := hcore.aq_max_i(1, int(bw_f + 0.5))
     bh_r := hcore.aq_max_i(1, int(bh_f + 0.5))
     draw_bg_rgb := hcore.aq_sel_i(m_has_bg, m_bg_rgb, bx.bg)
-    draw_bg_a := hcore.aq_sel_i(m_has_bg, hcore.aq_clamp_i((eff_alpha * m_bg_a) / 255, 0, 255), eff_alpha)
+    $draw_bg_a := hcore.aq_sel_i(m_has_bg, hcore.aq_clamp_i((eff_alpha * m_bg_a) / 255, 0, 255), eff_alpha)
+    if bx.backdrop_filter_css.len > 0 {
+        bd_rad := int(f64(bx.radius) * math.min(m_sx, m_sy) + 0.5)
+        hgfx.aq_apply_region_filter_clipped(base, px0, sy_r, bw_r, bh_r, bd_rad, &bx.backdrop_filter_css, icx0, icy0, icx1, icy1)
+        *canvas_clean = false
+    }
+    $layer_active := false
+    $layer_snap := []u32{}
+    $layer_px0 := 0
+    $layer_py0 := 0
+    $layer_pw := 0
+    $layer_ph := 0
+    $layer_alpha := eff_alpha
+    $layer_dpr := hcore.aq_max_i(1, hplat.aq_fb_dpr())
+    if bx.mix_blend_mode > 0 || bx.filter_css.len > 0 || bx.clip_path_css.len > 0 {
+        fb_pw := hplat.aq_fb_phys_w()
+        fb_ph := hplat.aq_fb_phys_h()
+        pad_l := hcore.aq_sel_i(bx.filter_css.len > 0, 12, 2)
+        lx0 := hcore.aq_clamp_i(hcore.aq_max_i(icx0, px0 - pad_l) * layer_dpr, 0, fb_pw)
+        ly0 := hcore.aq_clamp_i(hcore.aq_max_i(icy0, sy_r - pad_l) * layer_dpr, 0, fb_ph)
+        lx1 := hcore.aq_clamp_i(hcore.aq_min_i(icx1, px0 + bw_r + pad_l) * layer_dpr, 0, fb_pw)
+        ly1 := hcore.aq_clamp_i(hcore.aq_min_i(icy1, sy_r + bh_r + pad_l) * layer_dpr, 0, fb_ph)
+        if lx1 > lx0 && ly1 > ly0 {
+            layer_px0 = lx0
+            layer_py0 = ly0
+            layer_pw = lx1 - lx0
+            layer_ph = ly1 - ly0
+            layer_snap = hgfx.aq_fb_snapshot_and_clear(base, lx0, ly0, lx1, ly1, true)
+            if layer_snap.len >= layer_pw * layer_ph {
+                layer_active = true
+                eff_alpha = 255
+                draw_bg_a = hcore.aq_sel_i(m_has_bg, m_bg_a, 255)
+            }
+        }
+    }
     if (bx_mid >= 0 && bx_mid < n_mframes && motion_frames[bx_mid].is_active) || bx.anim_kind != 0 {
         bx_pad := rot_pad + hcore.aq_max_i(16, hcore.aq_sel_i(bx.has_shadow || m_has_sh, hcore.aq_max_i(bx.sh_blur, m_sh_blur) + 16, 8))
         ay0_b := int(ry_f) - bx_pad
@@ -508,7 +567,7 @@ fn eng_draw_box_item(
             } else {
                 hgfx.aq_fill_rrect_grad_ex_clipped(base, rx_f, ry_f, bw_f, bh_f, box_r, draw_bg_rgb, bx.bg_grad2, bx.bg_grad3, bx.has_grad3, bx.grad_angle, draw_bg_a, icx0, icy0, icx1, icy1)
             }
-        } else if !(*canvas_clean && bx.paint_layer == 0 && bx.paint_sub == 0 && draw_bg_a >= 255 && draw_bg_rgb == opts.page_bg && box_r <= 0.5 && eff_clip_rad <= 0) {
+        } else if layer_active || !(*canvas_clean && bx.paint_layer == 0 && bx.paint_sub == 0 && draw_bg_a >= 255 && draw_bg_rgb == opts.page_bg && box_r <= 0.5 && eff_clip_rad <= 0) {
             if eff_clip_rad > 0 {
                 hgfx.aq_fill_rrect_clipped_rc(base, rx_f, ry_f, bw_f, bh_f, box_r, draw_bg_rgb, draw_bg_a, icx0, icy0, icx1, icy1, eff_clip_rad)
             } else {
@@ -713,6 +772,10 @@ fn eng_draw_box_item(
         hgfx.aq_fill_rrect_clipped(base, f64(sb_x), f64(sb_th_y), 4.0, f64(sb_th_h), 2.0, sb_rgb, sb_a, icx0, icy0, icx1, icy1)
         *canvas_clean = false
     }
+    if layer_active {
+        hgfx.aq_fb_composite_layer(base, &layer_snap, layer_px0, layer_py0, layer_pw, layer_ph, rx_f, ry_f, bw_f, bh_f, layer_dpr, &bx.filter_css, &bx.clip_path_css, bx.mix_blend_mode, layer_alpha)
+        *canvas_clean = false
+    }
 }
 
 fn eng_draw_bar_item(
@@ -844,6 +907,36 @@ fn eng_draw_img_item(
         if ay0_i < stats.ad_y0 { stats.ad_y0 = ay0_i }
         if ay1_i > stats.ad_y1 { stats.ad_y1 = ay1_i }
     }
+    $im_layer_active := false
+    $im_snap := []u32{}
+    $im_lpx0 := 0
+    $im_lpy0 := 0
+    $im_lpw := 0
+    $im_lph := 0
+    $im_layer_a := im_a
+    $im_dpr := hcore.aq_max_i(1, hplat.aq_fb_dpr())
+    im_bx := cx_i - dw_s * 0.5
+    im_by := cy_i - dh_s * 0.5
+    if im.mix_blend_mode > 0 || im.filter_css.len > 0 || im.clip_path_css.len > 0 {
+        fb_pw_i := hplat.aq_fb_phys_w()
+        fb_ph_i := hplat.aq_fb_phys_h()
+        pad_i := hcore.aq_sel_i(im.filter_css.len > 0, 12, 2)
+        lx0_i := hcore.aq_clamp_i(hcore.aq_max_i(mcx0, int(math.floor(im_bx)) - pad_i) * im_dpr, 0, fb_pw_i)
+        ly0_i := hcore.aq_clamp_i(hcore.aq_max_i(mcy0, int(math.floor(im_by)) - pad_i) * im_dpr, 0, fb_ph_i)
+        lx1_i := hcore.aq_clamp_i(hcore.aq_min_i(mcx1, int(math.ceil(im_bx + dw_s)) + pad_i) * im_dpr, 0, fb_pw_i)
+        ly1_i := hcore.aq_clamp_i(hcore.aq_min_i(mcy1, int(math.ceil(im_by + dh_s)) + pad_i) * im_dpr, 0, fb_ph_i)
+        if lx1_i > lx0_i && ly1_i > ly0_i {
+            im_lpx0 = lx0_i
+            im_lpy0 = ly0_i
+            im_lpw = lx1_i - lx0_i
+            im_lph = ly1_i - ly0_i
+            im_snap = hgfx.aq_fb_snapshot_and_clear(base, lx0_i, ly0_i, lx1_i, ly1_i, true)
+            if im_snap.len >= im_lpw * im_lph {
+                im_layer_active = true
+                im_a = 255
+            }
+        }
+    }
     himg.aq_blit_rgba_sprite_transformed_clipped_rc(
         base,
         &img_cache[cidx].pixels,
@@ -863,6 +956,9 @@ fn eng_draw_img_item(
         img_cache[cidx].is_opaque,
         eff_clip_rad
     )
+    if im_layer_active {
+        hgfx.aq_fb_composite_layer(base, &im_snap, im_lpx0, im_lpy0, im_lpw, im_lph, im_bx, im_by, dw_s, dh_s, im_dpr, &im.filter_css, &im.clip_path_css, im.mix_blend_mode, im_layer_a)
+    }
     *canvas_clean = false
 }
 
@@ -1473,10 +1569,13 @@ fn eng_draw_line_item(
     else if ln_kind == hcore.BR_LINE_H2 { txt_fg = hcore.aq_sel_i(opts.page_dark, hcore.XU_SKY, 0x0F172A) }
     else if ln_kind == hcore.BR_LINE_CODE { txt_fg = hcore.aq_sel_i(opts.page_dark, hcore.XU_MINT, 0x0F172A) }
 
-    ty_off := (ln_h - int(ln_fsz * 1.25)) / 2
+    $ty_off := (ln_h - int(ln_fsz * 1.25)) / 2
+    if lines[li].writing_mode != 0 {
+        ty_off = hcore.aq_max_i(0, (ln_w - int(ln_fsz * 1.25)) / 2)
+    }
     $lpx0 := []int{}
     $lpx1 := []int{}
-    use_aff := use_mat && has_rot && ln_mid >= 0 && ln_mid < motion_frames.len
+    $use_aff := use_mat && has_rot && ln_mid >= 0 && ln_mid < motion_frames.len
     $mf_tmp := hstyle.BrAnimFrameState{
         dx: 0, dy: 0, scale_x: 1.0, scale_y: 1.0, rotate_deg: 0.0, ox: 0.5, oy: 0.5,
         alpha_255: 255, has_bg: false, bg_rgb: 0, bg_a: 255,
@@ -1491,6 +1590,15 @@ fn eng_draw_line_item(
         mf_tmp = motion_frames[ln_mid]
         m_tx_scr = mf_tmp.m_tx + f64(opts.origin_x)
         m_ty_scr = mf_tmp.m_ty + f64(opts.origin_y + sdy_ln - opts.scroll_y - hdy)
+    } else if lines[li].writing_mode != 0 {
+        use_aff = true
+        mf_tmp.has_matrix = true
+        mf_tmp.m00 = 0.0
+        mf_tmp.m01 = -1.0
+        mf_tmp.m10 = 1.0
+        mf_tmp.m11 = 0.0
+        m_tx_scr = f64(tx_line + ln_w) + f64(ln_y)
+        m_ty_scr = f64(sy) - f64(doc_tx_line)
     }
     ln_ref := &lines[li]
     eng_draw_rich_line_ex(

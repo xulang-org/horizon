@@ -3,8 +3,26 @@
 hcore #"github.com/xulang-org/horizon/core"
 hplat #"github.com/xulang-org/horizon/platform"
 #math
+#strings
 #ui/font
 #unicode/utf8
+
+pub const AQ_BLEND_NORMAL = 0
+pub const AQ_BLEND_MULTIPLY = 1
+pub const AQ_BLEND_SCREEN = 2
+pub const AQ_BLEND_OVERLAY = 3
+pub const AQ_BLEND_DARKEN = 4
+pub const AQ_BLEND_LIGHTEN = 5
+pub const AQ_BLEND_COLOR_DODGE = 6
+pub const AQ_BLEND_COLOR_BURN = 7
+pub const AQ_BLEND_HARD_LIGHT = 8
+pub const AQ_BLEND_SOFT_LIGHT = 9
+pub const AQ_BLEND_DIFFERENCE = 10
+pub const AQ_BLEND_EXCLUSION = 11
+pub const AQ_BLEND_HUE = 12
+pub const AQ_BLEND_SATURATION = 13
+pub const AQ_BLEND_COLOR = 14
+pub const AQ_BLEND_LUMINOSITY = 15
 
 pub fn aq_blend_at(base *raw u32, idx int, rgb int, alpha int) {
     if alpha <= 0 { << }
@@ -18,6 +36,11 @@ pub fn aq_blend_at(base *raw u32, idx int, rgb int, alpha int) {
             <<
         }
         dst := int(*p)
+        da := (dst >> 24) & 255
+        if da == 0 {
+            *p = (u32(alpha) << u32(24)) | u32(sr << 16) | u32(sg << 8) | u32(sb)
+            <<
+        }
         dr := (dst >> 16) & 255
         dg := (dst >> 8) & 255
         db := dst & 255
@@ -3085,4 +3108,677 @@ fn aq_tab_advance(fstack &font.FontStack, atl $&font.GlyphAtlas, size f64, cur_o
     if tab_w <= 0.5 { << cur_off + size * 2.0 }
     cols := int((math.max(0.0, cur_off) + 0.05) / tab_w) + 1
     << f64(cols) * tab_w
+}
+
+// === M26: Pixel-Level CSS Filter, Compositing Blend Modes, Clip-Path & Layer Isolation ===
+
+fn aq_blend_chan(d f64, s f64, mode int) f64 {
+    if mode == AQ_BLEND_MULTIPLY { << d * s }
+    if mode == AQ_BLEND_SCREEN { << d + s - d * s }
+    if mode == AQ_BLEND_OVERLAY {
+        if d <= 0.5 { << 2.0 * d * s }
+        << 1.0 - 2.0 * (1.0 - d) * (1.0 - s)
+    }
+    if mode == AQ_BLEND_DARKEN { << math.min(d, s) }
+    if mode == AQ_BLEND_LIGHTEN { << math.max(d, s) }
+    if mode == AQ_BLEND_COLOR_DODGE {
+        if d <= 0.0 { << 0.0 }
+        if s >= 1.0 { << 1.0 }
+        << math.min(1.0, d / (1.0 - s))
+    }
+    if mode == AQ_BLEND_COLOR_BURN {
+        if d >= 1.0 { << 1.0 }
+        if s <= 0.0 { << 0.0 }
+        << 1.0 - math.min(1.0, (1.0 - d) / s)
+    }
+    if mode == AQ_BLEND_HARD_LIGHT {
+        if s <= 0.5 { << 2.0 * d * s }
+        << 1.0 - 2.0 * (1.0 - d) * (1.0 - s)
+    }
+    if mode == AQ_BLEND_SOFT_LIGHT {
+        if s <= 0.5 {
+            << d - (1.0 - 2.0 * s) * d * (1.0 - d)
+        }
+        $dd := 0.0
+        if d <= 0.25 { dd = ((16.0 * d - 12.0) * d + 4.0) * d }
+        else { dd = math.sqrt(d) }
+        << d + (2.0 * s - 1.0) * (dd - d)
+    }
+    if mode == AQ_BLEND_DIFFERENCE { << math.abs(d - s) }
+    if mode == AQ_BLEND_EXCLUSION { << d + s - 2.0 * d * s }
+    << s
+}
+
+fn aq_hsl_lum(r f64, g f64, b f64) f64 {
+    << 0.3 * r + 0.59 * g + 0.11 * b
+}
+
+fn aq_hsl_sat(r f64, g f64, b f64) f64 {
+    << math.max(r, math.max(g, b)) - math.min(r, math.min(g, b))
+}
+
+fn aq_hsl_clip_color(r_in f64, g_in f64, b_in f64, out_r $&f64, out_g $&f64, out_b $&f64) {
+    $r := r_in
+    $g := g_in
+    $b := b_in
+    l := aq_hsl_lum(r, g, b)
+    n := math.min(r, math.min(g, b))
+    x := math.max(r, math.max(g, b))
+    if n < 0.0 && l > n {
+        r = l + ((r - l) * l) / (l - n)
+        g = l + ((g - l) * l) / (l - n)
+        b = l + ((b - l) * l) / (l - n)
+    }
+    if x > 1.0 && x > l {
+        r = l + ((r - l) * (1.0 - l)) / (x - l)
+        g = l + ((g - l) * (1.0 - l)) / (x - l)
+        b = l + ((b - l) * (1.0 - l)) / (x - l)
+    }
+    *out_r = r
+    *out_g = g
+    *out_b = b
+}
+
+fn aq_hsl_set_lum(r f64, g f64, b f64, l f64, out_r $&f64, out_g $&f64, out_b $&f64) {
+    d := l - aq_hsl_lum(r, g, b)
+    aq_hsl_clip_color(r + d, g + d, b + d, out_r, out_g, out_b)
+}
+
+fn aq_hsl_set_sat(r_in f64, g_in f64, b_in f64, s f64, out_r $&f64, out_g $&f64, out_b $&f64) {
+    $r := r_in
+    $g := g_in
+    $b := b_in
+    mn := math.min(r, math.min(g, b))
+    mx := math.max(r, math.max(g, b))
+    $md := r + g + b - mn - mx
+    if mx > mn {
+        new_mid := ((md - mn) * s) / (mx - mn)
+        if r == mx && b == mn {
+            r = s
+            g = new_mid
+            b = 0.0
+        } else if r == mx && g == mn {
+            r = s
+            g = 0.0
+            b = new_mid
+        } else if g == mx && b == mn {
+            g = s
+            r = new_mid
+            b = 0.0
+        } else if g == mx && r == mn {
+            g = s
+            r = 0.0
+            b = new_mid
+        } else if b == mx && g == mn {
+            b = s
+            r = new_mid
+            g = 0.0
+        } else {
+            b = s
+            r = 0.0
+            g = new_mid
+        }
+    } else {
+        r = 0.0
+        g = 0.0
+        b = 0.0
+    }
+    *out_r = r
+    *out_g = g
+    *out_b = b
+}
+
+pub fn aq_blend_mode_rgb(dst_rgb int, src_rgb int, mode int) int {
+    if mode <= AQ_BLEND_NORMAL { << src_rgb }
+    dr := f64((dst_rgb >> 16) & 255) / 255.0
+    dg := f64((dst_rgb >> 8) & 255) / 255.0
+    db := f64(dst_rgb & 255) / 255.0
+    sr := f64((src_rgb >> 16) & 255) / 255.0
+    sg := f64((src_rgb >> 8) & 255) / 255.0
+    sb := f64(src_rgb & 255) / 255.0
+    $rr := sr
+    $rg := sg
+    $rb := sb
+    if mode <= AQ_BLEND_EXCLUSION {
+        rr = aq_blend_chan(dr, sr, mode)
+        rg = aq_blend_chan(dg, sg, mode)
+        rb = aq_blend_chan(db, sb, mode)
+    } else if mode == AQ_BLEND_HUE {
+        $tr := 0.0
+        $tg := 0.0
+        $tb := 0.0
+        aq_hsl_set_sat(sr, sg, sb, aq_hsl_sat(dr, dg, db), $&tr, $&tg, $&tb)
+        aq_hsl_set_lum(tr, tg, tb, aq_hsl_lum(dr, dg, db), $&rr, $&rg, $&rb)
+    } else if mode == AQ_BLEND_SATURATION {
+        $tr := 0.0
+        $tg := 0.0
+        $tb := 0.0
+        aq_hsl_set_sat(dr, dg, db, aq_hsl_sat(sr, sg, sb), $&tr, $&tg, $&tb)
+        aq_hsl_set_lum(tr, tg, tb, aq_hsl_lum(dr, dg, db), $&rr, $&rg, $&rb)
+    } else if mode == AQ_BLEND_COLOR {
+        aq_hsl_set_lum(sr, sg, sb, aq_hsl_lum(dr, dg, db), $&rr, $&rg, $&rb)
+    } else if mode == AQ_BLEND_LUMINOSITY {
+        aq_hsl_set_lum(dr, dg, db, aq_hsl_lum(sr, sg, sb), $&rr, $&rg, $&rb)
+    }
+    ir := hcore.aq_clamp_i(int(rr * 255.0 + 0.5), 0, 255)
+    ig := hcore.aq_clamp_i(int(rg * 255.0 + 0.5), 0, 255)
+    ib := hcore.aq_clamp_i(int(rb * 255.0 + 0.5), 0, 255)
+    << (ir << 16) | (ig << 8) | ib
+}
+
+fn aq_buf_box_blur_pass(src &[]u32, dst $&[]u32, w int, h int, rad int, horiz bool) {
+    if rad <= 0 || w <= 0 || h <= 0 { << }
+    $win := rad * 2 + 1
+    if win <= 0 { win = 1 }
+    if horiz {
+        for y in 0:h {
+            row := y * w
+            $sa := 0
+            $sr := 0
+            $sg := 0
+            $sb := 0
+            for dx in -rad:(rad + 1) {
+                sx := hcore.aq_clamp_i(dx, 0, w - 1)
+                px := src[row + sx]
+                pa := (int(px) >> 24) & 255
+                sa += pa
+                sr += ((int(px) >> 16) & 255) * pa
+                sg += ((int(px) >> 8) & 255) * pa
+                sb += (int(px) & 255) * pa
+            }
+            for x in 0:w {
+                if sa > 0 {
+                    aa := (sa + (win >> 1)) / win
+                    rr := hcore.aq_clamp_i((sr + (sa >> 1)) / sa, 0, 255)
+                    gg := hcore.aq_clamp_i((sg + (sa >> 1)) / sa, 0, 255)
+                    bb := hcore.aq_clamp_i((sb + (sa >> 1)) / sa, 0, 255)
+                    dst[row + x] = (u32(aa) << u32(24)) | (u32(rr) << u32(16)) | (u32(gg) << u32(8)) | u32(bb)
+                } else {
+                    dst[row + x] = u32(0)
+                }
+                lx := hcore.aq_clamp_i(x - rad, 0, w - 1)
+                rx := hcore.aq_clamp_i(x + rad + 1, 0, w - 1)
+                lp := src[row + lx]
+                rp := src[row + rx]
+                la := (int(lp) >> 24) & 255
+                ra := (int(rp) >> 24) & 255
+                sa += ra - la
+                sr += ((int(rp) >> 16) & 255) * ra - ((int(lp) >> 16) & 255) * la
+                sg += ((int(rp) >> 8) & 255) * ra - ((int(lp) >> 8) & 255) * la
+                sb += (int(rp) & 255) * ra - (int(lp) & 255) * la
+            }
+        }
+    } else {
+        for x in 0:w {
+            $sa := 0
+            $sr := 0
+            $sg := 0
+            $sb := 0
+            for dy in -rad:(rad + 1) {
+                sy := hcore.aq_clamp_i(dy, 0, h - 1)
+                px := src[sy * w + x]
+                pa := (int(px) >> 24) & 255
+                sa += pa
+                sr += ((int(px) >> 16) & 255) * pa
+                sg += ((int(px) >> 8) & 255) * pa
+                sb += (int(px) & 255) * pa
+            }
+            for y in 0:h {
+                if sa > 0 {
+                    aa := (sa + (win >> 1)) / win
+                    rr := hcore.aq_clamp_i((sr + (sa >> 1)) / sa, 0, 255)
+                    gg := hcore.aq_clamp_i((sg + (sa >> 1)) / sa, 0, 255)
+                    bb := hcore.aq_clamp_i((sb + (sa >> 1)) / sa, 0, 255)
+                    dst[y * w + x] = (u32(aa) << u32(24)) | (u32(rr) << u32(16)) | (u32(gg) << u32(8)) | u32(bb)
+                } else {
+                    dst[y * w + x] = u32(0)
+                }
+                uy := hcore.aq_clamp_i(y - rad, 0, h - 1)
+                dy_i := hcore.aq_clamp_i(y + rad + 1, 0, h - 1)
+                up := src[uy * w + x]
+                dp := src[dy_i * w + x]
+                ua := (int(up) >> 24) & 255
+                da := (int(dp) >> 24) & 255
+                sa += da - ua
+                sr += ((int(dp) >> 16) & 255) * da - ((int(up) >> 16) & 255) * ua
+                sg += ((int(dp) >> 8) & 255) * da - ((int(up) >> 8) & 255) * ua
+                sb += (int(dp) & 255) * da - (int(up) & 255) * ua
+            }
+        }
+    }
+}
+
+fn aq_parse_filter_amt(arg_s &string, def_v f64) f64 {
+    t := strings.trim_space(arg_s)
+    if t.len == 0 { << def_v }
+    v := hcore.br_css_parse_f64(&t)
+    if hcore.aq_ends_with(&t, "%") { << v / 100.0 }
+    << v
+}
+
+pub fn aq_apply_filter_buf(buf $&[]u32, w int, h int, filter_str &string) {
+    if filter_str.len == 0 || w <= 0 || h <= 0 || buf.len < w * h { << }
+    low := hcore.br_to_lower_ascii(filter_str)
+    if low == "none" { << }
+    toks := hcore.br_css_split_top_level_ws(&low)
+    dpr := hplat.aq_fb_dpr()
+    max_r := hcore.aq_sel_i(xu_target_os() == 6, 12, 24)
+    n := w * h
+    for ti in 0:toks.len {
+        tok := &toks[ti]
+        op := hcore.br_index_of(tok, "(", 0)
+        if op <= 0 { -> }
+        cl := hcore.br_index_of(tok, ")", op + 1)
+        if cl <= op { -> }
+        fname := (*tok)[0:op]
+        farg := strings.trim_space(&(*tok)[op + 1 : cl])
+        if fname == "blur" {
+            r_px := hcore.br_css_parse_f64(&farg) * f64(dpr)
+            rad := hcore.aq_clamp_i(int(r_px + 0.5), 0, max_r)
+            if rad > 0 {
+                $tmp := []u32{}
+                tmp.reserve(n)
+                for _ in 0:n { tmp.push(u32(0)) }
+                aq_buf_box_blur_pass(buf, $&tmp, w, h, rad, true)
+                aq_buf_box_blur_pass(&tmp, buf, w, h, rad, false)
+                aq_buf_box_blur_pass(buf, $&tmp, w, h, hcore.aq_max_i(1, rad / 2), true)
+                aq_buf_box_blur_pass(&tmp, buf, w, h, hcore.aq_max_i(1, rad / 2), false)
+            }
+        } else if fname == "brightness" || fname == "contrast" || fname == "grayscale" || fname == "sepia" || fname == "invert" || fname == "saturate" || fname == "hue-rotate" || fname == "opacity" {
+            $amt := aq_parse_filter_amt(&farg, 1.0)
+            if fname == "hue-rotate" {
+                deg := hcore.br_css_parse_f64(&farg)
+                if hcore.aq_ends_with(&farg, "rad") { amt = deg }
+                else if hcore.aq_ends_with(&farg, "turn") { amt = deg * 6.283185307179586 }
+                else if hcore.aq_ends_with(&farg, "grad") { amt = deg * 0.015707963267948967 }
+                else { amt = deg * 0.017453292519943295 }
+            } else if fname == "grayscale" || fname == "sepia" || fname == "invert" || fname == "opacity" {
+                amt = hcore.aq_clamp_f(amt, 0.0, 1.0)
+            } else {
+                amt = math.max(0.0, amt)
+            }
+            cs := math.cos(amt)
+            sn := math.sin(amt)
+            for idx in 0:n {
+                px := buf[idx]
+                $a := (int(px) >> 24) & 255
+                if a == 0 { -> }
+                $r := f64((int(px) >> 16) & 255)
+                $g := f64((int(px) >> 8) & 255)
+                $b := f64(int(px) & 255)
+                if fname == "brightness" {
+                    r *= amt
+                    g *= amt
+                    b *= amt
+                } else if fname == "contrast" {
+                    r = (r - 127.5) * amt + 127.5
+                    g = (g - 127.5) * amt + 127.5
+                    b = (b - 127.5) * amt + 127.5
+                } else if fname == "grayscale" {
+                    inv := 1.0 - amt
+                    nr := (0.2126 + 0.7874 * inv) * r + (0.7152 - 0.7152 * inv) * g + (0.0722 - 0.0722 * inv) * b
+                    ng := (0.2126 - 0.2126 * inv) * r + (0.7152 + 0.2848 * inv) * g + (0.0722 - 0.0722 * inv) * b
+                    nb := (0.2126 - 0.2126 * inv) * r + (0.7152 - 0.7152 * inv) * g + (0.0722 + 0.9278 * inv) * b
+                    r = nr
+                    g = ng
+                    b = nb
+                } else if fname == "sepia" {
+                    inv := 1.0 - amt
+                    nr := (0.393 + 0.607 * inv) * r + (0.769 - 0.769 * inv) * g + (0.189 - 0.189 * inv) * b
+                    ng := (0.349 - 0.349 * inv) * r + (0.686 + 0.314 * inv) * g + (0.168 - 0.168 * inv) * b
+                    nb := (0.272 - 0.272 * inv) * r + (0.534 - 0.534 * inv) * g + (0.131 + 0.869 * inv) * b
+                    r = nr
+                    g = ng
+                    b = nb
+                } else if fname == "invert" {
+                    r = (255.0 - r) * amt + r * (1.0 - amt)
+                    g = (255.0 - g) * amt + g * (1.0 - amt)
+                    b = (255.0 - b) * amt + b * (1.0 - amt)
+                } else if fname == "saturate" {
+                    nr := (0.213 + 0.787 * amt) * r + (0.715 - 0.715 * amt) * g + (0.072 - 0.072 * amt) * b
+                    ng := (0.213 - 0.213 * amt) * r + (0.715 + 0.285 * amt) * g + (0.072 - 0.072 * amt) * b
+                    nb := (0.213 - 0.213 * amt) * r + (0.715 - 0.715 * amt) * g + (0.072 + 0.928 * amt) * b
+                    r = nr
+                    g = ng
+                    b = nb
+                } else if fname == "hue-rotate" {
+                    nr := (0.213 + 0.787 * cs - 0.213 * sn) * r + (0.715 - 0.715 * cs - 0.715 * sn) * g + (0.072 - 0.072 * cs + 0.928 * sn) * b
+                    ng := (0.213 - 0.213 * cs + 0.143 * sn) * r + (0.715 + 0.285 * cs + 0.140 * sn) * g + (0.072 - 0.072 * cs - 0.283 * sn) * b
+                    nb := (0.213 - 0.213 * cs - 0.787 * sn) * r + (0.715 - 0.715 * cs + 0.715 * sn) * g + (0.072 + 0.928 * cs + 0.072 * sn) * b
+                    r = nr
+                    g = ng
+                    b = nb
+                } else if fname == "opacity" {
+                    a = hcore.aq_clamp_i(int(f64(a) * amt + 0.5), 0, 255)
+                }
+                ir := hcore.aq_clamp_i(int(r + 0.5), 0, 255)
+                ig := hcore.aq_clamp_i(int(g + 0.5), 0, 255)
+                ib := hcore.aq_clamp_i(int(b + 0.5), 0, 255)
+                buf[idx] = (u32(a) << u32(24)) | (u32(ir) << u32(16)) | (u32(ig) << u32(8)) | u32(ib)
+            }
+        }
+    }
+}
+
+pub fn aq_apply_region_filter_clipped(base *raw u32, rx int, ry int, rw int, rh int, radius int, filter_str &string, cx0 int, cy0 int, cx1 int, cy1 int) {
+    if filter_str.len == 0 || rw <= 0 || rh <= 0 { << }
+    dpr := hplat.aq_fb_dpr()
+    fb_w := hplat.aq_fb_phys_w()
+    fb_h := hplat.aq_fb_phys_h()
+    px0 := hcore.aq_clamp_i(hcore.aq_max_i(rx, cx0) * dpr, 0, fb_w)
+    py0 := hcore.aq_clamp_i(hcore.aq_max_i(ry, cy0) * dpr, 0, fb_h)
+    px1 := hcore.aq_clamp_i(hcore.aq_min_i(rx + rw, cx1) * dpr, 0, fb_w)
+    py1 := hcore.aq_clamp_i(hcore.aq_min_i(ry + rh, cy1) * dpr, 0, fb_h)
+    pw := px1 - px0
+    ph := py1 - py0
+    max_pix := hcore.aq_sel_i(xu_target_os() == 6, 262144, 2097152)
+    if pw <= 0 || ph <= 0 || pw * ph > max_pix { << }
+    n := pw * ph
+    $buf := []u32{}
+    buf.reserve(n)
+    base_u := base as usize
+    unsafe {
+        for y in 0:ph {
+            row_u := base_u + usize(((py0 + y) * fb_w + px0) * 4)
+            for x in 0:pw {
+                buf.push(*((row_u + usize(x * 4)) as *raw u32))
+            }
+        }
+    }
+    aq_apply_filter_buf($&buf, pw, ph, filter_str)
+    cr_p := radius * dpr
+    rx0_p := rx * dpr
+    ry0_p := ry * dpr
+    rx1_p := (rx + rw) * dpr
+    ry1_p := (ry + rh) * dpr
+    unsafe {
+        for y in 0:ph {
+            py := py0 + y
+            row_u := base_u + usize((py * fb_w + px0) * 4)
+            for x in 0:pw {
+                px := px0 + x
+                if cr_p > 0 {
+                    cov := aq_rrect_clip_cov(px, py, rx0_p, ry0_p, rx1_p, ry1_p, cr_p)
+                    if cov <= 0 { -> }
+                }
+                *((row_u + usize(x * 4)) as *raw u32) = buf[y * pw + x]
+            }
+        }
+    }
+}
+
+fn aq_cp_eval_len(tok_in &string, ref_dim f64) f64 {
+    t := hcore.br_to_lower_ascii(&strings.trim_space(tok_in))
+    if t.len == 0 { << 0.0 }
+    if t == "center" { << ref_dim * 0.5 }
+    if t == "left" || t == "top" { << 0.0 }
+    if t == "right" || t == "bottom" { << ref_dim }
+    if hcore.aq_ends_with(&t, "%") && t.len > 1 {
+        << ref_dim * hcore.br_css_parse_f64(&t[0 : t.len - 1]) / 100.0
+    }
+    << hcore.br_css_parse_f64(&t)
+}
+
+pub fn aq_clip_path_contains(clip_str &string, lx f64, ly f64, w f64, h f64) bool {
+    if clip_str.len == 0 || w <= 0.0 || h <= 0.0 { << true }
+    low := hcore.br_to_lower_ascii(&strings.trim_space(clip_str))
+    if low == "none" { << true }
+    op := hcore.br_index_of(&low, "(", 0)
+    if op <= 0 { << true }
+    $cl := -1
+    $i := low.len - 1
+    while i > op {
+        if (low[i] & 255) == 41 {
+            cl = i
+            <-
+        }
+        i -= 1
+    }
+    if cl <= op { << true }
+    kind := strings.trim_space(&low[0:op])
+    inner := strings.trim_space(&low[op + 1 : cl])
+    if kind == "inset" {
+        $main_s := inner + ""
+        $rad := 0.0
+        rp := hcore.br_index_of(&inner, "round", 0)
+        if rp >= 0 {
+            main_s = strings.trim_space(&inner[0:rp])
+            rad_s := strings.trim_space(&inner[rp + 5 : inner.len])
+            rtoks := hcore.br_css_split_top_level_ws(&rad_s)
+            if rtoks.len > 0 { rad = math.max(0.0, aq_cp_eval_len(&rtoks[0], math.min(w, h))) }
+        }
+        toks := hcore.br_css_split_top_level_ws(&main_s)
+        if toks.len == 0 { << true }
+        i_r := hcore.aq_sel_i(toks.len >= 2, 1, 0)
+        i_b := hcore.aq_sel_i(toks.len >= 3, 2, 0)
+        i_l := hcore.aq_sel_i(toks.len >= 4, 3, hcore.aq_sel_i(toks.len >= 2, 1, 0))
+        t_v := aq_cp_eval_len(&toks[0], h)
+        r_v := aq_cp_eval_len(&toks[i_r], w)
+        b_v := aq_cp_eval_len(&toks[i_b], h)
+        l_v := aq_cp_eval_len(&toks[i_l], w)
+        x0 := l_v
+        y0 := t_v
+        x1 := w - r_v
+        y1 := h - b_v
+        if lx < x0 || lx > x1 || ly < y0 || ly > y1 { << false }
+        if rad > 0.0 && x1 > x0 && y1 > y0 {
+            rr := math.min(rad, math.min((x1 - x0) * 0.5, (y1 - y0) * 0.5))
+            if lx < x0 + rr && ly < y0 + rr {
+                dx := (x0 + rr) - lx
+                dy := (y0 + rr) - ly
+                << (dx * dx + dy * dy) <= rr * rr
+            }
+            if lx > x1 - rr && ly < y0 + rr {
+                dx := lx - (x1 - rr)
+                dy := (y0 + rr) - ly
+                << (dx * dx + dy * dy) <= rr * rr
+            }
+            if lx < x0 + rr && ly > y1 - rr {
+                dx := (x0 + rr) - lx
+                dy := ly - (y1 - rr)
+                << (dx * dx + dy * dy) <= rr * rr
+            }
+            if lx > x1 - rr && ly > y1 - rr {
+                dx := lx - (x1 - rr)
+                dy := ly - (y1 - rr)
+                << (dx * dx + dy * dy) <= rr * rr
+            }
+        }
+        << true
+    }
+    if kind == "circle" {
+        $cx := w * 0.5
+        $cy := h * 0.5
+        $rad_s := inner + ""
+        $atp := hcore.br_index_of(&inner, " at ", 0)
+        if atp < 0 && hcore.aq_starts_with(&inner, "at ") { atp = 0 }
+        if atp >= 0 {
+            rad_s = strings.trim_space(&inner[0:atp])
+            pos_s := strings.trim_space(&inner[atp + hcore.aq_sel_i(atp == 0, 2, 3) : inner.len])
+            ptoks := hcore.br_css_split_top_level_ws(&pos_s)
+            if ptoks.len >= 1 { cx = aq_cp_eval_len(&ptoks[0], w) }
+            if ptoks.len >= 2 { cy = aq_cp_eval_len(&ptoks[1], h) }
+        }
+        $r := math.min(math.min(cx, w - cx), math.min(cy, h - cy))
+        if rad_s == "farthest-side" {
+            r = math.max(math.max(cx, w - cx), math.max(cy, h - cy))
+        } else if rad_s.len > 0 && rad_s != "closest-side" {
+            ref_d := math.sqrt((w * w + h * h) * 0.5)
+            r = math.max(0.0, aq_cp_eval_len(&rad_s, ref_d))
+        }
+        dx := lx - cx
+        dy := ly - cy
+        << (dx * dx + dy * dy) <= r * r
+    }
+    if kind == "ellipse" {
+        $cx := w * 0.5
+        $cy := h * 0.5
+        $rad_s := inner + ""
+        $atp := hcore.br_index_of(&inner, " at ", 0)
+        if atp < 0 && hcore.aq_starts_with(&inner, "at ") { atp = 0 }
+        if atp >= 0 {
+            rad_s = strings.trim_space(&inner[0:atp])
+            pos_s := strings.trim_space(&inner[atp + hcore.aq_sel_i(atp == 0, 2, 3) : inner.len])
+            ptoks := hcore.br_css_split_top_level_ws(&pos_s)
+            if ptoks.len >= 1 { cx = aq_cp_eval_len(&ptoks[0], w) }
+            if ptoks.len >= 2 { cy = aq_cp_eval_len(&ptoks[1], h) }
+        }
+        $rx := math.min(cx, w - cx)
+        $ry := math.min(cy, h - cy)
+        rtoks := hcore.br_css_split_top_level_ws(&rad_s)
+        if rtoks.len >= 2 {
+            if rtoks[0] == "farthest-side" { rx = math.max(cx, w - cx) }
+            else if rtoks[0] != "closest-side" { rx = math.max(0.001, aq_cp_eval_len(&rtoks[0], w)) }
+            if rtoks[1] == "farthest-side" { ry = math.max(cy, h - cy) }
+            else if rtoks[1] != "closest-side" { ry = math.max(0.001, aq_cp_eval_len(&rtoks[1], h)) }
+        }
+        if rx <= 0.0 || ry <= 0.0 { << false }
+        nx := (lx - cx) / rx
+        ny := (ly - cy) / ry
+        << (nx * nx + ny * ny) <= 1.0
+    }
+    if kind == "polygon" {
+        parts := hcore.br_css_split_top_level_commas(&inner)
+        if parts.len < 3 { << true }
+        $st_i := 0
+        $is_nz := true
+        p0_low := strings.trim_space(&parts[0])
+        if p0_low == "evenodd" {
+            is_nz = false
+            st_i = 1
+        } else if p0_low == "nonzero" {
+            st_i = 1
+        }
+        $xs := []f64{}
+        $ys := []f64{}
+        for pi in st_i:parts.len {
+            ptoks := hcore.br_css_split_top_level_ws(&parts[pi])
+            if ptoks.len >= 2 {
+                xs.push(aq_cp_eval_len(&ptoks[0], w))
+                ys.push(aq_cp_eval_len(&ptoks[1], h))
+            }
+        }
+        nv := xs.len
+        if nv < 3 { << true }
+        $winding := 0
+        $inside_eo := false
+        for vi in 0:nv {
+            vj := hcore.aq_sel_i(vi + 1 < nv, vi + 1, 0)
+            x1 := xs[vi]
+            y1 := ys[vi]
+            x2 := xs[vj]
+            y2 := ys[vj]
+            if (y1 > ly) != (y2 > ly) {
+                x_int := x1 + ((ly - y1) * (x2 - x1)) / (y2 - y1)
+                if lx < x_int { inside_eo = !inside_eo }
+            }
+            if is_nz {
+                if y1 <= ly {
+                    if y2 > ly && ((x2 - x1) * (ly - y1) - (lx - x1) * (y2 - y1)) > 0.0 { winding += 1 }
+                } else {
+                    if y2 <= ly && ((x2 - x1) * (ly - y1) - (lx - x1) * (y2 - y1)) < 0.0 { winding -= 1 }
+                }
+            }
+        }
+        if is_nz { << winding != 0 }
+        << inside_eo
+    }
+    << true
+}
+
+pub fn aq_fb_snapshot_and_clear(base *raw u32, x0 int, y0 int, x1 int, y1 int, clear_to_zero bool) []u32 {
+    pw := x1 - x0
+    ph := y1 - y0
+    max_pix := hcore.aq_sel_i(xu_target_os() == 6, 262144, 2097152)
+    if pw <= 0 || ph <= 0 || pw * ph > max_pix { << []u32{} }
+    fb_w := hplat.aq_fb_phys_w()
+    fb_h := hplat.aq_fb_phys_h()
+    if x0 < 0 || y0 < 0 || x1 > fb_w || y1 > fb_h { << []u32{} }
+    n := pw * ph
+    $snap := []u32{}
+    snap.reserve(n)
+    base_u := base as usize
+    unsafe {
+        for y in 0:ph {
+            row_u := base_u + usize(((y0 + y) * fb_w + x0) * 4)
+            for x in 0:pw {
+                ptr := (row_u + usize(x * 4)) as *raw u32
+                snap.push(*ptr)
+                if clear_to_zero { *ptr = u32(0) }
+            }
+        }
+    }
+    << snap
+}
+
+pub fn aq_fb_composite_layer(
+    base *raw u32, dst_snap &[]u32, px0 int, py0 int, pw int, ph int,
+    box_x f64, box_y f64, box_w f64, box_h f64, dpr int,
+    filter_css &string, clip_path_css &string, blend_mode int, layer_alpha int
+) {
+    n := pw * ph
+    if pw <= 0 || ph <= 0 || dst_snap.len < n { << }
+    fb_w := hplat.aq_fb_phys_w()
+    fb_h := hplat.aq_fb_phys_h()
+    if px0 < 0 || py0 < 0 || px0 + pw > fb_w || py0 + ph > fb_h { << }
+    $src := []u32{}
+    src.reserve(n)
+    base_u := base as usize
+    unsafe {
+        for y in 0:ph {
+            row_u := base_u + usize(((py0 + y) * fb_w + px0) * 4)
+            for x in 0:pw {
+                src.push(*((row_u + usize(x * 4)) as *raw u32))
+            }
+        }
+    }
+    if filter_css.len > 0 {
+        aq_apply_filter_buf($&src, pw, ph, filter_css)
+    }
+    has_cp := clip_path_css.len > 0
+    inv_dpr := 1.0 / f64(hcore.aq_max_i(1, dpr))
+    unsafe {
+        for y in 0:ph {
+            ly := (f64(py0 + y) + 0.5) * inv_dpr - box_y
+            row_u := base_u + usize(((py0 + y) * fb_w + px0) * 4)
+            row_i := y * pw
+            for x in 0:pw {
+                sp := src[row_i + x]
+                sa := (int(sp) >> 24) & 255
+                $keep := sa > 0
+                if keep && has_cp {
+                    lx := (f64(px0 + x) + 0.5) * inv_dpr - box_x
+                    if !aq_clip_path_contains(clip_path_css, lx, ly, box_w, box_h) {
+                        keep = false
+                    }
+                }
+                ptr := (row_u + usize(x * 4)) as *raw u32
+                dp := dst_snap[row_i + x]
+                if !keep {
+                    *ptr = dp
+                } else {
+                    eff_a := (sa * layer_alpha + 127) / 255
+                    if eff_a <= 0 {
+                        *ptr = dp
+                    } else {
+                        d_rgb := int(dp) & 0xFFFFFF
+                        s_rgb := int(sp) & 0xFFFFFF
+                        $b_rgb := s_rgb
+                        if blend_mode > 0 {
+                            b_rgb = aq_blend_mode_rgb(d_rgb, s_rgb, blend_mode)
+                        }
+                        if eff_a >= 255 {
+                            *ptr = u32(0xFF000000) | u32(b_rgb)
+                        } else {
+                            ia := 255 - eff_a
+                            nr := (((b_rgb >> 16) & 255) * eff_a + ((d_rgb >> 16) & 255) * ia + 127) >> 8
+                            ng := (((b_rgb >> 8) & 255) * eff_a + ((d_rgb >> 8) & 255) * ia + 127) >> 8
+                            nb := ((b_rgb & 255) * eff_a + (d_rgb & 255) * ia + 127) >> 8
+                            *ptr = u32(0xFF000000) | u32(nr << 16) | u32(ng << 8) | u32(nb)
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
