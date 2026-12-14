@@ -503,6 +503,39 @@ pub fn js_dom_is_control_disabled(doc &JsDomDoc, nid int) bool {
     << js_dom_has_attr(doc, nid, "disabled") || js_dom_is_fieldset_disabled(doc, nid)
 }
 
+pub fn js_dom_is_inert(doc &JsDomDoc, nid int) bool {
+    $cur := nid
+    for _ in 0:512 {
+        if cur <= 0 || cur >= doc.nodes.len { <- }
+        n := &doc.nodes[cur]
+        if !n.is_text && js_dom_has_attr(doc, cur, "inert") { << true }
+        if n.tag == "#shadow-root" {
+            hs := js_dom_get_attr(doc, cur, "__xjs_shadow_host")
+            if hs.len > 0 {
+                cur = hcore.aq_parse_int(&hs)
+                ->
+            }
+            <-
+        }
+        cur = n.parent
+    }
+    << false
+}
+
+pub fn js_dom_has_custom_state(doc &JsDomDoc, nid int, st &string) bool {
+    if nid < 0 || nid >= doc.nodes.len || st.len == 0 { << false }
+    raw := js_dom_get_attr(doc, nid, "__xjs_custom_states")
+    if raw.len == 0 { << false }
+    $i := 0
+    while i < raw.len {
+        while i < raw.len && (raw[i] & 255) <= 32 { i += 1 }
+        p0 := i
+        while i < raw.len && (raw[i] & 255) > 32 { i += 1 }
+        if i > p0 && raw[p0:i] == *st { << true }
+    }
+    << false
+}
+
 pub fn js_dom_is_checked(doc &JsDomDoc, nid int) bool {
     if nid < 0 || nid >= doc.nodes.len { << false }
     if doc.nodes[nid].checked_dirty { << doc.nodes[nid].checked_state }
@@ -583,6 +616,7 @@ pub fn js_dom_form_controls(doc &JsDomDoc, form_nid int, include_meta_tags bool)
                 if cur > 0 && nd.tag == "template" { -> }
                 tg := &nd.tag
                 is_ctrl := *tg == "input" || *tg == "select" || *tg == "textarea" || *tg == "button" ||
+                           (hcore.br_index_of(tg, "-", 0) > 0 && js_dom_has_attr(doc, cur, "__xjs_face_has_val")) ||
                            (include_meta_tags && (*tg == "fieldset" || *tg == "object" || *tg == "output"))
                 if is_ctrl && js_dom_find_form_owner(doc, cur) == form_nid {
                     out.push(cur)
@@ -2509,6 +2543,94 @@ pub fn js_dom_outer_html(doc &JsDomDoc, nid int) string {
     << out
 }
 
+fn js_dom_should_ser_shadow(doc &JsDomDoc, srid int, ser_shadow bool, match_srs &[]int) bool {
+    if srid < 0 || srid >= doc.nodes.len { << false }
+    if ser_shadow && js_dom_get_attr(doc, srid, "__xjs_shadow_mode") != "closed" { << true }
+    for i in 0:match_srs.len {
+        if match_srs[i] == srid { << true }
+    }
+    << false
+}
+
+fn js_dom_get_html_node_rec(doc &JsDomDoc, nid int, out $&string, depth int, ser_shadow bool, match_srs &[]int) {
+    if nid < 0 || nid >= doc.nodes.len || depth > 512 { << }
+    n := &doc.nodes[nid]
+    if n.is_text {
+        js_dom_serialize_rec(doc, nid, out, depth, false)
+        <<
+    }
+    if n.tag == "#comment" || n.tag == "#document" || n.tag == "#fragment" || n.tag == "!doctype" {
+        js_dom_serialize_rec(doc, nid, out, depth, false)
+        <<
+    }
+    out.push_byte(60)
+    out.push_str(n.tag)
+    for i in 0:n.attr_keys.len {
+        ak := &n.attr_keys[i]
+        if hcore.aq_starts_with(ak, "__xjs_") || *ak == "data-xjs-nid" || *ak == "data-xjs-ce-up" || *ak == "data-xjs-ce-conn" { -> }
+        out.push_byte(32)
+        out.push_str(*ak)
+        out.push_str("=\"")
+        js_dom_push_escaped_attr(out, &n.attr_vals[i])
+        out.push_byte(34)
+    }
+    out.push_byte(62)
+    if hcore.br_is_void_tag(&n.tag) { << }
+    srid := js_dom_get_shadow_root(doc, nid)
+    if srid >= 0 && js_dom_should_ser_shadow(doc, srid, ser_shadow, match_srs) {
+        $md := js_dom_get_attr(doc, srid, "__xjs_shadow_mode")
+        if md.len == 0 { md = "open" }
+        out.push_str("<template shadowrootmode=\"")
+        out.push_str(md)
+        out.push_str("\">")
+        for si in 0:doc.nodes[srid].children.len {
+            js_dom_get_html_node_rec(doc, doc.nodes[srid].children[si], out, depth + 1, ser_shadow, match_srs)
+        }
+        out.push_str("</template>")
+    }
+    if n.tag == "template" && n.template_frag >= 0 {
+        f_id := n.template_frag
+        if f_id < doc.nodes.len {
+            for fi in 0:doc.nodes[f_id].children.len {
+                js_dom_get_html_node_rec(doc, doc.nodes[f_id].children[fi], out, depth + 1, ser_shadow, match_srs)
+            }
+        }
+    } else {
+        for i in 0:n.children.len {
+            js_dom_get_html_node_rec(doc, n.children[i], out, depth + 1, ser_shadow, match_srs)
+        }
+    }
+    out.push_str("</")
+    out.push_str(n.tag)
+    out.push_byte(62)
+}
+
+pub fn js_dom_get_html(doc &JsDomDoc, nid int, ser_shadow bool, match_srs &[]int) string {
+    if nid < 0 || nid >= doc.nodes.len { << "" }
+    $out := ""
+    srid := js_dom_get_shadow_root(doc, nid)
+    if srid >= 0 && js_dom_should_ser_shadow(doc, srid, ser_shadow, match_srs) {
+        $md := js_dom_get_attr(doc, srid, "__xjs_shadow_mode")
+        if md.len == 0 { md = "open" }
+        out.push_str("<template shadowrootmode=\"")
+        out.push_str(md)
+        out.push_str("\">")
+        for si in 0:doc.nodes[srid].children.len {
+            js_dom_get_html_node_rec(doc, doc.nodes[srid].children[si], $&out, 0, ser_shadow, match_srs)
+        }
+        out.push_str("</template>")
+    }
+    $target_id := nid
+    if doc.nodes[nid].tag == "template" && doc.nodes[nid].template_frag >= 0 {
+        target_id = doc.nodes[nid].template_frag
+    }
+    n := &doc.nodes[target_id]
+    for i in 0:n.children.len {
+        js_dom_get_html_node_rec(doc, n.children[i], $&out, 0, ser_shadow, match_srs)
+    }
+    << out
+}
+
 // === CSS Selector Matcher (#id, .cls, tag, [attr], [attr="v"], :not(...), A B, A > B, A, B) ===
 
 fn js_dom_elem_sib_pos(doc &JsDomDoc, nid int, out_total $&int) int {
@@ -3561,6 +3683,9 @@ fn js_dom_match_simple_ex(doc &JsDomDoc, nid int, sel &string, depth int) bool {
                 if !(n.tag == "dialog" && js_dom_has_attr(doc, nid, "open") && js_dom_has_attr(doc, nid, "__xjs_dialog_modal")) { << false }
             } else if pname == "host" {
                 if js_dom_get_shadow_root(doc, nid) < 0 { << false }
+            } else if pname == "state" && lp > p0 && rp > lp {
+                st_arg := strings.trim_space(&(*sel)[lp + 1 : rp])
+                if !js_dom_has_custom_state(doc, nid, &st_arg) { << false }
             } else {
                 << false
             }

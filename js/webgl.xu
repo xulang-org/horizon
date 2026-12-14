@@ -1907,9 +1907,23 @@ fn gl_bind_constants(vm $&JsVm, o int) {
     js_obj_set(vm, o, "LOW_FLOAT", jv_num(36336.0))
 }
 
-fn js_webgl_create_context(vm $&JsVm, canvas_nid int, args &[]JsVal) JsVal {
+fn gl_unpack_argb_pixels(pix &[]u32, w int, h int) []u8 {
+    $rgba := []u8{}
+    if w <= 0 || h <= 0 || pix.len < w * h { << rgba }
+    rgba.resize_zero(w * h * 4)
+    for pi in 0:(w * h) {
+        px := pix[pi]
+        off := pi * 4
+        rgba[off] = u8((px >> u32(16)) & u32(255))
+        rgba[off + 1] = u8((px >> u32(8)) & u32(255))
+        rgba[off + 2] = u8(px & u32(255))
+        rgba[off + 3] = u8((px >> u32(24)) & u32(255))
+    }
+    << rgba
+}
+
+fn js_webgl_create_context_for_cid(vm $&JsVm, cid int, canvas_nid int, canvas_val JsVal, args &[]JsVal) JsVal {
     _ := args
-    cid := js_canvas_ensure(vm, canvas_nid)
     $cw := 300
     $ch := 150
     if cid >= 0 && cid < vm.canvases.len {
@@ -1942,7 +1956,7 @@ fn js_webgl_create_context(vm $&JsVm, canvas_nid int, args &[]JsVal) JsVal {
     })
     js_obj_set(vm, o, "__ctor", jv_str("WebGLRenderingContext"))
     js_obj_set(vm, o, "__gl_ctx_id", jv_num(f64(ctx_id)))
-    js_obj_set(vm, o, "canvas", jv_dom(canvas_nid))
+    js_obj_set(vm, o, "canvas", canvas_val)
     js_obj_set(vm, o, "drawingBufferWidth", jv_num(f64(cw)))
     js_obj_set(vm, o, "drawingBufferHeight", jv_num(f64(ch)))
     gl_bind_constants(vm, o)
@@ -1971,6 +1985,11 @@ fn js_webgl_create_context(vm $&JsVm, canvas_nid int, args &[]JsVal) JsVal {
         js_obj_set(vm, o, meths[mi] + "", jv_native("gl." + meths[mi], ctx_id))
     }
     << jv_obj(o)
+}
+
+fn js_webgl_create_context(vm $&JsVm, canvas_nid int, args &[]JsVal) JsVal {
+    cid := js_canvas_ensure(vm, canvas_nid)
+    << js_webgl_create_context_for_cid(vm, cid, canvas_nid, jv_dom(canvas_nid), args)
 }
 
 fn gl_get_float_slice(vm &JsVm, v &JsVal) []f64 {
@@ -2482,21 +2501,26 @@ fn js_webgl_handle_native(vm $&JsVm, nm &string, aux int, this_v &JsVal, args &[
             if scid >= 0 && scid < vm.canvases.len {
                 w = vm.canvases[scid].w
                 h = vm.canvases[scid].h
-                rgba.resize_zero(w * h * 4)
-                for row in 0:h {
-                    for col in 0:w {
-                        px := vm.canvases[scid].pixels[row * w + col]
-                        off := (row * w + col) * 4
-                        rgba[off] = u8((px >> u32(16)) & u32(255))
-                        rgba[off + 1] = u8((px >> u32(8)) & u32(255))
-                        rgba[off + 2] = u8(px & u32(255))
-                        rgba[off + 3] = u8((px >> u32(24)) & u32(255))
-                    }
-                }
+                rgba = gl_unpack_argb_pixels(&vm.canvases[scid].pixels, w, h)
             }
         } else if args.len >= 6 && args[5].kind == JS_OBJ && args[5].id >= 0 {
             src_o := args[5].id
-            if js_obj_get(vm, src_o, &"__ctor").s == "ImageData" {
+            src_ctor := js_obj_get(vm, src_o, &"__ctor").s + ""
+            if src_ctor == "OffscreenCanvas" {
+                scid := int(js_obj_get(vm, src_o, &"__cid").n)
+                if scid >= 0 && scid < vm.canvases.len {
+                    w = vm.canvases[scid].w
+                    h = vm.canvases[scid].h
+                    rgba = gl_unpack_argb_pixels(&vm.canvases[scid].pixels, w, h)
+                }
+            } else if src_ctor == "ImageBitmap" {
+                bid := int(js_obj_get(vm, src_o, &"__ib_id").n)
+                if bid >= 0 && bid < vm.img_bitmaps.len && !vm.img_bitmaps[bid].closed {
+                    w = vm.img_bitmaps[bid].w
+                    h = vm.img_bitmaps[bid].h
+                    rgba = gl_unpack_argb_pixels(&vm.img_bitmaps[bid].pixels, w, h)
+                }
+            } else if src_ctor == "ImageData" {
                 w = int(js_obj_get(vm, src_o, &"width").n)
                 h = int(js_obj_get(vm, src_o, &"height").n)
                 dv := js_obj_get(vm, src_o, &"data")

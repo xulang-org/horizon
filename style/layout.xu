@@ -293,6 +293,10 @@ pub struct BrLayCtx {
     pub shadow_all_vars []AqCssVar
     pub cur_shadow_sr int
     pub cur_slot_sr int
+    pub tl_names []string
+    pub tl_progs []f64
+    pub near_scroll_top int
+    pub near_scroll_max int
 }
 
 pub fn br_font_metrics_calibrated() bool {
@@ -8886,7 +8890,91 @@ fn br_lay_emit_rec_ex(
     if r.anim_name.len > 0 && r.anim_name != "none" {
         kf_i = br_keyframes_find(ctx.kfs, &r.anim_name)
     }
-    has_kf_anim := kf_i >= 0 && r.anim_ms > 0
+    prev_tl_len := ctx.tl_names.len
+    prev_near_top := ctx.near_scroll_top
+    prev_near_max := ctx.near_scroll_max
+    $self_scroll_prog := 0.0
+    if can_scroll_y && box_scroll_max > 0 {
+        self_scroll_prog = f64(box_scroll_top) / f64(box_scroll_max)
+    } else if (bx_tag == "html" || bx_tag == "body") && bx_dom_nid >= 0 && bx_dom_nid < ctx.doc.nodes.len {
+        rt_max := hcore.aq_max_i(1, emit_h - ctx.vh)
+        rt_top := hcore.aq_clamp_i(ctx.doc.nodes[bx_dom_nid].scroll_top, 0, rt_max)
+        if rt_top > 0 { self_scroll_prog = f64(rt_top) / f64(rt_max) }
+    }
+    $view_prog := 0.0
+    if ctx.vh + bx_h > 0 {
+        raw_vp := (f64(ctx.vh) - f64(bx_y)) / f64(ctx.vh + bx_h)
+        if raw_vp < 0.0 { view_prog = 0.0 }
+        else if raw_vp > 1.0 { view_prog = 1.0 }
+        else { view_prog = raw_vp }
+    }
+    $has_scroll_tl := false
+    $scroll_prog := 0.0
+    if r.has_anim_timeline && r.anim_timeline != "auto" && r.anim_timeline != "none" {
+        tl_s := r.anim_timeline + ""
+        if hcore.br_index_of(&tl_s, "scroll(", 0) == 0 {
+            has_scroll_tl = true
+            if hcore.br_index_of(&tl_s, "self", 0) >= 0 {
+                scroll_prog = self_scroll_prog
+            } else if hcore.br_index_of(&tl_s, "root", 0) >= 0 {
+                $rt_id := ctx.doc.html_id
+                if rt_id < 0 || (rt_id < ctx.doc.nodes.len && ctx.doc.nodes[rt_id].scroll_top == 0 && ctx.doc.body_id >= 0) {
+                    rt_id = ctx.doc.body_id
+                }
+                if rt_id >= 0 && rt_id < ctx.doc.nodes.len && ctx.doc.nodes[rt_id].scroll_top > 0 {
+                    scroll_prog = f64(ctx.doc.nodes[rt_id].scroll_top) / f64(hcore.aq_max_i(1, ctx.vh))
+                } else {
+                    scroll_prog = f64(ctx.near_scroll_top) / f64(hcore.aq_max_i(1, ctx.near_scroll_max))
+                }
+            } else {
+                scroll_prog = f64(ctx.near_scroll_top) / f64(hcore.aq_max_i(1, ctx.near_scroll_max))
+            }
+        } else if hcore.br_index_of(&tl_s, "view(", 0) == 0 {
+            has_scroll_tl = true
+            scroll_prog = view_prog
+        } else if hcore.aq_starts_with(&tl_s, "--") {
+            $ti := ctx.tl_names.len - 1
+            while ti >= 0 {
+                if ctx.tl_names[ti] == tl_s {
+                    has_scroll_tl = true
+                    scroll_prog = ctx.tl_progs[ti]
+                    <-
+                }
+                ti -= 1
+            }
+        }
+        if has_scroll_tl && r.has_anim_range {
+            $r0 := 0.0
+            $r1 := 1.0
+            if r.anim_range_start.len > 0 {
+                pct0 := hcore.br_index_of(&r.anim_range_start, "%", 0)
+                if pct0 > 0 {
+                    $si0 := pct0 - 1
+                    while si0 >= 0 && (((r.anim_range_start[si0] & 255) >= 48 && (r.anim_range_start[si0] & 255) <= 57) || (r.anim_range_start[si0] & 255) == 46) { si0 -= 1 }
+                    num_s0 := r.anim_range_start[si0 + 1 : pct0]
+                    r0 = hcore.br_css_parse_f64(&num_s0) / 100.0
+                }
+            }
+            if r.anim_range_end.len > 0 {
+                pct1 := hcore.br_index_of(&r.anim_range_end, "%", 0)
+                if pct1 > 0 {
+                    $si1 := pct1 - 1
+                    while si1 >= 0 && (((r.anim_range_end[si1] & 255) >= 48 && (r.anim_range_end[si1] & 255) <= 57) || (r.anim_range_end[si1] & 255) == 46) { si1 -= 1 }
+                    num_s1 := r.anim_range_end[si1 + 1 : pct1]
+                    r1 = hcore.br_css_parse_f64(&num_s1) / 100.0
+                }
+            }
+            if r1 > r0 + 0.0001 {
+                norm_p := (scroll_prog - r0) / (r1 - r0)
+                if norm_p < 0.0 { scroll_prog = 0.0 }
+                else if norm_p > 1.0 { scroll_prog = 1.0 }
+                else { scroll_prog = norm_p }
+            }
+        }
+        if scroll_prog < 0.0 { scroll_prog = 0.0 }
+        if scroll_prog > 1.0 { scroll_prog = 1.0 }
+    }
+    has_kf_anim := kf_i >= 0 && (r.anim_ms > 0 || has_scroll_tl)
     has_tr_spec := r.transitions.len > 0 || r.trans_durs.len > 0 || r.trans_props.len > 0
     need_motion := has_kf_anim || has_tr_spec || r.has_scale || r.has_rotate || r.has_transform || r.has_opacity || eff_a < 255
     if need_motion && bx_kind != BR_BOX_TEXT && bx_kind != BR_BOX_BR && bx_kind != BR_BOX_ANON_INLINE {
@@ -8910,7 +8998,9 @@ fn br_lay_emit_rec_ex(
             dir: hcore.aq_sel_i(r.has_anim_dir, r.anim_dir, BR_ANIM_DIR_NORMAL),
             fill: hcore.aq_sel_i(r.has_anim_fill, r.anim_fill, BR_ANIM_FILL_NONE),
             paused: r.has_anim_play && r.anim_paused,
-            timing: atf
+            timing: atf,
+            has_scroll_progress: has_scroll_tl,
+            scroll_progress: scroll_prog
         }
         base_p := br_anim_props_from_rule(&r, eff_a)
         tr_specs := br_resolve_rule_transitions(&r)
@@ -9435,6 +9525,18 @@ fn br_lay_emit_rec_ex(
 
     // Stably sort children by stacking priority for paint-order emission
     if kids.len == 0 { << }
+    if r.scroll_tl_name.len > 0 && r.scroll_tl_name != "none" {
+        ctx.tl_names.push(r.scroll_tl_name + "")
+        ctx.tl_progs.push(self_scroll_prog)
+    }
+    if r.view_tl_name.len > 0 && r.view_tl_name != "none" {
+        ctx.tl_names.push(r.view_tl_name + "")
+        ctx.tl_progs.push(view_prog)
+    }
+    if can_scroll_y {
+        ctx.near_scroll_top = box_scroll_top
+        ctx.near_scroll_max = hcore.aq_max_i(1, box_scroll_max)
+    }
     $ord := []int{}
     $need_z := false
     for ci in 0:kids.len {
@@ -9480,6 +9582,12 @@ fn br_lay_emit_rec_ex(
         }
         br_lay_emit_rec_ex(ctx, cid, depth + 1, ch_has_clip, ch_cx0, ch_cy0, ch_cx1, ch_cy1, ch_crad, cur_layer, cur_sm, cur_st, cur_soy, cur_smy, eff_motion_id, ch_sub, child_sc_depth, eff_scroll_dy + box_scroll_top, child_scroll_bidx, child_clip_moves)
     }
+    if ctx.tl_names.len > prev_tl_len {
+        ctx.tl_names = ctx.tl_names[0:prev_tl_len]
+        ctx.tl_progs = ctx.tl_progs[0:prev_tl_len]
+    }
+    ctx.near_scroll_top = prev_near_top
+    ctx.near_scroll_max = prev_near_max
 }
 
 fn br_lay_emit_rec(ctx $&BrLayCtx, bid int, depth int) {
@@ -9629,7 +9737,11 @@ fn br_layout_run_stages(
         shadow_v_len: []int{},
         shadow_all_vars: []AqCssVar{},
         cur_shadow_sr: -1,
-        cur_slot_sr: -1
+        cur_slot_sr: -1,
+        tl_names: []string{},
+        tl_progs: []f64{},
+        near_scroll_top: 0,
+        near_scroll_max: 1
     }
 
     // Stage 2: Cascade & Computed Styles

@@ -152,8 +152,10 @@ fn js_canvas_arg_f64(args &[]JsVal, idx int, def f64) f64 {
 }
 
 fn js_canvas_ensure(vm $&JsVm, dom_nid int) int {
-    for i in 0:vm.canvases.len {
-        if vm.canvases[i].dom_nid == dom_nid { << i }
+    if dom_nid >= 0 {
+        for i in 0:vm.canvases.len {
+            if vm.canvases[i].dom_nid == dom_nid { << i }
+        }
     }
     $cw := 300
     $ch := 150
@@ -191,11 +193,32 @@ fn js_canvas_ensure(vm $&JsVm, dom_nid int) int {
     << vm.canvases.len - 1
 }
 
-fn js_canvas_resize(vm $&JsVm, dom_nid int, new_w int, new_h int) {
-    cid := js_canvas_ensure(vm, dom_nid)
+fn js_canvas_create_offscreen(vm $&JsVm, w_in int, h_in int) int {
+    cw := hcore.aq_clamp_i(w_in, 1, 1280)
+    ch := hcore.aq_clamp_i(h_in, 1, 720)
+    $pix := []u32{}
+    pix.resize_zero(cw * ch)
+    vm.canvases.push(JsCanvasBuf{
+        dom_nid: -1, w: cw, h: ch, pixels: pix, dirty: false,
+        path_x: []f64{}, path_y: []f64{}, path_break: []bool{}, cur_x: 0.0, cur_y: 0.0,
+        m_a: 1.0, m_b: 0.0, m_c: 0.0, m_d: 1.0, m_e: 0.0, m_f: 0.0,
+        stk_a: []f64{}, stk_b: []f64{}, stk_c: []f64{}, stk_d: []f64{}, stk_e: []f64{}, stk_f: []f64{},
+        stk_fill: []JsVal{}, stk_stroke: []JsVal{}, stk_lw: []f64{}, stk_alpha: []f64{}, stk_font: []string{},
+        stk_depth: 0,
+        clip_active: false, clip_x0: 0, clip_y0: 0, clip_x1: cw, clip_y1: ch,
+        stk_clip_on: []bool{}, stk_cx0: []int{}, stk_cy0: []int{}, stk_cx1: []int{}, stk_cy1: []int{},
+        clip_mask: []u8{}, clip_mask_active: false,
+        stk_clip_mask: [][]u8{}, stk_clip_mask_active: []bool{},
+        stk_sh_blur: []f64{}, stk_sh_color: []string{}, stk_sh_ox: []f64{}, stk_sh_oy: []f64{},
+        stk_gco: []string{}
+    })
+    << vm.canvases.len - 1
+}
+
+fn js_canvas_resize_cid(vm $&JsVm, cid int, new_w int, new_h int) {
     if cid < 0 || cid >= vm.canvases.len { << }
-    cw := hcore.aq_clamp_i(new_w, 16, 1280)
-    ch := hcore.aq_clamp_i(new_h, 16, 720)
+    cw := hcore.aq_clamp_i(new_w, 1, 1280)
+    ch := hcore.aq_clamp_i(new_h, 1, 720)
     total := cw * ch
     $pix := []u32{}
     pix.resize_zero(total)
@@ -220,6 +243,11 @@ fn js_canvas_resize(vm $&JsVm, dom_nid int, new_w int, new_h int) {
     vm.canvases[cid].clip_y1 = ch
     vm.canvases[cid].clip_mask = []u8{}
     vm.canvases[cid].clip_mask_active = false
+}
+
+fn js_canvas_resize(vm $&JsVm, dom_nid int, new_w int, new_h int) {
+    cid := js_canvas_ensure(vm, dom_nid)
+    js_canvas_resize_cid(vm, cid, hcore.aq_clamp_i(new_w, 16, 1280), hcore.aq_clamp_i(new_h, 16, 720))
 }
 
 fn js_canvas_eff_bounds(b &JsCanvasBuf, ox0 $&int, oy0 $&int, ox1 $&int, oy1 $&int) {
@@ -1621,6 +1649,37 @@ fn js_canvas_extract_source_pixels(vm $&JsVm, src_v &JsVal, out_w $&int, out_h $
     }
     if src_v.kind == JS_OBJ && src_v.id >= 0 && src_v.id < vm.objs.len {
         oid := src_v.id
+        ctor_s := js_obj_get(vm, oid, &"__ctor").s + ""
+        if ctor_s == "OffscreenCanvas" {
+            scid := int(js_obj_get(vm, oid, &"__cid").n)
+            if scid >= 0 && scid < vm.canvases.len {
+                sw := vm.canvases[scid].w
+                sh := vm.canvases[scid].h
+                if sw > 0 && sh > 0 && vm.canvases[scid].pixels.len >= sw * sh {
+                    *out_w = sw
+                    *out_h = sh
+                    out_pix.reserve(sw * sh)
+                    for pi in 0:(sw * sh) { out_pix.push(vm.canvases[scid].pixels[pi]) }
+                    << true
+                }
+            }
+            << false
+        }
+        if ctor_s == "ImageBitmap" {
+            bid := int(js_obj_get(vm, oid, &"__ib_id").n)
+            if bid >= 0 && bid < vm.img_bitmaps.len && !vm.img_bitmaps[bid].closed {
+                sw := vm.img_bitmaps[bid].w
+                sh := vm.img_bitmaps[bid].h
+                if sw > 0 && sh > 0 && vm.img_bitmaps[bid].pixels.len >= sw * sh {
+                    *out_w = sw
+                    *out_h = sh
+                    out_pix.reserve(sw * sh)
+                    for pi in 0:(sw * sh) { out_pix.push(vm.img_bitmaps[bid].pixels[pi]) }
+                    << true
+                }
+            }
+            << false
+        }
         iw := int(js_to_num(&js_obj_get(vm, oid, &"width")))
         ih := int(js_to_num(&js_obj_get(vm, oid, &"height")))
         dv := js_obj_get(vm, oid, &"data")
@@ -1725,7 +1784,7 @@ fn js_try_png_encode(img &image.RGBA) string {
     }
 }
 
-fn js_encode_png_data_url(pix &[]u32, w_in int, h_in int) string {
+fn js_encode_png_bytes(pix &[]u32, w_in int, h_in int) string {
     max_w := hcore.aq_sel_i(xu_target_os() == 6, 640, 1280)
     max_h := hcore.aq_sel_i(xu_target_os() == 6, 480, 720)
     w := hcore.aq_clamp_i(w_in, 1, max_w)
@@ -1744,7 +1803,11 @@ fn js_encode_png_data_url(pix &[]u32, w_in int, h_in int) string {
             img.pix[off + 3] = int((p >> u32(24)) & u32(255))
         }
     }
-    png_s := js_try_png_encode(&img)
+    << js_try_png_encode(&img)
+}
+
+fn js_encode_png_data_url(pix &[]u32, w_in int, h_in int) string {
+    png_s := js_encode_png_bytes(pix, w_in, h_in)
     << "data:image/png;base64," + base64.encode_to_string(png_s)
 }
 

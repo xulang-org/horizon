@@ -1760,6 +1760,49 @@ fn js_form_reset(vm $&JsVm, form_nid int) {
     vm.dom.dirty = true
 }
 
+fn js_details_close_named_peers(vm $&JsVm, det_nid int) {
+    if det_nid < 0 || det_nid >= vm.dom.nodes.len || vm.dom.nodes[det_nid].tag != "details" { << }
+    dname := hdom.js_dom_get_attr(&vm.dom, det_nid, "name")
+    if dname.len == 0 { << }
+    $root_sr := hdom.js_dom_containing_shadow_root(&vm.dom, det_nid)
+    n_cnt := vm.dom.nodes.len
+    for i in 1:n_cnt {
+        if i == det_nid || vm.dom.nodes[i].is_text || vm.dom.nodes[i].tag != "details" { -> }
+        if !hdom.js_dom_has_attr(&vm.dom, i, "open") { -> }
+        if hdom.js_dom_get_attr(&vm.dom, i, "name") != dname { -> }
+        if hdom.js_dom_containing_shadow_root(&vm.dom, i) != root_sr { -> }
+        if hdom.js_dom_is_connected(&vm.dom, i) || root_sr >= 0 {
+            hdom.js_dom_remove_attr($&vm.dom, i, "open")
+            vm.dom.dirty = true
+            _ := js_dispatch_event(vm, i, "toggle", "")
+        }
+    }
+}
+
+fn js_cst_split(raw &string) []string {
+    $out := []string{}
+    $i := 0
+    while i < raw.len {
+        while i < raw.len && (raw[i] & 255) <= 32 { i += 1 }
+        p0 := i
+        while i < raw.len && (raw[i] & 255) > 32 { i += 1 }
+        if i > p0 { out.push(raw[p0:i]) }
+    }
+    << out
+}
+
+fn js_cst_write(vm $&JsVm, cst_oid int, host_nid int, toks &[]string) {
+    $joined := ""
+    for i in 0:toks.len {
+        if i > 0 { joined = joined + " " }
+        joined = joined + toks[i]
+    }
+    hdom.js_dom_set_attr($&vm.dom, host_nid, "__xjs_custom_states", joined)
+    vm.dom.style_ver += 1
+    vm.dom.dirty = true
+    js_obj_set(vm, cst_oid, "size", jv_num(f64(toks.len)))
+}
+
 fn js_collect_form_entries(
     doc &hdom.JsDomDoc,
     form_nid int,
@@ -1776,6 +1819,11 @@ fn js_collect_form_entries(
         if *tg == "fieldset" || *tg == "object" || *tg == "output" { -> }
         nm_a := hdom.js_dom_get_attr(doc, cn, "name")
         if nm_a.len == 0 { -> }
+        if hcore.br_index_of(tg, "-", 0) > 0 && hdom.js_dom_has_attr(doc, cn, "__xjs_face_has_val") {
+            out_keys.push(nm_a)
+            out_vals.push(hdom.js_dom_get_attr(doc, cn, "__xjs_face_val"))
+            ->
+        }
         ty_a := hcore.br_to_lower_ascii(&hdom.js_dom_get_attr(doc, cn, "type"))
         if *tg == "button" {
             if cn != submitter_nid { -> }
@@ -2570,7 +2618,11 @@ fn js_call_native_dom_a(vm $&JsVm, meth string, aux int, args &[]JsVal, handled 
             hdom.js_dom_set_attr($&vm.dom, aux, ak + "", av + "")
             js_notify_mutation_ex(vm, aux, "attributes", ak + "", []int{}, []int{}, old_av + "")
             js_ce_on_attr_change(vm, aux, &ak, &old_av, had_old, &av, true)
-            if hcore.br_to_lower_ascii(&ak) == "slot" && aux >= 0 && aux < vm.dom.nodes.len && vm.dom.nodes[aux].parent >= 0 {
+            ak_l := hcore.br_to_lower_ascii(&ak)
+            if ak_l == "open" && aux >= 0 && aux < vm.dom.nodes.len && vm.dom.nodes[aux].tag == "details" {
+                js_details_close_named_peers(vm, aux)
+            }
+            if ak_l == "slot" && aux >= 0 && aux < vm.dom.nodes.len && vm.dom.nodes[aux].parent >= 0 {
                 js_maybe_dispatch_slotchange(vm, vm.dom.nodes[aux].parent)
             }
             << jv_undef()
@@ -2716,6 +2768,7 @@ fn js_call_native_dom_a(vm $&JsVm, meth string, aux int, args &[]JsVal, handled 
             << jv_num(f64(js_utf16_len(&txt) * 10))
         }
         if meth == "focus" {
+            if hdom.js_dom_is_inert(&vm.dom, aux) { << jv_undef() }
             prev_act := vm.active_nid
             if prev_act != aux {
                 if prev_act >= 0 && prev_act < vm.dom.nodes.len {
@@ -3016,72 +3069,88 @@ fn js_call_native_dom_a(vm $&JsVm, meth string, aux int, args &[]JsVal, handled 
                 << jv_null()
             }
             if kind_s == "2d" || kind_s == "bitmaprenderer" {
-                ctx := js_new_obj(vm, -1)
                 cid := js_canvas_ensure(vm, aux)
-                js_obj_set(vm, ctx, "__ctor", jv_str("CanvasRenderingContext2D"))
-                js_obj_set(vm, ctx, "__cid", jv_num(f64(cid)))
-                js_obj_set(vm, ctx, "canvas", jv_dom(aux))
-                js_obj_set(vm, ctx, "globalCompositeOperation", jv_str("source-over"))
-                js_obj_set(vm, ctx, "drawFocusIfNeeded", jv_native("noop", 0))
-                js_obj_set(vm, ctx, "addHitRegion", jv_native("noop", 0))
-                js_obj_set(vm, ctx, "fillStyle", jv_str("#000000"))
-                js_obj_set(vm, ctx, "strokeStyle", jv_str("#000000"))
-                js_obj_set(vm, ctx, "lineWidth", jv_num(1.0))
-                js_obj_set(vm, ctx, "font", jv_str("10px sans-serif"))
-                js_obj_set(vm, ctx, "textAlign", jv_str("left"))
-                js_obj_set(vm, ctx, "textBaseline", jv_str("alphabetic"))
-                js_obj_set(vm, ctx, "globalAlpha", jv_num(1.0))
-                js_obj_set(vm, ctx, "shadowBlur", jv_num(0.0))
-                js_obj_set(vm, ctx, "shadowColor", jv_str("rgba(0, 0, 0, 0)"))
-                js_obj_set(vm, ctx, "shadowOffsetX", jv_num(0.0))
-                js_obj_set(vm, ctx, "shadowOffsetY", jv_num(0.0))
-                js_obj_set(vm, ctx, "fillRect", jv_native("ctx.fillRect", ctx))
-                js_obj_set(vm, ctx, "strokeRect", jv_native("ctx.strokeRect", ctx))
-                js_obj_set(vm, ctx, "clearRect", jv_native("ctx.clearRect", ctx))
-                js_obj_set(vm, ctx, "beginPath", jv_native("ctx.beginPath", ctx))
-                js_obj_set(vm, ctx, "closePath", jv_native("ctx.closePath", ctx))
-                js_obj_set(vm, ctx, "moveTo", jv_native("ctx.moveTo", ctx))
-                js_obj_set(vm, ctx, "lineTo", jv_native("ctx.lineTo", ctx))
-                js_obj_set(vm, ctx, "arc", jv_native("ctx.arc", ctx))
-                js_obj_set(vm, ctx, "fill", jv_native("ctx.fill", ctx))
-                js_obj_set(vm, ctx, "stroke", jv_native("ctx.stroke", ctx))
-                js_obj_set(vm, ctx, "fillText", jv_native("ctx.fillText", ctx))
-                js_obj_set(vm, ctx, "strokeText", jv_native("ctx.strokeText", ctx))
-                js_obj_set(vm, ctx, "save", jv_native("ctx.save", ctx))
-                js_obj_set(vm, ctx, "restore", jv_native("ctx.restore", ctx))
-                js_obj_set(vm, ctx, "translate", jv_native("ctx.translate", ctx))
-                js_obj_set(vm, ctx, "rotate", jv_native("ctx.rotate", ctx))
-                js_obj_set(vm, ctx, "scale", jv_native("ctx.scale", ctx))
-                js_obj_set(vm, ctx, "setTransform", jv_native("ctx.setTransform", ctx))
-                js_obj_set(vm, ctx, "getTransform", jv_native("ctx.getTransform", ctx))
-                js_obj_set(vm, ctx, "transform", jv_native("ctx.transform", ctx))
-                js_obj_set(vm, ctx, "resetTransform", jv_native("ctx.resetTransform", ctx))
-                js_obj_set(vm, ctx, "roundRect", jv_native("ctx.roundRect", ctx))
-                js_obj_set(vm, ctx, "drawImage", jv_native("ctx.drawImage", ctx))
-                js_obj_set(vm, ctx, "measureText", jv_native("ctx.measureText", ctx))
-                js_obj_set(vm, ctx, "createImageData", jv_native("ctx.createImageData", ctx))
-                js_obj_set(vm, ctx, "getImageData", jv_native("ctx.getImageData", ctx))
-                js_obj_set(vm, ctx, "putImageData", jv_native("ctx.putImageData", ctx))
-                js_obj_set(vm, ctx, "createLinearGradient", jv_native("ctx.gradient", 0))
-                js_obj_set(vm, ctx, "createRadialGradient", jv_native("ctx.grad_rad", 0))
-                js_obj_set(vm, ctx, "createPattern", jv_native("ctx.createPattern", ctx))
-                js_obj_set(vm, ctx, "bezierCurveTo", jv_native("ctx.bezierCurveTo", ctx))
-                js_obj_set(vm, ctx, "quadraticCurveTo", jv_native("ctx.quadraticCurveTo", ctx))
-                js_obj_set(vm, ctx, "arcTo", jv_native("ctx.arcTo", ctx))
-                js_obj_set(vm, ctx, "rect", jv_native("ctx.rect", ctx))
-                js_obj_set(vm, ctx, "clip", jv_native("ctx.clip", ctx))
-                js_obj_set(vm, ctx, "isPointInPath", jv_native("ctx.isPointInPath", ctx))
-                js_obj_set(vm, ctx, "setLineDash", jv_native("ctx.setLineDash", ctx))
-                js_obj_set(vm, ctx, "getLineDash", jv_native("ctx.getLineDash", ctx))
-                js_obj_set(vm, ctx, "ellipse", jv_native("ctx.ellipse", ctx))
-                js_obj_set(vm, ctx, "getParameter", jv_native("noop", 0))
-                js_obj_set(vm, ctx, "getSupportedExtensions", jv_native("obs.take", 0))
-                << jv_obj(ctx)
+                << js_canvas_create_2d_ctx_for_cid(vm, cid, jv_dom(aux), "CanvasRenderingContext2D")
             }
             << jv_null()
         }
     *handled = false
     << jv_undef()
+}
+
+fn js_canvas_create_2d_ctx_for_cid(vm $&JsVm, cid int, canvas_val JsVal, ctor_name string) JsVal {
+    ctx := js_new_obj(vm, -1)
+    js_obj_set(vm, ctx, "__ctor", jv_str(ctor_name))
+    js_obj_set(vm, ctx, "__cid", jv_num(f64(cid)))
+    js_obj_set(vm, ctx, "canvas", canvas_val)
+    js_obj_set(vm, ctx, "globalCompositeOperation", jv_str("source-over"))
+    js_obj_set(vm, ctx, "drawFocusIfNeeded", jv_native("noop", 0))
+    js_obj_set(vm, ctx, "addHitRegion", jv_native("noop", 0))
+    js_obj_set(vm, ctx, "fillStyle", jv_str("#000000"))
+    js_obj_set(vm, ctx, "strokeStyle", jv_str("#000000"))
+    js_obj_set(vm, ctx, "lineWidth", jv_num(1.0))
+    js_obj_set(vm, ctx, "font", jv_str("10px sans-serif"))
+    js_obj_set(vm, ctx, "textAlign", jv_str("left"))
+    js_obj_set(vm, ctx, "textBaseline", jv_str("alphabetic"))
+    js_obj_set(vm, ctx, "globalAlpha", jv_num(1.0))
+    js_obj_set(vm, ctx, "shadowBlur", jv_num(0.0))
+    js_obj_set(vm, ctx, "shadowColor", jv_str("rgba(0, 0, 0, 0)"))
+    js_obj_set(vm, ctx, "shadowOffsetX", jv_num(0.0))
+    js_obj_set(vm, ctx, "shadowOffsetY", jv_num(0.0))
+    js_obj_set(vm, ctx, "fillRect", jv_native("ctx.fillRect", ctx))
+    js_obj_set(vm, ctx, "strokeRect", jv_native("ctx.strokeRect", ctx))
+    js_obj_set(vm, ctx, "clearRect", jv_native("ctx.clearRect", ctx))
+    js_obj_set(vm, ctx, "beginPath", jv_native("ctx.beginPath", ctx))
+    js_obj_set(vm, ctx, "closePath", jv_native("ctx.closePath", ctx))
+    js_obj_set(vm, ctx, "moveTo", jv_native("ctx.moveTo", ctx))
+    js_obj_set(vm, ctx, "lineTo", jv_native("ctx.lineTo", ctx))
+    js_obj_set(vm, ctx, "arc", jv_native("ctx.arc", ctx))
+    js_obj_set(vm, ctx, "fill", jv_native("ctx.fill", ctx))
+    js_obj_set(vm, ctx, "stroke", jv_native("ctx.stroke", ctx))
+    js_obj_set(vm, ctx, "fillText", jv_native("ctx.fillText", ctx))
+    js_obj_set(vm, ctx, "strokeText", jv_native("ctx.strokeText", ctx))
+    js_obj_set(vm, ctx, "save", jv_native("ctx.save", ctx))
+    js_obj_set(vm, ctx, "restore", jv_native("ctx.restore", ctx))
+    js_obj_set(vm, ctx, "translate", jv_native("ctx.translate", ctx))
+    js_obj_set(vm, ctx, "rotate", jv_native("ctx.rotate", ctx))
+    js_obj_set(vm, ctx, "scale", jv_native("ctx.scale", ctx))
+    js_obj_set(vm, ctx, "setTransform", jv_native("ctx.setTransform", ctx))
+    js_obj_set(vm, ctx, "getTransform", jv_native("ctx.getTransform", ctx))
+    js_obj_set(vm, ctx, "transform", jv_native("ctx.transform", ctx))
+    js_obj_set(vm, ctx, "resetTransform", jv_native("ctx.resetTransform", ctx))
+    js_obj_set(vm, ctx, "roundRect", jv_native("ctx.roundRect", ctx))
+    js_obj_set(vm, ctx, "drawImage", jv_native("ctx.drawImage", ctx))
+    js_obj_set(vm, ctx, "measureText", jv_native("ctx.measureText", ctx))
+    js_obj_set(vm, ctx, "createImageData", jv_native("ctx.createImageData", ctx))
+    js_obj_set(vm, ctx, "getImageData", jv_native("ctx.getImageData", ctx))
+    js_obj_set(vm, ctx, "putImageData", jv_native("ctx.putImageData", ctx))
+    js_obj_set(vm, ctx, "createLinearGradient", jv_native("ctx.gradient", 0))
+    js_obj_set(vm, ctx, "createRadialGradient", jv_native("ctx.grad_rad", 0))
+    js_obj_set(vm, ctx, "createPattern", jv_native("ctx.createPattern", ctx))
+    js_obj_set(vm, ctx, "bezierCurveTo", jv_native("ctx.bezierCurveTo", ctx))
+    js_obj_set(vm, ctx, "quadraticCurveTo", jv_native("ctx.quadraticCurveTo", ctx))
+    js_obj_set(vm, ctx, "arcTo", jv_native("ctx.arcTo", ctx))
+    js_obj_set(vm, ctx, "rect", jv_native("ctx.rect", ctx))
+    js_obj_set(vm, ctx, "clip", jv_native("ctx.clip", ctx))
+    js_obj_set(vm, ctx, "isPointInPath", jv_native("ctx.isPointInPath", ctx))
+    js_obj_set(vm, ctx, "setLineDash", jv_native("ctx.setLineDash", ctx))
+    js_obj_set(vm, ctx, "getLineDash", jv_native("ctx.getLineDash", ctx))
+    js_obj_set(vm, ctx, "ellipse", jv_native("ctx.ellipse", ctx))
+    js_obj_set(vm, ctx, "getParameter", jv_native("noop", 0))
+    js_obj_set(vm, ctx, "getSupportedExtensions", jv_native("obs.take", 0))
+    << jv_obj(ctx)
+}
+
+fn js_make_image_bitmap_obj(vm $&JsVm, w int, h int, pix []u32) JsVal {
+    bid := vm.img_bitmaps.len
+    vm.img_bitmaps.push(JsImgBitmap{w: w, h: h, pixels: pix, closed: false})
+    ib_o := js_new_obj(vm, -1)
+    js_obj_set(vm, ib_o, "__ctor", jv_str("ImageBitmap"))
+    js_obj_set(vm, ib_o, "__ib_id", jv_num(f64(bid)))
+    js_obj_set(vm, ib_o, "width", jv_num(f64(w)))
+    js_obj_set(vm, ib_o, "height", jv_num(f64(h)))
+    js_obj_set(vm, ib_o, "close", jv_native("ib.close", ib_o))
+    << jv_obj(ib_o)
 }
 
 fn js_call_native_dom_b(vm $&JsVm, meth string, aux int, args &[]JsVal, handled $&bool) JsVal {
@@ -3431,6 +3500,116 @@ fn js_call_native_dom_b(vm $&JsVm, meth string, aux int, args &[]JsVal, handled 
         if meth == "queryCommandState" {
             cmd_s := js_arg_str(vm, args, 0, "")
             << jv_bool(js_edit_query_state(vm, cmd_s))
+        }
+        if meth == "attachInternals" {
+            if aux < 0 || aux >= vm.dom.nodes.len || vm.dom.nodes[aux].is_text { << jv_undef() }
+            eoid_ei := js_dom_ensure_exp(vm, aux)
+            prev_ei := js_obj_get(vm, eoid_ei, &"__xjs_internals")
+            if prev_ei.kind == JS_OBJ {
+                << js_throw_dom_exc(vm, "NotSupportedError", 11, "ElementInternals for the specified element was already attached.")
+            }
+            ei_o := js_new_obj(vm, -1)
+            cst_o := js_new_obj(vm, -1)
+            js_obj_set(vm, cst_o, "__ctor", jv_str("CustomStateSet"))
+            js_obj_set(vm, cst_o, "__cst_nid", jv_num(f64(aux)))
+            cur_st := hdom.js_dom_get_attr(&vm.dom, aux, "__xjs_custom_states")
+            cur_toks := js_cst_split(&cur_st)
+            js_obj_set(vm, cst_o, "size", jv_num(f64(cur_toks.len)))
+            js_obj_set(vm, cst_o, "add", jv_native("cst.add", aux))
+            js_obj_set(vm, cst_o, "delete", jv_native("cst.delete", aux))
+            js_obj_set(vm, cst_o, "has", jv_native("cst.has", aux))
+            js_obj_set(vm, cst_o, "clear", jv_native("cst.clear", aux))
+            js_obj_set(vm, cst_o, "forEach", jv_native("cst.forEach", aux))
+            js_obj_set(vm, cst_o, "values", jv_native("cst.values", aux))
+            js_obj_set(vm, cst_o, "keys", jv_native("cst.keys", aux))
+            js_obj_set(vm, cst_o, "entries", jv_native("cst.entries", aux))
+            js_obj_set(vm, cst_o, js_sym_key(JS_SYM_ITERATOR), jv_native("cst.values", aux))
+
+            vs_o := js_new_obj(vm, -1)
+            js_obj_set(vm, vs_o, "__ctor", jv_str("ValidityState"))
+            vkeys := ["valueMissing", "typeMismatch", "patternMismatch", "tooLong", "tooShort", "rangeUnderflow", "rangeOverflow", "stepMismatch", "badInput", "customError"]
+            for vi in 0:vkeys.len { js_obj_set(vm, vs_o, vkeys[vi] + "", jv_bool(false)) }
+            js_obj_set(vm, vs_o, "valid", jv_bool(true))
+
+            js_obj_set(vm, ei_o, "__ctor", jv_str("ElementInternals"))
+            js_obj_set(vm, ei_o, "__ei_nid", jv_num(f64(aux)))
+            js_obj_set(vm, ei_o, "states", jv_obj(cst_o))
+            js_obj_set(vm, ei_o, "validity", jv_obj(vs_o))
+            js_obj_set(vm, ei_o, "validationMessage", jv_str(""))
+            js_obj_set(vm, ei_o, "willValidate", jv_bool(true))
+            js_obj_set(vm, ei_o, "setFormValue", jv_native("ei.setFormValue", aux))
+            js_obj_set(vm, ei_o, "setValidity", jv_native("ei.setValidity", aux))
+            js_obj_set(vm, ei_o, "checkValidity", jv_native("ei.checkValidity", aux))
+            js_obj_set(vm, ei_o, "reportValidity", jv_native("ei.reportValidity", aux))
+            js_obj_set(vm, eoid_ei, "__xjs_internals", jv_obj(ei_o))
+            << jv_obj(ei_o)
+        }
+        if meth == "moveBefore" && args.len >= 1 && aux >= 0 && aux < vm.dom.nodes.len {
+            mv_nid := js_dom_arg_nid(vm, &args[0])
+            if mv_nid <= 0 || mv_nid >= vm.dom.nodes.len { << jv_undef() }
+            $ref_nid := -1
+            if args.len >= 2 && args[1].kind == JS_DOM { ref_nid = args[1].id }
+            if !js_dom_check_hierarchy(vm, aux, mv_nid, -1) { << jv_undef() }
+            // Atomic DOM move preserving active focus & custom element connection state!
+            _ := hdom.js_dom_insert_before($&vm.dom, aux, mv_nid, ref_nid)
+            hdom.js_dom_bump_style_ver_if_needed($&vm.dom, aux)
+            js_notify_mutation(vm, aux, "childList", "")
+            js_maybe_dispatch_slotchange(vm, aux)
+            << jv_dom(mv_nid)
+        }
+        if meth == "setHTMLUnsafe" && args.len >= 1 && aux >= 0 && aux < vm.dom.nodes.len {
+            html_s := js_to_str(vm, &args[0])
+            $old_kids := []int{}
+            for oi in 0:vm.dom.nodes[aux].children.len { old_kids.push(vm.dom.nodes[aux].children[oi]) }
+            for oc in old_kids {
+                js_ce_on_disconnect(vm, oc)
+                if oc >= 0 && oc < vm.dom.nodes.len { vm.dom.nodes[oc].parent = -1 }
+            }
+            vm.dom.nodes[aux].children = []int{}
+            hdom.js_dom_parse_fragment($&vm.dom, aux, &html_s, false)
+            vm.dom.dirty = true
+            vm.dom.style_ver += 1
+            js_ce_on_connect(vm, aux)
+            js_notify_mutation(vm, aux, "childList", "")
+            << jv_undef()
+        }
+        if meth == "getHTML" && aux >= 0 && aux < vm.dom.nodes.len {
+            $ser_sr := false
+            $match_srs := []int{}
+            if args.len >= 1 && args[0].kind == JS_OBJ && args[0].id >= 0 {
+                opt_id := args[0].id
+                ser_sr = js_to_bool(&js_obj_get(vm, opt_id, &"serializableShadowRoots"))
+                srs_v := js_obj_get(vm, opt_id, &"shadowRoots")
+                if srs_v.kind == JS_ARR && srs_v.id >= 0 && srs_v.id < vm.arrs.len {
+                    sr_aid := srs_v.id
+                    for si in 0:vm.arrs[sr_aid].items.len {
+                        it := &vm.arrs[sr_aid].items[si]
+                        if it.kind == JS_DOM { match_srs.push(it.id) }
+                    }
+                }
+            }
+            << jv_str(hdom.js_dom_get_html(&vm.dom, aux, ser_sr, &match_srs))
+        }
+        if meth == "startViewTransition" {
+            vt_o := js_new_obj(vm, -1)
+            js_obj_set(vm, vt_o, "__ctor", jv_str("ViewTransition"))
+            p_ucd := js_make_promise(vm)
+            p_ready := js_make_promise(vm)
+            p_fin := js_make_promise(vm)
+            js_obj_set(vm, p_ucd, "__handled", jv_bool(true))
+            js_obj_set(vm, p_ready, "__handled", jv_bool(true))
+            js_obj_set(vm, p_fin, "__handled", jv_bool(true))
+            js_obj_set(vm, vt_o, "updateCallbackDone", jv_obj(p_ucd))
+            js_obj_set(vm, vt_o, "ready", jv_obj(p_ready))
+            js_obj_set(vm, vt_o, "finished", jv_obj(p_fin))
+            js_obj_set(vm, vt_o, "types", jv_arr(js_new_arr(vm, []JsVal{})))
+            js_obj_set(vm, vt_o, "__skipped", jv_bool(false))
+            js_obj_set(vm, vt_o, "skipTransition", jv_native("vt.skip", vt_o))
+            if args.len >= 1 && js_is_callable_vm(vm, &args[0]) {
+                js_obj_set(vm, vt_o, "__cb", jv_clone(&args[0]))
+            }
+            js_enqueue_microtask(vm, JsMicrotask{kind: 0, np: -1, cb: jv_native("vt.runCb", vt_o), arg: jv_undef(), arg2: jv_undef(), is_rej: false, is_fin: false})
+            << jv_obj(vt_o)
         }
         if meth == "queryCommandValue" {
             << jv_str("")
@@ -6903,12 +7082,13 @@ fn js_call_native_web_ctors(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
     *handled = true
     nm := &fn_v.s
     aux := fn_v.aux
-    if *nm == "Event" || *nm == "DOMParser" || *nm == "XMLSerializer" || *nm == "CSSStyleSheet" || *nm == "DOMException" ||
+    if *nm == "Event" || *nm == "CommandEvent" || *nm == "DOMParser" || *nm == "XMLSerializer" || *nm == "CSSStyleSheet" || *nm == "DOMException" ||
        *nm == "XMLHttpRequest" || *nm == "FormData" || *nm == "Blob" || *nm == "File" || *nm == "FileReader" || *nm == "AbortController" {
         eo := js_new_obj(vm, -1)
         js_obj_set(vm, eo, "__ctor", jv_str(*nm + ""))
-        if *nm == "Event" {
-            ev_cname := hcore.aq_sel_s(aux == 1, "CustomEvent", hcore.aq_sel_s(aux == 2, "MouseEvent", hcore.aq_sel_s(aux == 3, "KeyboardEvent", hcore.aq_sel_s(aux == 4, "PointerEvent", "Event"))))
+        if *nm == "Event" || *nm == "CommandEvent" {
+            is_cmd := *nm == "CommandEvent"
+            ev_cname := hcore.aq_sel_s(is_cmd, "CommandEvent", hcore.aq_sel_s(aux == 1, "CustomEvent", hcore.aq_sel_s(aux == 2, "MouseEvent", hcore.aq_sel_s(aux == 3, "KeyboardEvent", hcore.aq_sel_s(aux == 4, "PointerEvent", "Event")))))
             js_obj_set(vm, eo, "__ctor", jv_str(ev_cname))
             js_obj_set(vm, eo, "type", jv_str(js_arg_str(vm, args, 0, "")))
             $bub := false
@@ -6944,7 +7124,18 @@ fn js_call_native_web_ctors(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
             js_obj_set(vm, eo, "stopPropagation", jv_native("ev.stopPropagation", 0))
             js_obj_set(vm, eo, "stopImmediatePropagation", jv_native("ev.stopImmediatePropagation", 0))
             js_obj_set(vm, eo, "composedPath", jv_native("ev.composedPath", eo))
-            if aux == 2 || aux == 4 {
+            if is_cmd {
+                $cmd_src := jv_null()
+                $cmd_val := ""
+                if init_id >= 0 {
+                    sv := js_obj_get(vm, init_id, &"source")
+                    if sv.kind == JS_DOM { cmd_src = jv_clone(&sv) }
+                    cv_s := js_obj_get(vm, init_id, &"command")
+                    if cv_s.kind != JS_UNDEF { cmd_val = js_to_str(vm, &cv_s) }
+                }
+                js_obj_set(vm, eo, "source", cmd_src)
+                js_obj_set(vm, eo, "command", jv_str(cmd_val))
+            } else if aux == 2 || aux == 4 {
                 $cx := 0.0
                 $cy := 0.0
                 $px := 0.0
@@ -8420,6 +8611,182 @@ fn js_call_native_media_idb_et(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&
         }
         << jv_undef()
     }
+    if *nm == "Document.parseHTMLUnsafe" {
+        hs := js_arg_str(vm, args, 0, "")
+        dnid := hdom.js_dom_create_elem($&vm.dom, "#document")
+        hdom.js_dom_parse_fragment($&vm.dom, dnid, &hs, false)
+        << jv_dom(dnid)
+    }
+    if *nm == "ei.setFormValue" && aux >= 0 && aux < vm.dom.nodes.len {
+        if args.len == 0 || args[0].kind == JS_NULL || args[0].kind == JS_UNDEF {
+            hdom.js_dom_remove_attr($&vm.dom, aux, "__xjs_face_has_val")
+            hdom.js_dom_remove_attr($&vm.dom, aux, "__xjs_face_val")
+        } else {
+            fv_s := js_to_str(vm, &args[0])
+            hdom.js_dom_set_attr($&vm.dom, aux, "__xjs_face_has_val", "1")
+            hdom.js_dom_set_attr($&vm.dom, aux, "__xjs_face_val", fv_s)
+        }
+        << jv_undef()
+    }
+    if *nm == "ei.setValidity" && aux >= 0 && aux < vm.dom.nodes.len {
+        eoid_ei := js_dom_find_exp(vm, aux)
+        if eoid_ei >= 0 {
+            ei_v := js_obj_get(vm, eoid_ei, &"__xjs_internals")
+            if ei_v.kind == JS_OBJ && ei_v.id >= 0 && ei_v.id < vm.objs.len {
+                vs_v := js_obj_get(vm, ei_v.id, &"validity")
+                vkeys := ["valueMissing", "typeMismatch", "patternMismatch", "tooLong", "tooShort", "rangeUnderflow", "rangeOverflow", "stepMismatch", "badInput", "customError"]
+                $any_err := false
+                for vi in 0:vkeys.len {
+                    $fv := false
+                    if args.len >= 1 && args[0].kind == JS_OBJ && args[0].id >= 0 {
+                        fv = js_to_bool(&js_obj_get(vm, args[0].id, &vkeys[vi]))
+                    }
+                    if fv { any_err = true }
+                    if vs_v.kind == JS_OBJ && vs_v.id >= 0 { js_obj_set(vm, vs_v.id, vkeys[vi] + "", jv_bool(fv)) }
+                }
+                if vs_v.kind == JS_OBJ && vs_v.id >= 0 { js_obj_set(vm, vs_v.id, "valid", jv_bool(!any_err)) }
+                msg_v := hcore.aq_sel_s(any_err && args.len >= 2 && args[1].kind != JS_UNDEF, js_arg_str(vm, args, 1, ""), "")
+                js_obj_set(vm, ei_v.id, "validationMessage", jv_str(msg_v))
+                hdom.js_dom_set_attr($&vm.dom, aux, "__xjs_face_valid", hcore.aq_sel_s(any_err, "0", "1"))
+            }
+        }
+        << jv_undef()
+    }
+    if (*nm == "ei.checkValidity" || *nm == "ei.reportValidity") && aux >= 0 && aux < vm.dom.nodes.len {
+        $is_v := true
+        eoid_ei := js_dom_find_exp(vm, aux)
+        if eoid_ei >= 0 {
+            ei_v := js_obj_get(vm, eoid_ei, &"__xjs_internals")
+            if ei_v.kind == JS_OBJ && ei_v.id >= 0 {
+                vs_v := js_obj_get(vm, ei_v.id, &"validity")
+                if vs_v.kind == JS_OBJ && vs_v.id >= 0 {
+                    is_v = js_obj_get(vm, vs_v.id, &"valid").b
+                }
+            }
+        }
+        if !is_v { _ := js_dispatch_event(vm, aux, "invalid", "") }
+        << jv_bool(is_v)
+    }
+    if hcore.aq_starts_with(nm, "cst.") && aux >= 0 && aux < vm.dom.nodes.len {
+        $toks := js_cst_split(&hdom.js_dom_get_attr(&vm.dom, aux, "__xjs_custom_states"))
+        $cst_oid := -1
+        eoid_c := js_dom_find_exp(vm, aux)
+        if eoid_c >= 0 {
+            ei_v := js_obj_get(vm, eoid_c, &"__xjs_internals")
+            if ei_v.kind == JS_OBJ && ei_v.id >= 0 {
+                cv := js_obj_get(vm, ei_v.id, &"states")
+                if cv.kind == JS_OBJ { cst_oid = cv.id }
+            }
+        }
+        if *nm == "cst.has" && args.len >= 1 {
+            q := js_to_str(vm, &args[0])
+            for ti in 0:toks.len { if toks[ti] == q { << jv_bool(true) } }
+            << jv_bool(false)
+        }
+        if *nm == "cst.add" && args.len >= 1 {
+            v := js_to_str(vm, &args[0])
+            $seen := false
+            for ti in 0:toks.len { if toks[ti] == v { seen = true } }
+            if !seen && v.len > 0 { toks.push(v) }
+            if cst_oid >= 0 { js_cst_write(vm, cst_oid, aux, &toks) }
+            << jv_obj(cst_oid)
+        }
+        if *nm == "cst.delete" && args.len >= 1 {
+            v := js_to_str(vm, &args[0])
+            $kept := []string{}
+            $rem := false
+            for ti in 0:toks.len {
+                if toks[ti] == v { rem = true }
+                else { kept.push(toks[ti]) }
+            }
+            if rem && cst_oid >= 0 { js_cst_write(vm, cst_oid, aux, &kept) }
+            << jv_bool(rem)
+        }
+        if *nm == "cst.clear" {
+            if cst_oid >= 0 { js_cst_write(vm, cst_oid, aux, &[]string{}) }
+            << jv_undef()
+        }
+        if *nm == "cst.forEach" && args.len >= 1 && js_is_callable_vm(vm, &args[0]) {
+            $recv_v := jv_undef()
+            if cst_oid >= 0 { recv_v = jv_obj(cst_oid) }
+            for ti in 0:toks.len {
+                kv := jv_str(toks[ti] + "")
+                _ := js_call_val(vm, jv_clone(&args[0]), jv_clone(&recv_v), &[jv_clone(&kv), kv, jv_clone(&recv_v)])
+            }
+            << jv_undef()
+        }
+        if *nm == "cst.values" || *nm == "cst.keys" || *nm == "cst.entries" {
+            $arr_it := []JsVal{}
+            for ti in 0:toks.len {
+                if *nm == "cst.entries" {
+                    arr_it.push(jv_arr(js_new_arr(vm, [jv_str(toks[ti] + ""), jv_str(toks[ti] + "")])))
+                } else {
+                    arr_it.push(jv_str(toks[ti] + ""))
+                }
+            }
+            << js_make_arr_iter(vm, arr_it)
+        }
+        << jv_undef()
+    }
+    if *nm == "vt.runCb" && aux >= 0 && aux < vm.objs.len {
+        cb := js_obj_get(vm, aux, &"__cb")
+        empty_a := []JsVal{}
+        if !js_is_callable_vm(vm, &cb) {
+            ok_fn0 := jv_native("vt.onUpdateOk", aux)
+            << js_call_native(vm, ok_fn0, jv_undef(), &empty_a)
+        }
+        res := js_call_val(vm, jv_clone(&cb), jv_undef(), &empty_a)
+        if vm.sig == JS_SIG_THROW {
+            thrown := jv_clone(&vm.sig_val)
+            vm.sig = JS_SIG_NONE
+            vm.sig_val = jv_undef()
+            err_a := [thrown]
+            err_fn := jv_native("vt.onUpdateErr", aux)
+            << js_call_native(vm, err_fn, jv_undef(), &err_a)
+        }
+        if res.kind == JS_OBJ && res.id >= 0 && res.id < vm.objs.len && js_obj_get(vm, res.id, &"__ctor").s == "Promise" {
+            << js_promise_then(vm, res.id, jv_native("vt.onUpdateOk", aux), jv_native("vt.onUpdateErr", aux))
+        }
+        ok_a := [res]
+        ok_fn1 := jv_native("vt.onUpdateOk", aux)
+        << js_call_native(vm, ok_fn1, jv_undef(), &ok_a)
+    }
+    if *nm == "vt.onUpdateOk" && aux >= 0 && aux < vm.objs.len {
+        vm.dom.dirty = true
+        p_ucd := js_obj_get(vm, aux, &"updateCallbackDone")
+        p_ready := js_obj_get(vm, aux, &"ready")
+        p_fin := js_obj_get(vm, aux, &"finished")
+        if p_ucd.kind == JS_OBJ && p_ucd.id >= 0 { js_promise_settle(vm, p_ucd.id, false, jv_undef()) }
+        if !js_obj_get(vm, aux, &"__skipped").b && p_ready.kind == JS_OBJ && p_ready.id >= 0 {
+            if int(js_obj_get(vm, p_ready.id, &"__state").n) == 0 {
+                js_promise_settle(vm, p_ready.id, false, jv_undef())
+            }
+        }
+        if p_fin.kind == JS_OBJ && p_fin.id >= 0 { js_promise_settle(vm, p_fin.id, false, jv_undef()) }
+        << jv_undef()
+    }
+    if *nm == "vt.onUpdateErr" && aux >= 0 && aux < vm.objs.len {
+        $ev := jv_undef()
+        if args.len >= 1 { ev = jv_clone(&args[0]) }
+        else { ev = js_make_error(vm, "AbortError", "ViewTransition update failed") }
+        p_ucd := js_obj_get(vm, aux, &"updateCallbackDone")
+        p_ready := js_obj_get(vm, aux, &"ready")
+        p_fin := js_obj_get(vm, aux, &"finished")
+        if p_ucd.kind == JS_OBJ && p_ucd.id >= 0 { js_promise_settle(vm, p_ucd.id, true, jv_clone(&ev)) }
+        if p_ready.kind == JS_OBJ && p_ready.id >= 0 && int(js_obj_get(vm, p_ready.id, &"__state").n) == 0 {
+            js_promise_settle(vm, p_ready.id, true, jv_clone(&ev))
+        }
+        if p_fin.kind == JS_OBJ && p_fin.id >= 0 { js_promise_settle(vm, p_fin.id, true, jv_clone(&ev)) }
+        << jv_undef()
+    }
+    if *nm == "vt.skip" && aux >= 0 && aux < vm.objs.len {
+        js_obj_set(vm, aux, "__skipped", jv_bool(true))
+        p_ready := js_obj_get(vm, aux, &"ready")
+        if p_ready.kind == JS_OBJ && p_ready.id >= 0 && int(js_obj_get(vm, p_ready.id, &"__state").n) == 0 {
+            js_promise_settle(vm, p_ready.id, true, js_make_error(vm, "AbortError", "ViewTransition skipped"))
+        }
+        << jv_undef()
+    }
     if *nm == "AbortSignal.abort" {
         sig_o := js_new_obj(vm, -1)
         js_et_init(vm, sig_o)
@@ -8434,6 +8801,169 @@ fn js_call_native_media_idb_et(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&
         js_obj_set(vm, sig_o, "dispatchEvent", jv_native("et.dispatch", sig_o))
         js_obj_set(vm, sig_o, "throwIfAborted", jv_native("asig.throwIfAborted", sig_o))
         << jv_obj(sig_o)
+    }
+    if *nm == "AbortSignal.timeout" {
+        if args.len == 0 { << js_throw_error(vm, "TypeError", "AbortSignal.timeout requires milliseconds") }
+        ms := js_to_num(&args[0])
+        if ms < 0.0 || ms != ms { << js_throw_error(vm, "TypeError", "AbortSignal.timeout requires non-negative number") }
+        sig_o := js_new_obj(vm, -1)
+        js_et_init(vm, sig_o)
+        js_obj_set(vm, sig_o, "__ctor", jv_str("AbortSignal"))
+        js_obj_set(vm, sig_o, "aborted", jv_bool(false))
+        js_obj_set(vm, sig_o, "reason", jv_undef())
+        js_obj_set(vm, sig_o, "addEventListener", jv_native("et.add", sig_o))
+        js_obj_set(vm, sig_o, "removeEventListener", jv_native("et.remove", sig_o))
+        js_obj_set(vm, sig_o, "dispatchEvent", jv_native("et.dispatch", sig_o))
+        js_obj_set(vm, sig_o, "throwIfAborted", jv_native("asig.throwIfAborted", sig_o))
+        _ := js_push_timer_args(vm, jv_native("asig.fireTimeout", sig_o), vm.timer_now_ms + ms, 0.0, []JsVal{})
+        << jv_obj(sig_o)
+    }
+    if *nm == "asig.fireTimeout" && aux >= 0 && aux < vm.objs.len {
+        to_a := [js_make_error(vm, "TimeoutError", "signal timed out")]
+        ab_fn := jv_native("abort_ctrl.abort", aux)
+        << js_call_native(vm, ab_fn, jv_undef(), &to_a)
+    }
+    if *nm == "OffscreenCanvas" {
+        w := hcore.aq_clamp_i(js_arg_int(args, 0, 300), 1, 1280)
+        h := hcore.aq_clamp_i(js_arg_int(args, 1, 150), 1, 720)
+        cid := js_canvas_create_offscreen(vm, w, h)
+        oc_o := js_new_obj(vm, -1)
+        js_obj_set(vm, oc_o, "__ctor", jv_str("OffscreenCanvas"))
+        js_obj_set(vm, oc_o, "__cid", jv_num(f64(cid)))
+        js_obj_set(vm, oc_o, "width", jv_num(f64(w)))
+        js_obj_set(vm, oc_o, "height", jv_num(f64(h)))
+        js_obj_set(vm, oc_o, "getContext", jv_native("oc.getContext", oc_o))
+        js_obj_set(vm, oc_o, "transferToImageBitmap", jv_native("oc.transferToImageBitmap", oc_o))
+        js_obj_set(vm, oc_o, "convertToBlob", jv_native("oc.convertToBlob", oc_o))
+        << jv_obj(oc_o)
+    }
+    if *nm == "oc.getContext" && aux >= 0 && aux < vm.objs.len {
+        cid := int(js_obj_get(vm, aux, &"__cid").n)
+        kind_s := hcore.br_to_lower_ascii(&js_arg_str(vm, args, 0, "2d"))
+        if kind_s == "2d" || kind_s == "bitmaprenderer" {
+            << js_canvas_create_2d_ctx_for_cid(vm, cid, jv_obj(aux), "OffscreenCanvasRenderingContext2D")
+        }
+        if kind_s == "webgl" || kind_s == "experimental-webgl" {
+            << js_webgl_create_context_for_cid(vm, cid, -1, jv_obj(aux), args)
+        }
+        << jv_null()
+    }
+    if *nm == "oc.transferToImageBitmap" && aux >= 0 && aux < vm.objs.len {
+        cid := int(js_obj_get(vm, aux, &"__cid").n)
+        if cid < 0 || cid >= vm.canvases.len { << js_throw_error(vm, "InvalidStateError", "Invalid OffscreenCanvas") }
+        bw := vm.canvases[cid].w
+        bh := vm.canvases[cid].h
+        $snap := []u32{}
+        snap.reserve(bw * bh)
+        for pi in 0:vm.canvases[cid].pixels.len {
+            snap.push(vm.canvases[cid].pixels[pi])
+            vm.canvases[cid].pixels[pi] = u32(0)
+        }
+        vm.canvases[cid].dirty = true
+        << js_make_image_bitmap_obj(vm, bw, bh, snap)
+    }
+    if *nm == "oc.convertToBlob" && aux >= 0 && aux < vm.objs.len {
+        cid := int(js_obj_get(vm, aux, &"__cid").n)
+        p := js_make_promise(vm)
+        if cid < 0 || cid >= vm.canvases.len {
+            js_promise_settle(vm, p, true, js_make_error(vm, "InvalidStateError", "Invalid OffscreenCanvas"))
+            << jv_obj(p)
+        }
+        $mime := "image/png"
+        if args.len >= 1 && args[0].kind == JS_OBJ && args[0].id >= 0 {
+            tv := js_obj_get(vm, args[0].id, &"type")
+            if tv.kind == JS_STR && tv.s.len > 0 { mime = hcore.br_to_lower_ascii(&tv.s) }
+        }
+        pw := vm.canvases[cid].w
+        ph := vm.canvases[cid].h
+        png_bytes := js_encode_png_bytes(&vm.canvases[cid].pixels, pw, ph)
+        bsize := png_bytes.len
+        bid := js_new_blob_slot(vm, png_bytes, mime + "")
+        bo := js_new_obj(vm, -1)
+        js_obj_set(vm, bo, "__ctor", jv_str("Blob"))
+        js_obj_set(vm, bo, "__bid", jv_num(f64(bid)))
+        js_obj_set(vm, bo, "size", jv_num(f64(bsize)))
+        js_obj_set(vm, bo, "type", jv_str(mime))
+        js_obj_set(vm, bo, "text", jv_native("blob.text", bid))
+        js_obj_set(vm, bo, "arrayBuffer", jv_native("blob.ab", bid))
+        js_obj_set(vm, bo, "slice", jv_native("blob.slice", bid))
+        js_obj_set(vm, bo, "stream", jv_native("blob.stream", bid))
+        js_promise_settle(vm, p, false, jv_obj(bo))
+        << jv_obj(p)
+    }
+    if *nm == "ImageBitmap" {
+        << js_throw_error(vm, "TypeError", "Illegal constructor")
+    }
+    if *nm == "ib.close" && aux >= 0 && aux < vm.objs.len {
+        bid := int(js_obj_get(vm, aux, &"__ib_id").n)
+        if bid >= 0 && bid < vm.img_bitmaps.len {
+            vm.img_bitmaps[bid].closed = true
+            vm.img_bitmaps[bid].w = 0
+            vm.img_bitmaps[bid].h = 0
+            vm.img_bitmaps[bid].pixels = []u32{}
+        }
+        js_obj_set(vm, aux, "width", jv_num(0.0))
+        js_obj_set(vm, aux, "height", jv_num(0.0))
+        << jv_undef()
+    }
+    if *nm == "createImageBitmap" {
+        p := js_make_promise(vm)
+        if args.len == 0 {
+            js_promise_settle(vm, p, true, js_make_error(vm, "TypeError", "createImageBitmap requires a source"))
+            << jv_obj(p)
+        }
+        $sw := 0
+        $sh := 0
+        $spix := []u32{}
+        $ok_src := js_canvas_extract_source_pixels(vm, &args[0], $&sw, $&sh, $&spix)
+        if !ok_src && args[0].kind == JS_OBJ && args[0].id >= 0 && args[0].id < vm.objs.len {
+            sctor := js_obj_get(vm, args[0].id, &"__ctor").s + ""
+            if sctor == "Blob" {
+                bbid := int(js_obj_get(vm, args[0].id, &"__bid").n)
+                if bbid >= 0 && bbid < vm.blobs.len {
+                    raw_b := vm.blobs[bbid]
+                    lt_ch := hcore.aq_ascii_char(60)
+                    if hcore.br_index_of_ci(&raw_b, lt_ch + "svg", 0) >= 0 {
+                        spix = himg.br_rasterize_svg(&raw_b, 0, 0, 0x000000, $&sw, $&sh)
+                    } else {
+                        spix = himg.br_decode_raster_scaled(&raw_b, 0, 0, $&sw, $&sh)
+                    }
+                    ok_src = sw > 0 && sh > 0 && spix.len >= sw * sh
+                }
+            }
+        }
+        if !ok_src || sw <= 0 || sh <= 0 {
+            js_promise_settle(vm, p, true, js_make_error(vm, "InvalidStateError", "Failed to decode image source"))
+            << jv_obj(p)
+        }
+        $cx := 0
+        $cy := 0
+        $cw := sw
+        $ch := sh
+        if args.len >= 5 {
+            cx = js_arg_int(args, 1, 0)
+            cy = js_arg_int(args, 2, 0)
+            cw = js_arg_int(args, 3, sw)
+            ch = js_arg_int(args, 4, sh)
+        }
+        if cw <= 0 || ch <= 0 {
+            js_promise_settle(vm, p, true, js_make_error(vm, "RangeError", "createImageBitmap crop dimensions must be non-zero"))
+            << jv_obj(p)
+        }
+        $cropped := []u32{}
+        cropped.resize_zero(cw * ch)
+        for ry in 0:ch {
+            sy := cy + ry
+            if sy < 0 || sy >= sh { -> }
+            for rx in 0:cw {
+                sx := cx + rx
+                if sx >= 0 && sx < sw && sy * sw + sx < spix.len {
+                    cropped[ry * cw + rx] = spix[sy * sw + sx]
+                }
+            }
+        }
+        js_promise_settle(vm, p, false, js_make_image_bitmap_obj(vm, cw, ch, cropped))
+        << jv_obj(p)
     }
     if *nm == "AbortSignal.any" {
         sig_o := js_new_obj(vm, -1)
@@ -9914,6 +10444,11 @@ fn js_call_native(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal) JsVal {
         $wa_handled := false
         wa_out := js_webaudio_handle_native(vm, nm, fn_v.aux, &this_v, args, $&wa_handled)
         if wa_handled { << wa_out }
+    }
+    if *nm == "URLPattern" || hcore.aq_starts_with(nm, "up.") {
+        $up_handled := false
+        up_out := js_urlpattern_handle_native(vm, nm, fn_v.aux, &this_v, args, $&up_handled)
+        if up_handled { << up_out }
     }
     core_res := js_call_native_core(vm, fn_v, jv_clone(&this_v), args, $&handled)
     if handled { << core_res }

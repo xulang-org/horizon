@@ -182,7 +182,9 @@ pub fn js_vm_bare() JsVm {
         sw_regs: []JsSwRegRec{},
         sw_bypass_fetch: false,
         webgl_ctxs: []JsWebGlCtx{},
-        audio_ctxs: []JsAudioCtx{}
+        audio_ctxs: []JsAudioCtx{},
+        url_patterns: []JsUrlPattern{},
+        img_bitmaps: []JsImgBitmap{}
     }
 }
 
@@ -379,7 +381,9 @@ pub fn js_vm_new_ex(url string, html &string, page_dark bool, is_private bool) J
         sw_regs: []JsSwRegRec{},
         sw_bypass_fetch: false,
         webgl_ctxs: []JsWebGlCtx{},
-        audio_ctxs: []JsAudioCtx{}
+        audio_ctxs: []JsAudioCtx{},
+        url_patterns: []JsUrlPattern{},
+        img_bitmaps: []JsImgBitmap{}
     }
     vm.perf_entries.push(JsPerfEntry{
         name: url + "", entry_type: "navigation", start_time: 0.0, duration: 0.0, detail: jv_null()
@@ -1010,6 +1014,14 @@ pub fn js_vm_new_ex(url string, html &string, page_dark bool, is_private bool) J
     js_bind_global($&vm, win, genv, "webkitAudioContext", jv_native("AudioContext", 0))
     js_bind_global($&vm, win, genv, "OfflineAudioContext", jv_native("OfflineAudioContext", 0))
     js_bind_global($&vm, win, genv, "AudioBuffer", jv_native("AudioBuffer", 0))
+    js_bind_global($&vm, win, genv, "CommandEvent", jv_native("CommandEvent", 0))
+    js_bind_global($&vm, win, genv, "ElementInternals", jv_native("ElementInternals", 0))
+    js_bind_global($&vm, win, genv, "CustomStateSet", jv_native("CustomStateSet", 0))
+    js_bind_global($&vm, win, genv, "URLPattern", jv_native("URLPattern", 0))
+    js_bind_global($&vm, win, genv, "OffscreenCanvas", jv_native("OffscreenCanvas", 0))
+    js_bind_global($&vm, win, genv, "ImageBitmap", jv_native("ImageBitmap", 0))
+    js_bind_global($&vm, win, genv, "createImageBitmap", jv_native("createImageBitmap", 0))
+    js_bind_global($&vm, win, genv, "ViewTransition", jv_native("ViewTransition", 0))
     js_bind_global($&vm, win, genv, "MediaSource", jv_native("MediaSource", 0))
     js_bind_global($&vm, win, genv, "MediaRecorder", jv_native("Event", 0))
     js_bind_global($&vm, win, genv, "RTCPeerConnection", jv_native("RTCPeerConnection", 0))
@@ -1705,7 +1717,9 @@ pub fn js_vm_clone(src &JsVm) JsVm {
         sw_regs: []JsSwRegRec{},
         sw_bypass_fetch: false,
         webgl_ctxs: []JsWebGlCtx{},
-        audio_ctxs: []JsAudioCtx{}
+        audio_ctxs: []JsAudioCtx{},
+        url_patterns: []JsUrlPattern{},
+        img_bitmaps: []JsImgBitmap{}
     }
 }
 
@@ -3249,6 +3263,22 @@ fn js_get_prop_recv_impl(vm $&JsVm, obj JsVal, key &string, receiver JsVal) JsVa
         if *key == "toString" {
             << jv_native("obj.toString", obj.id)
         }
+        if obj.id >= 0 && obj.id < vm.objs.len && js_obj_get(vm, obj.id, &"__ctor").s == "ElementInternals" {
+            enid := int(js_obj_get(vm, obj.id, &"__ei_nid").n)
+            if *key == "shadowRoot" {
+                srs := hdom.js_dom_get_attr(&vm.dom, enid, "__xjs_shadow_root")
+                if srs.len > 0 {
+                    srid := hcore.aq_parse_int(&srs)
+                    if srid >= 0 && srid < vm.dom.nodes.len { << jv_dom(srid) }
+                }
+                << jv_null()
+            }
+            if *key == "form" {
+                fnid := hdom.js_dom_find_form_owner(&vm.dom, enid)
+                if fnid >= 0 { << jv_dom(fnid) }
+                << jv_null()
+            }
+        }
         if obj.id >= 0 && obj.id < vm.objs.len && vm.objs[obj.id].cs_nid >= 0 && !js_is_internal_key(key) && *key != "getPropertyValue" {
             cs_nid := vm.objs[obj.id].cs_nid
             kb_k := hdom.js_dom_camel_to_kebab(key)
@@ -3439,9 +3469,13 @@ fn js_get_prop_recv_impl(vm $&JsVm, obj JsVal, key &string, receiver JsVal) JsVa
             if *key == "prototype" { << jv_obj(vm.iter_proto_obj) }
             if *key == "from" { << jv_native("Iterator.from", 0) }
         }
+        if obj.kind == JS_NATIVE && obj.s == "Document" && *key == "parseHTMLUnsafe" {
+            << jv_native("Document.parseHTMLUnsafe", 0)
+        }
         if obj.kind == JS_NATIVE && obj.s == "AbortSignal" {
             if *key == "abort" { << jv_native("AbortSignal.abort", 0) }
             if *key == "any" { << jv_native("AbortSignal.any", 0) }
+            if *key == "timeout" { << jv_native("AbortSignal.timeout", 0) }
         }
         if obj.kind == JS_NATIVE && obj.s == "RTCPeerConnection" && *key == "generateCertificate" {
             << jv_native("RTCPeerConnection.generateCertificate", 0)
@@ -4284,8 +4318,14 @@ fn js_get_prop_recv_impl(vm $&JsVm, obj JsVal, key &string, receiver JsVal) JsVa
         if *key == "hidden" {
             << jv_bool(hdom.js_dom_has_attr(&vm.dom, nid, "hidden"))
         }
+        if *key == "inert" {
+            << jv_bool(hdom.js_dom_has_attr(&vm.dom, nid, "inert"))
+        }
         if *key == "open" && (vm.dom.nodes[nid].tag == "details" || vm.dom.nodes[nid].tag == "dialog") {
             << jv_bool(hdom.js_dom_has_attr(&vm.dom, nid, "open"))
+        }
+        if *key == "closedBy" && vm.dom.nodes[nid].tag == "dialog" {
+            << jv_str(hcore.br_to_lower_ascii(&strings.trim_space(&hdom.js_dom_get_attr(&vm.dom, nid, "closedby"))))
         }
         if *key == "classList" {
             << JsVal{kind: JS_DOM_CLASSLIST, b: false, n: 0.0, s: "", extra: "", id: nid, aux: 0}
@@ -4562,6 +4602,25 @@ fn js_get_prop_recv_impl(vm $&JsVm, obj JsVal, key &string, receiver JsVal) JsVa
             if pa == "show" || pa == "hide" { << jv_str(pa) }
             << jv_str("toggle")
         }
+        if *key == "command" && vm.dom.nodes[nid].tag == "button" {
+            << jv_str(hdom.js_dom_get_attr(&vm.dom, nid, "command"))
+        }
+        if *key == "commandForElement" && vm.dom.nodes[nid].tag == "button" {
+            ct_nid_s := hdom.js_dom_get_attr(&vm.dom, nid, "__xjs_cmd_target_nid")
+            if ct_nid_s.len > 0 {
+                c_nid := hcore.aq_parse_int(&ct_nid_s)
+                if c_nid >= 0 && c_nid < vm.dom.nodes.len { << jv_dom(c_nid) }
+            }
+            cf := hdom.js_dom_get_attr(&vm.dom, nid, "commandfor")
+            if cf.len > 0 {
+                $c_nid := -1
+                sr_w := hdom.js_dom_containing_shadow_root(&vm.dom, nid)
+                if sr_w >= 0 { c_nid = hdom.js_dom_get_by_id_in(&vm.dom, sr_w, &cf) }
+                if c_nid < 0 { c_nid = hdom.js_dom_get_by_id(&vm.dom, &cf) }
+                if c_nid >= 0 { << jv_dom(c_nid) }
+            }
+            << jv_null()
+        }
         if *key == "ping" && (vm.dom.nodes[nid].tag == "a" || vm.dom.nodes[nid].tag == "area") {
             << jv_str(hdom.js_dom_get_attr(&vm.dom, nid, "ping"))
         }
@@ -4825,7 +4884,8 @@ fn js_get_prop_recv_impl(vm $&JsVm, obj JsVal, key &string, receiver JsVal) JsVa
            *key == "createNodeIterator" || *key == "createTreeWalker" || *key == "open" || *key == "close" || *key == "write" || *key == "writeln" || *key == "getSVGDocument" || *key == "getItems" || *key == "getNumberOfChars" || *key == "getComputedTextLength" || *key == "getSubStringLength" ||
            *key == "createEvent" || *key == "splitText" || *key == "deleteData" || *key == "insertData" || *key == "replaceData" || *key == "appendData" ||
            *key == "createTHead" || *key == "deleteTHead" || *key == "createTFoot" || *key == "deleteTFoot" || *key == "createCaption" || *key == "deleteCaption" ||
-           *key == "insertRow" || *key == "deleteRow" || *key == "insertCell" || *key == "deleteCell" || *key == "add" || *key == "submit" || *key == "requestSubmit" {
+           *key == "insertRow" || *key == "deleteRow" || *key == "insertCell" || *key == "deleteCell" || *key == "add" || *key == "submit" || *key == "requestSubmit" ||
+           *key == "attachInternals" || *key == "moveBefore" || *key == "setHTMLUnsafe" || *key == "getHTML" || *key == "startViewTransition" {
             << jv_native("dom." + *key, nid)
         }
         ce_eoid := js_dom_find_exp(vm, nid)
@@ -4929,6 +4989,28 @@ fn js_set_prop_recv(vm $&JsVm, obj JsVal, key string, val JsVal, receiver JsVal)
                 js_wasm_global_set_val(vm, wgid, &val)
                 << vm.sig == JS_SIG_NONE
             }
+        }
+        if (rkey == "width" || rkey == "height") && obj.id >= 0 && obj.id < vm.objs.len && js_obj_get(vm, obj.id, &"__ctor").s == "OffscreenCanvas" {
+            cid := int(js_obj_get(vm, obj.id, &"__cid").n)
+            $nw := hcore.aq_clamp_i(int(js_obj_get(vm, obj.id, &"width").n), 1, 1280)
+            $nh := hcore.aq_clamp_i(int(js_obj_get(vm, obj.id, &"height").n), 1, 720)
+            nv := hcore.aq_clamp_i(int(js_to_num(&val)), 1, hcore.aq_sel_i(rkey == "width", 1280, 720))
+            if rkey == "width" { nw = nv } else { nh = nv }
+            js_canvas_resize_cid(vm, cid, nw, nh)
+            js_obj_set(vm, obj.id, "width", jv_num(f64(nw)))
+            js_obj_set(vm, obj.id, "height", jv_num(f64(nh)))
+            for gi in 0:vm.webgl_ctxs.len {
+                if vm.webgl_ctxs[gi].cid == cid {
+                    vm.webgl_ctxs[gi].vp_w = nw
+                    vm.webgl_ctxs[gi].vp_h = nh
+                    go_id := vm.webgl_ctxs[gi].ctx_oid
+                    if go_id >= 0 && go_id < vm.objs.len {
+                        js_obj_set(vm, go_id, "drawingBufferWidth", jv_num(f64(nw)))
+                        js_obj_set(vm, go_id, "drawingBufferHeight", jv_num(f64(nh)))
+                    }
+                }
+            }
+            << true
         }
         $cur := obj.id
         for g in 0:64 {
@@ -5445,9 +5527,28 @@ fn js_set_prop_recv(vm $&JsVm, obj JsVal, key string, val JsVal, receiver JsVal)
             } else {
                 hdom.js_dom_remove_attr($&vm.dom, nid, "contenteditable")
             }
-        } else if key == "hidden" || (key == "open" && (vm.dom.nodes[nid].tag == "details" || vm.dom.nodes[nid].tag == "dialog")) || key == "disabled" || key == "required" || key == "multiple" || key == "readonly" || key == "readOnly" || key == "noValidate" || key == "formNoValidate" {
+        } else if key == "closedBy" && vm.dom.nodes[nid].tag == "dialog" {
+            hdom.js_dom_set_attr($&vm.dom, nid, "closedby", hcore.br_to_lower_ascii(&strings.trim_space(&js_to_str(vm, &val))))
+        } else if key == "command" && vm.dom.nodes[nid].tag == "button" {
+            hdom.js_dom_set_attr($&vm.dom, nid, "command", js_to_str(vm, &val))
+        } else if key == "commandForElement" && vm.dom.nodes[nid].tag == "button" {
+            if val.kind == JS_DOM && val.id >= 0 && val.id < vm.dom.nodes.len {
+                hdom.js_dom_set_attr($&vm.dom, nid, "__xjs_cmd_target_nid", str(val.id))
+                cid_s := hdom.js_dom_get_attr(&vm.dom, val.id, "id")
+                if cid_s.len > 0 { hdom.js_dom_set_attr($&vm.dom, nid, "commandfor", cid_s) }
+                else { hdom.js_dom_remove_attr($&vm.dom, nid, "commandfor") }
+            } else {
+                hdom.js_dom_remove_attr($&vm.dom, nid, "__xjs_cmd_target_nid")
+                hdom.js_dom_remove_attr($&vm.dom, nid, "commandfor")
+            }
+        } else if key == "hidden" || key == "inert" || (key == "open" && (vm.dom.nodes[nid].tag == "details" || vm.dom.nodes[nid].tag == "dialog")) || key == "disabled" || key == "required" || key == "multiple" || key == "readonly" || key == "readOnly" || key == "noValidate" || key == "formNoValidate" {
             k_low := hcore.br_to_lower_ascii(&key)
-            if js_to_bool(&val) { hdom.js_dom_set_attr($&vm.dom, nid, k_low, "") }
+            if js_to_bool(&val) {
+                hdom.js_dom_set_attr($&vm.dom, nid, k_low, "")
+                if key == "open" && vm.dom.nodes[nid].tag == "details" {
+                    js_details_close_named_peers(vm, nid)
+                }
+            }
             else { hdom.js_dom_remove_attr($&vm.dom, nid, k_low) }
         } else {
             $eoid := -1

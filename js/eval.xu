@@ -4142,11 +4142,16 @@ fn js_load_module_source(vm $&JsVm, res_u &string, out_ok $&bool) string {
     << ""
 }
 
-fn js_mod_get_or_load(vm $&JsVm, res_u &string, out_idx $&int, out_err $&string) int {
+fn js_mod_get_or_load_ex(vm $&JsVm, res_u &string, want_type &string, out_idx $&int, out_err $&string) int {
     *out_idx = -1
     *out_err = ""
+    if want_type.len > 0 && *want_type != "json" && *want_type != "javascript" {
+        *out_err = "Unsupported import attribute type: " + *want_type
+        << -1
+    }
+    cache_u := hcore.aq_sel_s(*want_type == "json", "json:" + *res_u, *res_u + "")
     for mi in 0:vm.mod_urls.len {
-        if vm.mod_urls[mi] == *res_u && mi < vm.mod_exports.len {
+        if vm.mod_urls[mi] == cache_u && mi < vm.mod_exports.len {
             *out_idx = mi
             << vm.mod_exports[mi]
         }
@@ -4157,6 +4162,30 @@ fn js_mod_get_or_load(vm $&JsVm, res_u &string, out_idx $&int, out_err $&string)
         *out_err = "Failed to fetch dynamically imported module: " + *res_u
         << -1
     }
+    if *want_type == "json" {
+        $jpos := 0
+        jval := js_json_parse_val_strict(vm, &mcode, $&jpos, 0)
+        if vm.sig != JS_SIG_NONE {
+            vm.sig = JS_SIG_NONE
+            vm.sig_val = jv_undef()
+            *out_err = "SyntaxError: Invalid JSON module: " + *res_u
+            << -1
+        }
+        js_json_skip_ws(&mcode, $&jpos)
+        if jpos < mcode.len {
+            *out_err = "SyntaxError: Unexpected trailing JSON token in module: " + *res_u
+            << -1
+        }
+        exp_oid := js_new_obj(vm, -1)
+        js_obj_set(vm, exp_oid, "default", jval)
+        vm.mod_urls.push(cache_u)
+        vm.mod_exports.push(exp_oid)
+        vm.mod_envs.push(-1)
+        vm.mod_promises.push(-1)
+        vm.mod_meta_oids.push(-1)
+        *out_idx = vm.mod_urls.len - 1
+        << exp_oid
+    }
     ast := js_parse(&mcode)
     if ast.err.len > 0 {
         *out_err = ast.err + ""
@@ -4164,6 +4193,10 @@ fn js_mod_get_or_load(vm $&JsVm, res_u &string, out_idx $&int, out_err $&string)
     }
     exp_oid := js_eval_module_ast_ex(vm, ast, *res_u + "", out_idx)
     << exp_oid
+}
+
+fn js_mod_get_or_load(vm $&JsVm, res_u &string, out_idx $&int, out_err $&string) int {
+    << js_mod_get_or_load_ex(vm, res_u, &"", out_idx, out_err)
 }
 
 fn js_get_import_meta_obj(vm $&JsVm) JsVal {
@@ -4215,12 +4248,12 @@ fn js_mod_has_tla_imports(vm &JsVm, ast_idx int, root int) bool {
     << false
 }
 
-fn js_eval_dynamic_import(vm $&JsVm, spec &string) JsVal {
+fn js_eval_dynamic_import_ex(vm $&JsVm, spec &string, want_type &string) JsVal {
     p := js_make_promise(vm)
     res_u := js_mod_resolve_url(vm, spec)
     $mi := -1
     $lerr := ""
-    mod_oid := js_mod_get_or_load(vm, &res_u, $&mi, $&lerr)
+    mod_oid := js_mod_get_or_load_ex(vm, &res_u, want_type, $&mi, $&lerr)
     if lerr.len > 0 || mod_oid < 0 {
         msg := hcore.aq_sel_s(lerr.len > 0, lerr, "Failed to load module: " + res_u)
         js_promise_settle(vm, p, true, js_make_error(vm, "TypeError", msg))
@@ -4251,6 +4284,10 @@ fn js_eval_dynamic_import(vm $&JsVm, spec &string) JsVal {
     }
     js_promise_settle(vm, p, false, jv_obj(mod_oid))
     << jv_obj(p)
+}
+
+fn js_eval_dynamic_import(vm $&JsVm, spec &string) JsVal {
+    << js_eval_dynamic_import_ex(vm, spec, &"")
 }
 
 fn js_eval_module_decl(vm $&JsVm, ast_idx int, nid int, env_id int, kind int) JsVal {
@@ -4388,7 +4425,9 @@ fn js_eval_module_decl(vm $&JsVm, ast_idx int, nid int, env_id int, kind int) Js
     if kind == JSN_IMPORT {
         spec := vm.asts[ast_idx].nodes[nid].text + ""
         imp_def := vm.asts[ast_idx].nodes[nid].extra + ""
-        imp_fl := vm.asts[ast_idx].nodes[nid].flag
+        raw_fl := vm.asts[ast_idx].nodes[nid].flag
+        imp_fl := raw_fl & 15
+        want_type := hcore.aq_sel_s((raw_fl & 16) != 0, "json", hcore.aq_sel_s((raw_fl & 32) != 0, "unsupported", ""))
         $inames := []string{}
         for ini in 0:vm.asts[ast_idx].nodes[nid].names.len {
             inames.push(vm.asts[ast_idx].nodes[nid].names[ini] + "")
@@ -4396,7 +4435,7 @@ fn js_eval_module_decl(vm $&JsVm, ast_idx int, nid int, env_id int, kind int) Js
         res_u := js_mod_resolve_url(vm, &spec)
         $mod_mi := -1
         $lerr := ""
-        mod_oid := js_mod_get_or_load(vm, &res_u, $&mod_mi, $&lerr)
+        mod_oid := js_mod_get_or_load_ex(vm, &res_u, &want_type, $&mod_mi, $&lerr)
         if lerr.len > 0 || mod_oid < 0 {
             msg := hcore.aq_sel_s(lerr.len > 0, lerr, "Failed to load module: " + res_u)
             << js_throw_error(vm, "TypeError", msg)
@@ -5867,6 +5906,7 @@ fn js_eval_node_ex(vm $&JsVm, ast_idx int, nid int, env_id int, loop_lbl string)
     }
     if kind == JSN_IMPORT_CALL {
         $sp_s := ""
+        $want_type := ""
         if vm.asts[ast_idx].nodes[nid].kids.len >= 1 && vm.asts[ast_idx].nodes[nid].kids[0] >= 0 {
             sv := js_eval_node(vm, ast_idx, vm.asts[ast_idx].nodes[nid].kids[0], env_id)
             if vm.sig != JS_SIG_NONE {
@@ -5879,7 +5919,26 @@ fn js_eval_node_ex(vm $&JsVm, ast_idx int, nid int, env_id int, loop_lbl string)
             }
             sp_s = js_to_str(vm, &sv)
         }
-        << js_eval_dynamic_import(vm, &sp_s)
+        if vm.asts[ast_idx].nodes[nid].kids.len >= 2 && vm.asts[ast_idx].nodes[nid].kids[1] >= 0 {
+            ov := js_eval_node(vm, ast_idx, vm.asts[ast_idx].nodes[nid].kids[1], env_id)
+            if vm.sig != JS_SIG_NONE {
+                err_p := js_make_promise(vm)
+                err_v := jv_clone(&vm.sig_val)
+                vm.sig = JS_SIG_NONE
+                vm.sig_val = jv_undef()
+                js_promise_settle(vm, err_p, true, err_v)
+                << jv_obj(err_p)
+            }
+            if ov.kind == JS_OBJ && ov.id >= 0 && ov.id < vm.objs.len {
+                $attr_v := js_obj_get(vm, ov.id, &"with")
+                if attr_v.kind != JS_OBJ { attr_v = js_obj_get(vm, ov.id, &"assert") }
+                if attr_v.kind == JS_OBJ && attr_v.id >= 0 && attr_v.id < vm.objs.len {
+                    tv := js_obj_get(vm, attr_v.id, &"type")
+                    if tv.kind == JS_STR { want_type = tv.s + "" }
+                }
+            }
+        }
+        << js_eval_dynamic_import_ex(vm, &sp_s, &want_type)
     }
     if kind == JSN_AWAIT {
         << js_eval_await_expr(vm, ast_idx, nid, env_id)
@@ -6923,6 +6982,7 @@ pub fn js_dispatch_click_ex_page(
     buttons int
 ) bool {
     if nid < 0 || nid >= vm.dom.nodes.len { << false }
+    if hdom.js_dom_is_inert(&vm.dom, nid) { << true }
     if hdom.js_dom_is_control_disabled(&vm.dom, nid) { << true }
     tg := vm.dom.nodes[nid].tag + ""
     $ityp := ""
@@ -7015,18 +7075,75 @@ pub fn js_dispatch_click_ex_page(
                 hdom.js_dom_remove_attr($&vm.dom, pid, "open")
             } else {
                 hdom.js_dom_set_attr($&vm.dom, pid, "open", "open")
+                js_details_close_named_peers(vm, pid)
             }
             vm.dom.dirty = true
             _ := js_dispatch_event(vm, pid, "toggle", "")
         }
     }
-    // Popover target invocation & light-dismiss of non-ancestor auto popovers
+    // Popover target & Invoker Commands + light-dismiss (<dialog closedby="any"> / auto popover)
     if !prevented {
         $invoked_pop := -1
+        $invoked_dlg := -1
         $walk_i := nid
         for _ in 0:64 {
             if walk_i < 0 || walk_i >= vm.dom.nodes.len { <- }
             w_tg := vm.dom.nodes[walk_i].tag + ""
+            if w_tg == "button" && hdom.js_dom_has_attr(&vm.dom, walk_i, "command") && (hdom.js_dom_has_attr(&vm.dom, walk_i, "commandfor") || hdom.js_dom_has_attr(&vm.dom, walk_i, "__xjs_cmd_target_nid")) {
+                cmd_raw := hdom.js_dom_get_attr(&vm.dom, walk_i, "command")
+                $tgt_c := -1
+                ct_nids := hdom.js_dom_get_attr(&vm.dom, walk_i, "__xjs_cmd_target_nid")
+                if ct_nids.len > 0 { tgt_c = hcore.aq_parse_int(&ct_nids) }
+                if tgt_c < 0 || tgt_c >= vm.dom.nodes.len {
+                    cf_id := hdom.js_dom_get_attr(&vm.dom, walk_i, "commandfor")
+                    if cf_id.len > 0 {
+                        sr_c := hdom.js_dom_containing_shadow_root(&vm.dom, walk_i)
+                        if sr_c >= 0 { tgt_c = hdom.js_dom_get_by_id_in(&vm.dom, sr_c, &cf_id) }
+                        if tgt_c < 0 { tgt_c = hdom.js_dom_get_by_id(&vm.dom, &cf_id) }
+                    }
+                }
+                if tgt_c >= 0 && tgt_c < vm.dom.nodes.len && cmd_raw.len > 0 {
+                    cev := js_new_obj(vm, -1)
+                    js_obj_set(vm, cev, "__ctor", jv_str("CommandEvent"))
+                    js_obj_set(vm, cev, "type", jv_str("command"))
+                    js_obj_set(vm, cev, "bubbles", jv_bool(false))
+                    js_obj_set(vm, cev, "cancelable", jv_bool(true))
+                    js_obj_set(vm, cev, "composed", jv_bool(false))
+                    js_obj_set(vm, cev, "defaultPrevented", jv_bool(false))
+                    js_obj_set(vm, cev, "source", jv_dom(walk_i))
+                    js_obj_set(vm, cev, "command", jv_str(cmd_raw + ""))
+                    js_obj_set(vm, cev, "preventDefault", jv_native("ev.preventDefault", cev))
+                    js_obj_set(vm, cev, "stopPropagation", jv_native("ev.stopPropagation", 0))
+                    js_obj_set(vm, cev, "stopImmediatePropagation", jv_native("ev.stopImmediatePropagation", 0))
+                    cev_prev := js_dispatch_dom_ev_obj(vm, tgt_c, cev, "command", false)
+                    if !cev_prev {
+                        cmd_l := hcore.br_to_lower_ascii(&strings.trim_space(&cmd_raw))
+                        if cmd_l == "show-popover" && js_popover_mode(&vm.dom, tgt_c).len > 0 {
+                            invoked_pop = tgt_c
+                            js_popover_show(vm, tgt_c, false)
+                        } else if cmd_l == "hide-popover" && js_popover_mode(&vm.dom, tgt_c).len > 0 {
+                            invoked_pop = tgt_c
+                            js_popover_hide(vm, tgt_c, false)
+                        } else if cmd_l == "toggle-popover" && js_popover_mode(&vm.dom, tgt_c).len > 0 {
+                            invoked_pop = tgt_c
+                            if hdom.js_dom_is_popover_open(&vm.dom, tgt_c) { js_popover_hide(vm, tgt_c, false) }
+                            else { js_popover_show(vm, tgt_c, false) }
+                        } else if cmd_l == "show-modal" && vm.dom.nodes[tgt_c].tag == "dialog" {
+                            invoked_dlg = tgt_c
+                            hdom.js_dom_set_attr($&vm.dom, tgt_c, "open", "")
+                            hdom.js_dom_set_attr($&vm.dom, tgt_c, "__xjs_dialog_modal", "1")
+                            vm.dom.dirty = true
+                        } else if cmd_l == "close" && vm.dom.nodes[tgt_c].tag == "dialog" && hdom.js_dom_has_attr(&vm.dom, tgt_c, "open") {
+                            invoked_dlg = tgt_c
+                            hdom.js_dom_remove_attr($&vm.dom, tgt_c, "open")
+                            hdom.js_dom_remove_attr($&vm.dom, tgt_c, "__xjs_dialog_modal")
+                            vm.dom.dirty = true
+                            _ := js_dispatch_event(vm, tgt_c, "close", "")
+                        }
+                    }
+                }
+                <-
+            }
             if (w_tg == "button" || w_tg == "input") && hdom.js_dom_has_attr(&vm.dom, walk_i, "popovertarget") {
                 pt_id := hdom.js_dom_get_attr(&vm.dom, walk_i, "popovertarget")
                 if pt_id.len > 0 {
@@ -7064,6 +7181,23 @@ pub fn js_dispatch_click_ex_page(
                 if p != invoked_pop && hdom.js_dom_is_popover_open(&vm.dom, p) && js_popover_mode(&vm.dom, p) == "auto" {
                     if !js_popover_is_ancestor_of(&vm.dom, p, nid) {
                         js_popover_hide(vm, p, false)
+                    }
+                }
+            }
+        }
+        // Light-dismiss for open modal <dialog closedby="any"> when clicking outside dialog
+        dn_cnt := vm.dom.nodes.len
+        for di in 1:dn_cnt {
+            if di != invoked_dlg && !vm.dom.nodes[di].is_text && vm.dom.nodes[di].tag == "dialog" &&
+               hdom.js_dom_has_attr(&vm.dom, di, "open") && hdom.js_dom_has_attr(&vm.dom, di, "__xjs_dialog_modal") {
+                cb_s := hcore.br_to_lower_ascii(&strings.trim_space(&hdom.js_dom_get_attr(&vm.dom, di, "closedby")))
+                if cb_s == "any" && !hdom.js_dom_is_self_or_ancestor(&vm.dom, di, nid) {
+                    c_prev := js_dispatch_event(vm, di, "cancel", "")
+                    if !c_prev {
+                        hdom.js_dom_remove_attr($&vm.dom, di, "open")
+                        hdom.js_dom_remove_attr($&vm.dom, di, "__xjs_dialog_modal")
+                        vm.dom.dirty = true
+                        _ := js_dispatch_event(vm, di, "close", "")
                     }
                 }
             }
