@@ -31,7 +31,7 @@ Packages strictly depend downward with zero cycles and zero external sibling che
 
 ## 2. Multi-Platform Abstraction (`platform/`)
 
-- **Capabilities (`platform/caps.xu`)**: `platform_caps()` exposes OS identity (`PLAT_MACOS`, `PLAT_LINUX`, `PLAT_WINDOWS`, `PLAT_XUOS`), window control side, HiDPI support, Wasm AArch64 baseline JIT availability, keyboard modifier label (`platform_mod_label()` -> `Cmd` vs `Ctrl`), and asset discovery (`platform_find_asset()` with `HORIZON_ASSETS`, executable-relative `assets/`, and OS system TTF fallbacks).
+- **Capabilities (`platform/caps.xu`)**: `platform_caps()` exposes OS identity (`PLAT_MACOS`, `PLAT_LINUX`, `PLAT_WINDOWS`, `PLAT_XUOS`), window control side, HiDPI support, Wasm AArch64 baseline JIT availability, keyboard modifier label (`platform_mod_label()` -> `Cmd` vs `Ctrl`), stack warming (`platform_warm_desktop_stack()`), and asset discovery (`platform_find_asset()` with `HORIZON_ASSETS`, executable-relative `assets/`, and OS system TTF fallbacks).
 - **Native Paths (`platform/paths.xu`)**: `platform_resolve_data_dir`, `platform_resolve_cache_dir`, and `platform_resolve_downloads_dir` map persistent state (bookmarks, history, prefs, session, downloads, `horizon_ls.txt`, `cookies.tsv`) to native OS directories (`~/Library/...` on macOS, XDG dirs on Linux, `%LOCALAPPDATA%` / `%APPDATA%` / `%USERPROFILE%\Downloads` on Windows, `/tmp` on XUOS), with runtime override via `--profile-dir` / `HORIZON_PROFILE_DIR`. All persistent browser and engine writes use `atomic_write_file`.
 - **Desktop & OS Backends**:
   - `platform/desktop.xu`: `#window` + `#audio/stream` + SDL3 dynamic symbol lookup across macOS (`libSDL3.dylib`), multi-distro Linux (`libSDL3.so.0` / Debian/Fedora/Arch paths), and Windows (`SDL3.dll`).
@@ -40,12 +40,14 @@ Packages strictly depend downward with zero cycles and zero external sibling che
 ## 3. Networking, Security & Resilience (`net/`, `core/`, `js/`, `wasm/`)
 
 - **Security Redlines**:
-  - Strict origin/cookie isolation (Domain anti-public-suffix matching, Path prefix matching, Secure & HttpOnly enforcement, CORS origin verification).
+  - Strict origin/cookie isolation (Domain anti-public-suffix matching, Path prefix matching, `Secure` & `HttpOnly` enforcement, `net/csp.xu` CSP/CORS origin verification).
   - HTTP header CRLF sanitization (`br_sanitize_hdr_part`), SSRF prevention on redirect chains, restricted `file://` path traversal checks, and URL userinfo stripping from diagnostics logs.
-  - Hardened Wasm 1.0 structural/type validator (`wasm/vm.xu`) prior to execution and isolated HJS internal slots (`js_is_internal_non_sym_key`).
-- **Proxy, Retries & Caching**:
+  - Hardened Wasm 1.0 structural/type validator (`wasm/vm.xu`) prior to execution, full Wasm JS API (`Memory`/`Table`/`Global`/streaming/re-entrant host calls), and isolated HJS internal slots (`js_is_internal_non_sym_key`) + `JsEnv.is_isolated` Worker scoping.
+  - Real WebCrypto (`crypto.getRandomValues` + `crypto.subtle` `HMAC`/`AES-GCM`/`SHA-*`), GBK/UTF-8 charset sniffing (`core/encoding.xu`, `core/gbk_table.xu`), and origin-scoped persistent `localStorage` & `IndexedDB` (`net/net.xu`).
+- **Proxy, Retries, WebFonts & Caching**:
   - `net/resilience.xu`: Resolves `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY` wildcard/suffix rules, performing HTTP forward requests or TLS `CONNECT` tunnels plus bounded idempotent (`GET`/`HEAD`/`OPTIONS`) retry with exponential backoff (`150ms`..`1200ms`).
-  - `net/cache.xu`: Bounded LRU HTTP cache supporting `Cache-Control` (`no-store`, `no-cache`, `must-revalidate`, `max-age`), `ETag` (`If-None-Match`), `Last-Modified` (`If-Modified-Since`), HTTP `304` revalidation, and private-session opt-out.
+  - `net/cache.xu`: Bounded RFC-7234 LRU HTTP cache supporting `Cache-Control` (`no-store`, `no-cache`, `must-revalidate`, `max-age`), `ETag` (`If-None-Match`), `Last-Modified` (`If-Modified-Since`), HTTP `304` revalidation, `PATCH`/HTTP/2 framing, and private-session opt-out.
+  - `net/woff2.xu`: Pure-Xu WOFF2→TTF table/Brotli decoder backing `@font-face` and SVG webfont binding.
 
 ## 4. Extensibility, Multi-End Input & High Availability (`engine/`)
 
@@ -78,3 +80,10 @@ Packages strictly depend downward with zero cycles and zero external sibling che
 - Persistent cookies (`cookies.tsv`) and extensions (`extensions.tsv`) load/save atomically per `--profile-dir` via `horizon://settings?cookies=save|load`, `horizon://extensions?save=1|load=1`, and startup/shutdown hooks.
 - Each `AqBrowserTab` tracks an independent `EngineHealthState` circuit breaker across deferred scripts, timers, and RAF frames, short-circuiting tripped tabs without affecting sibling tabs.
 - `horizon://net` surfaces live `HTTP Cache`, `Policy Rules`, `Offline Mode` toggle (`?offline=0|1`), and `Tab Health` tables with one-click `horizon://net?recover=<idx>` recovery; `horizon://extensions` surfaces loaded extension bundles (enable/disable/reload/remove/save/load), virtual routes, active policy rules, user scripts, and user styles with clear controls.
+
+## 6. Web Platform & Engine Unification (`engine/doc_init.xu`, `style/`, `js/`, `img/`, `media/`)
+
+- **Unified Document Bootstrap (`engine/doc_init.xu`)**: `WebView` (`engine/webview.xu`) and the desktop/OS shell (`browser/ui.xu`) share one HTML5/SVG/MathML parse, form validation state, stylesheet cascade (`@layer`/`@import`), WOFF2 webfont registration, deferred/module script execution, and `<audio>`/`<video>` initialization path.
+- **CSS3 Cascade, Layout & Compositing (`style/`, `gfx/`, `img/`)**: Multi-level `@layer` and `@import` cycle detection, `:has()`/`:is()`/`:where()`/dynamic hover restyle, complex `@media` range queries, `@supports selector(...)`, BFC/IFC/Flexbox/Grid (`auto-fit`/`minmax`)/Table layout, stacking-context interleaved paint, `object-fit`/`background-repeat`, 2D affine transforms & hit-testing, zero-relayout inner scroll, animated GIF/ICO/SVG CSS clipping, and full RGBA Canvas 2D (`js/canvas.xu`).
+- **ES2025 Runtime, Async Net, Storage & Workers (`js/`)**: ES2025 + ES Modules (live bindings, re-exports, `import.meta`, dynamic `import()`, top-level `await`), mark-sweep GC with weak ephemerons (`js/gc.xu`), non-blocking async `fetch`+`AbortController`/XHR2/`EventSource` (`js/async_net.xu`), real `MutationObserver`/`IntersectionObserver`/`ResizeObserver`, `CacheStorage`/`Cache`, origin-persistent `IndexedDB` + `PerformanceObserver` (`js/storage_api.xu`), and isolated JS `Worker` + `BroadcastChannel` (`js/worker.xu`).
+- **Media (`media/`)**: HLS/WebVTT tracks, `canPlayType`, `TimeRanges`, per-origin isolation, and `#media/xumbridge` codec telemetry.
