@@ -869,10 +869,32 @@ fn js_make_fonts_obj(vm $&JsVm) JsVal {
     << jv_obj(fo)
 }
 
-fn js_ce_upgrade_node(vm $&JsVm, nid int, ctor &JsVal) {
-    if nid <= 0 || nid >= vm.dom.nodes.len { << }
-    if hdom.js_dom_get_attr(&vm.dom, nid, "data-xjs-ce-up") == "1" { << }
-    hdom.js_dom_set_attr($&vm.dom, nid, "data-xjs-ce-up", "1")
+fn js_ce_find_ctor(vm $&JsVm, tag &string) JsVal {
+    if vm.ce_reg_obj < 0 || vm.ce_reg_obj >= vm.objs.len || tag.len == 0 || hcore.br_index_of(tag, "-", 0) < 0 {
+        << jv_undef()
+    }
+    << js_obj_get(vm, vm.ce_reg_obj, tag)
+}
+
+fn js_ce_is_observed_attr(vm $&JsVm, ctor &JsVal, attr_low &string) bool {
+    obs := js_get_prop(vm, jv_clone(ctor), &"observedAttributes")
+    if vm.sig != JS_SIG_NONE {
+        vm.sig = JS_SIG_NONE
+        vm.sig_val = jv_undef()
+        << false
+    }
+    if obs.kind == JS_ARR && obs.id >= 0 && obs.id < vm.arrs.len {
+        oa := obs.id
+        for i in 0:vm.arrs[oa].items.len {
+            s := hcore.br_to_lower_ascii(&js_to_str(vm, &vm.arrs[oa].items[i]))
+            if s == *attr_low { << true }
+        }
+    }
+    << false
+}
+
+fn js_ce_fire_method(vm $&JsVm, nid int, ctor &JsVal, mname &string, call_args &[]JsVal) {
+    if nid <= 0 || nid >= vm.dom.nodes.len || vm.depth >= js_max_depth() { << }
     proto_v := js_get_prop(vm, jv_clone(ctor), &"prototype")
     if vm.sig != JS_SIG_NONE {
         vm.sig = JS_SIG_NONE
@@ -880,19 +902,59 @@ fn js_ce_upgrade_node(vm $&JsVm, nid int, ctor &JsVal) {
         <<
     }
     if proto_v.kind == JS_OBJ {
-        cb_v := js_get_prop(vm, jv_clone(&proto_v), &"connectedCallback")
+        cb_v := js_get_prop(vm, jv_clone(&proto_v), mname)
         if vm.sig != JS_SIG_NONE {
             vm.sig = JS_SIG_NONE
             vm.sig_val = jv_undef()
             <<
         }
-        if js_is_callable_vm(vm, &cb_v) && vm.depth < js_max_depth() {
-            _ := js_call_val(vm, jv_clone(&cb_v), jv_dom(nid), &[]JsVal{})
+        if js_is_callable_vm(vm, &cb_v) {
+            _ := js_call_val(vm, jv_clone(&cb_v), jv_dom(nid), call_args)
             if vm.sig == JS_SIG_THROW {
                 vm.sig = JS_SIG_NONE
                 vm.sig_val = jv_undef()
             }
         }
+    }
+}
+
+fn js_ce_upgrade_node(vm $&JsVm, nid int, ctor &JsVal) {
+    if nid <= 0 || nid >= vm.dom.nodes.len { << }
+    was_up := hdom.js_dom_get_attr(&vm.dom, nid, "data-xjs-ce-up") == "1"
+    if !was_up {
+        hdom.js_dom_set_attr($&vm.dom, nid, "data-xjs-ce-up", "1")
+        eoid := js_dom_ensure_exp(vm, nid)
+        js_obj_set(vm, eoid, "__ce_ctor", jv_clone(ctor))
+        if js_is_callable_vm(vm, ctor) && vm.depth < js_max_depth() {
+            prev_nt := jv_clone(&vm.new_target)
+            vm.new_target = jv_clone(ctor)
+            _ := js_call_val(vm, jv_clone(ctor), jv_dom(nid), &[]JsVal{})
+            vm.new_target = prev_nt
+            if vm.sig == JS_SIG_THROW {
+                vm.sig = JS_SIG_NONE
+                vm.sig_val = jv_undef()
+            }
+        }
+        if vm.dom.nodes[nid].attr_keys.len > 0 {
+            $ks := []string{}
+            $vs := []string{}
+            for ai in 0:vm.dom.nodes[nid].attr_keys.len {
+                ks.push(vm.dom.nodes[nid].attr_keys[ai] + "")
+                vs.push(vm.dom.nodes[nid].attr_vals[ai] + "")
+            }
+            for ai in 0:ks.len {
+                ak_l := hcore.br_to_lower_ascii(&ks[ai])
+                if !hcore.aq_starts_with(&ak_l, "__xjs_") && ak_l != "data-xjs-ce-up" && ak_l != "data-xjs-ce-conn" {
+                    if js_ce_is_observed_attr(vm, ctor, &ak_l) {
+                        js_ce_fire_method(vm, nid, ctor, &"attributeChangedCallback", &[jv_str(ks[ai] + ""), jv_null(), jv_str(vs[ai] + "")])
+                    }
+                }
+            }
+        }
+    }
+    if hdom.js_dom_is_connected(&vm.dom, nid) && hdom.js_dom_get_attr(&vm.dom, nid, "data-xjs-ce-conn") != "1" {
+        hdom.js_dom_set_attr($&vm.dom, nid, "data-xjs-ce-conn", "1")
+        js_ce_fire_method(vm, nid, ctor, &"connectedCallback", &[]JsVal{})
     }
 }
 
@@ -916,7 +978,153 @@ fn js_ce_upgrade_subtree(vm $&JsVm, root_nid int, reg_id int, want_tag &string, 
             for ci in 0:vm.dom.nodes[cur].children.len {
                 queue.push(vm.dom.nodes[cur].children[ci])
             }
+            hsr := hdom.js_dom_get_shadow_root(&vm.dom, cur)
+            if hsr >= 0 { queue.push(hsr) }
         }
+    }
+}
+
+fn js_ce_on_connect(vm $&JsVm, root_nid int) {
+    if vm.ce_reg_obj < 0 || root_nid < 0 || root_nid >= vm.dom.nodes.len { << }
+    js_ce_upgrade_subtree(vm, root_nid, vm.ce_reg_obj, &"", 256)
+}
+
+fn js_ce_on_disconnect(vm $&JsVm, root_nid int) {
+    if vm.ce_reg_obj < 0 || root_nid <= 0 || root_nid >= vm.dom.nodes.len { << }
+    $queue := [root_nid]
+    $qi := 0
+    for _ in 0:256 {
+        if qi >= queue.len { <- }
+        cur := queue[qi]
+        qi += 1
+        if cur >= 0 && cur < vm.dom.nodes.len && !vm.dom.nodes[cur].is_text {
+            if hdom.js_dom_get_attr(&vm.dom, cur, "data-xjs-ce-conn") == "1" {
+                hdom.js_dom_remove_attr($&vm.dom, cur, "data-xjs-ce-conn")
+                tg := vm.dom.nodes[cur].tag + ""
+                ctor := js_ce_find_ctor(vm, &tg)
+                if js_is_callable_vm(vm, &ctor) {
+                    js_ce_fire_method(vm, cur, &ctor, &"disconnectedCallback", &[]JsVal{})
+                }
+            }
+            for ci in 0:vm.dom.nodes[cur].children.len {
+                queue.push(vm.dom.nodes[cur].children[ci])
+            }
+            hsr := hdom.js_dom_get_shadow_root(&vm.dom, cur)
+            if hsr >= 0 { queue.push(hsr) }
+        }
+    }
+}
+
+fn js_ce_on_attr_change(vm $&JsVm, nid int, attr_name &string, old_val &string, has_old bool, new_val &string, has_new bool) {
+    if nid <= 0 || nid >= vm.dom.nodes.len || vm.dom.nodes[nid].is_text { << }
+    if hdom.js_dom_get_attr(&vm.dom, nid, "data-xjs-ce-up") != "1" { << }
+    tg := vm.dom.nodes[nid].tag + ""
+    ctor := js_ce_find_ctor(vm, &tg)
+    if !js_is_callable_vm(vm, &ctor) { << }
+    ak_l := hcore.br_to_lower_ascii(attr_name)
+    if hcore.aq_starts_with(&ak_l, "__xjs_") || ak_l == "data-xjs-ce-up" || ak_l == "data-xjs-ce-conn" { << }
+    if !js_ce_is_observed_attr(vm, &ctor, &ak_l) { << }
+    $ov := jv_null()
+    if has_old { ov = jv_str(*old_val + "") }
+    $nv := jv_null()
+    if has_new { nv = jv_str(*new_val + "") }
+    js_ce_fire_method(vm, nid, &ctor, &"attributeChangedCallback", &[jv_str(*attr_name + ""), ov, nv])
+}
+
+fn js_sync_adopted_sheets_css(vm $&JsVm, target_nid int) {
+    if target_nid < 0 || target_nid >= vm.dom.nodes.len { << }
+    eoid := js_dom_find_exp(vm, target_nid)
+    $css_out := ""
+    if eoid >= 0 {
+        av := js_obj_get(vm, eoid, &"__adopted_sheets")
+        if av.kind == JS_ARR && av.id >= 0 && av.id < vm.arrs.len {
+            aid := av.id
+            for i in 0:vm.arrs[aid].items.len {
+                sh_v := &vm.arrs[aid].items[i]
+                if sh_v.kind == JS_OBJ && sh_v.id >= 0 && sh_v.id < vm.objs.len {
+                    sh_oid := sh_v.id
+                    ct := js_obj_get(vm, sh_oid, &"__css_text")
+                    if ct.kind == JS_STR && ct.s.len > 0 {
+                        css_out.push_str(ct.s)
+                        css_out.push_byte(10)
+                    } else {
+                        cr_v := js_obj_get(vm, sh_oid, &"cssRules")
+                        if cr_v.kind == JS_ARR && cr_v.id >= 0 && cr_v.id < vm.arrs.len {
+                            cid := cr_v.id
+                            for ri in 0:vm.arrs[cid].items.len {
+                                rv := &vm.arrs[cid].items[ri]
+                                if rv.kind == JS_OBJ && rv.id >= 0 && rv.id < vm.objs.len {
+                                    css_out.push_str(js_obj_get(vm, rv.id, &"cssText").s)
+                                    css_out.push_byte(10)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if css_out.len > 0 {
+        hdom.js_dom_set_attr($&vm.dom, target_nid, "__xjs_adopted_css", css_out)
+    } else {
+        hdom.js_dom_remove_attr($&vm.dom, target_nid, "__xjs_adopted_css")
+    }
+    vm.dom.style_ver += 1
+    vm.dom.dirty = true
+}
+
+fn js_sync_all_adopted_sheets(vm $&JsVm) {
+    for i in 0:vm.dom.nodes.len {
+        if i == 0 || vm.dom.nodes[i].tag == "#shadow-root" {
+            eoid := js_dom_find_exp(vm, i)
+            if eoid >= 0 && js_obj_get(vm, eoid, &"__adopted_sheets").kind == JS_ARR {
+                js_sync_adopted_sheets_css(vm, i)
+            }
+        }
+    }
+}
+
+fn js_collect_slots_in_sr_rec(doc &hdom.JsDomDoc, nid int, out $&[]int, depth int) {
+    if depth > 64 || nid < 0 || nid >= doc.nodes.len || doc.nodes[nid].is_text { << }
+    if doc.nodes[nid].tag == "slot" { out.push(nid) }
+    for i in 0:doc.nodes[nid].children.len {
+        js_collect_slots_in_sr_rec(doc, doc.nodes[nid].children[i], out, depth + 1)
+    }
+}
+
+fn js_maybe_dispatch_slotchange(vm $&JsVm, host_nid int) {
+    if host_nid < 0 || host_nid >= vm.dom.nodes.len { << }
+    srid := hdom.js_dom_get_shadow_root(&vm.dom, host_nid)
+    if srid < 0 { << }
+    $slots := []int{}
+    for i in 0:vm.dom.nodes[srid].children.len {
+        js_collect_slots_in_sr_rec(&vm.dom, vm.dom.nodes[srid].children[i], $&slots, 0)
+    }
+    for i in 0:slots.len {
+        snid := slots[i]
+        ev_id := js_make_ev_obj(vm, "slotchange", true, false)
+        js_obj_set(vm, ev_id, "composed", jv_bool(false))
+        _ := js_dispatch_dom_ev_obj(vm, snid, ev_id, "slotchange", true)
+    }
+}
+
+fn js_mp_flush_queue(vm $&JsVm, port_oid int) {
+    if port_oid < 0 || port_oid >= vm.objs.len { << }
+    js_obj_set(vm, port_oid, "__started", jv_bool(true))
+    qv := js_obj_get(vm, port_oid, &"__queue")
+    if qv.kind != JS_ARR || qv.id < 0 || qv.id >= vm.arrs.len { << }
+    q_aid := qv.id
+    if vm.arrs[q_aid].items.len == 0 { << }
+    $evs := []JsVal{}
+    for i in 0:vm.arrs[q_aid].items.len {
+        evs.push(jv_clone(&vm.arrs[q_aid].items[i]))
+    }
+    vm.arrs[q_aid].items = []JsVal{}
+    for i in 0:evs.len {
+        slot := js_new_obj(vm, -1)
+        js_obj_set(vm, slot, "__peer", jv_num(f64(port_oid)))
+        js_obj_set(vm, slot, "__ev", jv_clone(&evs[i]))
+        js_enqueue_microtask(vm, JsMicrotask{kind: 0, np: -1, cb: jv_native("mp.deliver", slot), arg: jv_undef(), arg2: jv_undef(), is_rej: false, is_fin: false})
     }
 }
 
@@ -3583,6 +3791,40 @@ fn js_call_native_core(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal, hand
         vm.ev_stopped = true
         << jv_undef()
     }
+    if *nm == "ev.composedPath" {
+        if aux < 0 || aux >= vm.objs.len { << jv_arr(js_new_arr(vm, []JsVal{})) }
+        nids_v := js_obj_get(vm, aux, &"__cp_nids")
+        closed_v := js_obj_get(vm, aux, &"__cp_closed")
+        srs_v := js_obj_get(vm, aux, &"__cp_sr")
+        win_v := js_obj_get(vm, aux, &"__cp_win")
+        if nids_v.kind != JS_ARR || nids_v.id < 0 || nids_v.id >= vm.arrs.len {
+            << jv_arr(js_new_arr(vm, []JsVal{}))
+        }
+        $ct_sr := -1
+        ct_v := js_obj_get(vm, aux, &"currentTarget")
+        if ct_v.kind == JS_DOM {
+            ct_sr = hdom.js_dom_containing_shadow_root(&vm.dom, ct_v.id)
+        }
+        $res_p := []JsVal{}
+        naid := nids_v.id
+        for i in 0:vm.arrs[naid].items.len {
+            $is_cl := false
+            $sr_own := -1
+            if closed_v.kind == JS_ARR && closed_v.id >= 0 && closed_v.id < vm.arrs.len && i < vm.arrs[closed_v.id].items.len {
+                is_cl = vm.arrs[closed_v.id].items[i].b
+            }
+            if srs_v.kind == JS_ARR && srs_v.id >= 0 && srs_v.id < vm.arrs.len && i < vm.arrs[srs_v.id].items.len {
+                sr_own = int(vm.arrs[srs_v.id].items[i].n)
+            }
+            if !is_cl || (ct_sr >= 0 && sr_own == ct_sr) {
+                res_p.push(jv_clone(&vm.arrs[naid].items[i]))
+            }
+        }
+        if win_v.kind == JS_BOOL && win_v.b && vm.window_obj >= 0 {
+            res_p.push(jv_obj(vm.window_obj))
+        }
+        << jv_arr(js_new_arr(vm, res_p))
+    }
     if *nm == "loc.replace" {
         if args.len >= 1 { vm.pending_nav = js_to_str(vm, &args[0]) }
         << jv_undef()
@@ -5119,15 +5361,56 @@ fn js_call_native_core(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal, hand
         << jv_bool(js_et_dispatch(vm, vm.window_obj, jv_clone(&args[0])))
     }
     if *nm == "win.postMessage" && args.len >= 1 {
+        $t_ori := "/"
+        $xfer_aid := -1
+        if args.len >= 2 {
+            if args[1].kind == JS_STR {
+                t_ori = args[1].s + ""
+                if args.len >= 3 && args[2].kind == JS_ARR { xfer_aid = args[2].id }
+            } else if args[1].kind == JS_OBJ && args[1].id >= 0 && args[1].id < vm.objs.len {
+                to_v := js_obj_get(vm, args[1].id, &"targetOrigin")
+                if to_v.kind == JS_STR { t_ori = to_v.s + "" }
+                tr_v := js_obj_get(vm, args[1].id, &"transfer")
+                if tr_v.kind == JS_ARR { xfer_aid = tr_v.id }
+            }
+        }
+        $cur_ori := ""
+        if vm.loc_obj >= 0 && vm.loc_obj < vm.objs.len {
+            cur_ori = js_obj_get(vm, vm.loc_obj, &"origin").s + ""
+        }
+        if cur_ori.len == 0 { cur_ori = "null" }
+        ori_ok := t_ori == "*" || t_ori == "/" || (cur_ori.len > 0 && cur_ori != "null" && t_ori == cur_ori)
+        if !ori_ok { << jv_undef() }
+        cloned_m := js_structured_clone(vm, &args[0], 0)
+        $ports_m := []JsVal{}
+        if xfer_aid >= 0 && xfer_aid < vm.arrs.len {
+            for xi in 0:vm.arrs[xfer_aid].items.len {
+                xv := &vm.arrs[xfer_aid].items[xi]
+                if xv.kind == JS_OBJ && xv.id >= 0 && xv.id < vm.objs.len && js_obj_get(vm, xv.id, &"__ctor").s == "MessagePort" {
+                    ports_m.push(jv_obj(xv.id))
+                }
+            }
+        }
         me := js_new_obj(vm, -1)
         js_obj_set(vm, me, "__ctor", jv_str("MessageEvent"))
         js_obj_set(vm, me, "type", jv_str("message"))
-        js_obj_set(vm, me, "data", jv_clone(&args[0]))
-        $ori := vm.url + ""
-        if args.len >= 2 && args[1].kind == JS_STR { ori = args[1].s + "" }
-        js_obj_set(vm, me, "origin", jv_str(ori))
+        js_obj_set(vm, me, "data", cloned_m)
+        js_obj_set(vm, me, "origin", jv_str(cur_ori))
         js_obj_set(vm, me, "source", jv_obj(vm.window_obj))
-        _ := js_et_dispatch(vm, vm.window_obj, jv_obj(me))
+        js_obj_set(vm, me, "ports", jv_arr(js_new_arr(vm, ports_m)))
+        js_enqueue_microtask(vm, JsMicrotask{kind: 0, np: -1, cb: jv_native("win.postMessage.deliver", me), arg: jv_undef(), arg2: jv_undef(), is_rej: false, is_fin: false})
+        << jv_undef()
+    }
+    if *nm == "win.postMessage.deliver" {
+        if aux >= 0 && aux < vm.objs.len && vm.window_obj >= 0 && vm.window_obj < vm.objs.len {
+            js_obj_set(vm, aux, "target", jv_obj(vm.window_obj))
+            js_obj_set(vm, aux, "currentTarget", jv_obj(vm.window_obj))
+            om_w := js_obj_get(vm, vm.window_obj, &"onmessage")
+            if js_is_callable_vm(vm, &om_w) {
+                _ := js_call_val(vm, jv_clone(&om_w), jv_obj(vm.window_obj), &[jv_obj(aux)])
+            }
+            _ := js_et_dispatch(vm, vm.window_obj, jv_obj(aux))
+        }
         << jv_undef()
     }
     if *nm == "Object.defineProperty" && args.len >= 3 {

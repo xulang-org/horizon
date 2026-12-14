@@ -1168,14 +1168,15 @@ fn suite_js_web_platform_and_crypto(fails $&int) {
         "var threwAbort = false; try { ac.signal.throwIfAborted(); } catch (e) { threwAbort = (e === 'cancelled'); }" +
         "var anySig = AbortSignal.any([new AbortController().signal, AbortSignal.abort('anyWhy')]);" +
         "var msgGot = ''; window.addEventListener('message', function(e) { if (e.source === window) msgGot = e.origin + ':' + e.data; });" +
-        "window.postMessage('hello', 'https://origin.test');" +
+        "window.postMessage('hello', 'https://example.com');" +
         "function XCard() {} customElements.define('x-card', XCard);" +
         "var ceBad = false; try { customElements.define('badtag', XCard); } catch (e) { ceBad = e instanceof SyntaxError; }" +
         "hits === 12 && ac.signal.aborted && ac.signal.reason === 'cancelled' && sigLog.join(',') === 'onabort,ev' && " +
         "threwAbort && anySig.aborted && anySig.reason === 'anyWhy' && " +
-        "msgGot === 'https://origin.test:hello' && customElements.get('x-card') === XCard && ceBad;"
+        "msgGot === '' && customElements.get('x-card') === XCard && ceBad;"
     r_web := hjs.js_eval_script($&vm, &web_js)
-    t_check("js.event_target_abort_window_ce", r_web.b, fails)
+    r_web_msg := hjs.js_eval_script($&vm, &"msgGot === 'https://example.com:hello'")
+    t_check("js.event_target_abort_window_ce", r_web.b && r_web_msg.b, fails)
 
     cry_js := "var cyc = { name: 'root', m: new Map([['k', 9]]), s: new Set([1, 2]), buf: new Uint8Array([3, 4]).buffer, err: new TypeError('te') };" +
         "cyc.self = cyc;" +
@@ -15026,6 +15027,304 @@ fn suite_m26_compositing_and_layout2(fails $&int) {
     t_check("m26.css_anchor_positioning_and_size", ok6, fails)
 }
 
+fn suite_m27_html5_dom_living_standard(fails $&int) {
+    println("=== Suite M27: HTML5 & DOM Living Standard Completeness (Shadow DOM, Custom Elements, Popover Top Layer, postMessage/MessagePort, Selection/execCommand/contenteditable, Adoption Agency) ===")
+
+    hplat.aq_set_fb_size(400, 300)
+    hplat.aq_set_fb_dpr(1)
+    $fs := font.new_font_stack()
+    $mfs := font.new_font_stack()
+    $atl := font.new_glyph_atlas(512, 512, 1024, 1024) >>> (err) {
+        _ := err
+        t_check("m27.font_init", false, fails)
+        <<
+    }
+    $matl := font.new_glyph_atlas(256, 256, 512, 512) >>> (err) {
+        _ := err
+        t_check("m27.font_init", false, fails)
+        <<
+    }
+    fonts_ok := t_r23_load_fonts($&fs, $&mfs)
+    if fonts_ok {
+        hstyle.br_calibrate_font_metrics(&fs, $&atl, &mfs, $&matl)
+    }
+
+    // 1. m27.shadow_dom_slot_declarative_and_scoped_css_pixels
+    $cfg1 := hengine.engine_config_default()
+    cfg1.viewport_w = 400
+    cfg1.viewport_h = 300
+    cfg1.dpr = 1
+    $wv1 := hengine.webview_new(cfg1)
+    h1 := "<!doctype html><html><head><style>" +
+        "body{margin:0;background:#101010}" +
+        ".leak{color:#FF0000;background:#FF0000}" +
+        "</style></head><body>" +
+        "<div id='dec'>" +
+        "<template shadowrootmode='open'>" +
+        "<style>:host{display:block;width:120px;height:60px;background:#2244CC} .leak{color:#008800} .inner{background:#990099} ::slotted(.sl){display:block;width:80px;height:40px;background:#22CC44}</style>" +
+        "<div id='in_el' class='leak'>Inner</div><slot name='main'></slot>" +
+        "</template>" +
+        "<span id='s1' class='sl' slot='main'>Hi</span>" +
+        "</div>" +
+        "<div id='out_el' class='inner'>Light</div>" +
+        "<div id='imp_host'></div>" +
+        "</body></html>"
+    wv1.load_html("https://m27s1.test/", &h1)
+    wv1.layout()
+    s1_js := "(function(){" +
+        "var dec=document.getElementById('dec');" +
+        "var dupErr=false; try{ dec.attachShadow({mode:'open'}); }catch(e){ dupErr = (e.name==='NotSupportedError'); }" +
+        "var sr=dec.shadowRoot; var s1=document.getElementById('s1');" +
+        "var sl=sr.querySelector('slot[name=\"main\"]');" +
+        "var asgSlotOk=(s1.assignedSlot===sl && sl.assignedNodes().length===1 && sl.assignedElements()[0]===s1);" +
+        "var inEl=sr.getElementById('in_el'); var outEl=document.getElementById('out_el');" +
+        "var inCol=getComputedStyle(inEl).color; var outBg=getComputedStyle(outEl).backgroundColor;" +
+        "var slotChanges=0; sl.addEventListener('slotchange', function(){ slotChanges++; });" +
+        "var s2=document.createElement('span'); s2.setAttribute('slot','main'); s2.textContent='Two'; dec.appendChild(s2);" +
+        "var imp=document.getElementById('imp_host'); var isr=imp.attachShadow({mode:'open'});" +
+        "isr.innerHTML='<span id=\"ib\" class=\"bx\">Box</span>';" +
+        "var sh=new CSSStyleSheet(); sh.replaceSync(':host(.active) .bx { color: #11AA22; }'); isr.adoptedStyleSheets=[sh];" +
+        "var colBefore=getComputedStyle(isr.getElementById('ib')).color;" +
+        "imp.classList.add('active');" +
+        "var colAfter=getComputedStyle(isr.getElementById('ib')).color;" +
+        "return [dupErr?1:0, asgSlotOk?1:0, inCol, outBg, slotChanges, sl.assignedElements().length, colBefore===colAfter?0:1, colAfter].join('|');" +
+        "})()"
+    s1_res := wv1.eval_js(&s1_js)
+    $ras1 := hplat.sw_raster_new(400, 300)
+    wv1.render_to_raster($&ras1, &fs, $&atl, &mfs, $&matl)
+    px_sl := t_r23_px_rgb(ras1.pix_ptr(), 400, 20, 40)
+    px_host := t_r23_px_rgb(ras1.pix_ptr(), 400, 100, 20)
+    wv1.close()
+    ok1 := (s1_res == "1|1|#008800|rgba(0, 0, 0, 0)|1|2|1|#11AA22" || hcore.aq_starts_with(&s1_res, "1|1|rgb(0, 136, 0)|rgba(0, 0, 0, 0)|1|2|1|")) &&
+        m26_px_close(px_sl, 0x22, 0xCC, 0x44, 8) && m26_px_close(px_host, 0x22, 0x44, 0xCC, 8)
+    if !ok1 {
+        println("  [m27.1] res=" + s1_res + " px_sl=" + str(px_sl) + " px_host=" + str(px_host))
+    }
+    t_check("m27.shadow_dom_slot_declarative_and_scoped_css_pixels", ok1, fails)
+
+    // 2. m27.shadow_event_retargeting_and_composed_path
+    $vm2 := hjs.js_vm_new("https://m27s2.test/", &"<!doctype html><html><body><div id='oh'></div><div id='ch'></div></body></html>", true)
+    js2 := "(function(){" +
+        "var oh=document.getElementById('oh'); var osr=oh.attachShadow({mode:'open'});" +
+        "osr.innerHTML='<button id=\"ob\">O</button>'; var ob=osr.getElementById('ob');" +
+        "var rootLocal=(ob.getRootNode()===osr); var rootComp=(ob.getRootNode({composed:true})===document);" +
+        "var inT=null, outT=null, compPathHasBtn=false, outPathHasHost=false, localSawOut=0;" +
+        "ob.addEventListener('ping', function(e){ inT=e.target; compPathHasBtn=(e.composedPath()[0]===ob); });" +
+        "document.body.addEventListener('ping', function(e){ outT=e.target; var p=e.composedPath(); outPathHasHost=(p.indexOf(oh)>=0 && p.indexOf(ob)>=0 && p.indexOf(osr)>=0); });" +
+        "ob.dispatchEvent(new CustomEvent('ping', {bubbles:true, composed:true}));" +
+        "document.body.addEventListener('local', function(){ localSawOut++; });" +
+        "ob.dispatchEvent(new CustomEvent('local', {bubbles:true, composed:false}));" +
+        "var ch=document.getElementById('ch'); var csr=ch.attachShadow({mode:'closed'});" +
+        "csr.innerHTML='<button id=\"cb\">C</button>'; var cb=csr.getElementById('cb');" +
+        "var cOutT=null, cLeaked=true;" +
+        "ch.addEventListener('cping', function(e){ cOutT=e.target; var p=e.composedPath(); cLeaked=(p.indexOf(cb)>=0 || p.indexOf(csr)>=0); });" +
+        "cb.dispatchEvent(new CustomEvent('cping', {bubbles:true, composed:true}));" +
+        "return rootLocal && rootComp && inT===ob && outT===oh && compPathHasBtn && outPathHasHost && localSawOut===0 && cOutT===ch && !cLeaked;" +
+        "})()"
+    r2 := hjs.js_eval_script($&vm2, &js2)
+    t_check("m27.shadow_event_retargeting_and_composed_path", r2.kind == hjs.JS_BOOL && r2.b, fails)
+
+    // 3. m27.custom_elements_full_lifecycle
+    $vm3 := hjs.js_vm_new("https://m27s3.test/", &"<!doctype html><html><body><x-badge id='pre' label='p0'></x-badge><div id='box'></div></body></html>", true)
+    js3 := "(function(){" +
+        "var step='def'; try {" +
+        "var logs=[];" +
+        "class XBadge extends HTMLElement {" +
+        "  static observedAttributes = ['label', 'count'];" +
+        "  constructor() { super(); logs.push('ctor:' + this.getAttribute('label')); }" +
+        "  connectedCallback() { logs.push('conn:' + this.id); }" +
+        "  disconnectedCallback() { logs.push('disc:' + this.id); }" +
+        "  attributeChangedCallback(name, oldV, newV) { logs.push('attr:' + name + ':' + oldV + '->' + newV); }" +
+        "  ping() { return 'pong:' + this.getAttribute('label'); }" +
+        "}" +
+        "customElements.define('x-badge', XBadge);" +
+        "step='pre'; var pre=document.getElementById('pre');" +
+        "var prePing=pre.ping();" +
+        "step='cr'; var el=document.createElement('x-badge'); el.id='dyn'; el.setAttribute('label','a1'); el.setAttribute('ignored','z');" +
+        "step='ap'; document.getElementById('box').appendChild(el);" +
+        "step='at'; el.setAttribute('label','a2'); el.removeAttribute('label'); el.remove();" +
+        "step='ih'; document.getElementById('box').innerHTML='<x-badge id=\"ih\" label=\"hi\"></x-badge>';" +
+        "var ihPing=document.getElementById('ih').ping();" +
+        "var s=logs.join('|');" +
+        "return (prePing==='pong:p0' && ihPing==='pong:hi' && s.indexOf('ctor:p0')>=0 && s.indexOf('attr:label:null->p0')>=0 && " +
+        "s.indexOf('conn:pre')>=0 && s.indexOf('attr:label:a1->a2')>=0 && s.indexOf('attr:label:a2->null')>=0 && " +
+        "s.indexOf('attr:ignored')===-1 && s.indexOf('disc:dyn')>=0 && s.indexOf('conn:ih')>=0) ? 'OK' : (prePing+'|'+ihPing+'|'+s);" +
+        "} catch(e) { return 'ERR@'+step+':'+(e&&e.message?e.message:e); }" +
+        "})()"
+    r3 := hjs.js_eval_script($&vm3, &js3)
+    if !(r3.kind == hjs.JS_STR && r3.s == "OK") {
+        println("  [m27.3] fail=" + r3.s + " err=" + vm3.last_err)
+    }
+    t_check("m27.custom_elements_full_lifecycle", r3.kind == hjs.JS_STR && r3.s == "OK", fails)
+
+    // 4. m27.popover_api_top_layer_light_dismiss_and_pixels
+    $cfg4 := hengine.engine_config_default()
+    cfg4.viewport_w = 400
+    cfg4.viewport_h = 300
+    cfg4.dpr = 1
+    $wv4 := hengine.webview_new(cfg4)
+    h4 := "<!doctype html><html><body style='margin:0;background:#101010'>" +
+        "<div id='highz' style='position:relative;z-index:99999;width:160px;height:160px;background:#2222CC'></div>" +
+        "<button id='inv' popovertarget='p1' style='width:80px;height:24px'>Toggle</button>" +
+        "<button id='outbtn' style='width:80px;height:24px'>Out</button>" +
+        "<div id='p1' popover='auto' style='margin:0;top:10px;left:10px;width:100px;height:80px;background:#EE2222'>P1</div>" +
+        "<div id='p2' popover='auto' style='margin:0;top:20px;left:120px;width:60px;height:40px;background:#22EE22'>P2</div>" +
+        "<div id='pm' popover='manual' style='margin:0;top:180px;left:10px;width:80px;height:40px;background:#EEEE22'>PM</div>" +
+        "</body></html>"
+    wv4.load_html("https://m27s4.test/", &h4)
+    init4 := wv4.eval_js(&"getComputedStyle(document.getElementById('p1')).display + '|' + (document.getElementById('p1').matches(':popover-open')?1:0)")
+    $ras4a := hplat.sw_raster_new(400, 300)
+    wv4.render_to_raster($&ras4a, &fs, $&atl, &mfs, $&matl)
+    px4_init := t_r23_px_rgb(ras4a.pix_ptr(), 400, 40, 40)
+
+    ev4_js := "(function(){" +
+        "var p1=document.getElementById('p1'), p2=document.getElementById('p2'), pm=document.getElementById('pm');" +
+        "var logs=[]; var blk=true;" +
+        "function onBt(e){ logs.push('bt:'+e.oldState+'->'+e.newState); if(blk) e.preventDefault(); }" +
+        "p1.addEventListener('beforetoggle', onBt);" +
+        "p1.addEventListener('toggle', function(e){ logs.push('tg:'+e.oldState+'->'+e.newState); });" +
+        "p1.showPopover();" +
+        "var blocked=(!p1.matches(':popover-open'));" +
+        "blk=false; p1.showPopover();" +
+        "var shown1=p1.matches(':popover-open') && getComputedStyle(p1).display!=='none';" +
+        "pm.showPopover();" +
+        "return (blocked && shown1 && pm.matches(':popover-open') ? '1':'0') + '|' + logs.join(',');" +
+        "})()"
+    ev4 := wv4.eval_js(&ev4_js)
+    $ras4b := hplat.sw_raster_new(400, 300)
+    wv4.render_to_raster($&ras4b, &fs, $&atl, &mfs, $&matl)
+    px4_open := t_r23_px_rgb(ras4b.pix_ptr(), 400, 40, 40)
+
+    excl4_js := "(function(){" +
+        "var p1=document.getElementById('p1'), p2=document.getElementById('p2'), pm=document.getElementById('pm');" +
+        "p2.showPopover();" +
+        "return (!p1.matches(':popover-open') && p2.matches(':popover-open') && pm.matches(':popover-open')) ? '1':'0';" +
+        "})()"
+    excl4 := wv4.eval_js(&excl4_js)
+    _ := wv4.send_key("Escape", 0)
+    esc4 := wv4.eval_js(&"(!document.getElementById('p2').matches(':popover-open') && document.getElementById('pm').matches(':popover-open')) ? '1':'0'")
+    _ := wv4.click(40, 172)
+    inv_open := wv4.eval_js(&"document.getElementById('p1').matches(':popover-open') ? '1':'0'")
+    _ := wv4.click(120, 172)
+    light_closed := wv4.eval_js(&"!document.getElementById('p1').matches(':popover-open') ? '1':'0'")
+    $ras4c := hplat.sw_raster_new(400, 300)
+    wv4.render_to_raster($&ras4c, &fs, $&atl, &mfs, $&matl)
+    px4_closed := t_r23_px_rgb(ras4c.pix_ptr(), 400, 40, 40)
+    wv4.close()
+    ok4 := init4 == "none|0" && m26_px_close(px4_init, 0x22, 0x22, 0xCC, 8) &&
+        ev4 == "1|bt:closed->open,bt:closed->open,tg:closed->open" &&
+        m26_px_close(px4_open, 0xEE, 0x22, 0x22, 8) &&
+        excl4 == "1" && esc4 == "1" && inv_open == "1" && light_closed == "1" &&
+        m26_px_close(px4_closed, 0x22, 0x22, 0xCC, 8)
+    if !ok4 {
+        println("  [m27.4] init=" + init4 + " ev=" + ev4 + " excl=" + excl4 + " esc=" + esc4 + " inv=" + inv_open + " lc=" + light_closed +
+            " px=(" + str(px4_init) + "," + str(px4_open) + "," + str(px4_closed) + ")")
+    }
+    t_check("m27.popover_api_top_layer_light_dismiss_and_pixels", ok4, fails)
+
+    // 5. m27.postmessage_async_origin_and_messageport_queue
+    $vm5 := hjs.js_vm_new("https://m27.test/app", &"<!doctype html><html><body></body></html>", true)
+    js5a := "var winMsgs=[]; var ch=new MessageChannel();" +
+        "window.addEventListener('message', function(e){ winMsgs.push(e.origin+':'+e.data.n+':'+e.ports.length); });" +
+        "var payload={n:1};" +
+        "window.postMessage({n:0}, 'https://wrong.test');" +
+        "window.postMessage(payload, 'https://m27.test', [ch.port2]);" +
+        "payload.n = 99;" +
+        "var syncLen = winMsgs.length;" +
+        "var qLog=[]; var mc2=new MessageChannel();" +
+        "mc2.port2.addEventListener('message', function(e){ qLog.push(e.data); });" +
+        "mc2.port1.postMessage('q1'); mc2.port1.postMessage('q2');" +
+        "var qOn=[]; var mc3=new MessageChannel(); mc3.port1.postMessage('m1');" +
+        "syncLen === 0;"
+    r5a := hjs.js_eval_script($&vm5, &js5a)
+    r5b := hjs.js_eval_script($&vm5, &"var qBefore = qLog.length; mc2.port2.start(); mc3.port2.onmessage = function(e){ qOn.push(e.data); }; qBefore === 0;")
+    r5c := hjs.js_eval_script($&vm5, &"winMsgs.join(',') === 'https://m27.test:1:1' && qLog.join(',') === 'q1,q2' && qOn.join(',') === 'm1';")
+    ok5 := r5a.b && r5b.b && r5c.b
+    if !ok5 {
+        println("  [m27.5] a=" + hcore.aq_sel_s(r5a.b, "1", "0") + " b=" + hcore.aq_sel_s(r5b.b, "1", "0") + " c=" + hcore.aq_sel_s(r5c.b, "1", "0"))
+    }
+    t_check("m27.postmessage_async_origin_and_messageport_queue", ok5, fails)
+
+    // 6. m27.selection_range_execcommand_and_contenteditable
+    $cfg6 := hengine.engine_config_default()
+    cfg6.viewport_w = 400
+    cfg6.viewport_h = 300
+    cfg6.dpr = 1
+    $wv6 := hengine.webview_new(cfg6)
+    h6 := "<!doctype html><html><body style='margin:0'><div id='ed' contenteditable='true' style='width:200px;height:60px;background:#ffffff'></div><div id='ed2' contenteditable='true'></div></body></html>"
+    wv6.load_html("https://m27s6.test/", &h6)
+    wv6.layout()
+    sel_js := "(function(){" +
+        "var ed2=document.getElementById('ed2'); ed2.textContent='Hello world';" +
+        "var sChanges=0; document.addEventListener('selectionchange', function(){ sChanges++; });" +
+        "var s=window.getSelection(); var same=(s===document.getSelection());" +
+        "var r=document.createRange(); r.setStart(ed2.firstChild, 0); r.setEnd(ed2.firstChild, 5);" +
+        "s.addRange(r); var str0=s.toString();" +
+        "document.execCommand('bold');" +
+        "var hasB=ed2.querySelectorAll('b').length===1 && ed2.querySelector('b').textContent==='Hello';" +
+        "var stB=document.queryCommandState('bold');" +
+        "s.collapse(ed2.firstChild.firstChild, 5); document.execCommand('insertText', false, '!');" +
+        "var txtAfter=ed2.querySelector('b').textContent;" +
+        "s.selectAllChildren(ed2); var fullStr=s.toString();" +
+        "s.collapse(ed2.lastChild, 0); s.extend(ed2.lastChild, 3); var extStr=s.toString();" +
+        "s.deleteFromDocument();" +
+        "var ok=(same && str0==='Hello' && hasB && stB && txtAfter==='Hello!' && fullStr==='Hello! world' && extStr===' wo' && sChanges>=3);" +
+        "return ok ? '1' : [same,str0,hasB,stB,txtAfter,fullStr,extStr,sChanges].join('|');" +
+        "})()"
+    sel_ok := wv6.eval_js(&sel_js)
+    _ := wv6.click(20, 20)
+    ce_ls_js := "(function(){" +
+        "var ed=document.getElementById('ed'); window.__bi=0; window.__in=0; window.__blk=false;" +
+        "ed.addEventListener('beforeinput', function(e){ window.__bi++; if(window.__blk) e.preventDefault(); });" +
+        "ed.addEventListener('input', function(e){ window.__in++; });" +
+        "})()"
+    _ := wv6.eval_js(&ce_ls_js)
+    _ := wv6.send_key("A", 0)
+    _ := wv6.send_key(" ", 0)
+    _ := wv6.send_key("B", 0)
+    _ := wv6.send_key("X", 0)
+    _ := wv6.send_key("Backspace", 0)
+    _ := wv6.eval_js(&"window.__blk = true;")
+    _ := wv6.send_key("Z", 0)
+    ce_ok := wv6.eval_js(&"document.getElementById('ed').textContent + '|' + window.__bi + '|' + window.__in + '|' + window.scrollY")
+    wv6.close()
+    ok6 := sel_ok == "1" && ce_ok == "A B|6|5|0"
+    if !ok6 {
+        println("  [m27.6] sel_ok=" + sel_ok + " ce_ok=" + ce_ok)
+    }
+    t_check("m27.selection_range_execcommand_and_contenteditable", ok6, fails)
+
+    // 7. m27.html5_adoption_agency_misnested_formatting
+    doc7 := hdom.js_dom_parse_html(&"<!doctype html><html><body><p id='t'><b>1<i>2</b>3</i></p><div id='deep'><b><i><u>1<b>2</i>3</u></b></div></body></html>")
+    p_nid := hdom.js_dom_get_by_id(&doc7, &"t")
+    $p_txt := ""
+    $b_cnt := 0
+    $i_cnt := 0
+    $i2_txt := ""
+    if p_nid >= 0 {
+        p_txt = hdom.js_dom_get_text(&doc7, p_nid)
+        for ci in 0:doc7.nodes[p_nid].children.len {
+            ch := doc7.nodes[p_nid].children[ci]
+            if doc7.nodes[ch].tag == "b" {
+                b_cnt += 1
+                for gi in 0:doc7.nodes[ch].children.len {
+                    g := doc7.nodes[ch].children[gi]
+                    if doc7.nodes[g].tag == "i" { i_cnt += 1 }
+                }
+            } else if doc7.nodes[ch].tag == "i" {
+                i_cnt += 1
+                i2_txt = hdom.js_dom_get_text(&doc7, ch)
+            }
+        }
+    }
+    deep_nid := hdom.js_dom_get_by_id(&doc7, &"deep")
+    ok7 := p_nid >= 0 && deep_nid >= 0 && p_txt == "123" && b_cnt == 1 && i_cnt == 2 && i2_txt == "3" && hdom.js_dom_get_text(&doc7, deep_nid) == "123"
+    if !ok7 {
+        println("  [m27.7] p_txt=" + p_txt + " b=" + str(b_cnt) + " i=" + str(i_cnt) + " i2=" + i2_txt)
+    }
+    t_check("m27.html5_adoption_agency_misnested_formatting", ok7, fails)
+}
+
 fn main() int {
     $fails := 0
     suite_security_and_cookies($&fails)
@@ -15121,6 +15420,7 @@ fn main() int {
     suite_m22_storage_cache_perf_workers($&fails)
     suite_m25_modern_css4($&fails)
     suite_m26_compositing_and_layout2($&fails)
+    suite_m27_html5_dom_living_standard($&fails)
     println("Total failed assertions: " + str(fails))
     if fails > 0 { << 1 }
     << 0

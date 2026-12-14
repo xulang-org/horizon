@@ -284,6 +284,15 @@ pub struct BrLayCtx {
     pub def_anc_cby []int
     pub def_anc_cbw []int
     pub def_anc_cbh []int
+    pub shadow_sr_ids []int
+    pub shadow_r_start []int
+    pub shadow_r_len []int
+    pub shadow_all_rules []AqCssRule
+    pub shadow_v_start []int
+    pub shadow_v_len []int
+    pub shadow_all_vars []AqCssVar
+    pub cur_shadow_sr int
+    pub cur_slot_sr int
 }
 
 pub fn br_font_metrics_calibrated() bool {
@@ -1197,7 +1206,7 @@ fn br_lay_sort_scoped_cands(rules &[]AqCssRule, cands $&[]int, sdists $&[]int) {
     }
 }
 
-fn br_lay_reapply_with_vars(ctx &BrLayCtx, r_in &AqCssRule, tag &string, norm_cands &[]int, imp_cands &[]int, style_attr &string, vars &[]AqCssVar, vidx &BrCssVarIdx, bg_rgb int, eff_dark bool) AqCssRule {
+fn br_lay_reapply_with_vars_rules(ctx &BrLayCtx, r_in &AqCssRule, tag &string, rules_src &[]AqCssRule, norm_cands &[]int, imp_cands &[]int, style_attr &string, vars &[]AqCssVar, vidx &BrCssVarIdx, bg_rgb int, eff_dark bool) AqCssRule {
     $cq_w := 0
     $cq_h := 0
     if ctx.active_cq_depth > 0 {
@@ -1210,9 +1219,9 @@ fn br_lay_reapply_with_vars(ctx &BrLayCtx, r_in &AqCssRule, tag &string, norm_ca
         $r_rep := br_empty_rule(*tag + "")
         for nci in 0:norm_cands.len {
             nri := norm_cands[nci]
-            br_merge_rule($&r_rep, &ctx.rules[nri])
-            if ctx.rules[nri].deferred_decls.len > 0 {
-                dd_n := ctx.rules[nri].deferred_decls + ""
+            br_merge_rule($&r_rep, &rules_src[nri])
+            if rules_src[nri].deferred_decls.len > 0 {
+                dd_n := rules_src[nri].deferred_decls + ""
                 br_apply_css_decls_mode_idx_scheme_cq($&r_rep, &dd_n, vars, vidx, bg_rgb, 0, ctx.vw, ctx.vh, eff_dark, cq_w, cq_h)
             }
         }
@@ -1223,9 +1232,9 @@ fn br_lay_reapply_with_vars(ctx &BrLayCtx, r_in &AqCssRule, tag &string, norm_ca
     }
     for ici in 0:imp_cands.len {
         iri := imp_cands[ici]
-        br_merge_rule($&res, &ctx.rules[iri])
-        if ctx.rules[iri].deferred_imp_decls.len > 0 {
-            di_n := ctx.rules[iri].deferred_imp_decls + ""
+        br_merge_rule($&res, &rules_src[iri])
+        if rules_src[iri].deferred_imp_decls.len > 0 {
+            di_n := rules_src[iri].deferred_imp_decls + ""
             br_apply_css_decls_mode_idx_scheme_cq($&res, &di_n, vars, vidx, bg_rgb, 1, ctx.vw, ctx.vh, eff_dark, cq_w, cq_h)
         }
     }
@@ -1233,6 +1242,10 @@ fn br_lay_reapply_with_vars(ctx &BrLayCtx, r_in &AqCssRule, tag &string, norm_ca
         br_apply_css_decls_mode_idx_scheme_cq($&res, style_attr, vars, vidx, bg_rgb, 1, ctx.vw, ctx.vh, eff_dark, cq_w, cq_h)
     }
     << res
+}
+
+fn br_lay_reapply_with_vars(ctx &BrLayCtx, r_in &AqCssRule, tag &string, norm_cands &[]int, imp_cands &[]int, style_attr &string, vars &[]AqCssVar, vidx &BrCssVarIdx, bg_rgb int, eff_dark bool) AqCssRule {
+    << br_lay_reapply_with_vars_rules(ctx, r_in, tag, ctx.rules, norm_cands, imp_cands, style_attr, vars, vidx, bg_rgb, eff_dark)
 }
 
 fn br_lay_apply_ua_cursor(doc &hdom.JsDomDoc, nid int, tag &string, r $&AqCssRule) {
@@ -1685,6 +1698,84 @@ fn br_lay_finish_pseudo(ctx &BrLayCtx, p_rule $&AqCssRule, nid int, host_r &AqCs
     }
 }
 
+fn br_lay_collect_shadow_css_rec(doc &hdom.JsDomDoc, nid int, out $&string, depth int) {
+    if depth > 64 || nid < 0 || nid >= doc.nodes.len { << }
+    n := &doc.nodes[nid]
+    if n.is_text { << }
+    if n.tag == "style" {
+        out.push_str(hdom.js_dom_get_text(doc, nid))
+        out.push_byte(10)
+        <<
+    }
+    for ci in 0:n.children.len {
+        cid := n.children[ci]
+        if cid >= 0 && cid < doc.nodes.len && !doc.nodes[cid].is_text && doc.nodes[cid].tag != "#shadow-root" {
+            br_lay_collect_shadow_css_rec(doc, cid, out, depth + 1)
+        }
+    }
+}
+
+fn br_lay_ensure_shadow_sheet(ctx $&BrLayCtx, srid int) int {
+    for i in 0:ctx.shadow_sr_ids.len {
+        if ctx.shadow_sr_ids[i] == srid { << i }
+    }
+    $css_txt := ""
+    if srid >= 0 && srid < ctx.doc.nodes.len {
+        for ci in 0:ctx.doc.nodes[srid].children.len {
+            br_lay_collect_shadow_css_rec(ctx.doc, ctx.doc.nodes[srid].children[ci], $&css_txt, 0)
+        }
+        ad_css := hdom.js_dom_get_attr(ctx.doc, srid, "__xjs_adopted_css")
+        if ad_css.len > 0 {
+            css_txt.push_byte(10)
+            css_txt.push_str(ad_css)
+        }
+    }
+    $s_vars := []AqCssVar{}
+    $s_rules := []AqCssRule{}
+    if css_txt.len > 0 {
+        s_rules = br_parse_stylesheet_ex(&css_txt, ctx.dark, ctx.vw, $&s_vars)
+    }
+    idx := ctx.shadow_sr_ids.len
+    r0 := ctx.shadow_all_rules.len
+    for i in 0:s_rules.len {
+        ctx.shadow_all_rules.push(br_clone_rule(&s_rules[i]))
+    }
+    v0 := ctx.shadow_all_vars.len
+    for i in 0:s_vars.len {
+        ctx.shadow_all_vars.push(AqCssVar{name: s_vars[i].name + "", val: s_vars[i].val + ""})
+    }
+    ctx.shadow_sr_ids.push(srid)
+    ctx.shadow_r_start.push(r0)
+    ctx.shadow_r_len.push(s_rules.len)
+    ctx.shadow_v_start.push(v0)
+    ctx.shadow_v_len.push(s_vars.len)
+    << idx
+}
+
+fn br_lay_is_host_sel(sel &string) bool {
+    << *sel == ":host" || hcore.aq_starts_with(sel, ":host(")
+}
+
+fn br_lay_extract_slotted_sel(sel &string) string {
+    idx := hcore.br_index_of(sel, "::slotted(", 0)
+    if idx < 0 { << "" }
+    start := idx + 10
+    $depth := 1
+    $i := start
+    while i < sel.len {
+        ch := (*sel)[i] & 255
+        if ch == 40 { depth += 1 }
+        else if ch == 41 {
+            depth -= 1
+            if depth == 0 {
+                << strings.trim_space(&(*sel)[start:i])
+            }
+        }
+        i += 1
+    }
+    << ""
+}
+
 fn br_lay_compute_node_style_rec(
     ctx $&BrLayCtx,
     nid int,
@@ -1730,8 +1821,38 @@ fn br_lay_compute_node_style_rec(
     if cls_attr.len > 0 { cls_toks = br_lay_split_ws_tokens(&cls_attr) }
 
     has_active_pseudo := ctx.doc.hover_nid >= 0 || ctx.doc.active_nid >= 0 || ctx.doc.focus_nid >= 0
-    cands := br_lay_gather_rule_cands(ctx.rules, ctx.ridx, &cls_toks, &tag, &id_val, has_active_pseudo)
+    in_shadow := ctx.cur_shadow_sr >= 0
+    $shadow_sidx := -1
+    if in_shadow {
+        shadow_sidx = br_lay_ensure_shadow_sheet(ctx, ctx.cur_shadow_sr)
+    }
+    $r_start := 0
+    $r_end := 0
+    $cands := []int{}
+    if in_shadow {
+        r_start = ctx.shadow_r_start[shadow_sidx]
+        r_end = r_start + ctx.shadow_r_len[shadow_sidx]
+    } else {
+        cands = br_lay_gather_rule_cands(ctx.rules, ctx.ridx, &cls_toks, &tag, &id_val, has_active_pseudo)
+    }
     $r := br_empty_rule(tag + "")
+    host_sr_self := hdom.js_dom_get_shadow_root(ctx.doc, nid)
+    $host_imp_rules := []int{}
+    if host_sr_self >= 0 {
+        hsidx := br_lay_ensure_shadow_sheet(ctx, host_sr_self)
+        hr0 := ctx.shadow_r_start[hsidx]
+        hr1 := hr0 + ctx.shadow_r_len[hsidx]
+        for hri in hr0:hr1 {
+            hsel := &ctx.shadow_all_rules[hri].sel
+            if br_lay_is_host_sel(hsel) && hdom.js_dom_matches(ctx.doc, 0, nid, hsel) {
+                if ctx.shadow_all_rules[hri].is_imp {
+                    host_imp_rules.push(hri)
+                } else {
+                    br_merge_rule($&r, &ctx.shadow_all_rules[hri])
+                }
+            }
+        }
+    }
     $norm_cands := []int{}
     $norm_sdists := []int{}
     $before_cands := []int{}
@@ -1739,44 +1860,70 @@ fn br_lay_compute_node_style_rec(
     $imp_cands := []int{}
     $imp_sdists := []int{}
     $any_scoped := false
-    $last_ri := -1
-    for ci in 0:cands.len {
-        ri := cands[ci]
-        if ri == last_ri { -> }
-        last_ri = ri
-        if ctx.rules[ri].is_starting_style { -> }
-        if ctx.rules[ri].cq_cond.len > 0 && !br_lay_matches_cq(ctx, &ctx.rules[ri].cq_name, &ctx.rules[ri].cq_cond) { -> }
-        $sdist := 1000000
-        $sroot := 0
-        if ctx.rules[ri].scope_root.len > 0 {
-            sdist = br_lay_scope_distance(ctx.doc, nid, &ctx.rules[ri].scope_root, &ctx.rules[ri].scope_limit, $&sroot)
-            if sdist < 0 { -> }
-            any_scoped = true
-        }
-        pk := ctx.rules[ri].pseudo_kind
-        if pk == 1 {
-            before_cands.push(ri)
-            ->
-        }
-        if pk == 2 {
-            after_cands.push(ri)
-            ->
-        }
-        $matched := ctx.rules[ri].key_simple
-        if !matched {
-            if sroot > 0 || hcore.br_index_of(&ctx.rules[ri].sel, ":scope", 0) >= 0 {
-                matched = br_lay_matches_sel_list(ctx.doc, sroot, nid, &ctx.rules[ri].sel)
-            } else {
-                matched = hdom.js_dom_matches(ctx.doc, 0, nid, &ctx.rules[ri].sel)
+    if in_shadow {
+        for ri in r_start:r_end {
+            if ctx.shadow_all_rules[ri].is_starting_style { -> }
+            rsel := &ctx.shadow_all_rules[ri].sel
+            if br_lay_is_host_sel(rsel) || hcore.br_index_of(rsel, "::slotted(", 0) >= 0 { -> }
+            pk := ctx.shadow_all_rules[ri].pseudo_kind
+            if pk == 1 {
+                before_cands.push(ri)
+                ->
+            }
+            if pk == 2 {
+                after_cands.push(ri)
+                ->
+            }
+            if hdom.js_dom_matches(ctx.doc, ctx.cur_shadow_sr, nid, rsel) {
+                if ctx.shadow_all_rules[ri].is_imp {
+                    imp_cands.push(ri)
+                    imp_sdists.push(1000000)
+                } else {
+                    norm_cands.push(ri)
+                    norm_sdists.push(1000000)
+                }
             }
         }
-        if matched {
-            if ctx.rules[ri].is_imp {
-                imp_cands.push(ri)
-                imp_sdists.push(sdist)
-            } else {
-                norm_cands.push(ri)
-                norm_sdists.push(sdist)
+    } else {
+        $last_ri := -1
+        for ci in 0:cands.len {
+            ri := cands[ci]
+            if ri == last_ri { -> }
+            last_ri = ri
+            if ctx.rules[ri].is_starting_style { -> }
+            if ctx.rules[ri].cq_cond.len > 0 && !br_lay_matches_cq(ctx, &ctx.rules[ri].cq_name, &ctx.rules[ri].cq_cond) { -> }
+            $sdist := 1000000
+            $sroot := 0
+            if ctx.rules[ri].scope_root.len > 0 {
+                sdist = br_lay_scope_distance(ctx.doc, nid, &ctx.rules[ri].scope_root, &ctx.rules[ri].scope_limit, $&sroot)
+                if sdist < 0 { -> }
+                any_scoped = true
+            }
+            pk := ctx.rules[ri].pseudo_kind
+            if pk == 1 {
+                before_cands.push(ri)
+                ->
+            }
+            if pk == 2 {
+                after_cands.push(ri)
+                ->
+            }
+            $matched := ctx.rules[ri].key_simple
+            if !matched {
+                if sroot > 0 || hcore.br_index_of(&ctx.rules[ri].sel, ":scope", 0) >= 0 {
+                    matched = br_lay_matches_sel_list(ctx.doc, sroot, nid, &ctx.rules[ri].sel)
+                } else {
+                    matched = hdom.js_dom_matches(ctx.doc, 0, nid, &ctx.rules[ri].sel)
+                }
+            }
+            if matched {
+                if ctx.rules[ri].is_imp {
+                    imp_cands.push(ri)
+                    imp_sdists.push(sdist)
+                } else {
+                    norm_cands.push(ri)
+                    norm_sdists.push(sdist)
+                }
             }
         }
     }
@@ -1786,14 +1933,33 @@ fn br_lay_compute_node_style_rec(
     }
     for nci in 0:norm_cands.len {
         nri := norm_cands[nci]
-        br_merge_rule($&r, &ctx.rules[nri])
+        if in_shadow {
+            br_merge_rule($&r, &ctx.shadow_all_rules[nri])
+        } else {
+            br_merge_rule($&r, &ctx.rules[nri])
+        }
+    }
+    if !in_shadow && ctx.cur_slot_sr >= 0 {
+        sl_sidx := br_lay_ensure_shadow_sheet(ctx, ctx.cur_slot_sr)
+        sr0 := ctx.shadow_r_start[sl_sidx]
+        sr1 := sr0 + ctx.shadow_r_len[sl_sidx]
+        for sri in sr0:sr1 {
+            sl_inner := br_lay_extract_slotted_sel(&ctx.shadow_all_rules[sri].sel)
+            if sl_inner.len > 0 && hdom.js_dom_matches(ctx.doc, 0, nid, &sl_inner) {
+                br_merge_rule($&r, &ctx.shadow_all_rules[sri])
+            }
+        }
     }
 
     // Inherit and extend element-scoped custom properties lazily (Copy-on-Write owner chain!)
     has_sty_v := style_attr.len > 0 && hcore.br_index_of(&style_attr, "--", 0) >= 0
     $has_imp_lv := false
     for ici in 0:imp_cands.len {
-        if ctx.rules[imp_cands[ici]].local_var_names.len > 0 {
+        iri_c := imp_cands[ici]
+        $has_lvs := 0
+        if in_shadow { has_lvs = ctx.shadow_all_rules[iri_c].local_var_names.len }
+        else { has_lvs = ctx.rules[iri_c].local_var_names.len }
+        if has_lvs > 0 {
             has_imp_lv = true
             <-
         }
@@ -1865,9 +2031,19 @@ fn br_lay_compute_node_style_rec(
         if has_imp_lv {
             for ici in 0:imp_cands.len {
                 iri := imp_cands[ici]
-                for li in 0:ctx.rules[iri].local_var_names.len {
-                    vn := ctx.rules[iri].local_var_names[li] + ""
-                    vv := ctx.rules[iri].local_var_vals[li] + ""
+                $lvn := 0
+                if in_shadow { lvn = ctx.shadow_all_rules[iri].local_var_names.len }
+                else { lvn = ctx.rules[iri].local_var_names.len }
+                for li in 0:lvn {
+                    $vn := ""
+                    $vv := ""
+                    if in_shadow {
+                        vn = ctx.shadow_all_rules[iri].local_var_names[li] + ""
+                        vv = ctx.shadow_all_rules[iri].local_var_vals[li] + ""
+                    } else {
+                        vn = ctx.rules[iri].local_var_names[li] + ""
+                        vv = ctx.rules[iri].local_var_vals[li] + ""
+                    }
                     $allow_v := true
                     if ctx.prop_names.len > 0 {
                         pmi := br_lay_find_prop_meta(ctx, &vn)
@@ -1917,7 +2093,11 @@ fn br_lay_compute_node_style_rec(
     }
     $has_imp_def := false
     for ici in 0:imp_cands.len {
-        if ctx.rules[imp_cands[ici]].deferred_imp_decls.len > 0 {
+        iri_d := imp_cands[ici]
+        $has_dd := 0
+        if in_shadow { has_dd = ctx.shadow_all_rules[iri_d].deferred_imp_decls.len }
+        else { has_dd = ctx.rules[iri_d].deferred_imp_decls.len }
+        if has_dd > 0 {
             has_imp_def = true
             <-
         }
@@ -1934,19 +2114,39 @@ fn br_lay_compute_node_style_rec(
             ctx.styles[eff_lv_owner].eff_vidx = eff_vidx
             ctx.styles[eff_lv_owner].has_eff_vars = true
         }
-        r = br_lay_reapply_with_vars(ctx, &r, &tag, &norm_cands, &imp_cands, &style_attr, &ctx.styles[eff_lv_owner].eff_vars, &ctx.styles[eff_lv_owner].eff_vidx, bg_rgb, eff_dark)
+        if in_shadow {
+            r = br_lay_reapply_with_vars_rules(ctx, &r, &tag, &ctx.shadow_all_rules, &norm_cands, &imp_cands, &style_attr, &ctx.styles[eff_lv_owner].eff_vars, &ctx.styles[eff_lv_owner].eff_vidx, bg_rgb, eff_dark)
+        } else {
+            r = br_lay_reapply_with_vars(ctx, &r, &tag, &norm_cands, &imp_cands, &style_attr, &ctx.styles[eff_lv_owner].eff_vars, &ctx.styles[eff_lv_owner].eff_vidx, bg_rgb, eff_dark)
+        }
     } else if (eff_dark != ctx.dark || cq_w > 0 || cq_h > 0) && (r.deferred_decls.len > 0 || r.deferred_imp_decls.len > 0 || style_attr.len > 0 || imp_cands.len > 0) {
-        r = br_lay_reapply_with_vars(ctx, &r, &tag, &norm_cands, &imp_cands, &style_attr, ctx.vars, &ctx.vidx, bg_rgb, eff_dark)
+        if in_shadow {
+            r = br_lay_reapply_with_vars_rules(ctx, &r, &tag, &ctx.shadow_all_rules, &norm_cands, &imp_cands, &style_attr, ctx.vars, &ctx.vidx, bg_rgb, eff_dark)
+        } else {
+            r = br_lay_reapply_with_vars(ctx, &r, &tag, &norm_cands, &imp_cands, &style_attr, ctx.vars, &ctx.vidx, bg_rgb, eff_dark)
+        }
     } else {
         if style_attr.len > 0 {
             br_apply_css_decls_mode_idx_scheme_cq($&r, &style_attr, ctx.vars, &ctx.vidx, bg_rgb, 0, ctx.vw, ctx.vh, eff_dark, cq_w, cq_h)
         }
+        for hpi in 0:host_imp_rules.len {
+            hri_idx := host_imp_rules[hpi]
+            br_merge_rule($&r, &ctx.shadow_all_rules[hri_idx])
+        }
         for ici in 0:imp_cands.len {
             iri := imp_cands[ici]
-            br_merge_rule($&r, &ctx.rules[iri])
-            if ctx.rules[iri].deferred_imp_decls.len > 0 {
-                di_n := ctx.rules[iri].deferred_imp_decls + ""
-                br_apply_css_decls_mode_idx_scheme_cq($&r, &di_n, ctx.vars, &ctx.vidx, bg_rgb, 1, ctx.vw, ctx.vh, eff_dark, cq_w, cq_h)
+            if in_shadow {
+                br_merge_rule($&r, &ctx.shadow_all_rules[iri])
+                if ctx.shadow_all_rules[iri].deferred_imp_decls.len > 0 {
+                    di_n := ctx.shadow_all_rules[iri].deferred_imp_decls + ""
+                    br_apply_css_decls_mode_idx_scheme_cq($&r, &di_n, ctx.vars, &ctx.vidx, bg_rgb, 1, ctx.vw, ctx.vh, eff_dark, cq_w, cq_h)
+                }
+            } else {
+                br_merge_rule($&r, &ctx.rules[iri])
+                if ctx.rules[iri].deferred_imp_decls.len > 0 {
+                    di_n := ctx.rules[iri].deferred_imp_decls + ""
+                    br_apply_css_decls_mode_idx_scheme_cq($&r, &di_n, ctx.vars, &ctx.vidx, bg_rgb, 1, ctx.vw, ctx.vh, eff_dark, cq_w, cq_h)
+                }
             }
         }
         if style_attr.len > 0 {
@@ -2160,10 +2360,20 @@ fn br_lay_compute_node_style_rec(
     if before_cands.len > 0 {
         $b_out := []AqCssRule{}
         $bf_res := -1
-        if eff_lv_owner >= 0 {
-            bf_res = br_lay_apply_pseudo_from_cands(ctx.doc, nid, ctx.rules, &before_cands, &cls_toks, &tag, &id_val, ctx.vars, &ctx.vidx, &ctx.styles[eff_lv_owner].local_vars, child_bg_rgb, ctx.vw, ctx.vh, eff_dark, $&b_out)
+        b_src := hcore.aq_sel_s(in_shadow, "", "")
+        _ := b_src
+        if in_shadow {
+            if eff_lv_owner >= 0 {
+                bf_res = br_lay_apply_pseudo_from_cands(ctx.doc, nid, &ctx.shadow_all_rules, &before_cands, &cls_toks, &tag, &id_val, ctx.vars, &ctx.vidx, &ctx.styles[eff_lv_owner].local_vars, child_bg_rgb, ctx.vw, ctx.vh, eff_dark, $&b_out)
+            } else {
+                bf_res = br_lay_apply_pseudo_from_cands(ctx.doc, nid, &ctx.shadow_all_rules, &before_cands, &cls_toks, &tag, &id_val, ctx.vars, &ctx.vidx, &empty_lv, child_bg_rgb, ctx.vw, ctx.vh, eff_dark, $&b_out)
+            }
         } else {
-            bf_res = br_lay_apply_pseudo_from_cands(ctx.doc, nid, ctx.rules, &before_cands, &cls_toks, &tag, &id_val, ctx.vars, &ctx.vidx, &empty_lv, child_bg_rgb, ctx.vw, ctx.vh, eff_dark, $&b_out)
+            if eff_lv_owner >= 0 {
+                bf_res = br_lay_apply_pseudo_from_cands(ctx.doc, nid, ctx.rules, &before_cands, &cls_toks, &tag, &id_val, ctx.vars, &ctx.vidx, &ctx.styles[eff_lv_owner].local_vars, child_bg_rgb, ctx.vw, ctx.vh, eff_dark, $&b_out)
+            } else {
+                bf_res = br_lay_apply_pseudo_from_cands(ctx.doc, nid, ctx.rules, &before_cands, &cls_toks, &tag, &id_val, ctx.vars, &ctx.vidx, &empty_lv, child_bg_rgb, ctx.vw, ctx.vh, eff_dark, $&b_out)
+            }
         }
         if bf_res >= 0 && b_out.len > 0 {
             $br := br_clone_rule(&b_out[0])
@@ -2175,10 +2385,18 @@ fn br_lay_compute_node_style_rec(
     if after_cands.len > 0 {
         $a_out := []AqCssRule{}
         $af_res := -1
-        if eff_lv_owner >= 0 {
-            af_res = br_lay_apply_pseudo_from_cands(ctx.doc, nid, ctx.rules, &after_cands, &cls_toks, &tag, &id_val, ctx.vars, &ctx.vidx, &ctx.styles[eff_lv_owner].local_vars, child_bg_rgb, ctx.vw, ctx.vh, eff_dark, $&a_out)
+        if in_shadow {
+            if eff_lv_owner >= 0 {
+                af_res = br_lay_apply_pseudo_from_cands(ctx.doc, nid, &ctx.shadow_all_rules, &after_cands, &cls_toks, &tag, &id_val, ctx.vars, &ctx.vidx, &ctx.styles[eff_lv_owner].local_vars, child_bg_rgb, ctx.vw, ctx.vh, eff_dark, $&a_out)
+            } else {
+                af_res = br_lay_apply_pseudo_from_cands(ctx.doc, nid, &ctx.shadow_all_rules, &after_cands, &cls_toks, &tag, &id_val, ctx.vars, &ctx.vidx, &empty_lv, child_bg_rgb, ctx.vw, ctx.vh, eff_dark, $&a_out)
+            }
         } else {
-            af_res = br_lay_apply_pseudo_from_cands(ctx.doc, nid, ctx.rules, &after_cands, &cls_toks, &tag, &id_val, ctx.vars, &ctx.vidx, &empty_lv, child_bg_rgb, ctx.vw, ctx.vh, eff_dark, $&a_out)
+            if eff_lv_owner >= 0 {
+                af_res = br_lay_apply_pseudo_from_cands(ctx.doc, nid, ctx.rules, &after_cands, &cls_toks, &tag, &id_val, ctx.vars, &ctx.vidx, &ctx.styles[eff_lv_owner].local_vars, child_bg_rgb, ctx.vw, ctx.vh, eff_dark, $&a_out)
+            } else {
+                af_res = br_lay_apply_pseudo_from_cands(ctx.doc, nid, ctx.rules, &after_cands, &cls_toks, &tag, &id_val, ctx.vars, &ctx.vidx, &empty_lv, child_bg_rgb, ctx.vw, ctx.vh, eff_dark, $&a_out)
+            }
         }
         if af_res >= 0 && a_out.len > 0 {
             $ar := br_clone_rule(&a_out[0])
@@ -2189,12 +2407,50 @@ fn br_lay_compute_node_style_rec(
     }
 
     det_closed := tag == "details" && !hdom.js_dom_has_attr(ctx.doc, nid, "open")
-    child_len := ctx.doc.nodes[nid].children.len
-    for ci in 0:child_len {
-        cid := ctx.doc.nodes[nid].children[ci]
-        if ctx.doc.nodes[cid].is_text { -> }
-        if det_closed && ctx.doc.nodes[cid].tag != "summary" { -> }
-        br_lay_compute_node_style_rec(ctx, cid, nid, child_bg_rgb, depth + 1)
+    if host_sr_self >= 0 {
+        prev_sr_h := ctx.cur_shadow_sr
+        ctx.cur_shadow_sr = host_sr_self
+        sr_len := ctx.doc.nodes[host_sr_self].children.len
+        for ci in 0:sr_len {
+            scid := ctx.doc.nodes[host_sr_self].children[ci]
+            if scid >= 0 && scid < ctx.doc.nodes.len && !ctx.doc.nodes[scid].is_text {
+                br_lay_compute_node_style_rec(ctx, scid, nid, child_bg_rgb, depth + 1)
+            }
+        }
+        ctx.cur_shadow_sr = prev_sr_h
+    } else if tag == "slot" && in_shadow {
+        raw_assigned := hdom.js_dom_slot_assigned_nodes(ctx.doc, nid, false)
+        if raw_assigned.len == 0 {
+            child_len := ctx.doc.nodes[nid].children.len
+            for ci in 0:child_len {
+                cid := ctx.doc.nodes[nid].children[ci]
+                if !ctx.doc.nodes[cid].is_text {
+                    br_lay_compute_node_style_rec(ctx, cid, nid, child_bg_rgb, depth + 1)
+                }
+            }
+        } else {
+            flat_assigned := hdom.js_dom_slot_assigned_nodes(ctx.doc, nid, true)
+            prev_sr_s := ctx.cur_shadow_sr
+            prev_sl_s := ctx.cur_slot_sr
+            ctx.cur_shadow_sr = -1
+            ctx.cur_slot_sr = prev_sr_s
+            for fi in 0:flat_assigned.len {
+                fcid := flat_assigned[fi]
+                if fcid >= 0 && fcid < ctx.doc.nodes.len && !ctx.doc.nodes[fcid].is_text {
+                    br_lay_compute_node_style_rec(ctx, fcid, nid, child_bg_rgb, depth + 1)
+                }
+            }
+            ctx.cur_shadow_sr = prev_sr_s
+            ctx.cur_slot_sr = prev_sl_s
+        }
+    } else {
+        child_len := ctx.doc.nodes[nid].children.len
+        for ci in 0:child_len {
+            cid := ctx.doc.nodes[nid].children[ci]
+            if ctx.doc.nodes[cid].is_text { -> }
+            if det_closed && ctx.doc.nodes[cid].tag != "summary" { -> }
+            br_lay_compute_node_style_rec(ctx, cid, nid, child_bg_rgb, depth + 1)
+        }
     }
 }
 
@@ -3146,7 +3402,7 @@ fn br_lay_build_boxes_rec(
             if clean_flx.len == 0 { << }
             p_nid := ctx.doc.nodes[nid].parent
             $p_si := -1
-            if p_nid >= 0 && p_nid < ctx.style_map.len {
+            if p_nid >= 0 && p_nid < ctx.style_map.len && hdom.js_dom_get_shadow_root(ctx.doc, p_nid) < 0 {
                 p_si = ctx.style_map[p_nid]
             }
             $trule := br_empty_rule("#text")
@@ -3202,7 +3458,17 @@ fn br_lay_build_boxes_rec(
     own_has_fg := ctx.styles[si].own_has_fg
     has_bf := bf_idx >= 0
     has_af := af_idx >= 0
-    if (tag == "dialog" && !hdom.js_dom_has_attr(ctx.doc, nid, "open")) || hdom.js_dom_has_attr(ctx.doc, nid, "hidden") || br_lay_is_vis_hidden_node(&r, eff_a) {
+    if (tag == "dialog" && !hdom.js_dom_has_attr(ctx.doc, nid, "open")) ||
+       (hdom.js_dom_has_attr(ctx.doc, nid, "popover") && !hdom.js_dom_is_popover_open(ctx.doc, nid)) ||
+       hdom.js_dom_has_attr(ctx.doc, nid, "hidden") || br_lay_is_vis_hidden_node(&r, eff_a) {
+        <<
+    }
+    if tag == "slot" && hdom.js_dom_containing_shadow_root(ctx.doc, nid) >= 0 {
+        sl_nodes := hdom.js_dom_slot_assigned_nodes(ctx.doc, nid, true)
+        for si_n in 0:sl_nodes.len {
+            scid := sl_nodes[si_n]
+            br_lay_build_boxes_rec(ctx, scid, parent_bid, in_flex_or_grid, in_pre, parent_href, depth + 1)
+        }
         <<
     }
 
@@ -3838,6 +4104,28 @@ fn br_lay_build_boxes_rec(
             ctx.boxes[bid].rule.radius = 12
             ctx.boxes[bid].rule.has_radius = true
         }
+    } else if hdom.js_dom_is_popover_open(ctx.doc, nid) {
+        ctx.boxes[bid].out_of_flow = true
+        if ctx.boxes[bid].rule.pos_kind == 0 {
+            ctx.boxes[bid].rule.pos_kind = 3
+        }
+        if !ctx.boxes[bid].rule.has_z || ctx.boxes[bid].rule.z_index < 100001 {
+            ctx.boxes[bid].rule.z_index = 100001
+            ctx.boxes[bid].rule.has_z = true
+        }
+        if !ctx.boxes[bid].rule.has_bg {
+            ctx.boxes[bid].rule.bg = hcore.aq_sel_i(ctx.dark, 0x16151E, 0xFFFFFF)
+            ctx.boxes[bid].rule.has_bg = true
+        }
+        if !ctx.boxes[bid].rule.has_border {
+            ctx.boxes[bid].rule.border = ctx.pal_bdr
+            ctx.boxes[bid].rule.has_border = true
+            ctx.boxes[bid].rule.border_w = 1
+        }
+        if !ctx.boxes[bid].rule.has_radius {
+            ctx.boxes[bid].rule.radius = 8
+            ctx.boxes[bid].rule.has_radius = true
+        }
     }
 
     // Skip non-<summary> children inside closed <details>
@@ -3879,14 +4167,23 @@ fn br_lay_build_boxes_rec(
         bf_r := br_clone_rule(&ctx.pseudo_rules[bf_idx])
         br_lay_append_inline_pseudo(ctx, bid, &bf_r, &child_href, child_pre, child_in_flx_grd)
     }
-    for ci in 0:child_len {
-        cid := ctx.doc.nodes[nid].children[ci]
-        if (r.overflow_hidden || r.overflow_x_hidden) && r.text_indent_hide && ctx.doc.nodes[cid].is_text { -> }
-        if det_closed {
-            cn := &ctx.doc.nodes[cid]
-            if cn.is_text || cn.tag != "summary" { -> }
+    host_sr_box := hdom.js_dom_get_shadow_root(ctx.doc, nid)
+    if host_sr_box >= 0 {
+        sr_clen := ctx.doc.nodes[host_sr_box].children.len
+        for ci in 0:sr_clen {
+            scid := ctx.doc.nodes[host_sr_box].children[ci]
+            br_lay_build_boxes_rec(ctx, scid, bid, child_in_flx_grd, child_pre, &child_href, depth + 1)
         }
-        br_lay_build_boxes_rec(ctx, cid, bid, child_in_flx_grd, child_pre, &child_href, depth + 1)
+    } else {
+        for ci in 0:child_len {
+            cid := ctx.doc.nodes[nid].children[ci]
+            if (r.overflow_hidden || r.overflow_x_hidden) && r.text_indent_hide && ctx.doc.nodes[cid].is_text { -> }
+            if det_closed {
+                cn := &ctx.doc.nodes[cid]
+                if cn.is_text || cn.tag != "summary" { -> }
+            }
+            br_lay_build_boxes_rec(ctx, cid, bid, child_in_flx_grd, child_pre, &child_href, depth + 1)
+        }
     }
     if has_af {
         af_r := br_clone_rule(&ctx.pseudo_rules[af_idx])
@@ -8743,8 +9040,8 @@ fn br_lay_emit_rec_ex(
     } else if sc_depth >= 1 && ((r.has_z && (r.pos_kind >= 1 || par_fg)) || eff_a < 255 || has_tf_sc) {
         child_sc_depth = sc_depth + 1
     }
-    if bx_tag == "dialog" {
-        ez := hcore.aq_max_i(100000, r.z_index)
+    if bx_tag == "dialog" || (bx_dom_nid >= 0 && hdom.js_dom_is_popover_open(ctx.doc, bx_dom_nid)) {
+        ez := hcore.aq_max_i(hcore.aq_sel_i(bx_tag == "dialog", 100000, 100001), r.z_index)
         if ez > cur_layer {
             cur_layer = ez
             cur_sub = 0
@@ -9323,7 +9620,16 @@ fn br_layout_run_stages(
         def_anc_cbx: []int{},
         def_anc_cby: []int{},
         def_anc_cbw: []int{},
-        def_anc_cbh: []int{}
+        def_anc_cbh: []int{},
+        shadow_sr_ids: []int{},
+        shadow_r_start: []int{},
+        shadow_r_len: []int{},
+        shadow_all_rules: []AqCssRule{},
+        shadow_v_start: []int{},
+        shadow_v_len: []int{},
+        shadow_all_vars: []AqCssVar{},
+        cur_shadow_sr: -1,
+        cur_slot_sr: -1
     }
 
     // Stage 2: Cascade & Computed Styles
@@ -9855,6 +10161,16 @@ fn br_lay_collect_doc_meta(
     $sh := u64(14695981039346656037u64)
     $sc := 0
     br_lay_collect_doc_meta_rec(doc, 0, 0, false, dark, viewport_w, viewport_h, $&seq, $&raw_base, $&dom_ttl, $&raw_lhrefs, $&raw_in_body, $&raw_lpos, sty_pos, sty_chunks, $&sh, $&sc)
+    doc_ad := hdom.js_dom_get_attr(doc, 0, "__xjs_adopted_css")
+    if doc_ad.len > 0 {
+        for si in 0:doc_ad.len {
+            sh = (sh ^ u64(doc_ad[si] & 255)) * u64(1099511628211u64)
+        }
+        sc += 1
+        sty_pos.push(seq)
+        sty_chunks.push(doc_ad)
+        seq += 1
+    }
     if raw_base.len > 0 {
         *out_base_href = hcore.br_resolve_url(orig_base, &raw_base)
     } else {
@@ -9964,7 +10280,7 @@ pub fn br_layout_live_dom_vh(
         $&style_hash, $&link_hash, $&style_cnt
     )
     *out_base_href = eff_base + ""
-    fast_css_sig := eff_base + "|" + str(hcore.aq_sel_i(dark, 1, 0)) + "|" + str(viewport_w) + "x" + str(eff_vh) + "|" + str(style_cnt) + ":" + str(int(style_hash & u64(0x7FFFFFFF))) + ":" + str(int(link_hash & u64(0x7FFFFFFF)))
+    fast_css_sig := eff_base + "|" + str(hcore.aq_sel_i(dark, 1, 0)) + "|" + str(viewport_w) + "x" + str(eff_vh) + "|" + str(style_cnt) + ":" + str(int(style_hash & u64(0x7FFFFFFF))) + ":" + str(int(link_hash & u64(0x7FFFFFFF))) + "|" + str(doc.style_ver)
     if eff_base.len > 0 && css_cache.key == fast_css_sig && css_cache.rules.len > 0 {
         css_cache.dom_dark = dark
         if !css_cache.ridx_ready {

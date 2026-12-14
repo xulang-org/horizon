@@ -1306,7 +1306,22 @@ pub fn (v $&WebView) send_key(key string, mods int) bool {
         }
     }
     $scrolled := false
-    if !prev && !navigated {
+    if !prev && !navigated && v.cfg.enable_js && v.health_st.status != ENG_HEALTH_TRIPPED &&
+       v.focused_nid >= 0 && v.focused_nid < v.js_vm.dom.nodes.len &&
+       hdom.js_dom_is_editable(&v.js_vm.dom, v.focused_nid) &&
+       (mods & (hcore.AQ_MOD_CTRL | hcore.AQ_MOD_CMD | hcore.AQ_MOD_ALT)) == 0 {
+        if hjs.js_edit_contenteditable_key($&v.js_vm, v.focused_nid, key + "") {
+            if v.js_vm.dom.dirty {
+                v.dom_html = hdom.js_dom_serialize(&v.js_vm.dom)
+                v.js_vm.dom.dirty = false
+                v.layout_dirty = true
+                eng_sync_title(v)
+                dom_changed = true
+            }
+            scrolled = true
+        }
+    }
+    if !prev && !navigated && !scrolled {
         v.layout()
         prev_y := v.scroll_y
         page_step := hcore.aq_max_i(80, (v.cfg.viewport_h * 8) / 10)
@@ -1358,7 +1373,7 @@ pub fn (v $&WebView) send_key(key string, mods int) bool {
                 }
                 scrolled = true
             }
-        } else if !scrolled && key == "Escape" && (v.focused_nid >= 0 || v.active_nid >= 0) {
+        } else if !scrolled && !dom_changed && key == "Escape" && (v.focused_nid >= 0 || v.active_nid >= 0) {
             v.focused_nid = -1
             v.active_nid = -1
             v.js_vm.dom.focus_nid = -1
@@ -1601,6 +1616,11 @@ pub fn (v $&WebView) click(vx int, vy int) bool {
     raw_nid := v.hit_test_nid(vx, vy)
     href := v.hit_test_href(vx, vy)
     $nid := eng_resolve_label_target(v, raw_nid)
+    if v.cfg.enable_js && nid >= 0 && nid < v.js_vm.dom.nodes.len && hdom.js_dom_is_editable(&v.js_vm.dom, nid) {
+        v.focused_nid = nid
+        v.js_vm.dom.focus_nid = nid
+        v.layout_dirty = true
+    }
     $prevented := false
     if v.cfg.enable_js && nid >= 0 {
         prevented = hjs.js_dispatch_click($&v.js_vm, nid)
@@ -1917,12 +1937,21 @@ pub fn (v $&WebView) fill_selector(sel &string, val &string) bool {
     nid := v.query_selector_nid(sel)
     if nid < 0 || nid >= v.js_vm.dom.nodes.len { << false }
     tag_l := hcore.br_to_lower_ascii(&v.js_vm.dom.nodes[nid].tag)
-    editable := tag_l == "input" || tag_l == "textarea" || tag_l == "select" || hdom.js_dom_has_attr(&v.js_vm.dom, nid, "contenteditable")
+    editable := tag_l == "input" || tag_l == "textarea" || tag_l == "select" || hdom.js_dom_is_editable(&v.js_vm.dom, nid)
     if !editable { << false }
-    hdom.js_dom_set_attr($&v.js_vm.dom, nid, "value", *val + "")
+    is_ce := tag_l != "input" && tag_l != "textarea" && tag_l != "select"
+    if is_ce {
+        hdom.js_dom_set_text($&v.js_vm.dom, nid, *val + "")
+    } else {
+        hdom.js_dom_set_attr($&v.js_vm.dom, nid, "value", *val + "")
+    }
     if v.cfg.enable_js && v.health_st.status != ENG_HEALTH_TRIPPED {
         v.last_err = ""
-        hjs.js_dispatch_input($&v.js_vm, nid, *val + "")
+        if is_ce {
+            _ := hjs.js_dispatch_event($&v.js_vm, nid, "input", "")
+        } else {
+            hjs.js_dispatch_input($&v.js_vm, nid, *val + "")
+        }
         _ := hjs.js_dispatch_event($&v.js_vm, nid, "change", "")
         eng_collect_host_messages(v)
         v.last_err = v.js_vm.last_err + ""

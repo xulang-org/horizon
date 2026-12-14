@@ -6,6 +6,7 @@ hnet #"github.com/xulang-org/horizon/net"
 hplat #"github.com/xulang-org/horizon/platform"
 #math
 #time
+#strings
 
 pub struct JsCoroLoop {
     pub label string
@@ -380,6 +381,9 @@ fn js_apply_native_super(vm $&JsVm, ctor_name &string, sub_name &string, th_in J
             if env_id >= 0 { js_env_define(vm, env_id, "this", jv_clone(&arr_v)) }
             << arr_v
         }
+        << th
+    }
+    if *ctor_name == "HTMLElement" || *ctor_name == "Element" || *ctor_name == "Node" {
         << th
     }
     _ := js_call_native(vm, &jv_native(*ctor_name + "", 0), jv_clone(&th), sargs)
@@ -6595,31 +6599,72 @@ fn js_dispatch_dom_ev_obj(vm $&JsVm, target_nid int, ev_oid int, ev_type string,
     js_obj_set(vm, ev_oid, "target", jv_dom(target_nid))
     js_obj_set(vm, ev_oid, "srcElement", jv_dom(target_nid))
     do_bub := js_obj_get(vm, ev_oid, &"bubbles").b
+    is_comp := js_obj_get(vm, ev_oid, &"composed").b
 
     $path_up := []int{}
+    $rt_up := []int{}
+    $sr_up := []int{}
+    $cl_up := []bool{}
     $cur := target_nid
+    $cur_tgt := target_nid
     for g in 0:512 {
         if cur < 0 || cur >= vm.dom.nodes.len { <- }
+        sr_o := hdom.js_dom_containing_shadow_root(&vm.dom, cur)
+        sr_cl := sr_o >= 0 && hdom.js_dom_get_attr(&vm.dom, sr_o, "__xjs_shadow_mode") == "closed"
         path_up.push(cur)
+        rt_up.push(cur_tgt)
+        sr_up.push(sr_o)
+        cl_up.push(sr_cl)
         if cur == 0 { <- }
-        cur = vm.dom.nodes[cur].parent
+        if vm.dom.nodes[cur].tag == "#shadow-root" {
+            if !is_comp { <- }
+            cur = hdom.js_dom_get_shadow_host(&vm.dom, cur)
+            if cur >= 0 { cur_tgt = cur }
+        } else {
+            sl_nid := hdom.js_dom_node_assigned_slot(&vm.dom, cur)
+            if sl_nid >= 0 {
+                cur = sl_nid
+            } else {
+                cur = vm.dom.nodes[cur].parent
+            }
+        }
     }
     $path_down := []int{}
+    $rt_down := []int{}
     $ui := path_up.len - 1
     while ui >= 0 {
         path_down.push(path_up[ui])
+        rt_down.push(rt_up[ui])
         ui -= 1
     }
     has_win := path_down.len > 0 && path_down[0] == 0
+    $cp_nids := []JsVal{}
+    $cp_cl := []JsVal{}
+    $cp_sr := []JsVal{}
+    for k in 0:path_up.len {
+        cp_nids.push(jv_dom(path_up[k]))
+        cp_cl.push(jv_bool(cl_up[k]))
+        cp_sr.push(jv_num(f64(sr_up[k])))
+    }
+    js_obj_set(vm, ev_oid, "__cp_nids", jv_arr(js_new_arr(vm, cp_nids)))
+    js_obj_set(vm, ev_oid, "__cp_closed", jv_arr(js_new_arr(vm, cp_cl)))
+    js_obj_set(vm, ev_oid, "__cp_sr", jv_arr(js_new_arr(vm, cp_sr)))
+    js_obj_set(vm, ev_oid, "__cp_win", jv_bool(has_win))
 
     // Phase 1: Capture
     js_obj_set(vm, ev_oid, "eventPhase", jv_num(1.0))
     if has_win && !vm.ev_stopped && !vm.ev_imm_stopped {
+        if rt_down.len > 0 {
+            js_obj_set(vm, ev_oid, "target", jv_dom(rt_down[0]))
+            js_obj_set(vm, ev_oid, "srcElement", jv_dom(rt_down[0]))
+        }
         _ := js_et_dispatch_phase(vm, vm.window_obj, jv_obj(ev_oid), 1)
     }
     if path_down.len >= 2 {
         for pi in 0:(path_down.len - 1) {
             if vm.ev_stopped || vm.ev_imm_stopped { <- }
+            js_obj_set(vm, ev_oid, "target", jv_dom(rt_down[pi]))
+            js_obj_set(vm, ev_oid, "srcElement", jv_dom(rt_down[pi]))
             js_dom_run_phase_node(vm, path_down[pi], ev_oid, &ev_type, 1, false, false)
         }
     }
@@ -6627,6 +6672,11 @@ fn js_dispatch_dom_ev_obj(vm $&JsVm, target_nid int, ev_oid int, ev_type string,
     // Phase 2: Target
     if !vm.ev_stopped && !vm.ev_imm_stopped {
         js_obj_set(vm, ev_oid, "eventPhase", jv_num(2.0))
+        if rt_down.len > 0 {
+            t_last := rt_down[rt_down.len - 1]
+            js_obj_set(vm, ev_oid, "target", jv_dom(t_last))
+            js_obj_set(vm, ev_oid, "srcElement", jv_dom(t_last))
+        }
         js_dom_run_phase_node(vm, target_nid, ev_oid, &ev_type, 0, true, run_inline)
     }
 
@@ -6636,16 +6686,26 @@ fn js_dispatch_dom_ev_obj(vm $&JsVm, target_nid int, ev_oid int, ev_type string,
         $bi := path_down.len - 2
         while bi >= 0 {
             if vm.ev_stopped || vm.ev_imm_stopped { <- }
+            js_obj_set(vm, ev_oid, "target", jv_dom(rt_down[bi]))
+            js_obj_set(vm, ev_oid, "srcElement", jv_dom(rt_down[bi]))
             js_dom_run_phase_node(vm, path_down[bi], ev_oid, &ev_type, 0, false, run_inline)
             bi -= 1
         }
         if has_win && !vm.ev_stopped && !vm.ev_imm_stopped {
+            if rt_down.len > 0 {
+                js_obj_set(vm, ev_oid, "target", jv_dom(rt_down[0]))
+                js_obj_set(vm, ev_oid, "srcElement", jv_dom(rt_down[0]))
+            }
             _ := js_et_dispatch_phase(vm, vm.window_obj, jv_obj(ev_oid), 2)
         }
     }
 
     js_obj_set(vm, ev_oid, "eventPhase", jv_num(0.0))
     js_obj_set(vm, ev_oid, "currentTarget", jv_null())
+    if rt_down.len > 0 {
+        js_obj_set(vm, ev_oid, "target", jv_dom(rt_down[0]))
+        js_obj_set(vm, ev_oid, "srcElement", jv_dom(rt_down[0]))
+    }
     prevented := vm.ev_prevented || js_obj_get(vm, ev_oid, &"defaultPrevented").b
     vm.ev_prevented = old_prev
     vm.ev_stopped = old_stop
@@ -6699,15 +6759,26 @@ fn js_radio_uncheck_others(vm $&JsVm, nid int) {
     hdom.js_dom_radio_uncheck_others($&vm.dom, nid)
 }
 
+fn js_ev_default_composed(ev_type &string) bool {
+    << *ev_type == "click" || *ev_type == "dblclick" || *ev_type == "mousedown" || *ev_type == "mouseup" ||
+       *ev_type == "mousemove" || *ev_type == "mouseover" || *ev_type == "mouseout" || *ev_type == "mouseenter" ||
+       *ev_type == "mouseleave" || *ev_type == "keydown" || *ev_type == "keyup" || *ev_type == "keypress" ||
+       *ev_type == "input" || *ev_type == "beforeinput" || *ev_type == "focus" || *ev_type == "blur" ||
+       *ev_type == "focusin" || *ev_type == "focusout" || *ev_type == "wheel" || *ev_type == "contextmenu" ||
+       hcore.aq_starts_with(ev_type, "pointer") || hcore.aq_starts_with(ev_type, "touch")
+}
+
 fn js_make_ev_obj(vm $&JsVm, ev_type string, bubbles bool, cancelable bool) int {
     ev_obj := js_new_obj(vm, -1)
     js_obj_set(vm, ev_obj, "type", jv_str(ev_type + ""))
     js_obj_set(vm, ev_obj, "bubbles", jv_bool(bubbles))
     js_obj_set(vm, ev_obj, "cancelable", jv_bool(cancelable))
+    js_obj_set(vm, ev_obj, "composed", jv_bool(js_ev_default_composed(&ev_type)))
     js_obj_set(vm, ev_obj, "defaultPrevented", jv_bool(false))
     js_obj_set(vm, ev_obj, "preventDefault", jv_native("ev.preventDefault", ev_obj))
     js_obj_set(vm, ev_obj, "stopPropagation", jv_native("ev.stopPropagation", 0))
     js_obj_set(vm, ev_obj, "stopImmediatePropagation", jv_native("ev.stopImmediatePropagation", 0))
+    js_obj_set(vm, ev_obj, "composedPath", jv_native("ev.composedPath", ev_obj))
     << ev_obj
 }
 
@@ -6716,6 +6787,128 @@ fn js_ev_set_mods(vm $&JsVm, ev_obj int, mods int) {
     js_obj_set(vm, ev_obj, "ctrlKey", jv_bool((mods & hcore.AQ_MOD_CTRL) != 0))
     js_obj_set(vm, ev_obj, "altKey", jv_bool((mods & hcore.AQ_MOD_ALT) != 0))
     js_obj_set(vm, ev_obj, "metaKey", jv_bool((mods & hcore.AQ_MOD_CMD) != 0))
+}
+
+fn js_popover_mode(doc &hdom.JsDomDoc, nid int) string {
+    if nid < 0 || nid >= doc.nodes.len || doc.nodes[nid].is_text { << "" }
+    if !hdom.js_dom_has_attr(doc, nid, "popover") { << "" }
+    pv := hcore.br_to_lower_ascii(&strings.trim_space(&hdom.js_dom_get_attr(doc, nid, "popover")))
+    if pv == "manual" { << "manual" }
+    << "auto"
+}
+
+fn js_make_toggle_ev(vm $&JsVm, ev_type string, old_st string, new_st string, cancelable bool) int {
+    ev := js_make_ev_obj(vm, ev_type + "", false, cancelable)
+    js_obj_set(vm, ev, "__ctor", jv_str("ToggleEvent"))
+    js_obj_set(vm, ev, "oldState", jv_str(old_st + ""))
+    js_obj_set(vm, ev, "newState", jv_str(new_st + ""))
+    js_obj_set(vm, ev, "composed", jv_bool(false))
+    << ev
+}
+
+fn js_popover_is_ancestor_of(doc &hdom.JsDomDoc, anc int, desc int) bool {
+    if anc < 0 || desc < 0 || anc >= doc.nodes.len || desc >= doc.nodes.len { << false }
+    $cur := desc
+    for _ in 0:256 {
+        if cur < 0 || cur >= doc.nodes.len { << false }
+        if cur == anc { << true }
+        if doc.nodes[cur].tag == "#shadow-root" {
+            hn := hdom.js_dom_get_shadow_host(doc, cur)
+            if hn < 0 { << false }
+            cur = hn
+            ->
+        }
+        cur = doc.nodes[cur].parent
+    }
+    << false
+}
+
+fn js_popover_remove_open_list(vm $&JsVm, nid int) {
+    $next := []int{}
+    for i in 0:vm.open_popovers.len {
+        if vm.open_popovers[i] != nid { next.push(vm.open_popovers[i]) }
+    }
+    vm.open_popovers = next
+}
+
+fn js_popover_hide(vm $&JsVm, nid int, throw_on_invalid bool) {
+    mode := js_popover_mode(&vm.dom, nid)
+    if mode.len == 0 {
+        if throw_on_invalid {
+            _ := js_throw_dom_exc(vm, "NotSupportedError", 9, "Element does not have a popover attribute.")
+        }
+        <<
+    }
+    if !hdom.js_dom_is_popover_open(&vm.dom, nid) { << }
+    bt := js_make_toggle_ev(vm, "beforetoggle", "open", "closed", false)
+    _ := js_dispatch_dom_ev_obj(vm, nid, bt, "beforetoggle", true)
+    hdom.js_dom_remove_attr($&vm.dom, nid, "__xjs_popover_open")
+    js_popover_remove_open_list(vm, nid)
+    vm.dom.dirty = true
+    vm.dom.style_ver += 1
+    tg := js_make_toggle_ev(vm, "toggle", "open", "closed", false)
+    _ := js_dispatch_dom_ev_obj(vm, nid, tg, "toggle", true)
+}
+
+fn js_popover_hide_auto_except(vm $&JsVm, keep_desc int) {
+    $snap := []int{}
+    for i in 0:vm.open_popovers.len { snap.push(vm.open_popovers[i]) }
+    $si := snap.len - 1
+    while si >= 0 {
+        p := snap[si]
+        si -= 1
+        if hdom.js_dom_is_popover_open(&vm.dom, p) && js_popover_mode(&vm.dom, p) == "auto" {
+            if keep_desc < 0 || !js_popover_is_ancestor_of(&vm.dom, p, keep_desc) {
+                js_popover_hide(vm, p, false)
+            }
+        }
+    }
+}
+
+fn js_popover_show(vm $&JsVm, nid int, throw_on_invalid bool) {
+    mode := js_popover_mode(&vm.dom, nid)
+    if mode.len == 0 {
+        if throw_on_invalid {
+            _ := js_throw_dom_exc(vm, "NotSupportedError", 9, "Element does not have a popover attribute.")
+        }
+        <<
+    }
+    if !hdom.js_dom_is_connected(&vm.dom, nid) {
+        if throw_on_invalid {
+            _ := js_throw_dom_exc(vm, "InvalidStateError", 11, "Cannot show disconnected popover.")
+        }
+        <<
+    }
+    if hdom.js_dom_is_popover_open(&vm.dom, nid) { << }
+    bt := js_make_toggle_ev(vm, "beforetoggle", "closed", "open", true)
+    if js_dispatch_dom_ev_obj(vm, nid, bt, "beforetoggle", true) { << }
+    if mode == "auto" {
+        js_popover_hide_auto_except(vm, nid)
+    }
+    hdom.js_dom_set_attr($&vm.dom, nid, "__xjs_popover_open", "1")
+    js_popover_remove_open_list(vm, nid)
+    if vm.open_popovers.len >= 32 {
+        evict := vm.open_popovers[0]
+        js_popover_remove_open_list(vm, evict)
+    }
+    vm.open_popovers.push(nid)
+    vm.dom.dirty = true
+    vm.dom.style_ver += 1
+    tg := js_make_toggle_ev(vm, "toggle", "closed", "open", false)
+    _ := js_dispatch_dom_ev_obj(vm, nid, tg, "toggle", true)
+}
+
+pub fn js_popover_dismiss_top_auto(vm $&JsVm) bool {
+    $i := vm.open_popovers.len - 1
+    while i >= 0 {
+        p := vm.open_popovers[i]
+        if hdom.js_dom_is_popover_open(&vm.dom, p) && js_popover_mode(&vm.dom, p) == "auto" {
+            js_popover_hide(vm, p, false)
+            << true
+        }
+        i -= 1
+    }
+    << false
 }
 
 pub fn js_dispatch_click_ex_page(
@@ -6825,6 +7018,55 @@ pub fn js_dispatch_click_ex_page(
             }
             vm.dom.dirty = true
             _ := js_dispatch_event(vm, pid, "toggle", "")
+        }
+    }
+    // Popover target invocation & light-dismiss of non-ancestor auto popovers
+    if !prevented {
+        $invoked_pop := -1
+        $walk_i := nid
+        for _ in 0:64 {
+            if walk_i < 0 || walk_i >= vm.dom.nodes.len { <- }
+            w_tg := vm.dom.nodes[walk_i].tag + ""
+            if (w_tg == "button" || w_tg == "input") && hdom.js_dom_has_attr(&vm.dom, walk_i, "popovertarget") {
+                pt_id := hdom.js_dom_get_attr(&vm.dom, walk_i, "popovertarget")
+                if pt_id.len > 0 {
+                    $tgt_p := -1
+                    sr_w := hdom.js_dom_containing_shadow_root(&vm.dom, walk_i)
+                    if sr_w >= 0 { tgt_p = hdom.js_dom_get_by_id_in(&vm.dom, sr_w, &pt_id) }
+                    if tgt_p < 0 { tgt_p = hdom.js_dom_get_by_id(&vm.dom, &pt_id) }
+                    if tgt_p >= 0 && js_popover_mode(&vm.dom, tgt_p).len > 0 {
+                        act_p := hcore.br_to_lower_ascii(&strings.trim_space(&hdom.js_dom_get_attr(&vm.dom, walk_i, "popovertargetaction")))
+                        invoked_pop = tgt_p
+                        if act_p == "show" {
+                            js_popover_show(vm, tgt_p, false)
+                        } else if act_p == "hide" {
+                            js_popover_hide(vm, tgt_p, false)
+                        } else {
+                            if hdom.js_dom_is_popover_open(&vm.dom, tgt_p) {
+                                js_popover_hide(vm, tgt_p, false)
+                            } else {
+                                js_popover_show(vm, tgt_p, false)
+                            }
+                        }
+                    }
+                }
+                <-
+            }
+            walk_i = vm.dom.nodes[walk_i].parent
+        }
+        if vm.open_popovers.len > 0 {
+            $snap_c := []int{}
+            for pi in 0:vm.open_popovers.len { snap_c.push(vm.open_popovers[pi]) }
+            $si := snap_c.len - 1
+            while si >= 0 {
+                p := snap_c[si]
+                si -= 1
+                if p != invoked_pop && hdom.js_dom_is_popover_open(&vm.dom, p) && js_popover_mode(&vm.dom, p) == "auto" {
+                    if !js_popover_is_ancestor_of(&vm.dom, p, nid) {
+                        js_popover_hide(vm, p, false)
+                    }
+                }
+            }
         }
     }
     << prevented
@@ -7021,7 +7263,11 @@ fn js_dispatch_key_ev(
     js_obj_set(vm, ev_obj, "shiftKey", jv_bool(shift))
     js_obj_set(vm, ev_obj, "altKey", jv_bool(alt))
     js_obj_set(vm, ev_obj, "metaKey", jv_bool(meta))
-    << js_dispatch_dom_ev_obj(vm, nid, ev_obj, ev_type, true)
+    prevented := js_dispatch_dom_ev_obj(vm, nid, ev_obj, ev_type + "", true)
+    if !prevented && ev_type == "keydown" && key_name == "Escape" && vm.open_popovers.len > 0 {
+        _ := js_popover_dismiss_top_auto(vm)
+    }
+    << prevented
 }
 
 pub fn js_dispatch_keydown_ex(
@@ -7057,6 +7303,91 @@ pub fn js_dispatch_input(vm $&JsVm, nid int, new_val string) {
 
 pub fn js_dispatch_keydown(vm $&JsVm, nid int, key_name string) bool {
     << js_dispatch_event(vm, nid, "keydown", key_name)
+}
+
+pub fn js_edit_contenteditable_key(vm $&JsVm, nid int, key string) bool {
+    if nid <= 0 || nid >= vm.dom.nodes.len || !hdom.js_dom_is_editable(&vm.dom, nid) { << false }
+    $it := ""
+    $dt := ""
+    if key == "Backspace" {
+        it = "deleteContentBackward"
+    } else if key == "Delete" {
+        it = "deleteContentForward"
+    } else if key == "Enter" {
+        it = "insertParagraph"
+    } else if key.len >= 1 {
+        b0 := key[0] & 255
+        if (key.len == 1 && b0 >= 32 && b0 < 127) || b0 >= 128 {
+            it = "insertText"
+            dt = key + ""
+        } else {
+            << false
+        }
+    } else {
+        << false
+    }
+    bev := js_make_ev_obj(vm, "beforeinput", true, true)
+    js_obj_set(vm, bev, "__ctor", jv_str("InputEvent"))
+    js_obj_set(vm, bev, "composed", jv_bool(true))
+    js_obj_set(vm, bev, "inputType", jv_str(it + ""))
+    $bev_d := jv_null()
+    if dt.len > 0 { bev_d = jv_str(dt + "") }
+    js_obj_set(vm, bev, "data", bev_d)
+    if js_dispatch_dom_ev_obj(vm, nid, bev, "beforeinput", true) {
+        << true
+    }
+    $applied := false
+    if vm.sel_range_oid >= 0 && vm.sel_range_oid < vm.objs.len {
+        sc := js_obj_get(vm, vm.sel_range_oid, &"startContainer").id
+        if sc >= 0 && sc < vm.dom.nodes.len && (sc == nid || hdom.js_dom_is_self_or_ancestor(&vm.dom, nid, sc)) {
+            $op := it + ""
+            if it == "deleteContentBackward" { op = "delete" }
+            else if it == "deleteContentForward" { op = "forwarddelete" }
+            else if it == "insertParagraph" { op = "insertbr" }
+            else { op = "inserttext" }
+            applied = js_edit_apply_caret_op(vm, vm.sel_range_oid, nid, op, dt + "")
+        }
+    }
+    if !applied {
+        // Fallback: operate on trailing text child of nid
+        $last_t := -1
+        for ci in 0:vm.dom.nodes[nid].children.len {
+            ch := vm.dom.nodes[nid].children[ci]
+            if ch >= 0 && ch < vm.dom.nodes.len && vm.dom.nodes[ch].is_text { last_t = ch }
+        }
+        if it == "insertText" {
+            if last_t < 0 {
+                last_t = hdom.js_dom_create_text($&vm.dom, dt + "")
+                _ := hdom.js_dom_append_child($&vm.dom, nid, last_t)
+            } else {
+                cur_s := vm.dom.nodes[last_t].text + ""
+                vm.dom.nodes[last_t].text = cur_s + dt
+                hdom.js_dom_bump_style_ver_if_needed($&vm.dom, last_t)
+            }
+            applied = true
+        } else if it == "deleteContentBackward" {
+            if last_t >= 0 && vm.dom.nodes[last_t].text.len > 0 {
+                cur_s := vm.dom.nodes[last_t].text + ""
+                vm.dom.nodes[last_t].text = cur_s[0 : cur_s.len - 1]
+                hdom.js_dom_bump_style_ver_if_needed($&vm.dom, last_t)
+                applied = true
+            }
+        } else if it == "insertParagraph" {
+            br_n := hdom.js_dom_create_elem($&vm.dom, "br")
+            _ := hdom.js_dom_append_child($&vm.dom, nid, br_n)
+            applied = true
+        }
+    }
+    vm.dom.dirty = true
+    iev := js_make_ev_obj(vm, "input", true, false)
+    js_obj_set(vm, iev, "__ctor", jv_str("InputEvent"))
+    js_obj_set(vm, iev, "composed", jv_bool(true))
+    js_obj_set(vm, iev, "inputType", jv_str(it + ""))
+    $iev_d := jv_null()
+    if dt.len > 0 { iev_d = jv_str(dt + "") }
+    js_obj_set(vm, iev, "data", iev_d)
+    _ := js_dispatch_dom_ev_obj(vm, nid, iev, "input", true)
+    << true
 }
 
 pub fn js_vm_has_wheel_listener(vm &JsVm, nid int) bool {

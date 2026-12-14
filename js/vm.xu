@@ -172,7 +172,11 @@ pub fn js_vm_bare() JsVm {
         idb_dbs: []JsIdbDb{},
         idb_loaded: false,
         js_workers: []JsWorkerRec{},
-        bc_channels: []JsBroadcastRec{}
+        bc_channels: []JsBroadcastRec{},
+        sel_obj: -1,
+        sel_range_oid: -1,
+        ce_reg_obj: -1,
+        open_popovers: []int{}
     }
 }
 
@@ -358,7 +362,11 @@ pub fn js_vm_new_ex(url string, html &string, page_dark bool, is_private bool) J
         idb_dbs: []JsIdbDb{},
         idb_loaded: false,
         js_workers: []JsWorkerRec{},
-        bc_channels: []JsBroadcastRec{}
+        bc_channels: []JsBroadcastRec{},
+        sel_obj: -1,
+        sel_range_oid: -1,
+        ce_reg_obj: -1,
+        open_popovers: []int{}
     }
     vm.perf_entries.push(JsPerfEntry{
         name: url + "", entry_type: "navigation", start_time: 0.0, duration: 0.0, detail: jv_null()
@@ -1067,6 +1075,7 @@ pub fn js_vm_new_ex(url string, html &string, page_dark bool, is_private bool) J
     cel := js_new_obj($&vm, -1)
     ce_reg := js_new_obj($&vm, -2)
     ce_wait := js_new_obj($&vm, -2)
+    vm.ce_reg_obj = ce_reg
     js_obj_set($&vm, cel, "__reg", jv_obj(ce_reg))
     js_obj_set($&vm, cel, "__wait", jv_obj(ce_wait))
     js_obj_set($&vm, cel, "define", jv_native("ce.define", cel))
@@ -1491,6 +1500,8 @@ pub fn js_vm_clone(src &JsVm) JsVm {
     $ect_c := []string{}
     for i in 0:src.ext_css_texts.len { ect_c.push(src.ext_css_texts[i] + "") }
     ef_len := ef_c.len
+    $pops_c := []int{}
+    for pi in 0:src.open_popovers.len { pops_c.push(src.open_popovers[pi]) }
     << JsVm{
         asts: asts_c, objs: objs_c, arrs: arrs_c, funcs: funcs_c, envs: envs_c,
         env_free: ef_c, env_free_len: ef_len,
@@ -1644,7 +1655,11 @@ pub fn js_vm_clone(src &JsVm) JsVm {
         idb_dbs: []JsIdbDb{},
         idb_loaded: false,
         js_workers: []JsWorkerRec{},
-        bc_channels: []JsBroadcastRec{}
+        bc_channels: []JsBroadcastRec{},
+        sel_obj: src.sel_obj,
+        sel_range_oid: src.sel_range_oid,
+        ce_reg_obj: src.ce_reg_obj,
+        open_popovers: pops_c
     }
 }
 
@@ -2195,7 +2210,8 @@ fn js_cs_ensure_sheet_caches(vm $&JsVm) {
                     if ih_v.kind == JS_NUM && ih_v.n > 0.0 { eff_vh_s = int(ih_v.n) }
                 }
                 if s_media.len > 0 && !hstyle.br_eval_media_query_vh(&s_media, vm.page_dark, eff_vw_s, eff_vh_s) { -> }
-                dr := hdom.js_dom_owner_doc_root(&vm.dom, si)
+                sr_s := hdom.js_dom_containing_shadow_root(&vm.dom, si)
+                dr := hcore.aq_sel_i(sr_s >= 0, sr_s, hdom.js_dom_owner_doc_root(&vm.dom, si))
                 if dr >= 0 {
                     $css_txt := ""
                     if vm.dom.nodes[si].children.len == 1 {
@@ -2212,6 +2228,18 @@ fn js_cs_ensure_sheet_caches(vm $&JsVm) {
                     if sh_id >= 0 {
                         vm.cs_style_roots.push(dr)
                         vm.cs_style_sh_ids.push(sh_id)
+                    }
+                }
+            }
+        }
+        for ni in 0:vm.dom.nodes.len {
+            if ni == 0 || vm.dom.nodes[ni].tag == "#shadow-root" {
+                ad_css := hdom.js_dom_get_attr(&vm.dom, ni, "__xjs_adopted_css")
+                if ad_css.len > 0 {
+                    sh_ad := js_cs_get_or_parse_sheet(vm, &ad_css)
+                    if sh_ad >= 0 {
+                        vm.cs_style_roots.push(ni)
+                        vm.cs_style_sh_ids.push(sh_ad)
                     }
                 }
             }
@@ -2417,17 +2445,29 @@ fn js_cs_raw_own_prop_inner(vm $&JsVm, nid int, prop_kebab &string, out_found $&
     if nid < 0 || nid >= vm.dom.nodes.len || !hdom.js_dom_is_elem_node(&vm.dom.nodes[nid]) {
         << ""
     }
+    sr_self := hdom.js_dom_containing_shadow_root(&vm.dom, nid)
     doc_root := hdom.js_dom_owner_doc_root(&vm.dom, nid)
+    eff_root := hcore.aq_sel_i(sr_self >= 0, sr_self, doc_root)
     $best_v := ""
     $best_imp := false
     $best_spec := -1
     $found := false
-    if doc_root >= 0 {
+    if eff_root >= 0 {
         js_cs_ensure_sheet_caches(vm)
         elem_tag := vm.dom.nodes[nid].tag + ""
         elem_id := hdom.js_dom_get_attr(&vm.dom, nid, "id")
         elem_cls := hdom.js_dom_get_attr(&vm.dom, nid, "class")
-        if doc_root == 0 {
+        host_sr := hdom.js_dom_get_shadow_root(&vm.dom, nid)
+        st_n := vm.cs_style_sh_ids.len
+        if host_sr >= 0 {
+            for si in 0:st_n {
+                if si < vm.cs_style_sh_ids.len && vm.cs_style_roots[si] == host_sr {
+                    sh_id := vm.cs_style_sh_ids[si]
+                    js_cs_eval_sheet(vm, sh_id, doc_root, nid, prop_kebab, &elem_tag, &elem_id, &elem_cls, $&best_v, $&best_imp, $&best_spec, $&found)
+                }
+            }
+        }
+        if eff_root == 0 {
             ext_n := vm.ext_css_sh_ids.len
             for ei in 0:ext_n {
                 if ei < vm.ext_css_sh_ids.len {
@@ -2436,11 +2476,10 @@ fn js_cs_raw_own_prop_inner(vm $&JsVm, nid int, prop_kebab &string, out_found $&
                 }
             }
         }
-        st_n := vm.cs_style_sh_ids.len
         for si in 0:st_n {
-            if si < vm.cs_style_sh_ids.len && vm.cs_style_roots[si] == doc_root {
+            if si < vm.cs_style_sh_ids.len && vm.cs_style_roots[si] == eff_root {
                 sh_id := vm.cs_style_sh_ids[si]
-                js_cs_eval_sheet(vm, sh_id, doc_root, nid, prop_kebab, &elem_tag, &elem_id, &elem_cls, $&best_v, $&best_imp, $&best_spec, $&found)
+                js_cs_eval_sheet(vm, sh_id, eff_root, nid, prop_kebab, &elem_tag, &elem_id, &elem_cls, $&best_v, $&best_imp, $&best_spec, $&found)
             }
         }
     }
@@ -2661,7 +2700,7 @@ fn js_compute_style_prop(vm $&JsVm, nid int, prop_kebab &string) string {
     $raw_v := ""
     $found := false
     if nid >= 0 && nid < vm.dom.nodes.len && hdom.js_dom_is_elem_node(&vm.dom.nodes[nid]) {
-        if *prop_kebab == "display" && hdom.js_dom_has_attr(&vm.dom, nid, "hidden") {
+        if *prop_kebab == "display" && (hdom.js_dom_has_attr(&vm.dom, nid, "hidden") || (hdom.js_dom_has_attr(&vm.dom, nid, "popover") && !hdom.js_dom_is_popover_open(&vm.dom, nid))) {
             << "none"
         }
         raw_v = js_cs_raw_own_prop(vm, nid, prop_kebab, $&found)
@@ -2671,8 +2710,12 @@ fn js_compute_style_prop(vm $&JsVm, nid int, prop_kebab &string) string {
         is_reg_p := hcore.aq_starts_with(prop_kebab, "--") && js_cs_lookup_prop_meta(vm, prop_kebab, $&reg_inh, $&reg_syn, $&reg_init)
         if !found && (!is_reg_p || reg_inh) && js_cs_is_inherited(prop_kebab) {
             $cur := vm.dom.nodes[nid].parent
-            for g in 0:32 {
+            for g in 0:64 {
                 if cur <= 0 || cur >= vm.dom.nodes.len { <- }
+                if vm.dom.nodes[cur].tag == "#shadow-root" {
+                    cur = hdom.js_dom_get_shadow_host(&vm.dom, cur)
+                    ->
+                }
                 $pf := false
                 pv := js_cs_raw_own_prop(vm, cur, prop_kebab, $&pf)
                 if pf && pv != "inherit" {
@@ -4428,10 +4471,50 @@ fn js_get_prop_recv_impl(vm $&JsVm, obj JsVal, key &string, receiver JsVal) JsVa
             << jv_str(hdom.js_dom_get_attr(&vm.dom, nid, "__xjs_shadow_mode"))
         }
         if *key == "adoptedStyleSheets" {
-            << jv_arr(js_new_arr(vm, []JsVal{}))
+            ad_eoid := js_dom_ensure_exp(vm, nid)
+            ad_v := js_obj_get(vm, ad_eoid, &"__adopted_sheets")
+            if ad_v.kind == JS_ARR { << ad_v }
+            na := js_new_arr(vm, []JsVal{})
+            js_obj_set(vm, ad_eoid, "__adopted_sheets", jv_arr(na))
+            << jv_arr(na)
+        }
+        if *key == "assignedSlot" {
+            sn := hdom.js_dom_node_assigned_slot(&vm.dom, nid)
+            if sn >= 0 {
+                sr_sn := hdom.js_dom_containing_shadow_root(&vm.dom, sn)
+                if sr_sn >= 0 && hdom.js_dom_get_attr(&vm.dom, sr_sn, "__xjs_shadow_mode") != "closed" {
+                    << jv_dom(sn)
+                }
+            }
+            << jv_null()
+        }
+        if *key == "slot" {
+            << jv_str(hdom.js_dom_get_attr(&vm.dom, nid, "slot"))
+        }
+        if *key == "popover" {
+            if !hdom.js_dom_has_attr(&vm.dom, nid, "popover") { << jv_null() }
+            pv := hcore.br_to_lower_ascii(&strings.trim_space(&hdom.js_dom_get_attr(&vm.dom, nid, "popover")))
+            if pv == "manual" { << jv_str("manual") }
+            << jv_str("auto")
+        }
+        if *key == "popoverTargetElement" {
+            pt := hdom.js_dom_get_attr(&vm.dom, nid, "popovertarget")
+            if pt.len > 0 {
+                p_nid := hdom.js_dom_get_by_id(&vm.dom, &pt)
+                if p_nid >= 0 { << jv_dom(p_nid) }
+            }
+            << jv_null()
+        }
+        if *key == "popoverTargetAction" {
+            pa := hcore.br_to_lower_ascii(&strings.trim_space(&hdom.js_dom_get_attr(&vm.dom, nid, "popovertargetaction")))
+            if pa == "show" || pa == "hide" { << jv_str(pa) }
+            << jv_str("toggle")
+        }
+        if *key == "ping" && (vm.dom.nodes[nid].tag == "a" || vm.dom.nodes[nid].tag == "area") {
+            << jv_str(hdom.js_dom_get_attr(&vm.dom, nid, "ping"))
         }
         if *key == "placeholder" || *key == "pattern" || *key == "min" || *key == "max" || *key == "step" ||
-           *key == "autocomplete" || *key == "download" || *key == "ping" || *key == "sandbox" ||
+           *key == "autocomplete" || *key == "download" || *key == "sandbox" ||
            *key == "srcdoc" || *key == "sizes" || *key == "srcset" || *key == "poster" ||
            *key == "formAction" || *key == "formEnctype" || *key == "formMethod" || *key == "formTarget" ||
            *key == "accessKey" || *key == "dropzone" || *key == "wrap" || *key == "integrity" || *key == "preload" ||
@@ -4681,6 +4764,8 @@ fn js_get_prop_recv_impl(vm $&JsVm, obj JsVal, key &string, receiver JsVal) JsVa
            *key == "toDataURL" || *key == "toBlob" || *key == "captureStream" || *key == "canPlayType" || *key == "setMediaKeys" || *key == "play" || *key == "pause" || *key == "load" ||
            *key == "addTextTrack" || *key == "checkValidity" || *key == "reportValidity" || *key == "setCustomValidity" ||
            *key == "stepUp" || *key == "stepDown" || *key == "createSVGRect" || *key == "attachShadow" ||
+           *key == "assignedNodes" || *key == "assignedElements" || *key == "getRootNode" ||
+           *key == "showPopover" || *key == "hidePopover" || *key == "togglePopover" || *key == "getSelection" ||
            *key == "requestFullscreen" || *key == "animate" || *key == "getAnimations" || *key == "registerElement" ||
            *key == "exitFullscreen" || *key == "exitPointerLock" || *key == "hasFocus" || *key == "execCommand" ||
            *key == "queryCommandSupported" || *key == "queryCommandEnabled" || *key == "queryCommandIndeterm" ||
@@ -4690,6 +4775,16 @@ fn js_get_prop_recv_impl(vm $&JsVm, obj JsVal, key &string, receiver JsVal) JsVa
            *key == "createTHead" || *key == "deleteTHead" || *key == "createTFoot" || *key == "deleteTFoot" || *key == "createCaption" || *key == "deleteCaption" ||
            *key == "insertRow" || *key == "deleteRow" || *key == "insertCell" || *key == "deleteCell" || *key == "add" || *key == "submit" || *key == "requestSubmit" {
             << jv_native("dom." + *key, nid)
+        }
+        ce_eoid := js_dom_find_exp(vm, nid)
+        if ce_eoid >= 0 {
+            ce_c := js_obj_get(vm, ce_eoid, &"__ce_ctor")
+            if ce_c.kind == JS_FUNC && ce_c.id >= 0 && ce_c.id < vm.funcs.len {
+                poid := vm.funcs[ce_c.id].proto_obj
+                if poid >= 0 && poid < vm.objs.len {
+                    << js_get_prop_recv(vm, jv_obj(poid), key, receiver)
+                }
+            }
         }
         << jv_undef()
     }
@@ -4887,6 +4982,9 @@ fn js_set_prop_recv(vm $&JsVm, obj JsVal, key string, val JsVal, receiver JsVal)
                 _ := js_push_timer(vm, jv_clone(&cb_val), 0.0, 0.0)
             }
         }
+        if res_ok && rkey == "onmessage" && cb_val.kind != JS_UNDEF && cb_val.kind != JS_NULL && js_obj_get(vm, obj.id, &"__ctor").s == "MessagePort" {
+            js_mp_flush_queue(vm, obj.id)
+        }
         << res_ok
     }
     if obj.kind == JS_ARR && obj.id >= 0 && obj.id < vm.arrs.len {
@@ -5017,6 +5115,8 @@ fn js_set_prop_recv(vm $&JsVm, obj JsVal, key string, val JsVal, receiver JsVal)
             hdom.js_dom_set_inner_html($&vm.dom, nid, &hs)
             js_notify_mutation(vm, nid, "childList", "")
             if vm.dom.nodes[nid].tag == "style" { js_sync_style_sheet(vm, nid) }
+            js_ce_on_connect(vm, nid)
+            js_maybe_dispatch_slotchange(vm, nid)
         } else if key == "outerHTML" && nid > 0 {
             pid := vm.dom.nodes[nid].parent
             if pid >= 0 && pid < vm.dom.nodes.len {
@@ -5248,6 +5348,40 @@ fn js_set_prop_recv(vm $&JsVm, obj JsVal, key string, val JsVal, receiver JsVal)
                 else { nh = int(js_to_num(&val)) }
                 js_canvas_resize(vm, nid, nw, nh)
             }
+        } else if key == "slot" {
+            hdom.js_dom_set_attr($&vm.dom, nid, "slot", js_to_str(vm, &val))
+            vm.dom.dirty = true
+            par_sl := vm.dom.nodes[nid].parent
+            if par_sl >= 0 { js_maybe_dispatch_slotchange(vm, par_sl) }
+        } else if key == "adoptedStyleSheets" {
+            ad_eoid := js_dom_ensure_exp(vm, nid)
+            if val.kind == JS_ARR {
+                js_obj_set(vm, ad_eoid, "__adopted_sheets", jv_clone(&val))
+            } else {
+                js_obj_set(vm, ad_eoid, "__adopted_sheets", jv_arr(js_new_arr(vm, []JsVal{})))
+            }
+            js_sync_adopted_sheets_css(vm, nid)
+        } else if key == "popover" {
+            if val.kind == JS_NULL || val.kind == JS_UNDEF {
+                hdom.js_dom_remove_attr($&vm.dom, nid, "popover")
+            } else {
+                pv_s := hcore.br_to_lower_ascii(&strings.trim_space(&js_to_str(vm, &val)))
+                if pv_s == "manual" { hdom.js_dom_set_attr($&vm.dom, nid, "popover", "manual") }
+                else { hdom.js_dom_set_attr($&vm.dom, nid, "popover", "auto") }
+            }
+        } else if key == "popoverTargetElement" {
+            if val.kind == JS_DOM && val.id >= 0 && val.id < vm.dom.nodes.len {
+                $t_id_s := hdom.js_dom_get_attr(&vm.dom, val.id, "id")
+                if t_id_s.len == 0 {
+                    t_id_s = "__xjs_pop_t_" + str(val.id)
+                    hdom.js_dom_set_attr($&vm.dom, val.id, "id", t_id_s)
+                }
+                hdom.js_dom_set_attr($&vm.dom, nid, "popovertarget", t_id_s)
+            } else {
+                hdom.js_dom_remove_attr($&vm.dom, nid, "popovertarget")
+            }
+        } else if key == "popoverTargetAction" {
+            hdom.js_dom_set_attr($&vm.dom, nid, "popovertargetaction", js_to_str(vm, &val))
         } else if key == "contentEditable" {
             ce_vs := hcore.br_to_lower_ascii(&js_to_str(vm, &val))
             if ce_vs == "true" || ce_vs == "" {
