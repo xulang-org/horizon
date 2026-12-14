@@ -25,7 +25,7 @@ APP_SRCS := $(shell find . -maxdepth 3 -name '*.xu' ! -path './tests/*' ! -path 
 URL ?= horizon://home
 OUT ?= build/screenshot.png
 
-.PHONY: all build run smoke screenshot test ext-test rpc-test rpc-node-test example audit-example verify-version verify-standalone package package-macos-app check macos-arm64 macos-x64 linux-x64 windows-x64 xuos-x64 xuos-arm64 all-targets clean
+.PHONY: all build run smoke screenshot test ext-test rpc-test rpc-node-test example audit-example verify-version verify-standalone package package-macos-app check macos-arm64 macos-x64 linux-x64 linux-arm64 linux-riscv64 linux-loongarch64 windows-x64 windows-arm64 xuos-x64 xuos-arm64 all-targets clean
 
 all: build
 
@@ -75,7 +75,7 @@ verify-standalone:
 	@rm -rf /tmp/horizon_standalone_verify && mkdir -p /tmp/horizon_standalone_verify
 	@rsync -a --exclude='.git' --exclude='build' . /tmp/horizon_standalone_verify/
 	@cd /tmp/horizon_standalone_verify && \
-	for t in macos-arm64 macos-x64 linux-x64 windows-x64 xuos-x64 xuos-arm64; do \
+	for t in macos-arm64 macos-x64 linux-x64 linux-arm64 linux-riscv64 linux-loongarch64 windows-x64 windows-arm64 xuos-x64 xuos-arm64; do \
 		echo "=== standalone $$t ==="; \
 		$(XU) check --target=$$t . || { rm -rf /tmp/horizon_standalone_verify; exit 1; }; \
 	done
@@ -86,7 +86,11 @@ check:
 	$(XU) check --target=macos-arm64 .
 	$(XU) check --target=macos-x64 .
 	$(XU) check --target=linux-x64 .
+	$(XU) check --target=linux-arm64 .
+	$(XU) check --target=linux-riscv64 .
+	$(XU) check --target=linux-loongarch64 .
 	$(XU) check --target=windows-x64 .
+	$(XU) check --target=windows-arm64 .
 	$(XU) check --target=xuos-x64 .
 	$(XU) check --target=xuos-arm64 .
 
@@ -105,10 +109,30 @@ build/horizon-linux-x64: $(APP_SRCS)
 	@mkdir -p build
 	$(XU) build --target=linux-x64 . -o $@
 
+linux-arm64: build/horizon-linux-arm64
+build/horizon-linux-arm64: $(APP_SRCS)
+	@mkdir -p build
+	$(XU) build --target=linux-arm64 . -o $@
+
+linux-riscv64: build/horizon-linux-riscv64
+build/horizon-linux-riscv64: $(APP_SRCS)
+	@mkdir -p build
+	$(XU) build --target=linux-riscv64 . -o $@
+
+linux-loongarch64: build/horizon-linux-loongarch64
+build/horizon-linux-loongarch64: $(APP_SRCS)
+	@mkdir -p build
+	$(XU) build --target=linux-loongarch64 . -o $@
+
 windows-x64: build/horizon-windows-x64.exe
 build/horizon-windows-x64.exe: $(APP_SRCS)
 	@mkdir -p build
 	$(XU) build --target=windows-x64 . -o $@
+
+windows-arm64: build/horizon-windows-arm64.exe
+build/horizon-windows-arm64.exe: $(APP_SRCS)
+	@mkdir -p build
+	$(XU) build --target=windows-arm64 . -o $@
 
 xuos-x64: build/horizon.xex
 build/horizon.xex: $(APP_SRCS)
@@ -120,7 +144,7 @@ build/horizon-arm64.xex: $(APP_SRCS)
 	@mkdir -p build
 	$(XU) build --target=xuos-arm64 . -o $@
 
-all-targets: macos-arm64 macos-x64 linux-x64 windows-x64 xuos-x64 xuos-arm64
+all-targets: macos-arm64 macos-x64 linux-x64 linux-arm64 linux-riscv64 linux-loongarch64 windows-x64 windows-arm64 xuos-x64 xuos-arm64
 
 clean:
 	rm -rf build
