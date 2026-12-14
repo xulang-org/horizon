@@ -3013,7 +3013,7 @@ pub fn br_scan_preload_urls(
                     hcore.br_index_of(&lh_low, "dark_dimmed", 0) >= 0 ||
                     (page_dark && hcore.br_index_of(&lh_low, "/light-", 0) >= 0) ||
                     (!page_dark && hcore.br_index_of(&lh_low, "/dark-", 0) >= 0)
-                if !skip_alt && hcore.br_index_of(&lh_low, "fonts.googleapis", 0) < 0 && hcore.br_index_of(&lh_low, "fonts.gstatic", 0) < 0 {
+                if !skip_alt {
                     css_urls.push(hcore.br_resolve_url(&eff_base, &lhref))
                 }
             }
@@ -3204,7 +3204,8 @@ fn br_batch_fetch_worker(base_url string, block_private bool, urls []string, roo
         $st := 0
         $err_s := ""
         body := br_fetch_binary_asset_with_pool(wva, &base_url, block_private, &urls[i], $&st, $&err_s)
-        if st >= 200 && st < 400 && body.len > 0 && body.len <= 2097152 {
+        max_batch_body := hcore.aq_sel_i(xu_target_os() == 6, 2097152, 8388608)
+        if st >= 200 && st < 400 && body.len > 0 && body.len <= max_batch_body {
             ch <- BrBatchFetchItem{url: urls[i] + "", body: body}
         } else {
             ch <- BrBatchFetchItem{url: urls[i] + "", body: ""}
@@ -3460,7 +3461,7 @@ pub fn br_decode_data_uri_asset(u &string) string {
     << br_pct_decode_ascii(&payload)
 }
 
-fn br_wf_decode_data_url(u &string) string {
+pub fn br_wf_decode_data_url(u &string) string {
     u_l := hcore.br_to_lower_ascii(u)
     if !hcore.aq_starts_with(&u_l, "data:") { << "" }
     comma := hcore.br_index_of(u, ",", 5)
@@ -3509,11 +3510,11 @@ pub fn br_extract_and_fetch_webfonts(css &string, base_url &string, img_cache $&
     for i in 0:img_cache.len {
         if hcore.aq_starts_with(&img_cache[i].key, "wf:") { total_wf += 1 }
     }
-    if total_wf >= 16 { << }
+    if total_wf >= 32 { << }
     $new_fetches := 0
     $pos := 0
     while pos < css.len {
-        if new_fetches >= 6 || total_wf >= 16 { <- }
+        if new_fetches >= 12 || total_wf >= 32 { <- }
         at_idx := hcore.br_index_of_ci(css, "@font-face", pos)
         if at_idx < 0 { <- }
         pos = at_idx + 10
@@ -3561,6 +3562,7 @@ pub fn br_extract_and_fetch_webfonts(css &string, base_url &string, img_cache $&
         pos = cb + 1
 
         $best_ttf := ""
+        $best_woff2 := ""
         $best_woff := ""
         $up := 0
         while up < body.len {
@@ -3610,18 +3612,23 @@ pub fn br_extract_and_fetch_webfonts(css &string, base_url &string, img_cache $&
             if raw_u.len == 0 || (raw_u[0] & 255) == 35 { -> }
             u_low := hcore.br_to_lower_ascii(&raw_u)
             path_l := br_wf_url_path_no_q(&u_low)
-            if hcore.br_index_of(&fmt, "woff2", 0) >= 0 || hcore.aq_ends_with(&path_l, ".woff2") || hcore.aq_ends_with(&path_l, ".eot") || hcore.aq_ends_with(&path_l, ".svg") {
+            if hcore.aq_ends_with(&path_l, ".eot") || hcore.aq_ends_with(&path_l, ".svg") {
                 ->
             }
             is_ttf := hcore.br_index_of(&fmt, "truetype", 0) >= 0 || hcore.aq_ends_with(&path_l, ".ttf") || hcore.aq_starts_with(&u_low, "data:font/ttf") || hcore.aq_starts_with(&u_low, "data:application/x-font-ttf") || hcore.aq_starts_with(&u_low, "data:application/font-sfnt")
             if is_ttf {
                 if best_ttf.len == 0 { best_ttf = raw_u }
             } else {
-                is_woff := fmt == "woff" || hcore.aq_ends_with(&path_l, ".woff") || hcore.aq_starts_with(&u_low, "data:font/woff;") || hcore.aq_starts_with(&u_low, "data:application/font-woff")
-                if is_woff && best_woff.len == 0 { best_woff = raw_u }
+                is_woff2 := fmt == "woff2" || hcore.aq_ends_with(&path_l, ".woff2") || hcore.aq_starts_with(&u_low, "data:font/woff2;") || hcore.aq_starts_with(&u_low, "data:application/font-woff2")
+                if is_woff2 {
+                    if best_woff2.len == 0 { best_woff2 = raw_u }
+                } else {
+                    is_woff := fmt == "woff" || hcore.aq_ends_with(&path_l, ".woff") || hcore.aq_starts_with(&u_low, "data:font/woff;") || hcore.aq_starts_with(&u_low, "data:application/font-woff")
+                    if is_woff && best_woff.len == 0 { best_woff = raw_u }
+                }
             }
         }
-        chosen := hcore.aq_sel_s(best_ttf.len > 0, best_ttf, best_woff)
+        chosen := hcore.aq_sel_s(best_ttf.len > 0, best_ttf, hcore.aq_sel_s(best_woff2.len > 0, best_woff2, best_woff))
         if chosen.len == 0 { -> }
         fam_s := br_wf_extract_family(&body)
         chosen_low := hcore.br_to_lower_ascii(&chosen)
@@ -3638,11 +3645,17 @@ pub fn br_extract_and_fetch_webfonts(css &string, base_url &string, img_cache $&
             raw_font = br_fetch_binary_asset_for(base_url, &res_u, $&fst, $&ferr)
             new_fetches += 1
         }
+        max_wf_bytes := hcore.aq_sel_i(xu_target_os() == 6, 524288, 2097152)
         $valid_ttf := ""
-        if raw_font.len >= 12 && raw_font.len <= 262144 {
-            if raw_font[0:4] == "wOFF" {
+        if raw_font.len >= 12 && raw_font.len <= max_wf_bytes {
+            if raw_font[0:4] == "wOF2" {
+                conv2 := br_woff2_to_ttf(&raw_font)
+                if conv2.len >= 12 && conv2.len <= 8388608 && br_is_valid_ttf_sfnt(&conv2) {
+                    valid_ttf = conv2
+                }
+            } else if raw_font[0:4] == "wOFF" {
                 conv := br_woff1_to_ttf(&raw_font)
-                if conv.len >= 12 && conv.len <= 262144 && br_is_valid_ttf_sfnt(&conv) {
+                if conv.len >= 12 && conv.len <= 8388608 && br_is_valid_ttf_sfnt(&conv) {
                     valid_ttf = conv
                 }
             } else if br_is_valid_ttf_sfnt(&raw_font) {
@@ -3717,9 +3730,22 @@ pub fn br_load_img_cached(
                       hcore.br_index_of_ci(&raw, lt_ch + "svg", 0) >= 0
             if is_svg {
                 pix = himg.br_rasterize_svg(&raw, target_w, target_h, cur_color, $&iw, $&ih)
-            } else {
-                pix = himg.br_decode_raster_scaled(&raw, target_w, target_h, $&iw, $&ih)
+                ok = iw > 0 && ih > 0 && pix.len >= iw * ih
+                << himg.br_cache_store(cache, ckey, iw, ih, ok, pix)
             }
+            if raw.len >= 6 {
+                sig := raw[0:6]
+                if sig == "GIF87a" || sig == "GIF89a" {
+                    $anim_px := []u32{}
+                    $anim_del := []int{}
+                    $anim_nf := 0
+                    $anim_lp := 0
+                    if himg.br_decode_gif_anim(&raw, target_w, target_h, $&iw, $&ih, $&anim_px, $&anim_del, $&anim_nf, $&anim_lp) && anim_nf > 1 {
+                        << himg.br_cache_store_gif_anim(cache, ckey, iw, ih, anim_px, anim_del, anim_nf, anim_lp, int(time.now() / 1000000))
+                    }
+                }
+            }
+            pix = himg.br_decode_raster_scaled(&raw, target_w, target_h, $&iw, $&ih)
             ok = iw > 0 && ih > 0 && pix.len >= iw * ih
         }
     }

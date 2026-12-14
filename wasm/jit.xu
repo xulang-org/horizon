@@ -134,6 +134,8 @@ const JSTATE_MAX_CHUNKS = 24
 
 const JSTATE_LOCK = 448
 
+const JSTATE_ACTIVE_MODS = 456
+
 pub struct WasmJitPatch {
     pub at int
     pub kind int
@@ -801,11 +803,7 @@ fn wasm_jit_init_arena() bool {
     << true
 }
 
-pub fn wasm_jit_release() {
-    if !hplat.wasm_jit_supported() { << }
-    st := hplat.wasm_jit_state_ptr()
-    if st == usize(0) { << }
-    j_arena_lock(st)
+fn wasm_jit_release_locked(st usize) {
     cnt := int(j_state_get(st, JSTATE_CHUNK_CNT))
     $freed_any := false
     for i in 0:cnt {
@@ -832,6 +830,40 @@ pub fn wasm_jit_release() {
     j_state_set(st, JSTATE_TRAMP, usize(0))
     j_state_set(st, JSTATE_HELPER_STUB, usize(0))
     j_state_set(st, JSTATE_POLL_STUB, usize(0))
+}
+
+pub fn wasm_jit_mod_acquire() {
+    if !hplat.wasm_jit_supported() { << }
+    st := hplat.wasm_jit_state_ptr()
+    if st == usize(0) { << }
+    j_arena_lock(st)
+    cnt := int(j_state_get(st, JSTATE_ACTIVE_MODS))
+    j_state_set(st, JSTATE_ACTIVE_MODS, usize(cnt + 1))
+    j_arena_unlock(st)
+}
+
+pub fn wasm_jit_mod_release() {
+    if !hplat.wasm_jit_supported() { << }
+    st := hplat.wasm_jit_state_ptr()
+    if st == usize(0) { << }
+    j_arena_lock(st)
+    cnt := int(j_state_get(st, JSTATE_ACTIVE_MODS))
+    if cnt > 1 {
+        j_state_set(st, JSTATE_ACTIVE_MODS, usize(cnt - 1))
+    } else {
+        j_state_set(st, JSTATE_ACTIVE_MODS, usize(0))
+        wasm_jit_release_locked(st)
+    }
+    j_arena_unlock(st)
+}
+
+pub fn wasm_jit_release() {
+    if !hplat.wasm_jit_supported() { << }
+    st := hplat.wasm_jit_state_ptr()
+    if st == usize(0) { << }
+    j_arena_lock(st)
+    wasm_jit_release_locked(st)
+    j_state_set(st, JSTATE_ACTIVE_MODS, usize(0))
     j_arena_unlock(st)
 }
 
@@ -2156,6 +2188,10 @@ fn wasm_jit_ensure_fn(m $&WasmModule, def_idx int) usize {
     }
     addr := wasm_jit_compile_fn(m, def_idx)
     if addr != usize(0) {
+        if !m.has_jit {
+            m.has_jit = true
+            wasm_jit_mod_acquire()
+        }
         m.jit_fn_addrs[def_idx] = u64(addr)
         m.codes[def_idx].ir = []WasmIr{}
         m.codes[def_idx].jumps = []WasmJumpEntry{}

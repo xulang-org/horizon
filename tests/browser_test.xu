@@ -3147,7 +3147,7 @@ fn suite_media_audio_video_playback(fails $&int) {
     vidx := hjs.js_media_find(&br.tabs[0].js_vm, vid_nid)
     t_check("media.video_decoded_meta", vidx >= 0 && br.tabs[0].js_vm.media_players[vidx].video_width == 32 && br.tabs[0].js_vm.media_players[vidx].video_height == 24 && br.tabs[0].js_vm.media_players[vidx].cur_frame_idx == 0, fails)
 
-    mkey := "media:" + str(vid_nid)
+    mkey := "media:" + str(br.tabs[0].js_vm.vm_id) + ":" + str(vid_nid)
     ck_idx := himg.br_cache_find(&br.img_cache, &mkey)
     t_check("media.video_rendered_cache", ck_idx >= 0 && br.img_cache[ck_idx].ok && br.img_cache[ck_idx].w == 160 && br.img_cache[ck_idx].h == 120 && br.img_cache[ck_idx].pixels.len == 160 * 120, fails)
 
@@ -6548,7 +6548,7 @@ fn suite_round16_resource_reclamation(fails $&int) {
     _ := himg.br_cache_store($&d.br.img_cache, "media:777:0", 8, 8, true, [u32(3)])
     d.br.play_wasm_loaded = true
     d.br.play_wasm_url = "https://pg.example.com/play.wasm"
-    d.br.loaded_webfonts.push("wf:DeadFont|https://dead.example.com/font.ttf")
+    d.br.webfonts.loaded.push("wf:DeadFont|https://dead.example.com/font.ttf")
 
     d.browser_navigate_ex("horizon://home", false, true)
     nav_reclaimed := himg.br_cache_find(&d.br.img_cache, &"orphan|0x0|0") < 0 &&
@@ -6558,7 +6558,7 @@ fn suite_round16_resource_reclamation(fails $&int) {
         himg.br_cache_find(&d.br.img_cache, &"canvas:777:0") < 0 &&
         himg.br_cache_find(&d.br.img_cache, &"media:777:0") < 0 &&
         !d.br.play_wasm_loaded && d.br.play_wasm_url.len == 0 &&
-        d.br.loaded_webfonts.len == 0 && d.br.wf_stacks.len == 0 && d.br.wf_reset_pending
+        d.br.webfonts.loaded.len == 0 && d.br.webfonts.stacks.len == 0 && d.br.webfonts.reset_pending
 
     // 2. Closing a tab releases its resources and cleanly remaps surviving tab cache indices; closing last tab empties everything
     $d2 := hbrowser.br_host_new_ex(false, "horizon://home", true, 1280, 800)
@@ -13860,6 +13860,387 @@ fn suite_m20_js_esm_async_observers_gc(fails $&int) {
     hjs.js_vm_release($&vm10)
 }
 
+fn t_m21_push_u32_be(out $&string, v int) {
+    out.push_byte((v >> 24) & 255)
+    out.push_byte((v >> 16) & 255)
+    out.push_byte((v >> 8) & 255)
+    out.push_byte(v & 255)
+}
+
+fn t_m21_push_u16_le(out $&string, v int) {
+    out.push_byte(v & 255)
+    out.push_byte((v >> 8) & 255)
+}
+
+fn t_m21_push_u32_le(out $&string, v int) {
+    out.push_byte(v & 255)
+    out.push_byte((v >> 8) & 255)
+    out.push_byte((v >> 16) & 255)
+    out.push_byte((v >> 24) & 255)
+}
+
+fn t_m21_bytes_to_js_u8arr(s &string) string {
+    $out := "new Uint8Array(["
+    for i in 0:s.len {
+        if i > 0 { out.push_str(",") }
+        out.push_str(str((*s)[i] & 255))
+    }
+    out.push_str("])")
+    << out
+}
+
+fn t_m21_make_wasm_reentrant_mv() string {
+    // Type 0: (i32)->i32, Type 1: (i32)->(i32, i32), Type 2: (i64)->i64
+    // Func 0: imported env.cb (type 0)
+    // Func 1: callHost(x: i32)->i32 = env.cb(x) + 1
+    // Func 2: pair(x: i32)->(i32, i32) = (x, x + 1)
+    // Func 3: inc64(x: i64)->i64 = x + 1n
+    $out := ""
+    hwasm.wasm_push_bytes($&out, &[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00])
+    $sec1 := ""
+    hwasm.wasm_push_bytes($&sec1, &[
+        3,
+        0x60, 1, 0x7F, 1, 0x7F,
+        0x60, 1, 0x7F, 2, 0x7F, 0x7F,
+        0x60, 1, 0x7E, 1, 0x7E
+    ])
+    hwasm.wasm_push_sec($&out, 1, &sec1)
+    $sec2 := ""
+    hwasm.wasm_push_bytes($&sec2, &[1])
+    hwasm.wasm_push_str($&sec2, "env")
+    hwasm.wasm_push_str($&sec2, "cb")
+    hwasm.wasm_push_bytes($&sec2, &[0, 0])
+    hwasm.wasm_push_sec($&out, 2, &sec2)
+    $sec3 := ""
+    hwasm.wasm_push_bytes($&sec3, &[3, 0, 1, 2])
+    hwasm.wasm_push_sec($&out, 3, &sec3)
+    $sec7 := ""
+    hwasm.wasm_push_bytes($&sec7, &[3])
+    hwasm.wasm_push_str($&sec7, "callHost")
+    hwasm.wasm_push_bytes($&sec7, &[0, 1])
+    hwasm.wasm_push_str($&sec7, "pair")
+    hwasm.wasm_push_bytes($&sec7, &[0, 2])
+    hwasm.wasm_push_str($&sec7, "inc64")
+    hwasm.wasm_push_bytes($&sec7, &[0, 3])
+    hwasm.wasm_push_sec($&out, 7, &sec7)
+    // Code 1: local.get 0, call 0, i32.const 1, i32.add, end
+    $c1 := ""
+    hwasm.wasm_push_bytes($&c1, &[0, 0x20, 0, 0x10, 0, 0x41, 1, 0x6A, 0x0B])
+    // Code 2: local.get 0, local.get 0, i32.const 1, i32.add, end
+    $c2 := ""
+    hwasm.wasm_push_bytes($&c2, &[0, 0x20, 0, 0x20, 0, 0x41, 1, 0x6A, 0x0B])
+    // Code 3: local.get 0, i64.const 1, i64.add, end
+    $c3 := ""
+    hwasm.wasm_push_bytes($&c3, &[0, 0x20, 0, 0x42, 1, 0x7C, 0x0B])
+    $sec10 := ""
+    hwasm.wasm_push_bytes($&sec10, &[3])
+    hwasm.wasm_push_uleb($&sec10, c1.len)
+    sec10.push_str(c1)
+    hwasm.wasm_push_uleb($&sec10, c2.len)
+    sec10.push_str(c2)
+    hwasm.wasm_push_uleb($&sec10, c3.len)
+    sec10.push_str(c3)
+    hwasm.wasm_push_sec($&out, 10, &sec10)
+    // Custom section "note": "hi"
+    $sec0 := ""
+    hwasm.wasm_push_str($&sec0, "note")
+    sec0.push_str("hi")
+    hwasm.wasm_push_sec($&out, 0, &sec0)
+    << out
+}
+
+fn t_m21_make_wasm_trap() string {
+    $out := ""
+    hwasm.wasm_push_bytes($&out, &[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00])
+    $sec1 := ""
+    hwasm.wasm_push_bytes($&sec1, &[1, 0x60, 0, 0])
+    hwasm.wasm_push_sec($&out, 1, &sec1)
+    $sec3 := ""
+    hwasm.wasm_push_bytes($&sec3, &[1, 0])
+    hwasm.wasm_push_sec($&out, 3, &sec3)
+    $sec7 := ""
+    hwasm.wasm_push_bytes($&sec7, &[1])
+    hwasm.wasm_push_str($&sec7, "boom")
+    hwasm.wasm_push_bytes($&sec7, &[0, 0])
+    hwasm.wasm_push_sec($&out, 7, &sec7)
+    $c0 := ""
+    hwasm.wasm_push_bytes($&c0, &[0, 0x00, 0x0B])
+    $sec10 := ""
+    hwasm.wasm_push_bytes($&sec10, &[1])
+    hwasm.wasm_push_uleb($&sec10, c0.len)
+    sec10.push_str(c0)
+    hwasm.wasm_push_sec($&out, 10, &sec10)
+    << out
+}
+
+fn suite_m21_webfonts_svg_canvas_media_wasm_engine(fails $&int) {
+    // 1. Track A: WOFF2 -> TTF decode + rejection + multi-subset @font-face sync
+    bad_w2 := hnet.br_woff2_to_ttf(&"wOFF0000")
+    $head_tbl := ""
+    for _ in 0:54 { head_tbl.push_byte(0) }
+    comp_w2 := t_brotli_comp(&head_tbl)
+    $w2 := "wOF2"
+    t_m21_push_u32_be($&w2, 0x00010000) // flavor
+    t_m21_push_u32_be($&w2, 48 + 6 + comp_w2.len) // length
+    w2.push_byte(0)
+    w2.push_byte(1) // numTables = 1
+    w2.push_byte(0)
+    w2.push_byte(0) // reserved (u16)
+    t_m21_push_u32_be($&w2, 12 + 16 + 56) // totalSfntSize
+    t_m21_push_u32_be($&w2, comp_w2.len) // totalCompressedSize
+    t_m21_push_u32_be($&w2, 0x00010000) // major/minor version
+    t_m21_push_u32_be($&w2, 0) // metaOffset
+    t_m21_push_u32_be($&w2, 0) // metaLength
+    t_m21_push_u32_be($&w2, 0) // metaOrigLength
+    t_m21_push_u32_be($&w2, 0) // privOffset
+    t_m21_push_u32_be($&w2, 0) // privLength
+    // Table directory entry: flags=63 (custom 4-byte tag), tag="head", origLen=54
+    w2.push_byte(63)
+    w2.push_str("head")
+    w2.push_byte(54)
+    w2.push_str(comp_w2)
+    ttf_out := hnet.br_woff2_to_ttf(&w2)
+    $ttf_magic := 0
+    if ttf_out.len >= 4 {
+        ttf_magic = ((ttf_out[0] & 255) << 24) | ((ttf_out[1] & 255) << 16) | ((ttf_out[2] & 255) << 8) | (ttf_out[3] & 255)
+    }
+    w2_uri := "data:font/woff2;base64," + base64.encode_to_string(w2 + "")
+    w2_css := "@font-face { font-family: 'M21Face'; src: url('" + w2_uri + "') format('woff2'); }"
+    $w2_cache := []himg.AqImgCacheEntry{}
+    hnet.br_extract_and_fetch_webfonts(&w2_css, &"https://wf.test/s.css", $&w2_cache)
+    want_w2_k := "wf:m21face|" + w2_uri
+    w2_cidx := himg.br_cache_find(&w2_cache, &want_w2_k)
+    $fb_vars := []hstyle.AqCssVar{}
+    fb_rules := hstyle.br_parse_stylesheet_ex(&".fb { font-family: 'M21Face', 'BackupFace', sans-serif; }", false, 1200, $&fb_vars)
+    fb_res := hstyle.br_resolve_rule_ex(&fb_rules, &fb_vars, "div", &"", &"fb", &"", false)
+    wf_ok := bad_w2.len == 0 && hnet.br_is_valid_ttf_sfnt(&ttf_out) && ttf_magic == 0x00010000 &&
+        w2_cidx >= 0 && w2_cache[w2_cidx].raw_body == ttf_out && fb_res.font_fam == "m21face,backupface"
+    if !wf_ok {
+        println("[DIAG m21.woff2] bad_len=" + str(bad_w2.len) + " ttf_len=" + str(ttf_out.len) + " magic=" + str(ttf_magic) + " cidx=" + str(w2_cidx) + " fam=" + fb_res.font_fam)
+    }
+    t_check("m21.woff2_to_ttf_and_webfont_sync", wf_ok, fails)
+
+    // 2. Track B: ICO decode, animated GIF tick, SVG <style> + <clipPath> + display:none + preserveAspectRatio
+    $ico := ""
+    t_m21_push_u16_le($&ico, 0) // reserved
+    t_m21_push_u16_le($&ico, 1) // type=1 (ICO)
+    t_m21_push_u16_le($&ico, 1) // count=1
+    ico.push_byte(2) // width=2
+    ico.push_byte(2) // height=2
+    ico.push_byte(0)
+    ico.push_byte(0)
+    t_m21_push_u16_le($&ico, 1) // planes
+    t_m21_push_u16_le($&ico, 32) // bpp
+    t_m21_push_u32_le($&ico, 40 + 16 + 8) // bytesInRes
+    t_m21_push_u32_le($&ico, 22) // imageOffset
+    // BITMAPINFOHEADER (40 bytes)
+    t_m21_push_u32_le($&ico, 40)
+    t_m21_push_u32_le($&ico, 2)
+    t_m21_push_u32_le($&ico, 4) // 2 * 2 (XOR + AND)
+    t_m21_push_u16_le($&ico, 1)
+    t_m21_push_u16_le($&ico, 32)
+    t_m21_push_u32_le($&ico, 0)
+    t_m21_push_u32_le($&ico, 16)
+    for _ in 0:16 { ico.push_byte(0) }
+    // 4 BGRA pixels (bottom-up): pure red (B=0,G=0,R=255,A=255)
+    for _ in 0:4 {
+        ico.push_byte(0)
+        ico.push_byte(0)
+        ico.push_byte(255)
+        ico.push_byte(255)
+    }
+    for _ in 0:8 { ico.push_byte(0) } // AND mask
+    $iw := 0
+    $ih := 0
+    ico_probe := himg.br_probe_raster_dims(&ico, $&iw, $&ih)
+    $dw := 0
+    $dh := 0
+    ico_px := himg.br_decode_raster_scaled(&ico, 2, 2, $&dw, $&dh)
+    ico_r0 := (int(ico_px[0]) >> 16) & 255
+
+    $ic := []himg.AqImgCacheEntry{}
+    $gif_px := [u32(0xFFFF0000), u32(0xFFFF0000), u32(0xFFFF0000), u32(0xFFFF0000), u32(0xFF00FF00), u32(0xFF00FF00), u32(0xFF00FF00), u32(0xFF00FF00)]
+    $gif_d := [100, 100]
+    gidx := himg.br_cache_store_gif_anim($&ic, "gif:m21", 2, 2, gif_px, gif_d, 2, 0, 1000)
+    gif_has := himg.br_img_cache_has_anim_gifs(&ic)
+    gif_tick0 := himg.br_img_cache_tick_gifs($&ic, 1050)
+    gif_tick1 := himg.br_img_cache_tick_gifs($&ic, 1150)
+
+    svg_doc := "<svg width='20' height='20' viewBox='0 0 20 20' preserveAspectRatio='xMidYMid meet'>" +
+        "<style>.hi{fill:#ff0000;}.gone{display:none;}</style>" +
+        "<clipPath id='cp'><rect x='0' y='0' width='10' height='20'/></clipPath>" +
+        "<rect class='hi' x='0' y='0' width='20' height='20' clip-path='url(#cp)'/>" +
+        "<rect class='gone' x='0' y='0' width='20' height='20' fill='#00ff00'/></svg>"
+    $sw := 0
+    $sh := 0
+    svg_px := himg.br_rasterize_svg(&svg_doc, 20, 20, 0x000000, $&sw, $&sh)
+    $svg_in_ok := false
+    $svg_out_ok := false
+    if sw == 20 && sh == 20 && svg_px.len == 400 {
+        p_in := svg_px[10 * 20 + 4]
+        p_out := svg_px[10 * 20 + 16]
+        svg_in_ok = ((int(p_in) >> 16) & 255) > 200 && ((int(p_in) >> 8) & 255) < 30 && ((int(p_in) >> 24) & 255) > 200
+        svg_out_ok = ((int(p_out) >> 24) & 255) == 0
+    }
+    t_check("m21.ico_gif_anim_and_svg_css_clip",
+        ico_probe && iw == 2 && ih == 2 && dw == 2 && dh == 2 && ico_px.len == 4 && ico_r0 == 255 &&
+        gidx >= 0 && gif_has && !gif_tick0 && gif_tick1 && ic[gidx].anim_idx == 1 && ic[gidx].pixels[0] == 0xFF00FF00 &&
+        svg_in_ok && svg_out_ok, fails)
+
+    // 3. Track C: Canvas2D RGBA compositing, pattern, gradient, 9-arg drawImage, ccw arc, clip, shadow, ImageData + 7-arg putImageData
+    $wv_c := hengine.webview_new(hengine.engine_config_default())
+    wv_c.load_html("https://m21.canvas/", &"<canvas id='s' width='4' height='4'></canvas><canvas id='c' width='20' height='20'></canvas>")
+    c_js := "var s = document.getElementById('s'); var sctx = s.getContext('2d');\n" +
+        "sctx.fillStyle = '#00ff00'; sctx.fillRect(0, 0, 4, 4);\n" +
+        "var c = document.getElementById('c'); var ctx = c.getContext('2d');\n" +
+        "var pat = ctx.createPattern(s, 'repeat'); ctx.fillStyle = pat; ctx.fillRect(0, 0, 4, 4);\n" +
+        "var p0 = ctx.getImageData(1, 1, 1, 1);\n" +
+        "var grd = ctx.createLinearGradient(0, 0, 10, 0);\n" +
+        "grd.addColorStop(0, '#ff0000'); grd.addColorStop(0.5, '#ffff00'); grd.addColorStop(1, '#0000ff');\n" +
+        "ctx.fillStyle = grd; ctx.fillRect(4, 0, 6, 4);\n" +
+        "ctx.save(); ctx.beginPath(); ctx.rect(0, 10, 6, 6); ctx.clip();\n" +
+        "ctx.fillStyle = '#ff0000'; ctx.fillRect(0, 10, 12, 6); ctx.restore();\n" +
+        "var pClipIn = ctx.getImageData(2, 12, 1, 1).data[0];\n" +
+        "var pClipOut = ctx.getImageData(9, 12, 1, 1).data[3];\n" +
+        "ctx.globalCompositeOperation = 'copy'; ctx.fillStyle = 'rgba(10, 20, 30, 0.5)'; ctx.fillRect(14, 0, 4, 4);\n" +
+        "ctx.globalCompositeOperation = 'source-over';\n" +
+        "ctx.drawImage(s, 0, 0, 2, 2, 14, 14, 2, 2);\n" +
+        "var pDraw = ctx.getImageData(15, 15, 1, 1).data;\n" +
+        "ctx.beginPath(); ctx.arc(10, 8, 3, 0, Math.PI, true); ctx.stroke();\n" +
+        "ctx.shadowBlur = 2; ctx.shadowColor = 'rgba(0,0,255,0.5)'; ctx.fillRect(0, 18, 2, 2);\n" +
+        "var id = ctx.createImageData(2, 2); id.data[0] = 123; id.data[1] = 45; id.data[2] = 67; id.data[3] = 255;\n" +
+        "ctx.putImageData(id, 6, 6, 0, 0, 2, 2);\n" +
+        "var g = ctx.getImageData(6, 6, 2, 2);\n" +
+        "(p0.data instanceof Uint8ClampedArray && p0.data[1] > 200 && pClipIn > 200 && pClipOut === 0 && pDraw[1] > 200 && g.data instanceof Uint8ClampedArray && g.data[0] === 123 && g.data[1] === 45) ? 'OK' : JSON.stringify({p0:p0.data[1],ci:pClipIn,co:pClipOut,pd:pDraw[1],g0:g.data[0]});"
+    c_res := wv_c.eval_js(&c_js)
+    if c_res != "OK" {
+        println("[DIAG m21.canvas] c_res=" + c_res + " err=" + wv_c.last_err)
+    }
+    wv_c.close()
+    t_check("m21.canvas2d_rgba_pattern_clip_drawimage_imagedata", c_res == "OK", fails)
+
+    // 4. Track D: Media HLS, WebVTT, canPlayType, TimeRanges, seeking, lifecycle, per-VM cache key isolation
+    pl_media := hmedia.br_media_parse_hls_playlist(&"#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:5.0,\nseg1.ts\n#EXTINF:4.0,\nseg2.ts\n#EXT-X-ENDLIST\n", &"https://cdn.example/live/master.m3u8")
+    pl_master := hmedia.br_media_parse_hls_playlist(&"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\nlow/idx.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\nhi/idx.m3u8\n", &"https://cdn.example/live/master.m3u8")
+    vtt_cues := hmedia.br_media_parse_webvtt(&"WEBVTT\n\n00:00:01.000 --> 00:00:03.500\nHello Horizon\n")
+    cpt_ok := hmedia.br_media_can_play_type(&"video/mp4").len > 0 && hmedia.br_media_can_play_type(&"video/bogus-codec").len == 0
+
+    $wv_m1 := hengine.webview_new(hengine.engine_config_default())
+    $wv_m2 := hengine.webview_new(hengine.engine_config_default())
+    $ic_m := []himg.AqImgCacheEntry{}
+    $m_nr := []hengine.EngineNetPolicyRule{}
+    $m_rt := []hengine.EngineRouteRule{}
+    wv_m1.load_html("https://m1.media/", &"<video id='v'><source src='a.mp4' type='video/mp4'></video>")
+    wv_m2.load_html("https://m2.media/", &"<video id='v'><source src='b.mp4' type='video/mp4'></video>")
+    _ := wv_m1.eval_js(&"var v = document.getElementById('v'); v.canPlayType('video/mp4');")
+    _ := wv_m2.eval_js(&"var v = document.getElementById('v'); v.canPlayType('video/mp4');")
+    m_tr := wv_m1.eval_js(&"var v = document.getElementById('v'); (typeof v.seeking === 'boolean' && v.buffered && typeof v.buffered.length === 'number' && v.seekable && v.played && typeof v.buffered.start === 'function' && typeof v.buffered.end === 'function') ? 'OK' : 'BAD';")
+    vnid1 := hdom.js_dom_query_one(&wv_m1.js_vm.dom, 0, &"#v")
+    vnid2 := hdom.js_dom_query_one(&wv_m2.js_vm.dom, 0, &"#v")
+    _ := hengine.eng_sync_vm_media($&wv_m1.js_vm, $&ic_m, false, true, 100, &m_nr, &m_rt)
+    _ := hengine.eng_sync_vm_media($&wv_m2.js_vm, $&ic_m, false, true, 100, &m_nr, &m_rt)
+    k_m1 := "media:" + str(wv_m1.js_vm.vm_id) + ":" + str(vnid1)
+    k_m2 := "media:" + str(wv_m2.js_vm.vm_id) + ":" + str(vnid2)
+    iso_ok := wv_m1.js_vm.vm_id != wv_m2.js_vm.vm_id && k_m1 != k_m2 &&
+        himg.br_cache_find(&ic_m, &k_m1) >= 0 && himg.br_cache_find(&ic_m, &k_m2) >= 0
+    wv_m1.close()
+    wv_m2.close()
+    t_check("m21.media_hls_vtt_canplay_timeranges_isolation",
+        !pl_media.is_master && pl_media.seg_urls.len == 2 && pl_media.seg_urls[0] == "https://cdn.example/live/seg1.ts" &&
+        pl_master.is_master && pl_master.variant_url == "https://cdn.example/live/low/idx.m3u8" &&
+        vtt_cues.len == 1 && vtt_cues[0].start_ms == 1000 && vtt_cues[0].end_ms == 3500 &&
+        cpt_ok && m_tr == "OK" && iso_ok, fails)
+
+    // 5. Track E: WebAssembly JS API (Errors, Memory detach, Table, Global, Module introspection, importObject JS callback + i64 + multi-value + frozen exports + compileStreaming/instantiateStreaming)
+    wasm_re := t_m21_make_wasm_reentrant_mv()
+    wasm_tr := t_m21_make_wasm_trap()
+    $vm_w := hjs.js_vm_new("https://m21.wasm/", &"", false)
+    w_js := "var bytes = " + t_m21_bytes_to_js_u8arr(&wasm_re) + ";\n" +
+        "var trapBytes = " + t_m21_bytes_to_js_u8arr(&wasm_tr) + ";\n" +
+        "var errProtoOk = (new WebAssembly.CompileError('c') instanceof Error) && (new WebAssembly.LinkError('l') instanceof Error) && (new WebAssembly.RuntimeError('r') instanceof Error);\n" +
+        "var compErr = false; try { new WebAssembly.Module(new Uint8Array([0,1,2,3])); } catch (e) { compErr = e instanceof WebAssembly.CompileError; }\n" +
+        "var mod = new WebAssembly.Module(bytes);\n" +
+        "var linkErr = false; try { new WebAssembly.Instance(mod, {}); } catch (e) { linkErr = e instanceof WebAssembly.LinkError; }\n" +
+        "var inst = new WebAssembly.Instance(mod, { env: { cb: function(x) { return x * 2; } } });\n" +
+        "var hostRet = inst.exports.callHost(10);\n" +
+        "var pairRet = inst.exports.pair(7);\n" +
+        "var i64Ret = inst.exports.inc64(41n);\n" +
+        "var frozenOk = Object.isFrozen(inst.exports) === true;\n" +
+        "var trapInst = new WebAssembly.Instance(new WebAssembly.Module(trapBytes), {});\n" +
+        "var runErr = false; try { trapInst.exports.boom(); } catch (e) { runErr = e instanceof WebAssembly.RuntimeError; }\n" +
+        "var mem = new WebAssembly.Memory({ initial: 1, maximum: 2 });\n" +
+        "var b0 = mem.buffer; new Uint8Array(b0)[0] = 77; var prevP = mem.grow(1); var b1 = mem.buffer;\n" +
+        "var memOk = (prevP === 1 && b0.byteLength === 0 && b1.byteLength === 131072 && new Uint8Array(b1)[0] === 77);\n" +
+        "var tbl = new WebAssembly.Table({ initial: 1, element: 'anyfunc' }); var tOld = tbl.grow(1);\n" +
+        "var g0 = new WebAssembly.Global({ value: 'i32', mutable: false }, 42);\n" +
+        "var gMutErr = false; try { g0.value = 99; } catch (e) { gMutErr = e instanceof TypeError; }\n" +
+        "var g1 = new WebAssembly.Global({ value: 'i64', mutable: true }, 99n); g1.value = 100n;\n" +
+        "var exps = WebAssembly.Module.exports(mod); var imps = WebAssembly.Module.imports(mod); var cs = WebAssembly.Module.customSections(mod, 'note');\n" +
+        "var introOk = exps.length === 3 && imps.length === 1 && imps[0].module === 'env' && cs.length === 1 && new Uint8Array(cs[0])[0] === 104;\n" +
+        "window.__csDone = false; window.__isDone = false;\n" +
+        "WebAssembly.compileStreaming(new Response(bytes, { headers: { 'Content-Type': 'application/wasm' } })).then(function(m) { window.__csDone = m instanceof WebAssembly.Module; });\n" +
+        "WebAssembly.instantiateStreaming(new Response(bytes, { headers: { 'Content-Type': 'application/wasm' } }), { env: { cb: function(x) { return x + 5; } } }).then(function(r) { window.__isDone = (r.module instanceof WebAssembly.Module) && r.instance.exports.callHost(3) === 9; });\n" +
+        "window.__syncOk = errProtoOk && compErr && linkErr && runErr && hostRet === 21 && Array.isArray(pairRet) && pairRet[0] === 7 && pairRet[1] === 8 && i64Ret === 42n && frozenOk && memOk && tOld === 1 && tbl.length === 2 && g0.value === 42 && g0.valueOf() === 42 && gMutErr && g1.value === 100n && introOk;\n"
+    _ := hjs.js_eval_script($&vm_w, &w_js)
+    hjs.js_drain_microtasks($&vm_w)
+    w_res := hjs.js_to_str(&vm_w, &hjs.js_eval_script($&vm_w, &"(window.__syncOk && window.__csDone && window.__isDone) ? 'OK' : JSON.stringify({s:window.__syncOk,cs:window.__csDone,is:window.__isDone,ep:errProtoOk,ce:compErr,le:linkErr,re:runErr,hr:hostRet,pr:pairRet,i64:String(i64Ret),fr:frozenOk,mo:memOk,to:tOld,tl:tbl.length,g0:g0.value,g0v:g0.valueOf(),gm:gMutErr,g1:String(g1.value),io:introOk})"))
+    if w_res != "OK" {
+        println("[DIAG m21.wasm] w_res=" + w_res + " err=" + vm_w.last_err)
+    }
+    hjs.js_vm_release($&vm_w)
+    t_check("m21.wasm_js_api_errors_memory_reentrant_streaming", w_res == "OK", fails)
+
+    // 6. Track F: engine.WebView parity (@import data:, defer scripts, label-for click, live :hover/:focus, canvas render_to_raster, meta refresh tick)
+    $fonts21 := hengine.engine_fonts_load(false) >>> (err) {
+        _ := err
+        t_check("m21.engine_webview_unification_parity", false, fails)
+        <<
+    }
+    hengine.engine_fonts_bind_svg($&fonts21)
+    $cfg21 := hengine.engine_config_default()
+    cfg21.viewport_w = 320
+    cfg21.viewport_h = 200
+    $wv21 := hengine.webview_new(cfg21)
+    wv21.register_route("https://m21.eng/next", "text/html", "<!doctype html><html><body><h1>Next</h1></body></html>")
+    eng_html := "<!doctype html><html><head>" +
+        "<meta http-equiv='refresh' content='0;url=https://m21.eng/next'>" +
+        "<style>@import url('data:text/css,.imp{color:#ff0000;}'); body{margin:0;background:#101010;}" +
+        "#btn{width:80px;height:30px;background:#222;} #btn:hover{background:#00ff00;}</style>" +
+        "<script>window.__order = [];</script>" +
+        "<script defer>window.__order.push('defer'); var c=document.getElementById('cv').getContext('2d'); c.fillStyle='#ff00ff'; c.fillRect(0,0,40,40);</script>" +
+        "<script>window.__order.push('sync');</script>" +
+        "</head><body>" +
+        "<label for='cb' id='lbl'>Check</label><input id='cb' type='checkbox'>" +
+        "<button id='btn'>Go</button>" +
+        "<canvas id='cv' width='40' height='40'></canvas>" +
+        "</body></html>"
+    wv21.load_html("https://m21.eng/", &eng_html)
+    order_res := wv21.eval_js(&"window.__order.join(',')")
+    $imp_ok := false
+    for ci in 0:wv21.js_vm.ext_css_texts.len {
+        if hcore.br_index_of(&wv21.js_vm.ext_css_texts[ci], ".imp", 0) >= 0 {
+            imp_ok = true
+        }
+    }
+    wv21.layout()
+    _ := wv21.click_selector(&"#lbl")
+    cb_checked := wv21.eval_js(&"document.getElementById('cb').checked ? 'Y' : 'N'")
+    wv21.layout()
+    $raster21 := hplat.sw_raster_new(320, 200)
+    wv21.render_to_raster($&raster21, &fonts21.fstack, $&fonts21.fatlas, &fonts21.mfstack, $&fonts21.matlas)
+    pix_h21 := raster21.pixel_sample_hash()
+    meta_before := wv21.meta_refresh_url
+    _ := wv21.tick(50)
+    meta_after_url := wv21.current_url()
+    eng_ok := imp_ok && order_res == "sync,defer" && cb_checked == "Y" && pix_h21 != 0 &&
+        meta_before == "https://m21.eng/next" && meta_after_url == "https://m21.eng/next"
+    if !eng_ok {
+        println("[DIAG m21.engine] imp=" + str(imp_ok) + " order=" + order_res + " cb=" + cb_checked + " pix=" + str(pix_h21) + " mb=" + meta_before + " mu=" + meta_after_url)
+    }
+    wv21.close()
+    t_check("m21.engine_webview_unification_parity", eng_ok, fails)
+}
+
 fn main() int {
     $fails := 0
     suite_security_and_cookies($&fails)
@@ -13951,6 +14332,7 @@ fn main() int {
     suite_m18_css_cascade_units_media_and_supports($&fails)
     suite_m19_layout_paint_and_compositing($&fails)
     suite_m20_js_esm_async_observers_gc($&fails)
+    suite_m21_webfonts_svg_canvas_media_wasm_engine($&fails)
     println("Total failed assertions: " + str(fails))
     if fails > 0 { << 1 }
     << 0

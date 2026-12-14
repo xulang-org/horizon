@@ -34,6 +34,25 @@ pub struct AqImgCacheEntry {
     pub is_opaque bool
     pub pixels []u32
     pub raw_body string
+    pub anim_pixels []u32
+    pub anim_delays []int
+    pub anim_frame_count int
+    pub anim_idx int
+    pub anim_next_ms int
+    pub anim_loop int
+    pub anim_loops_done int
+}
+
+struct BrSvgCssRule {
+    sel string
+    spec int
+    decls string
+}
+
+struct BrSvgClip {
+    id string
+    bbox_units bool
+    body string
 }
 
 pub struct BrSvgStop {
@@ -207,13 +226,10 @@ fn br_img_parse_len_px(s &string, def_v f64) f64 {
     << v
 }
 
-fn br_svg_attr_or_style(tag_attrs &string, prop string) string {
-    v := hcore.br_extract_attr(tag_attrs, prop + "")
-    if v.len > 0 { << v }
-    sty := hcore.br_extract_attr(tag_attrs, "style")
+fn br_svg_read_style_prop(sty &string, prop_low &string) string {
     if sty.len == 0 { << "" }
-    sty_low := hcore.br_to_lower_ascii(&sty)
-    prop_low := hcore.br_to_lower_ascii(&prop)
+    sty_low := hcore.br_to_lower_ascii(sty)
+    $out := ""
     $pos := 0
     while pos < sty.len {
         $semi := hcore.br_index_of(&sty_low, ";", pos)
@@ -221,14 +237,24 @@ fn br_svg_attr_or_style(tag_attrs &string, prop string) string {
         col := hcore.br_index_of(&sty_low, ":", pos)
         if col > pos && col < semi {
             k := strings.trim_space(&sty_low[pos:col])
-            if k == prop_low {
-                val := strings.trim_space(&sty[col + 1 : semi])
-                << val
+            if k == *prop_low {
+                out = strings.trim_space(&(*sty)[col + 1 : semi])
             }
         }
         pos = semi + 1
     }
-    << ""
+    << out
+}
+
+fn br_svg_attr_or_style(tag_attrs &string, prop string) string {
+    prop_low := hcore.br_to_lower_ascii(&prop)
+    sty := hcore.br_extract_attr(tag_attrs, "style")
+    sv := br_svg_read_style_prop(&sty, &prop_low)
+    if sv.len > 0 { << sv }
+    v := hcore.br_extract_attr(tag_attrs, prop + "")
+    if v.len > 0 { << v }
+    css_s := hcore.br_extract_attr(tag_attrs, "_css_style")
+    << br_svg_read_style_prop(&css_s, &prop_low)
 }
 
 fn br_img_parse_f64(s &string, def_v f64) f64 {
@@ -1752,9 +1778,193 @@ pub fn br_resample_rgba_buf(src &image.RGBA, target_w int, target_h int, out_w $
     << out
 }
 
-fn br_img_cfg_safe(w int, h int) bool {
-    if w <= 0 || h <= 0 || w > 4096 || h > 4096 { << false }
-    << (w * h) <= 4194304
+pub fn br_img_cfg_safe(w int, h int) bool {
+    if xu_target_os() == 6 {
+        if w <= 0 || h <= 0 || w > 4096 || h > 4096 { << false }
+        << (w * h) <= 4194304
+    }
+    if w <= 0 || h <= 0 || w > 16384 || h > 16384 { << false }
+    << (w * h) <= 67108864
+}
+
+fn br_le_u16(s &string, off int) int {
+    << ((*s)[off] & 255) | (((*s)[off + 1] & 255) << 8)
+}
+
+fn br_le_u32(s &string, off int) int {
+    << ((*s)[off] & 255) | (((*s)[off + 1] & 255) << 8) | (((*s)[off + 2] & 255) << 16) | (((*s)[off + 3] & 255) << 24)
+}
+
+fn br_le_i32(s &string, off int) int {
+    u := br_le_u32(s, off)
+    if (u & 0x80000000) != 0 {
+        << u - 4294967296
+    }
+    << u
+}
+
+fn br_is_ico(raw &string) bool {
+    if raw.len < 22 { << false }
+    res := br_le_u16(raw, 0)
+    kind := br_le_u16(raw, 2)
+    cnt := br_le_u16(raw, 4)
+    << res == 0 && (kind == 1 || kind == 2) && cnt >= 1 && cnt <= 64
+}
+
+fn br_ico_select_entry(raw &string, out_off $&int, out_sz $&int, out_w $&int, out_h $&int) bool {
+    if !br_is_ico(raw) { << false }
+    cnt := br_le_u16(raw, 4)
+    if 6 + cnt * 16 > raw.len { << false }
+    $best_score := -1
+    $best_off := 0
+    $best_sz := 0
+    $best_w := 0
+    $best_h := 0
+    for i in 0:cnt {
+        eoff := 6 + i * 16
+        $ew := (*raw)[eoff] & 255
+        $eh := (*raw)[eoff + 1] & 255
+        if ew == 0 { ew = 256 }
+        if eh == 0 { eh = 256 }
+        bpp := br_le_u16(raw, eoff + 6)
+        dsz := br_le_u32(raw, eoff + 8)
+        doff := br_le_u32(raw, eoff + 12)
+        if dsz > 0 && doff >= 6 + cnt * 16 && doff + dsz <= raw.len {
+            score := ew * eh * 64 + bpp
+            if score > best_score {
+                best_score = score
+                best_off = doff
+                best_sz = dsz
+                best_w = ew
+                best_h = eh
+            }
+        }
+    }
+    if best_score < 0 { << false }
+    *out_off = best_off
+    *out_sz = best_sz
+    *out_w = best_w
+    *out_h = best_h
+    << true
+}
+
+fn br_decode_ico(raw &string, target_w int, target_h int, out_w $&int, out_h $&int) []u32 {
+    $eoff := 0
+    $esz := 0
+    $ew := 0
+    $eh := 0
+    if !br_ico_select_entry(raw, $&eoff, $&esz, $&ew, $&eh) { << []u32{} }
+    sub := (*raw)[eoff : eoff + esz]
+    if sub.len >= 8 && (sub[0] & 255) == 0x89 && (sub[1] & 255) == 80 && (sub[2] & 255) == 78 && (sub[3] & 255) == 71 {
+        cfg := png.decode_config(&sub) >>> (err) {
+            _ := err
+            << []u32{}
+        }
+        if !br_img_cfg_safe(cfg.width, cfg.height) { << []u32{} }
+        rgba := png.decode(&sub) >>> (err) {
+            _ := err
+            << []u32{}
+        }
+        << br_resample_rgba_buf(&rgba, target_w, target_h, out_w, out_h)
+    }
+    if sub.len < 40 { << []u32{} }
+    hdr_sz := br_le_u32(&sub, 0)
+    if hdr_sz < 40 || hdr_sz > sub.len { << []u32{} }
+    bw := br_le_i32(&sub, 4)
+    bh_raw := br_le_i32(&sub, 8)
+    top_down := bh_raw < 0
+    bh_abs := hcore.aq_sel_i(bh_raw < 0, -bh_raw, bh_raw)
+    bh := bh_abs / 2
+    bpp := br_le_u16(&sub, 14)
+    comp := br_le_u32(&sub, 16)
+    clr_used := br_le_u32(&sub, 32)
+    if bw <= 0 || bw > 1024 || bh <= 0 || bh > 1024 || (comp != 0 && comp != 3) { << []u32{} }
+    if bpp != 32 && bpp != 24 && bpp != 8 && bpp != 4 && bpp != 1 { << []u32{} }
+
+    $pal_n := 0
+    if bpp <= 8 {
+        pal_n = clr_used
+        if pal_n <= 0 || pal_n > (1 << bpp) { pal_n = 1 << bpp }
+    }
+    pal_off := hdr_sz
+    xor_off := pal_off + pal_n * 4
+    if xor_off > sub.len { << []u32{} }
+    xor_stride := ((bw * bpp + 31) / 32) * 4
+    and_off := xor_off + xor_stride * bh
+    and_stride := ((bw + 31) / 32) * 4
+    has_and := and_off >= 0 && and_off + and_stride * bh <= sub.len
+    if xor_off + xor_stride * bh > sub.len { << []u32{} }
+
+    $raw_px := []u32{}
+    raw_px.reserve(bw * bh)
+    for _ in 0:(bw * bh) { raw_px.push(u32(0)) }
+
+    $all_zero_alpha := true
+    for y in 0:bh {
+        src_y := hcore.aq_sel_i(top_down, y, (bh - 1) - y)
+        row_p := xor_off + src_y * xor_stride
+        for x in 0:bw {
+            $r := 0
+            $g := 0
+            $b := 0
+            $a := 255
+            if bpp == 32 {
+                p := row_p + x * 4
+                b = sub[p] & 255
+                g = sub[p + 1] & 255
+                r = sub[p + 2] & 255
+                a = sub[p + 3] & 255
+                if a != 0 { all_zero_alpha = false }
+            } else if bpp == 24 {
+                p := row_p + x * 3
+                b = sub[p] & 255
+                g = sub[p + 1] & 255
+                r = sub[p + 2] & 255
+            } else {
+                $idx := 0
+                if bpp == 8 {
+                    idx = sub[row_p + x] & 255
+                } else if bpp == 4 {
+                    byte_v := sub[row_p + (x >> 1)] & 255
+                    idx = hcore.aq_sel_i((x & 1) == 0, (byte_v >> 4) & 15, byte_v & 15)
+                } else {
+                    byte_v := sub[row_p + (x >> 3)] & 255
+                    idx = (byte_v >> (7 - (x & 7))) & 1
+                }
+                if idx < pal_n && pal_off + idx * 4 + 3 < sub.len {
+                    cp := pal_off + idx * 4
+                    b = sub[cp] & 255
+                    g = sub[cp + 1] & 255
+                    r = sub[cp + 2] & 255
+                }
+            }
+            raw_px[y * bw + x] = hcore.aq_pack_rgba(r, g, b, a)
+        }
+    }
+    if (bpp < 32 || all_zero_alpha) && has_and {
+        for y in 0:bh {
+            src_y := hcore.aq_sel_i(top_down, y, (bh - 1) - y)
+            ap := and_off + src_y * and_stride
+            for x in 0:bw {
+                abit := ((sub[ap + (x >> 3)] & 255) >> (7 - (x & 7))) & 1
+                if abit != 0 {
+                    raw_px[y * bw + x] = raw_px[y * bw + x] & u32(0x00FFFFFF)
+                } else if bpp == 32 && all_zero_alpha {
+                    raw_px[y * bw + x] = raw_px[y * bw + x] | u32(0xFF000000)
+                }
+            }
+        }
+    }
+    // Simple box/nearest downscale into image.RGBA so br_resample_rgba_buf handles resampling uniformly
+    $rgba := image.new_rgba(image.rect(0, 0, bw, bh))
+    for i in 0:(bw * bh) {
+        c := raw_px[i]
+        rgba.pix[i * 4] = int((c >> u32(16)) & u32(255))
+        rgba.pix[i * 4 + 1] = int((c >> u32(8)) & u32(255))
+        rgba.pix[i * 4 + 2] = int(c & u32(255))
+        rgba.pix[i * 4 + 3] = int((c >> u32(24)) & u32(255))
+    }
+    << br_resample_rgba_buf(&rgba, target_w, target_h, out_w, out_h)
 }
 
 pub fn br_probe_raster_dims(raw &string, out_w $&int, out_h $&int) bool {
@@ -1851,6 +2061,18 @@ pub fn br_probe_raster_dims(raw &string, out_w $&int, out_h $&int) bool {
             << true
         }
     }
+    // ICO / CUR
+    if br_is_ico(raw) {
+        $eoff := 0
+        $esz := 0
+        $ew := 0
+        $eh := 0
+        if br_ico_select_entry(raw, $&eoff, $&esz, $&ew, $&eh) {
+            *out_w = ew
+            *out_h = eh
+            << true
+        }
+    }
     << false
 }
 
@@ -1858,6 +2080,11 @@ pub fn br_decode_raster_scaled(raw &string, target_w int, target_h int, out_w $&
     *out_w = 0
     *out_h = 0
     if raw.len < 8 { << []u32{} }
+    max_raw := hcore.aq_sel_i(xu_target_os() == 6, 2097152, 8388608)
+    if raw.len > max_raw { << []u32{} }
+    if br_is_ico(raw) {
+        << br_decode_ico(raw, target_w, target_h, out_w, out_h)
+    }
     fmt := image.detect_format(raw)
     if fmt == image.FORMAT_PNG {
         cfg := png.decode_config(raw) >>> (err) { << []u32{} }
@@ -1870,7 +2097,8 @@ pub fn br_decode_raster_scaled(raw &string, target_w int, target_h int, out_w $&
         rgba := jpeg.decode(raw) >>> (err) { << []u32{} }
         << br_resample_rgba_buf(&rgba, target_w, target_h, out_w, out_h)
     } else if fmt == image.FORMAT_GIF {
-        if raw.len > 1048576 { << []u32{} }
+        max_gif := hcore.aq_sel_i(xu_target_os() == 6, 1048576, 4194304)
+        if raw.len > max_gif { << []u32{} }
         cfg := gif.decode_config(raw) >>> (err) { << []u32{} }
         if !br_img_cfg_safe(cfg.width, cfg.height) { << []u32{} }
         g := gif.decode(raw) >>> (err) { << []u32{} }
@@ -1887,6 +2115,88 @@ pub fn br_decode_raster_scaled(raw &string, target_w int, target_h int, out_w $&
         << br_resample_rgba_buf(&rgba, target_w, target_h, out_w, out_h)
     }
     << []u32{}
+}
+
+pub fn br_decode_gif_anim(
+    raw &string,
+    target_w int,
+    target_h int,
+    out_w $&int,
+    out_h $&int,
+    out_pixels $&[]u32,
+    out_delays $&[]int,
+    out_nframes $&int,
+    out_loop $&int
+) bool {
+    *out_w = 0
+    *out_h = 0
+    *out_nframes = 0
+    *out_loop = 0
+    max_gif := hcore.aq_sel_i(xu_target_os() == 6, 1048576, 4194304)
+    if raw.len < 13 || raw.len > max_gif { << false }
+    sig := (*raw)[0:6]
+    if sig != "GIF87a" && sig != "GIF89a" { << false }
+    cfg := gif.decode_config(raw) >>> (err) {
+        _ := err
+        << false
+    }
+    if !br_img_cfg_safe(cfg.width, cfg.height) { << false }
+    anim := gif.decode_all(raw) >>> (err) {
+        _ := err
+        << false
+    }
+    if anim.frames.len <= 1 { << false }
+    max_frames := hcore.aq_sel_i(xu_target_os() == 6, 24, 64)
+    nf := hcore.aq_min_i(anim.frames.len, max_frames)
+    // Fit total animation pixel budget inside cache safely
+    budget_px := hcore.aq_sel_i(xu_target_os() == 6, 524288, 2097152)
+    $tw := target_w
+    $th := target_h
+    if tw > 0 && th <= 0 {
+        th = hcore.aq_max_i(1, (tw * anim.height) / hcore.aq_max_i(1, anim.width))
+    } else if th > 0 && tw <= 0 {
+        tw = hcore.aq_max_i(1, (th * anim.width) / hcore.aq_max_i(1, anim.height))
+    }
+    if tw <= 0 { tw = anim.width }
+    if th <= 0 { th = anim.height }
+    if tw * th * nf > budget_px && tw > 0 && th > 0 {
+        scale_f := math.sqrt(f64(budget_px) / f64(tw * th * nf))
+        tw = hcore.aq_max_i(16, int(f64(tw) * scale_f))
+        th = hcore.aq_max_i(16, int(f64(th) * scale_f))
+    }
+    $dw := 0
+    $dh := 0
+    $all_px := []u32{}
+    $delays := []int{}
+    delays.reserve(nf)
+    for fi in 0:nf {
+        $fw := 0
+        $fh := 0
+        fpx := br_resample_rgba_buf(&anim.frames[fi], tw, th, $&fw, $&fh)
+        if fi == 0 {
+            dw = fw
+            dh = fh
+            if dw <= 0 || dh <= 0 || fpx.len < dw * dh { << false }
+            all_px.reserve(dw * dh * nf)
+        }
+        if fpx.len < dw * dh { << false }
+        for pi in 0:(dw * dh) {
+            all_px.push(fpx[pi])
+        }
+        $dms := 100
+        if fi < anim.delays.len {
+            dms = anim.delays[fi] * 10
+            if dms < 20 { dms = 100 }
+        }
+        delays.push(dms)
+    }
+    *out_w = dw
+    *out_h = dh
+    *out_nframes = nf
+    *out_loop = anim.loop_count
+    for pi in 0:all_px.len { out_pixels.push(all_px[pi]) }
+    for di in 0:delays.len { out_delays.push(delays[di]) }
+    << true
 }
 
 pub fn br_tint_mask_rgba(pix $&[]u32, rgb int) {
@@ -3550,10 +3860,196 @@ fn br_svg_draw_text_runs(
     }
 }
 
-fn br_svg_collect_grads_and_masks(svg_xml &string, start_pos int, grads $&[]BrSvgGrad, masks $&[]BrSvgMask, patterns $&[]BrSvgPattern) {
+fn br_svg_parse_css_rules(css_raw &string, rules $&[]BrSvgCssRule) {
+    $clean := ""
+    $p := 0
+    while p < css_raw.len {
+        if p + 1 < css_raw.len && ((*css_raw)[p] & 255) == 47 && ((*css_raw)[p + 1] & 255) == 42 {
+            end_c := hcore.br_index_of(css_raw, "*/", p + 2)
+            if end_c < 0 { <- }
+            p = end_c + 2
+        } else {
+            clean.push_byte((*css_raw)[p] & 255)
+            p += 1
+        }
+    }
+    $pos := 0
+    for _ in 0:1024 {
+        if pos >= clean.len { <- }
+        lb := hcore.br_index_of(&clean, "{", pos)
+        if lb < 0 { <- }
+        sel_raw0 := strings.trim_space(&clean[pos:lb])
+        rb := hcore.br_index_of(&clean, "}", lb + 1)
+        if rb < 0 { <- }
+        decls_raw := strings.trim_space(&clean[lb + 1 : rb])
+        pos = rb + 1
+        if sel_raw0.len == 0 || (sel_raw0[0] & 255) == 64 || decls_raw.len == 0 { -> }
+        // Flatten CDATA markers if any
+        $sel_raw := sel_raw0
+        if hcore.aq_starts_with(&sel_raw, "<![CDATA[") { sel_raw = sel_raw[9:sel_raw.len] }
+        sels := strings.split(&sel_raw, ",")
+        for si in 0:sels.len {
+            $st := hcore.br_to_lower_ascii(&strings.trim_space(&sels[si]))
+            if st.len == 0 { -> }
+            // Take simple last combinator token if descendant/child selector was written
+            $last_sp := -1
+            for ci in 0:st.len {
+                ch := st[ci] & 255
+                if ch == 32 || ch == 62 { last_sp = ci }
+            }
+            if last_sp >= 0 && last_sp + 1 < st.len {
+                st = strings.trim_space(&st[last_sp + 1 : st.len])
+            }
+            if st.len == 0 { -> }
+            $spec := 1
+            if (st[0] & 255) == 35 { spec = 100 }
+            else if (st[0] & 255) == 46 { spec = 10 }
+            else if hcore.br_index_of(&st, ".", 0) > 0 { spec = 11 }
+            rules.push(BrSvgCssRule{sel: st, spec: spec, decls: decls_raw + ""})
+        }
+    }
+}
+
+fn br_svg_class_has(cls_list &string, target &string) bool {
+    if cls_list.len == 0 || target.len == 0 { << false }
+    parts := strings.split(cls_list, " ")
+    for i in 0:parts.len {
+        t := hcore.br_to_lower_ascii(&strings.trim_space(&parts[i]))
+        if t == *target { << true }
+    }
+    << false
+}
+
+fn br_svg_rule_matches(sel &string, tag_low &string, id_low &string, cls_low &string) bool {
+    if sel.len == 0 { << false }
+    c0 := (*sel)[0] & 255
+    if c0 == 35 {
+        << id_low.len > 0 && (*sel)[1:sel.len] == *id_low
+    }
+    if c0 == 46 {
+        want_c := (*sel)[1:sel.len]
+        << br_svg_class_has(cls_low, &want_c)
+    }
+    dot := hcore.br_index_of(sel, ".", 0)
+    if dot > 0 {
+        want_tag := (*sel)[0:dot]
+        want_c := (*sel)[dot + 1 : sel.len]
+        << want_tag == *tag_low && br_svg_class_has(cls_low, &want_c)
+    }
+    << *sel == *tag_low
+}
+
+fn br_svg_apply_css_rules(tag &string, tt &string, rules &[]BrSvgCssRule) string {
+    if rules.len == 0 { << *tt + "" }
+    tag_low := hcore.br_to_lower_ascii(tag)
+    id_low := hcore.br_to_lower_ascii(&hcore.br_extract_attr(tt, "id"))
+    cls_low := hcore.br_to_lower_ascii(&hcore.br_extract_attr(tt, "class"))
+    $s1 := ""
+    $s10 := ""
+    $s11 := ""
+    $s100 := ""
+    for ri in 0:rules.len {
+        r := &rules[ri]
+        if br_svg_rule_matches(&r.sel, &tag_low, &id_low, &cls_low) {
+            if r.spec >= 100 {
+                if s100.len > 0 { s100 = s100 + ";" + r.decls } else { s100 = r.decls + "" }
+            } else if r.spec >= 11 {
+                if s11.len > 0 { s11 = s11 + ";" + r.decls } else { s11 = r.decls + "" }
+            } else if r.spec >= 10 {
+                if s10.len > 0 { s10 = s10 + ";" + r.decls } else { s10 = r.decls + "" }
+            } else {
+                if s1.len > 0 { s1 = s1 + ";" + r.decls } else { s1 = r.decls + "" }
+            }
+        }
+    }
+    $combined := ""
+    if s1.len > 0 { combined = s1 }
+    if s10.len > 0 { if combined.len > 0 { combined = combined + ";" + s10 } else { combined = s10 } }
+    if s11.len > 0 { if combined.len > 0 { combined = combined + ";" + s11 } else { combined = s11 } }
+    if s100.len > 0 { if combined.len > 0 { combined = combined + ";" + s100 } else { combined = s100 } }
+    if combined.len == 0 { << *tt + "" }
+    // Escape double quotes inside single/normal decls so _css_style="..." parses cleanly
+    $safe := ""
+    for i in 0:combined.len {
+        ch := combined[i] & 255
+        if ch == 34 { safe.push_byte(39) } else { safe.push_byte(ch) }
+    }
+    << *tt + " _css_style=\"" + safe + "\""
+}
+
+fn br_svg_f64_str(v f64) string {
+    $neg := false
+    $av := v
+    if av < 0.0 {
+        neg = true
+        av = -av
+    }
+    scaled := int(av * 10000.0 + 0.5)
+    ip := scaled / 10000
+    fp := scaled % 10000
+    $s := str(ip)
+    if fp > 0 {
+        $f_s := str(fp)
+        while f_s.len < 4 { f_s = "0" + f_s }
+        while f_s.len > 0 && (f_s[f_s.len - 1] & 255) == 48 {
+            f_s = f_s[0 : f_s.len - 1]
+        }
+        s = s + "." + f_s
+    }
+    if neg && (ip != 0 || fp != 0) { << "-" + s }
+    << s
+}
+
+fn br_svg_parse_preserve_aspect_ratio(
+    par &string,
+    dst_w f64,
+    dst_h f64,
+    vx f64,
+    vy f64,
+    vw f64,
+    vh f64,
+    out_vx $&f64,
+    out_vy $&f64,
+    out_scale $&f64,
+    out_nonuni_tf $&string
+) {
+    rx := dst_w / math.max(0.0001, vw)
+    ry := dst_h / math.max(0.0001, vh)
+    low := hcore.br_to_lower_ascii(&strings.trim_space(par))
+    if low == "none" || hcore.aq_starts_with(&low, "none ") {
+        *out_scale = rx
+        *out_vx = vx
+        *out_vy = vy
+        if rx > 0.0001 && math.abs(ry - rx) > 0.0001 {
+            ratio_y := ry / rx
+            off_y := vy * (1.0 - ratio_y)
+            *out_nonuni_tf = "matrix(1,0,0," + br_svg_f64_str(ratio_y) + ",0," + br_svg_f64_str(off_y) + ")"
+        } else {
+            *out_nonuni_tf = ""
+        }
+        <<
+    }
+    is_slice := hcore.br_index_of(&low, "slice", 0) >= 0
+    sc := hcore.aq_sel_f(is_slice, math.max(rx, ry), math.min(rx, ry))
+    $ax := 0.5
+    $ay := 0.5
+    if hcore.br_index_of(&low, "xmin", 0) >= 0 { ax = 0.0 }
+    else if hcore.br_index_of(&low, "xmax", 0) >= 0 { ax = 1.0 }
+    if hcore.br_index_of(&low, "ymin", 0) >= 0 { ay = 0.0 }
+    else if hcore.br_index_of(&low, "ymax", 0) >= 0 { ay = 1.0 }
+    extra_w := dst_w - vw * sc
+    extra_h := dst_h - vh * sc
+    *out_scale = sc
+    *out_vx = vx - (ax * extra_w) / math.max(0.0001, sc)
+    *out_vy = vy - (ay * extra_h) / math.max(0.0001, sc)
+    *out_nonuni_tf = ""
+}
+
+fn br_svg_collect_grads_and_masks(svg_xml &string, start_pos int, grads $&[]BrSvgGrad, masks $&[]BrSvgMask, patterns $&[]BrSvgPattern, rules $&[]BrSvgCssRule, clips $&[]BrSvgClip) {
     lt_ch := hcore.aq_ascii_char(60)
     gt_ch := hcore.aq_ascii_char(62)
     $in_grad := false
+    $svg_depth := 0
     $cur_grad := BrSvgGrad{id: "", x1: 0.0, y1: 0.0, x2: 1.0, y2: 0.0, user_space: false, is_radial: false, stops: []BrSvgStop{}}
     $pos := start_pos
     for _ in 0:4096 {
@@ -3574,7 +4070,11 @@ fn br_svg_collect_grads_and_masks(svg_xml &string, start_pos int, grads $&[]BrSv
         if tt.len == 0 || (tt[0] & 255) == 33 || (tt[0] & 255) == 63 { -> }
         if (tt[0] & 255) == 47 {
             cl_name := hcore.br_to_lower_ascii(&strings.trim_space(&tt[1:tt.len]))
-            if cl_name == "svg" { <- }
+            if cl_name == "svg" {
+                if svg_depth > 0 { svg_depth -= 1 }
+                else { <- }
+                ->
+            }
             if (cl_name == "lineargradient" || cl_name == "radialgradient") && in_grad {
                 grads.push(BrSvgGrad{id: cur_grad.id + "", x1: cur_grad.x1, y1: cur_grad.y1, x2: cur_grad.x2, y2: cur_grad.y2, user_space: cur_grad.user_space, is_radial: cur_grad.is_radial, stops: br_clone_stops(&cur_grad.stops)})
                 in_grad = false
@@ -3589,6 +4089,34 @@ fn br_svg_collect_grads_and_masks(svg_xml &string, start_pos int, grads $&[]BrSv
         }
         tag := hcore.br_to_lower_ascii(&tt[0:n_end])
         self_c := hcore.aq_ends_with(&tt, "/")
+        if tag == "svg" && !self_c {
+            svg_depth += 1
+            ->
+        }
+        if tag == "style" && !self_c {
+            $s_end_lt := pos
+            $s_after_gt := pos
+            if br_svg_find_matching_close(svg_xml, &"style", pos, $&s_end_lt, $&s_after_gt) {
+                css_body := (*svg_xml)[pos:s_end_lt]
+                br_svg_parse_css_rules(&css_body, rules)
+                pos = s_after_gt
+            }
+            ->
+        }
+        if tag == "clippath" && !self_c {
+            cid := hcore.br_extract_attr(&tt, "id")
+            cu := hcore.br_to_lower_ascii(&hcore.br_extract_attr(&tt, "clippathunits")) == "objectboundingbox"
+            $c_end_lt := pos
+            $c_after_gt := pos
+            if br_svg_find_matching_close(svg_xml, &"clippath", pos, $&c_end_lt, $&c_after_gt) {
+                c_body := (*svg_xml)[pos:c_end_lt]
+                if cid.len > 0 {
+                    clips.push(BrSvgClip{id: cid + "", bbox_units: cu, body: c_body + ""})
+                }
+                pos = c_after_gt
+            }
+            ->
+        }
         if tag == "mask" && !self_c {
             mid := hcore.br_extract_attr(&tt, "id")
             mt := hcore.br_to_lower_ascii(&br_svg_attr_or_style(&tt, "mask-type"))
@@ -3600,7 +4128,7 @@ fn br_svg_collect_grads_and_masks(svg_xml &string, start_pos int, grads $&[]BrSv
                     masks.push(BrSvgMask{id: mid + "", is_alpha: mt == "alpha", body: m_body + ""})
                 }
                 if hcore.br_index_of_ci(&m_body, "gradient", 0) >= 0 || hcore.br_index_of_ci(&m_body, "pattern", 0) >= 0 {
-                    br_svg_collect_grads_and_masks(&m_body, 0, grads, masks, patterns)
+                    br_svg_collect_grads_and_masks(&m_body, 0, grads, masks, patterns, rules, clips)
                 }
                 pos = m_after_gt
             }
@@ -3687,6 +4215,14 @@ fn br_svg_collect_grads_and_masks(svg_xml &string, start_pos int, grads $&[]BrSv
     }
 }
 
+fn br_svg_find_clip(clips &[]BrSvgClip, clip_id &string) int {
+    if clip_id.len == 0 { << -1 }
+    for i in 0:clips.len {
+        if clips[i].id == *clip_id { << i }
+    }
+    << -1
+}
+
 fn br_svg_render_body(
     svg_xml &string,
     start_pos int,
@@ -3699,6 +4235,8 @@ fn br_svg_render_body(
     grads $&[]BrSvgGrad,
     masks &[]BrSvgMask,
     patterns &[]BrSvgPattern,
+    rules &[]BrSvgCssRule,
+    clips &[]BrSvgClip,
     init_g &BrSvgGroupState,
     ss_rgb $&[]int,
     ss_a $&[]int,
@@ -3713,6 +4251,7 @@ fn br_svg_render_body(
         font_sz: init_g.font_sz, font_mono: init_g.font_mono, font_bold: init_g.font_bold, letter_sp: init_g.letter_sp
     }]
     $g_depth := 1
+    $svg_depth := 0
     $in_defs_depth := 0
     $skip_nonrender_depth := 0
     $pos := start_pos
@@ -3730,16 +4269,23 @@ fn br_svg_render_body(
         if gt < 0 { <- }
         raw := (*svg_xml)[lt + 1 : gt]
         pos = gt + 1
-        tt := strings.trim_space(&raw)
-        if tt.len == 0 || (tt[0] & 255) == 33 || (tt[0] & 255) == 63 { -> }
-        if (tt[0] & 255) == 47 {
-            cl_name := hcore.br_to_lower_ascii(&strings.trim_space(&tt[1:tt.len]))
-            if cl_name == "svg" { <- }
+        tt_raw := strings.trim_space(&raw)
+        if tt_raw.len == 0 || (tt_raw[0] & 255) == 33 || (tt_raw[0] & 255) == 63 { -> }
+        if (tt_raw[0] & 255) == 47 {
+            cl_name := hcore.br_to_lower_ascii(&strings.trim_space(&tt_raw[1:tt_raw.len]))
+            if cl_name == "svg" {
+                if svg_depth > 0 {
+                    svg_depth -= 1
+                    if g_depth > 1 { g_depth -= 1 }
+                    ->
+                }
+                <-
+            }
             if cl_name == "defs" && in_defs_depth > 0 {
                 in_defs_depth -= 1
                 ->
             }
-            if (cl_name == "clippath" || cl_name == "mask" || cl_name == "symbol" || cl_name == "pattern" || cl_name == "metadata" || cl_name == "title" || cl_name == "desc") && skip_nonrender_depth > 0 {
+            if (cl_name == "clippath" || cl_name == "mask" || cl_name == "symbol" || cl_name == "pattern" || cl_name == "style" || cl_name == "metadata" || cl_name == "title" || cl_name == "desc") && skip_nonrender_depth > 0 {
                 skip_nonrender_depth -= 1
                 ->
             }
@@ -3749,24 +4295,97 @@ fn br_svg_render_body(
             ->
         }
         $n_end := 0
-        while n_end < tt.len {
-            ch := tt[n_end] & 255
+        while n_end < tt_raw.len {
+            ch := tt_raw[n_end] & 255
             if ch == 32 || ch == 9 || ch == 10 || ch == 13 || ch == 47 { <- }
             n_end += 1
         }
-        tag := hcore.br_to_lower_ascii(&tt[0:n_end])
-        self_c := hcore.aq_ends_with(&tt, "/")
+        tag := hcore.br_to_lower_ascii(&tt_raw[0:n_end])
+        self_c := hcore.aq_ends_with(&tt_raw, "/")
 
         if tag == "defs" {
             if !self_c { in_defs_depth += 1 }
             ->
         }
-        if tag == "clippath" || tag == "mask" || tag == "symbol" || tag == "pattern" || tag == "metadata" || tag == "title" || tag == "desc" {
+        if tag == "clippath" || tag == "mask" || tag == "symbol" || tag == "pattern" || tag == "style" || tag == "metadata" || tag == "title" || tag == "desc" {
             if !self_c { skip_nonrender_depth += 1 }
             ->
         }
         if skip_nonrender_depth > 0 || in_defs_depth > 0 { -> }
         if tag == "lineargradient" || tag == "radialgradient" || tag == "stop" { -> }
+
+        tt := br_svg_apply_css_rules(&tag, &tt_raw, rules)
+        disp_v := hcore.br_to_lower_ascii(&br_svg_attr_or_style(&tt, "display"))
+        vis_v := hcore.br_to_lower_ascii(&br_svg_attr_or_style(&tt, "visibility"))
+        is_hidden := disp_v == "none" || vis_v == "hidden"
+
+        if tag == "svg" && !self_c {
+            svg_depth += 1
+            top_i := g_depth - 1
+            ix := br_img_parse_len_px(&hcore.br_extract_attr(&tt, "x"), 0.0)
+            iy := br_img_parse_len_px(&hcore.br_extract_attr(&tt, "y"), 0.0)
+            $iw := br_img_parse_len_px(&hcore.br_extract_attr(&tt, "width"), 0.0)
+            $ih := br_img_parse_len_px(&hcore.br_extract_attr(&tt, "height"), 0.0)
+            $ivx := 0.0
+            $ivy := 0.0
+            $ivw := hcore.aq_sel_f(iw > 0.0, iw, 24.0)
+            $ivh := hcore.aq_sel_f(ih > 0.0, ih, 24.0)
+            ivb_s := hcore.br_extract_attr(&tt, "viewbox")
+            if ivb_s.len > 0 {
+                ivnums := br_svg_parse_nums(&ivb_s)
+                if ivnums.len >= 4 {
+                    ivx = ivnums[0]
+                    ivy = ivnums[1]
+                    ivw = math.max(1.0, ivnums[2])
+                    ivh = math.max(1.0, ivnums[3])
+                }
+            }
+            if iw <= 0.0 { iw = ivw }
+            if ih <= 0.0 { ih = ivh }
+            ipar := hcore.br_extract_attr(&tt, "preserveaspectratio")
+            ip_low := hcore.br_to_lower_ascii(&strings.trim_space(&ipar))
+            $msx := iw / ivw
+            $msy := ih / ivh
+            $ox := 0.0
+            $oy := 0.0
+            if ip_low != "none" && !hcore.aq_starts_with(&ip_low, "none ") {
+                is_sl := hcore.br_index_of(&ip_low, "slice", 0) >= 0
+                sc := hcore.aq_sel_f(is_sl, math.max(msx, msy), math.min(msx, msy))
+                $ax := 0.5
+                $ay := 0.5
+                if hcore.br_index_of(&ip_low, "xmin", 0) >= 0 { ax = 0.0 }
+                else if hcore.br_index_of(&ip_low, "xmax", 0) >= 0 { ax = 1.0 }
+                if hcore.br_index_of(&ip_low, "ymin", 0) >= 0 { ay = 0.0 }
+                else if hcore.br_index_of(&ip_low, "ymax", 0) >= 0 { ay = 1.0 }
+                ox = ax * (iw - ivw * sc)
+                oy = ay * (ih - ivh * sc)
+                msx = sc
+                msy = sc
+            }
+            inner_tf := "matrix(" + br_svg_f64_str(msx) + ",0,0," + br_svg_f64_str(msy) + "," + br_svg_f64_str(ix + ox - ivx * msx) + "," + br_svg_f64_str(iy + oy - ivy * msy) + ")"
+            $ntf := g_stack[top_i].tf + ""
+            if ntf.len > 0 { ntf = ntf + " " + inner_tf } else { ntf = inner_tf }
+            inner_op := hcore.aq_sel_f(is_hidden, 0.0, g_stack[top_i].opacity)
+            if g_depth < g_stack.len {
+                g_stack[g_depth] = BrSvgGroupState{
+                    has_fill: g_stack[top_i].has_fill, fill_rgb: g_stack[top_i].fill_rgb, fill_grad: g_stack[top_i].fill_grad,
+                    has_stroke: g_stack[top_i].has_stroke, stroke_rgb: g_stack[top_i].stroke_rgb, stroke_grad: g_stack[top_i].stroke_grad,
+                    sw: g_stack[top_i].sw, opacity: inner_op,
+                    tf: ntf + "", fill_evenodd: g_stack[top_i].fill_evenodd,
+                    font_sz: g_stack[top_i].font_sz, font_mono: g_stack[top_i].font_mono, font_bold: g_stack[top_i].font_bold, letter_sp: g_stack[top_i].letter_sp
+                }
+            } else {
+                g_stack.push(BrSvgGroupState{
+                    has_fill: g_stack[top_i].has_fill, fill_rgb: g_stack[top_i].fill_rgb, fill_grad: g_stack[top_i].fill_grad,
+                    has_stroke: g_stack[top_i].has_stroke, stroke_rgb: g_stack[top_i].stroke_rgb, stroke_grad: g_stack[top_i].stroke_grad,
+                    sw: g_stack[top_i].sw, opacity: inner_op,
+                    tf: ntf + "", fill_evenodd: g_stack[top_i].fill_evenodd,
+                    font_sz: g_stack[top_i].font_sz, font_mono: g_stack[top_i].font_mono, font_bold: g_stack[top_i].font_bold, letter_sp: g_stack[top_i].letter_sp
+                })
+            }
+            g_depth += 1
+            ->
+        }
 
         if tag == "g" && !self_c {
             top_i := g_depth - 1
@@ -3785,7 +4404,8 @@ fn br_svg_render_body(
                 if br_svg_resolve_paint(&gs_s, cur_color, grads, patterns, $&gsr, $&gsg) { ghs = gsg != -2 }
             }
             gsw := br_img_parse_f64(&br_svg_attr_or_style(&tt, "stroke-width"), g_stack[top_i].sw)
-            gop := br_img_parse_f64(&br_svg_attr_or_style(&tt, "opacity"), 1.0) * g_stack[top_i].opacity
+            $gop := br_img_parse_f64(&br_svg_attr_or_style(&tt, "opacity"), 1.0) * g_stack[top_i].opacity
+            if is_hidden { gop = 0.0 }
             $gfsz := g_stack[top_i].font_sz
             $gfmono := g_stack[top_i].font_mono
             $gfbold := g_stack[top_i].font_bold
@@ -3802,16 +4422,20 @@ fn br_svg_render_body(
             else if gfr_a == "nonzero" { gfe = false }
             child_g := BrSvgGroupState{has_fill: ghf, fill_rgb: gfr, fill_grad: gfg, has_stroke: ghs, stroke_rgb: gsr, stroke_grad: gsg, sw: gsw, opacity: gop, tf: gtf + "", fill_evenodd: gfe, font_sz: gfsz, font_mono: gfmono, font_bold: gfbold, letter_sp: gfls}
 
+            clip_id_g := br_svg_extract_url_id(&br_svg_attr_or_style(&tt, "clip-path"))
+            ci_g := br_svg_find_clip(clips, &clip_id_g)
             mask_id := br_svg_extract_url_id(&br_svg_attr_or_style(&tt, "mask"))
-            if mask_id.len > 0 && mask_depth < 4 {
+            if (mask_id.len > 0 || ci_g >= 0) && mask_depth < 4 {
                 $mi := -1
-                for k in 0:masks.len {
-                    if masks[k].id == mask_id {
-                        mi = k
-                        <-
+                if mask_id.len > 0 {
+                    for k in 0:masks.len {
+                        if masks[k].id == mask_id {
+                            mi = k
+                            <-
+                        }
                     }
                 }
-                if mi >= 0 {
+                if mi >= 0 || ci_g >= 0 {
                     $g_end_lt := pos
                     $g_after_gt := pos
                     if br_svg_find_matching_close(svg_xml, &"g", pos, $&g_end_lt, $&g_after_gt) {
@@ -3820,24 +4444,38 @@ fn br_svg_render_body(
                         total2 := sw2 * sh2
                         $m_rgb := br_svg_alloc_zero_buf(total2)
                         $m_a := br_svg_alloc_zero_buf(total2)
-                        def_mg := BrSvgGroupState{
-                            has_fill: true, fill_rgb: 0x000000, fill_grad: -1,
-                            has_stroke: false, stroke_rgb: 0x000000, stroke_grad: -1,
-                            sw: 1.0, opacity: 1.0, tf: "", fill_evenodd: false,
-                            font_sz: 12.0, font_mono: false, font_bold: false, letter_sp: 0.0
+                        $m_alpha := true
+                        if ci_g >= 0 {
+                            def_cg := BrSvgGroupState{
+                                has_fill: true, fill_rgb: 0xFFFFFF, fill_grad: -1,
+                                has_stroke: false, stroke_rgb: 0x000000, stroke_grad: -1,
+                                sw: 1.0, opacity: 1.0, tf: child_g.tf + "", fill_evenodd: false,
+                                font_sz: 12.0, font_mono: false, font_bold: false, letter_sp: 0.0
+                            }
+                            c_body := clips[ci_g].body + ""
+                            br_svg_render_body(&c_body, 0, sw2, sh2, vx, vy, scale2x, cur_color, grads, masks, patterns, rules, clips, &def_cg, $&m_rgb, $&m_a, mask_depth + 1)
+                        } else {
+                            def_mg := BrSvgGroupState{
+                                has_fill: true, fill_rgb: 0x000000, fill_grad: -1,
+                                has_stroke: false, stroke_rgb: 0x000000, stroke_grad: -1,
+                                sw: 1.0, opacity: 1.0, tf: "", fill_evenodd: false,
+                                font_sz: 12.0, font_mono: false, font_bold: false, letter_sp: 0.0
+                            }
+                            m_body := masks[mi].body + ""
+                            m_alpha = masks[mi].is_alpha
+                            br_svg_render_body(&m_body, 0, sw2, sh2, vx, vy, scale2x, cur_color, grads, masks, patterns, rules, clips, &def_mg, $&m_rgb, $&m_a, mask_depth + 1)
                         }
-                        m_body := masks[mi].body + ""
-                        m_alpha := masks[mi].is_alpha
-                        br_svg_render_body(&m_body, 0, sw2, sh2, vx, vy, scale2x, cur_color, grads, masks, patterns, &def_mg, $&m_rgb, $&m_a, mask_depth + 1)
                         $g_rgb := br_svg_alloc_zero_buf(total2)
                         $g_a := br_svg_alloc_zero_buf(total2)
-                        br_svg_render_body(&g_body, 0, sw2, sh2, vx, vy, scale2x, cur_color, grads, masks, patterns, &child_g, $&g_rgb, $&g_a, mask_depth + 1)
+                        br_svg_render_body(&g_body, 0, sw2, sh2, vx, vy, scale2x, cur_color, grads, masks, patterns, rules, clips, &child_g, $&g_rgb, $&g_a, mask_depth + 1)
                         for idx in 0:total2 {
                             ga := g_a[idx]
                             ma := m_a[idx]
                             if ga > 0 && ma > 0 {
                                 $m_fac := ma
-                                if !m_alpha {
+                                if ci_g >= 0 {
+                                    m_fac = hcore.aq_sel_i(ma > 0, 255, 0)
+                                } else if !m_alpha {
                                     mc := m_rgb[idx]
                                     mr := (mc >> 16) & 255
                                     mg := (mc >> 8) & 255
@@ -3864,6 +4502,8 @@ fn br_svg_render_body(
             g_depth += 1
             ->
         }
+
+        if is_hidden { -> }
 
         if tag == "text" && !self_c {
             t_close := hcore.br_index_of_ci(svg_xml, lt_ch + "/text" + gt_ch, pos)
@@ -4110,7 +4750,7 @@ fn br_svg_render_body(
                     font_sz: 12.0, font_mono: false, font_bold: false, letter_sp: 0.0
                 }
                 p_body := patterns[pi].body + ""
-                br_svg_render_body(&p_body, 0, tw2, th2, 0.0, 0.0, t_scale, cur_color, grads, masks, patterns, &pat_g, $&t_rgb, $&t_a, mask_depth + 1)
+                br_svg_render_body(&p_body, 0, tw2, th2, 0.0, 0.0, t_scale, cur_color, grads, masks, patterns, rules, clips, &pat_g, $&t_rgb, $&t_a, mask_depth + 1)
                 $bmin_x := sw2
                 $bmin_y := sh2
                 $bmax_x := 0
@@ -4148,11 +4788,59 @@ fn br_svg_render_body(
             has_fill = false
         }
 
-        br_svg_raster_polys(
-            ss_rgb, ss_a, sw2, sh2, vx, vy, scale2x,
-            &polys, has_fill, fill_rgb, fill_grad, fill_a, el_fe,
-            has_stroke, stroke_rgb, stroke_grad, sw_v * tf_sw_scale, stroke_a, grads
-        )
+        clip_id_el := br_svg_extract_url_id(&br_svg_attr_or_style(&tt, "clip-path"))
+        ci_el := br_svg_find_clip(clips, &clip_id_el)
+        if ci_el >= 0 && mask_depth < 4 && polys.len > 0 {
+            total2_c := sw2 * sh2
+            $c_rgb := br_svg_alloc_zero_buf(total2_c)
+            $c_a := br_svg_alloc_zero_buf(total2_c)
+            $clip_tf := g_stack[g_top].tf + ""
+            if clips[ci_el].bbox_units {
+                $ubx0 := polys[0].xs[0]
+                $uby0 := polys[0].ys[0]
+                $ubx1 := ubx0
+                $uby1 := uby0
+                for qi in 0:polys.len {
+                    for vi in 0:polys[qi].xs.len {
+                        px := polys[qi].xs[vi]
+                        py := polys[qi].ys[vi]
+                        if px < ubx0 { ubx0 = px }
+                        if px > ubx1 { ubx1 = px }
+                        if py < uby0 { uby0 = py }
+                        if py > uby1 { uby1 = py }
+                    }
+                }
+                bw := math.max(0.0001, ubx1 - ubx0)
+                bh := math.max(0.0001, uby1 - uby0)
+                clip_tf = "matrix(" + br_svg_f64_str(bw) + ",0,0," + br_svg_f64_str(bh) + "," + br_svg_f64_str(ubx0) + "," + br_svg_f64_str(uby0) + ")"
+            }
+            def_cg_el := BrSvgGroupState{
+                has_fill: true, fill_rgb: 0xFFFFFF, fill_grad: -1,
+                has_stroke: false, stroke_rgb: 0x000000, stroke_grad: -1,
+                sw: 1.0, opacity: 1.0, tf: clip_tf, fill_evenodd: false,
+                font_sz: 12.0, font_mono: false, font_bold: false, letter_sp: 0.0
+            }
+            c_body_el := clips[ci_el].body + ""
+            br_svg_render_body(&c_body_el, 0, sw2, sh2, vx, vy, scale2x, cur_color, grads, masks, patterns, rules, clips, &def_cg_el, $&c_rgb, $&c_a, mask_depth + 1)
+            $s_rgb := br_svg_alloc_zero_buf(total2_c)
+            $s_a := br_svg_alloc_zero_buf(total2_c)
+            br_svg_raster_polys(
+                $&s_rgb, $&s_a, sw2, sh2, vx, vy, scale2x,
+                &polys, has_fill, fill_rgb, fill_grad, fill_a, el_fe,
+                has_stroke, stroke_rgb, stroke_grad, sw_v * tf_sw_scale, stroke_a, grads
+            )
+            for idx in 0:total2_c {
+                if s_a[idx] > 0 && c_a[idx] > 0 {
+                    br_svg_blend_ss(ss_rgb, ss_a, idx, s_rgb[idx], s_a[idx])
+                }
+            }
+        } else {
+            br_svg_raster_polys(
+                ss_rgb, ss_a, sw2, sh2, vx, vy, scale2x,
+                &polys, has_fill, fill_rgb, fill_grad, fill_a, el_fe,
+                has_stroke, stroke_rgb, stroke_grad, sw_v * tf_sw_scale, stroke_a, grads
+            )
+        }
 
         if fg_saved {
             grads[fill_grad].x1 = fg_x1
@@ -4238,12 +4926,15 @@ pub fn br_rasterize_svg(
     $grads := []BrSvgGrad{}
     $masks := []BrSvgMask{}
     $patterns := []BrSvgPattern{}
-    br_svg_collect_grads_and_masks(svg_xml, svg_gt + 1, $&grads, $&masks, $&patterns)
+    $rules := []BrSvgCssRule{}
+    $clips := []BrSvgClip{}
+    br_svg_collect_grads_and_masks(svg_xml, svg_gt + 1, $&grads, $&masks, $&patterns, $&rules, $&clips)
 
+    svg_tag_styled := br_svg_apply_css_rules(&"svg", &svg_tag, &rules)
     $root_has_fill := true
     $root_fill_rgb := cur_color
     $root_fill_grad := -1
-    rf_s := br_svg_attr_or_style(&svg_tag, "fill")
+    rf_s := br_svg_attr_or_style(&svg_tag_styled, "fill")
     if rf_s.len > 0 {
         _ := br_svg_resolve_paint(&rf_s, cur_color, &grads, &patterns, $&root_fill_rgb, $&root_fill_grad)
         if root_fill_grad == -2 { root_has_fill = false }
@@ -4251,35 +4942,40 @@ pub fn br_rasterize_svg(
     $root_has_stroke := false
     $root_stroke_rgb := cur_color
     $root_stroke_grad := -1
-    rs_s := br_svg_attr_or_style(&svg_tag, "stroke")
+    rs_s := br_svg_attr_or_style(&svg_tag_styled, "stroke")
     if rs_s.len > 0 {
         if br_svg_resolve_paint(&rs_s, cur_color, &grads, &patterns, $&root_stroke_rgb, $&root_stroke_grad) {
             if root_stroke_grad != -2 { root_has_stroke = true }
         }
     }
-    $root_sw := br_img_parse_f64(&br_svg_attr_or_style(&svg_tag, "stroke-width"), 1.0)
-    root_fr := hcore.br_to_lower_ascii(&br_svg_attr_or_style(&svg_tag, "fill-rule")) == "evenodd"
+    $root_sw := br_img_parse_f64(&br_svg_attr_or_style(&svg_tag_styled, "stroke-width"), 1.0)
+    root_fr := hcore.br_to_lower_ascii(&br_svg_attr_or_style(&svg_tag_styled, "fill-rule")) == "evenodd"
     $r_fsz := 12.0
     $r_fmono := false
     $r_fbold := false
     $r_fls := 0.0
-    br_svg_parse_font_style(&svg_tag, 12.0, false, false, 0.0, $&r_fsz, $&r_fmono, $&r_fbold, $&r_fls)
-
-    root_g := BrSvgGroupState{
-        has_fill: root_has_fill, fill_rgb: root_fill_rgb, fill_grad: root_fill_grad,
-        has_stroke: root_has_stroke, stroke_rgb: root_stroke_rgb, stroke_grad: root_stroke_grad,
-        sw: root_sw, opacity: 1.0, tf: "", fill_evenodd: root_fr,
-        font_sz: r_fsz, font_mono: r_fmono, font_bold: r_fbold, letter_sp: r_fls
-    }
+    br_svg_parse_font_style(&svg_tag_styled, 12.0, false, false, 0.0, $&r_fsz, $&r_fmono, $&r_fbold, $&r_fls)
 
     sw2 := dw * 2
     sh2 := dh * 2
     total2 := sw2 * sh2
     $ss_rgb := br_svg_alloc_zero_buf(total2)
     $ss_a := br_svg_alloc_zero_buf(total2)
-    scale2x := math.min(f64(sw2) / vw, f64(sh2) / vh)
+    par_s := hcore.br_extract_attr(&svg_tag, "preserveaspectratio")
+    $eff_vx := vx
+    $eff_vy := vy
+    $scale2x := math.min(f64(sw2) / vw, f64(sh2) / vh)
+    $nonuni_tf := ""
+    br_svg_parse_preserve_aspect_ratio(&par_s, f64(sw2), f64(sh2), vx, vy, vw, vh, $&eff_vx, $&eff_vy, $&scale2x, $&nonuni_tf)
 
-    br_svg_render_body(svg_xml, svg_gt + 1, sw2, sh2, vx, vy, scale2x, cur_color, $&grads, &masks, &patterns, &root_g, $&ss_rgb, $&ss_a, 0)
+    root_g := BrSvgGroupState{
+        has_fill: root_has_fill, fill_rgb: root_fill_rgb, fill_grad: root_fill_grad,
+        has_stroke: root_has_stroke, stroke_rgb: root_stroke_rgb, stroke_grad: root_stroke_grad,
+        sw: root_sw, opacity: 1.0, tf: nonuni_tf, fill_evenodd: root_fr,
+        font_sz: r_fsz, font_mono: r_fmono, font_bold: r_fbold, letter_sp: r_fls
+    }
+
+    br_svg_render_body(svg_xml, svg_gt + 1, sw2, sh2, eff_vx, eff_vy, scale2x, cur_color, $&grads, &masks, &patterns, &rules, &clips, &root_g, $&ss_rgb, $&ss_a, 0)
 
     $out := []u32{}
     out.reserve(dw * dh)
@@ -4335,6 +5031,10 @@ pub fn br_cache_find(cache &[]AqImgCacheEntry, key &string) int {
     << -1
 }
 
+fn br_cache_is_pinned(key &string) bool {
+    << hcore.aq_starts_with(key, "canvas:") || hcore.aq_starts_with(key, "media:")
+}
+
 fn br_cache_evict_slot(cache &[]AqImgCacheEntry, key &string, prefer_raw bool) int {
     if cache.len == 0 { << -1 }
     $h := 2166136261
@@ -4346,12 +5046,12 @@ fn br_cache_evict_slot(cache &[]AqImgCacheEntry, key &string, prefer_raw bool) i
     if prefer_raw {
         for off in 0:cache.len {
             idx := (start + off) % cache.len
-            if cache[idx].key.len > 0 && !cache[idx].ok && !hcore.aq_starts_with(&cache[idx].key, "canvas:") { << idx }
+            if cache[idx].key.len > 0 && !cache[idx].ok && !br_cache_is_pinned(&cache[idx].key) { << idx }
         }
     }
     for off in 0:cache.len {
         idx := (start + off) % cache.len
-        if cache[idx].key.len > 0 && !hcore.aq_starts_with(&cache[idx].key, "canvas:") { << idx }
+        if cache[idx].key.len > 0 && !br_cache_is_pinned(&cache[idx].key) { << idx }
     }
     << -1
 }
@@ -4359,7 +5059,7 @@ fn br_cache_evict_slot(cache &[]AqImgCacheEntry, key &string, prefer_raw bool) i
 pub fn br_cache_total_bytes(cache &[]AqImgCacheEntry) int {
     $tot := 0
     for i in 0:cache.len {
-        tot += cache[i].pixels.len * 4 + cache[i].raw_body.len
+        tot += cache[i].pixels.len * 4 + cache[i].raw_body.len + cache[i].anim_pixels.len * 4
     }
     << tot
 }
@@ -4394,6 +5094,13 @@ fn br_cache_clear_slot(cache $&[]AqImgCacheEntry, idx int) {
     cache[idx].is_opaque = false
     cache[idx].pixels = []u32{}
     cache[idx].raw_body = ""
+    cache[idx].anim_pixels = []u32{}
+    cache[idx].anim_delays = []int{}
+    cache[idx].anim_frame_count = 0
+    cache[idx].anim_idx = 0
+    cache[idx].anim_next_ms = 0
+    cache[idx].anim_loop = 0
+    cache[idx].anim_loops_done = 0
 }
 
 fn br_cache_evict_budget(cache $&[]AqImgCacheEntry, key &string, need_bytes int, need_slot bool) {
@@ -4406,7 +5113,7 @@ fn br_cache_evict_budget(cache $&[]AqImgCacheEntry, key &string, need_bytes int,
         slot_ok := !need_slot || active < max_s || br_cache_find_empty_slot(cache) >= 0
         if slot_ok && tot + need_bytes <= BR_IMG_CACHE_MAX_BYTES { <- }
         slot := br_cache_evict_slot(cache, key, true)
-        if slot < 0 || slot >= cache.len || hcore.aq_starts_with(&cache[slot].key, "canvas:") { <- }
+        if slot < 0 || slot >= cache.len || br_cache_is_pinned(&cache[slot].key) { <- }
         br_cache_clear_slot(cache, slot)
     }
 }
@@ -4418,7 +5125,7 @@ pub fn br_cache_store(cache $&[]AqImgCacheEntry, key string, w int, h int, ok bo
     op := ok && w > 0 && h > 0 && pixels.len >= w * h && br_pixels_all_opaque(&pixels)
     $ex := br_cache_find(cache, &key)
     if ex >= 0 {
-        old_bytes := cache[ex].pixels.len * 4 + cache[ex].raw_body.len
+        old_bytes := cache[ex].pixels.len * 4 + cache[ex].raw_body.len + cache[ex].anim_pixels.len * 4
         extra := hcore.aq_max_i(0, in_bytes - old_bytes)
         if extra > 0 {
             br_cache_evict_budget(cache, &key, extra, false)
@@ -4431,6 +5138,13 @@ pub fn br_cache_store(cache $&[]AqImgCacheEntry, key string, w int, h int, ok bo
             cache[ex].is_opaque = op
             cache[ex].pixels = pixels
             cache[ex].raw_body = ""
+            cache[ex].anim_pixels = []u32{}
+            cache[ex].anim_delays = []int{}
+            cache[ex].anim_frame_count = 0
+            cache[ex].anim_idx = 0
+            cache[ex].anim_next_ms = 0
+            cache[ex].anim_loop = 0
+            cache[ex].anim_loops_done = 0
             << ex
         }
     }
@@ -4444,14 +5158,104 @@ pub fn br_cache_store(cache $&[]AqImgCacheEntry, key string, w int, h int, ok bo
         cache[empty].is_opaque = op
         cache[empty].pixels = pixels
         cache[empty].raw_body = ""
+        cache[empty].anim_pixels = []u32{}
+        cache[empty].anim_delays = []int{}
+        cache[empty].anim_frame_count = 0
+        cache[empty].anim_idx = 0
+        cache[empty].anim_next_ms = 0
+        cache[empty].anim_loop = 0
+        cache[empty].anim_loops_done = 0
         << empty
     }
-    cache.push(AqImgCacheEntry{key: key, w: w, h: h, ok: ok, is_opaque: op, pixels: pixels, raw_body: ""})
+    cache.push(AqImgCacheEntry{
+        key: key, w: w, h: h, ok: ok, is_opaque: op, pixels: pixels, raw_body: "",
+        anim_pixels: []u32{}, anim_delays: []int{}, anim_frame_count: 0,
+        anim_idx: 0, anim_next_ms: 0, anim_loop: 0, anim_loops_done: 0
+    })
     << cache.len - 1
 }
 
+pub fn br_cache_store_gif_anim(
+    cache $&[]AqImgCacheEntry,
+    key string,
+    w int,
+    h int,
+    all_pixels []u32,
+    delays []int,
+    nframes int,
+    loop_cnt int,
+    now_ms int
+) int {
+    if key.len == 0 || w <= 0 || h <= 0 || nframes <= 1 || all_pixels.len < w * h { << -1 }
+    frame_len := w * h
+    $f0 := []u32{}
+    f0.reserve(frame_len)
+    for i in 0:frame_len { f0.push(all_pixels[i]) }
+    idx := br_cache_store(cache, key, w, h, true, f0)
+    if idx < 0 || idx >= cache.len { << idx }
+    in_anim := all_pixels.len * 4
+    if in_anim <= BR_IMG_CACHE_MAX_BYTES / 2 {
+        br_cache_evict_budget(cache, &cache[idx].key, in_anim, false)
+    }
+    $pos := br_cache_find(cache, &cache[idx].key)
+    if pos < 0 { << -1 }
+    cache[pos].anim_pixels = all_pixels
+    cache[pos].anim_delays = delays
+    cache[pos].anim_frame_count = nframes
+    cache[pos].anim_idx = 0
+    cache[pos].anim_loop = loop_cnt
+    cache[pos].anim_loops_done = 0
+    $d0 := 100
+    if cache[pos].anim_delays.len > 0 && cache[pos].anim_delays[0] > 0 {
+        d0 = cache[pos].anim_delays[0]
+    }
+    cache[pos].anim_next_ms = now_ms + d0
+    << pos
+}
+
+pub fn br_img_cache_has_anim_gifs(cache &[]AqImgCacheEntry) bool {
+    for i in 0:cache.len {
+        if cache[i].ok && cache[i].anim_frame_count > 1 { << true }
+    }
+    << false
+}
+
+pub fn br_img_cache_tick_gifs(cache $&[]AqImgCacheEntry, now_ms int) bool {
+    $changed := false
+    for i in 0:cache.len {
+        nf := cache[i].anim_frame_count
+        if !cache[i].ok || nf <= 1 || cache[i].w <= 0 || cache[i].h <= 0 { -> }
+        if now_ms < cache[i].anim_next_ms { -> }
+        if cache[i].anim_loop > 0 && cache[i].anim_loops_done >= cache[i].anim_loop { -> }
+        $next_f := cache[i].anim_idx + 1
+        if next_f >= nf {
+            next_f = 0
+            if cache[i].anim_loop > 0 {
+                cache[i].anim_loops_done += 1
+                if cache[i].anim_loops_done >= cache[i].anim_loop { -> }
+            }
+        }
+        frame_len := cache[i].w * cache[i].h
+        src_off := next_f * frame_len
+        if src_off + frame_len <= cache[i].anim_pixels.len && cache[i].pixels.len >= frame_len {
+            for pi in 0:frame_len {
+                cache[i].pixels[pi] = cache[i].anim_pixels[src_off + pi]
+            }
+            cache[i].anim_idx = next_f
+            $d_ms := 100
+            if next_f < cache[i].anim_delays.len && cache[i].anim_delays[next_f] > 0 {
+                d_ms = cache[i].anim_delays[next_f]
+            }
+            cache[i].anim_next_ms = now_ms + d_ms
+            changed = true
+        }
+    }
+    << changed
+}
+
 pub fn br_cache_store_raw(cache $&[]AqImgCacheEntry, key string, raw_body string) {
-    if key.len == 0 || raw_body.len > 2 * 1024 * 1024 { << }
+    max_raw := hcore.aq_sel_i(xu_target_os() == 6, 2097152, 8388608)
+    if key.len == 0 || raw_body.len > max_raw { << }
     $ex := br_cache_find(cache, &key)
     if ex >= 0 {
         extra := hcore.aq_max_i(0, raw_body.len - cache[ex].raw_body.len)
@@ -4474,7 +5278,18 @@ pub fn br_cache_store_raw(cache $&[]AqImgCacheEntry, key string, raw_body string
         cache[empty].is_opaque = false
         cache[empty].pixels = []u32{}
         cache[empty].raw_body = raw_body
+        cache[empty].anim_pixels = []u32{}
+        cache[empty].anim_delays = []int{}
+        cache[empty].anim_frame_count = 0
+        cache[empty].anim_idx = 0
+        cache[empty].anim_next_ms = 0
+        cache[empty].anim_loop = 0
+        cache[empty].anim_loops_done = 0
         <<
     }
-    cache.push(AqImgCacheEntry{key: key, w: 0, h: 0, ok: false, is_opaque: false, pixels: []u32{}, raw_body: raw_body})
+    cache.push(AqImgCacheEntry{
+        key: key, w: 0, h: 0, ok: false, is_opaque: false, pixels: []u32{}, raw_body: raw_body,
+        anim_pixels: []u32{}, anim_delays: []int{}, anim_frame_count: 0,
+        anim_idx: 0, anim_next_ms: 0, anim_loop: 0, anim_loops_done: 0
+    })
 }

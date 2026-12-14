@@ -9,6 +9,29 @@ hplat #"github.com/xulang-org/horizon/platform"
 #media/wav
 #media/xumbridge
 #strings
+#ui/font
+
+pub struct BrHlsPlaylist {
+    pub base_url string
+    pub seg_urls []string
+    pub seg_durs []f64
+    pub cur_seg int
+    pub total_dur f64
+    pub is_master bool
+    pub variant_url string
+}
+
+fn empty_hls_playlist() BrHlsPlaylist {
+    << BrHlsPlaylist{
+        base_url: "",
+        seg_urls: []string{},
+        seg_durs: []f64{},
+        cur_seg: 0,
+        total_dur: 0.0,
+        is_master: false,
+        variant_url: ""
+    }
+}
 
 pub struct JsMediaPlayer {
     pub nid int
@@ -54,6 +77,16 @@ pub struct JsMediaPlayer {
     pub is_hls bool
     pub stream_id int
     pub is_live_stream bool
+    pub seeking bool
+    pub ev_stage int
+    pub was_playing bool
+    pub was_ended bool
+    pub last_time_ev_ms int
+    pub err_msg string
+    pub hls_pl BrHlsPlaylist
+    pub hls_need_next bool
+    pub hls_next_url string
+    pub hls_seg_base_ms int
 }
 
 fn empty_media_video_clip() video.VideoClip {
@@ -115,7 +148,17 @@ pub fn js_media_player_new(nid int, is_video bool) JsMediaPlayer {
         transcode_tried: false,
         is_hls: false,
         stream_id: -1,
-        is_live_stream: false
+        is_live_stream: false,
+        seeking: false,
+        ev_stage: 0,
+        was_playing: false,
+        was_ended: false,
+        last_time_ev_ms: -1000,
+        err_msg: "",
+        hls_pl: empty_hls_playlist(),
+        hls_need_next: false,
+        hls_next_url: "",
+        hls_seg_base_ms: 0
     }
 }
 
@@ -143,6 +186,19 @@ pub fn js_media_player_clone(src &JsMediaPlayer) JsMediaPlayer {
     while si < src.subtitles.len {
         subs.push(src.subtitles[si])
         si = si + 1
+    }
+    $su_c := []string{}
+    for u_i in 0:src.hls_pl.seg_urls.len { su_c.push(src.hls_pl.seg_urls[u_i] + "") }
+    $sd_c := []f64{}
+    for d_i in 0:src.hls_pl.seg_durs.len { sd_c.push(src.hls_pl.seg_durs[d_i]) }
+    pl_c := BrHlsPlaylist{
+        base_url: src.hls_pl.base_url + "",
+        seg_urls: su_c,
+        seg_durs: sd_c,
+        cur_seg: src.hls_pl.cur_seg,
+        total_dur: src.hls_pl.total_dur,
+        is_master: src.hls_pl.is_master,
+        variant_url: src.hls_pl.variant_url + ""
     }
     << JsMediaPlayer{
         nid: src.nid,
@@ -187,7 +243,17 @@ pub fn js_media_player_clone(src &JsMediaPlayer) JsMediaPlayer {
         transcode_tried: src.transcode_tried,
         is_hls: src.is_hls,
         stream_id: src.stream_id,
-        is_live_stream: src.is_live_stream
+        is_live_stream: src.is_live_stream,
+        seeking: src.seeking,
+        ev_stage: src.ev_stage,
+        was_playing: src.was_playing,
+        was_ended: src.was_ended,
+        last_time_ev_ms: src.last_time_ev_ms,
+        err_msg: src.err_msg + "",
+        hls_pl: pl_c,
+        hls_need_next: src.hls_need_next,
+        hls_next_url: src.hls_next_url + "",
+        hls_seg_base_ms: src.hls_seg_base_ms
     }
 }
 
@@ -551,7 +617,12 @@ pub fn br_media_tick(mp $&JsMediaPlayer, dt_ms int) int {
     $next_pos := mp.current_time_ms + hcore.aq_max_i(1, step)
     $ev := 0
     if !mp.is_live_stream && mp.duration_ms > 0 && next_pos >= mp.duration_ms {
-        if mp.looped {
+        if mp.is_hls && mp.hls_pl.cur_seg + 1 < mp.hls_pl.seg_urls.len {
+            next_idx := mp.hls_pl.cur_seg + 1
+            mp.hls_need_next = true
+            mp.hls_next_url = mp.hls_pl.seg_urls[next_idx] + ""
+            mp.current_time_ms = mp.duration_ms
+        } else if mp.looped {
             dur_ms := mp.duration_ms
             if dur_ms > 0 { next_pos = next_pos % dur_ms }
             mp.current_time_ms = next_pos
@@ -848,6 +919,221 @@ fn br_media_draw_text(pix $&[]u32, w int, h int, x0 int, y0 int, txt &string, co
     }
 }
 
+fn br_media_vtt_parse_ts_ms(tok &string) int {
+    s := strings.trim_space(tok)
+    if s.len == 0 { << -1 }
+    // Take first whitespace-delimited token before cue settings (e.g. align:start)
+    $end := 0
+    while end < s.len {
+        ch := int(s[end]) & 255
+        if ch == 32 || ch == 9 { <- }
+        end += 1
+    }
+    ts := s[0:end]
+    // Replace comma with dot if SRT/VTT comma ms
+    $norm := ""
+    for i in 0:ts.len {
+        ch := int(ts[i]) & 255
+        if ch == 44 { norm.push_byte(46) } else { norm.push_byte(ch) }
+    }
+    dot := hcore.br_index_of(&norm, ".", 0)
+    $hms := norm + ""
+    $ms_val := 0
+    if dot >= 0 {
+        hms = norm[0:dot]
+        $ms_s := norm[dot + 1 : norm.len]
+        while ms_s.len < 3 { ms_s = ms_s + "0" }
+        if ms_s.len > 3 { ms_s = ms_s[0:3] }
+        ms_val = hcore.aq_parse_int(&ms_s)
+    }
+    parts := strings.split(&hms, ":")
+    if parts.len == 2 {
+        mins := hcore.aq_parse_int(&parts[0])
+        secs := hcore.aq_parse_int(&parts[1])
+        << (mins * 60 + secs) * 1000 + ms_val
+    }
+    if parts.len == 3 {
+        hrs := hcore.aq_parse_int(&parts[0])
+        mins := hcore.aq_parse_int(&parts[1])
+        secs := hcore.aq_parse_int(&parts[2])
+        << (hrs * 3600 + mins * 60 + secs) * 1000 + ms_val
+    }
+    << -1
+}
+
+fn br_media_vtt_clean_cue_line(raw &string) string {
+    lt_ch := hcore.aq_ascii_char(60)
+    $no_tags := ""
+    $in_tag := false
+    for i in 0:(*raw).len {
+        b := int((*raw)[i]) & 255
+        if b == 60 {
+            in_tag = true
+        } else if b == 62 {
+            in_tag = false
+        } else if !in_tag {
+            no_tags.push_byte(b)
+        }
+    }
+    _ := lt_ch
+    dec := hcore.br_decode_entities(&no_tags)
+    << strings.trim_space(&dec)
+}
+
+pub fn br_media_parse_webvtt(src_in &string) []container.SubtitleCue {
+    $cues := []container.SubtitleCue{}
+    if src_in.len == 0 { << cues }
+    $src := *src_in + ""
+    if src.len >= 3 && (int(src[0]) & 255) == 0xEF && (int(src[1]) & 255) == 0xBB && (int(src[2]) & 255) == 0xBF {
+        src = src[3:src.len]
+    }
+    $lines := []string{}
+    $start := 0
+    $i := 0
+    while i <= src.len {
+        if i == src.len || (int(src[i]) & 255) == 10 {
+            $ln := src[start:i]
+            if ln.len > 0 && (int(ln[ln.len - 1]) & 255) == 13 {
+                ln = ln[0 : ln.len - 1]
+            }
+            lines.push(strings.trim_space(&ln))
+            start = i + 1
+        }
+        i += 1
+    }
+    $li := 0
+    while li < lines.len {
+        ln := &lines[li]
+        if ln.len == 0 {
+            li += 1
+            ->
+        }
+        if *ln == "WEBVTT" || hcore.aq_starts_with(ln, "WEBVTT ") || hcore.aq_starts_with(ln, "WEBVTT\t") ||
+           *ln == "NOTE" || hcore.aq_starts_with(ln, "NOTE ") || hcore.aq_starts_with(ln, "NOTE\t") ||
+           *ln == "STYLE" || hcore.aq_starts_with(ln, "STYLE ") ||
+           *ln == "REGION" || hcore.aq_starts_with(ln, "REGION ") {
+            // Skip entire non-cue block until blank line
+            li += 1
+            while li < lines.len && lines[li].len > 0 { li += 1 }
+            ->
+        }
+        arrow := hcore.br_index_of(ln, "-->", 0)
+        if arrow > 0 {
+            lhs := strings.trim_space(&(*ln)[0:arrow])
+            rhs := strings.trim_space(&(*ln)[arrow + 3 : (*ln).len])
+            st_ms := br_media_vtt_parse_ts_ms(&lhs)
+            en_ms := br_media_vtt_parse_ts_ms(&rhs)
+            li += 1
+            $txt := ""
+            while li < lines.len && lines[li].len > 0 {
+                clean := br_media_vtt_clean_cue_line(&lines[li])
+                if clean.len > 0 {
+                    if txt.len > 0 { txt = txt + " " }
+                    txt = txt + clean
+                }
+                li += 1
+            }
+            if st_ms >= 0 && en_ms > st_ms && txt.len > 0 {
+                cues.push(container.SubtitleCue{start_ms: st_ms, end_ms: en_ms, text: txt})
+            }
+        } else {
+            li += 1
+        }
+    }
+    << cues
+}
+
+fn br_media_utf8_next_cp(s &string, pos $&int) int {
+    if *pos >= (*s).len { << 0 }
+    b0 := int((*s)[*pos]) & 255
+    if b0 < 128 {
+        *pos += 1
+        << b0
+    }
+    if (b0 & 0xE0) == 0xC0 && *pos + 1 < (*s).len {
+        b1 := int((*s)[*pos + 1]) & 255
+        *pos += 2
+        << ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+    }
+    if (b0 & 0xF0) == 0xE0 && *pos + 2 < (*s).len {
+        b1 := int((*s)[*pos + 1]) & 255
+        b2 := int((*s)[*pos + 2]) & 255
+        *pos += 3
+        << ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+    }
+    if (b0 & 0xF8) == 0xF0 && *pos + 3 < (*s).len {
+        b1 := int((*s)[*pos + 1]) & 255
+        b2 := int((*s)[*pos + 2]) & 255
+        b3 := int((*s)[*pos + 3]) & 255
+        *pos += 4
+        << ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+    }
+    *pos += 1
+    << 0xFFFD
+}
+
+fn br_media_blend_rgb_cov(pix $&[]u32, w int, h int, x int, y int, col u32, cov int) {
+    if x < 0 || y < 0 || x >= w || y >= h || cov <= 0 { << }
+    idx := y * w + x
+    if idx < 0 || idx >= pix.len { << }
+    pix[idx] = br_media_blend_px(pix[idx], col, cov)
+}
+
+fn br_media_draw_subtitles_ttf(
+    pix $&[]u32, w int, h int, txt &string, cy_bottom int,
+    fs &font.FontStack, atl $&font.GlyphAtlas
+) {
+    sz := 12.0
+    $cps := []int{}
+    $advs := []f64{}
+    $tot_w := 0.0
+    $p := 0
+    max_w := f64(hcore.aq_max_i(32, w - 28))
+    while p < (*txt).len {
+        cp := br_media_utf8_next_cp(txt, $&p)
+        if cp < 32 { -> }
+        ent := atl.get_codepoint(fs, cp, sz) >>> (err) {
+            _ := err
+            <-
+        }
+        if tot_w + ent.advance_x > max_w { <- }
+        cps.push(cp)
+        advs.push(ent.advance_x)
+        tot_w += ent.advance_x
+    }
+    if cps.len == 0 { << }
+    pill_w := hcore.aq_min_i(w - 8, int(math.ceil(tot_w)) + 14)
+    pill_h := 18
+    cx := hcore.aq_max_i(4, (w - pill_w) / 2)
+    cy := hcore.aq_max_i(4, cy_bottom - pill_h)
+    br_media_fill_box(pix, w, h, cx, cy, pill_w, pill_h, u32(0xFF020617), 215)
+    $pen_x := f64(cx + 7)
+    base_y := cy + 13
+    for ci in 0:cps.len {
+        cp := cps[ci]
+        ent := atl.get_codepoint(fs, cp, sz) >>> (err) {
+            _ := err
+            ->
+        }
+        if ent.has_ink && ent.w > 0 && ent.h > 0 &&
+           ent.x >= 0 && ent.y >= 0 && ent.x + ent.w <= atl.width && ent.y + ent.h <= atl.height &&
+           atl.pixels.len >= atl.width * atl.height {
+            gx0 := int(pen_x + 0.5) + ent.offset_x
+            gy0 := base_y + ent.offset_y
+            for gy in 0:ent.h {
+                row_a := (ent.y + gy) * atl.width + ent.x
+                for gx in 0:ent.w {
+                    cov := int(atl.pixels[row_a + gx]) & 255
+                    if cov > 0 {
+                        br_media_blend_rgb_cov(pix, w, h, gx0 + gx, gy0 + gy, u32(0xFFF8FAFC), cov)
+                    }
+                }
+            }
+        }
+        pen_x += advs[ci]
+    }
+}
+
 pub fn br_media_render_rgba(mp &JsMediaPlayer, w_in int, h_in int) []u32 {
     w := hcore.aq_max_i(32, w_in)
     h := hcore.aq_max_i(24, h_in)
@@ -907,26 +1193,55 @@ pub fn br_media_render_rgba(mp &JsMediaPlayer, w_in int, h_in int) []u32 {
         py = py + 1
     }
 
-    // Active WebVTT/SRT subtitle cue overlay
+    // Active WebVTT/SRT subtitle cues overlay (multi-cue, UTF-8 safe + TTF when initialized)
     if mp.is_video && mp.subtitles.len > 0 {
         $cue_txt := ""
         $ci := 0
         while ci < mp.subtitles.len {
             if mp.current_time_ms >= mp.subtitles[ci].start_ms && mp.current_time_ms < mp.subtitles[ci].end_ms {
-                cue_txt = mp.subtitles[ci].text + ""
-                <-
+                ct := strings.trim_space(&mp.subtitles[ci].text)
+                if ct.len > 0 {
+                    if cue_txt.len > 0 { cue_txt = cue_txt + " | " }
+                    cue_txt = cue_txt + ct
+                }
             }
-            ci = ci + 1
+            ci += 1
         }
         if cue_txt.len > 0 {
-            max_chars := hcore.aq_max_i(8, (w - 24) / 4)
-            $disp := cue_txt + ""
-            if disp.len > max_chars { disp = disp[0:max_chars] }
-            cw := disp.len * 4 + 10
-            cx := hcore.aq_max_i(4, (w - cw) / 2)
-            cy := hcore.aq_max_i(4, h - hcore.aq_sel_i(mp.controls, 54, 18))
-            br_media_fill_box($&pix, w, h, cx, cy, cw, 11, u32(0xFF020617), 210)
-            br_media_draw_text($&pix, w, h, cx + 5, cy + 3, &disp, u32(0xFFF8FAFC))
+            $fu := usize(0)
+            $au := usize(0)
+            slot_base := hplat.aq_svg_font_slot_base()
+            if slot_base != usize(0) {
+                unsafe {
+                    fu = usize(*(slot_base as *raw u64))
+                    au = usize(*((slot_base + usize(8)) as *raw u64))
+                }
+            }
+            sub_bottom := hcore.aq_max_i(16, h - hcore.aq_sel_i(mp.controls, 42, 8))
+            if fu != usize(0) && au != usize(0) {
+                unsafe {
+                    fs_p := (fu as *raw font.FontStack) as &font.FontStack
+                    atl_p := (au as *raw font.GlyphAtlas) as $&font.GlyphAtlas
+                    br_media_draw_subtitles_ttf($&pix, w, h, &cue_txt, sub_bottom, fs_p, atl_p)
+                }
+            } else {
+                // Headless ASCII 3x5 fallback trimmed strictly at UTF-8 codepoint boundary
+                max_chars := hcore.aq_max_i(8, (w - 24) / 4)
+                $disp := ""
+                $n_cp := 0
+                $p := 0
+                while p < cue_txt.len && n_cp < max_chars {
+                    old_p := p
+                    _ := br_media_utf8_next_cp(&cue_txt, $&p)
+                    disp.push_str(cue_txt[old_p:p])
+                    n_cp += 1
+                }
+                cw := n_cp * 4 + 10
+                cx := hcore.aq_max_i(4, (w - cw) / 2)
+                cy := hcore.aq_max_i(4, h - hcore.aq_sel_i(mp.controls, 54, 18))
+                br_media_fill_box($&pix, w, h, cx, cy, cw, 11, u32(0xFF020617), 210)
+                br_media_draw_text($&pix, w, h, cx + 5, cy + 3, &disp, u32(0xFFF8FAFC))
+            }
         }
     }
 
@@ -1142,19 +1457,76 @@ pub fn aq_sel_f64(cond bool, a f64, b f64) f64 {
     << b
 }
 
-pub fn br_media_parse_hls_first_segment(m3u8 &string, base_url &string) string {
+pub fn br_media_parse_hls_playlist(m3u8 &string, base_url &string) BrHlsPlaylist {
+    $pl := empty_hls_playlist()
+    pl.base_url = *base_url + ""
     $pos := 0
+    $expect_variant := false
+    $next_dur := 0.0
+    $have_dur := false
     while pos < (*m3u8).len {
         nl := hcore.br_index_of(m3u8, "\n", pos)
         $end := (*m3u8).len
         if nl >= 0 { end = nl }
         ln := strings.trim_space(&(*m3u8)[pos:end])
-        if ln.len > 0 && (int(ln[0]) & 255) != 35 {
-            << hcore.br_resolve_url(base_url, &ln)
-        }
         pos = end + 1
+        if ln.len == 0 { -> }
+        if (int(ln[0]) & 255) == 35 {
+            if hcore.aq_starts_with(&ln, "#EXT-X-STREAM-INF:") {
+                expect_variant = true
+            } else if hcore.aq_starts_with(&ln, "#EXTINF:") {
+                rest := ln[8:ln.len]
+                comma := hcore.br_index_of(&rest, ",", 0)
+                dur_s := hcore.aq_sel_s(comma >= 0, rest[0:comma], rest)
+                next_dur = hcore.br_css_parse_f64(&dur_s)
+                if next_dur < 0.0 || math.is_nan(next_dur) { next_dur = 0.0 }
+                have_dur = true
+            }
+            ->
+        }
+        resolved := hcore.br_resolve_url(base_url, &ln)
+        if expect_variant {
+            pl.is_master = true
+            if pl.variant_url.len == 0 { pl.variant_url = resolved }
+            expect_variant = false
+        } else {
+            pl.seg_urls.push(resolved)
+            d := hcore.aq_sel_f(have_dur, next_dur, 0.0)
+            pl.seg_durs.push(d)
+            pl.total_dur += d
+            next_dur = 0.0
+            have_dur = false
+        }
     }
+    << pl
+}
+
+pub fn br_media_parse_hls_first_segment(m3u8 &string, base_url &string) string {
+    pl := br_media_parse_hls_playlist(m3u8, base_url)
+    if pl.is_master && pl.variant_url.len > 0 { << pl.variant_url }
+    if pl.seg_urls.len > 0 { << pl.seg_urls[0] }
     << ""
+}
+
+pub fn br_media_load_hls_next_segment(mp $&JsMediaPlayer, raw &string) bool {
+    mp.hls_need_next = false
+    mp.hls_next_url = ""
+    if mp.hls_pl.cur_seg + 1 >= mp.hls_pl.seg_urls.len { << false }
+    if mp.hls_pl.cur_seg < mp.hls_pl.seg_durs.len {
+        mp.hls_seg_base_ms += int(mp.hls_pl.seg_durs[mp.hls_pl.cur_seg] * 1000.0 + 0.5)
+    } else if mp.duration_ms > 0 {
+        mp.hls_seg_base_ms += mp.duration_ms
+    }
+    mp.hls_pl.cur_seg += 1
+    was_paused := mp.paused
+    ok := br_media_load_string(mp, raw, "")
+    if ok {
+        mp.paused = was_paused
+        mp.ended = false
+        mp.current_time_ms = 0
+        mp.audio_cursor = 0
+    }
+    << ok
 }
 
 pub fn br_media_needs_host_transcode(mp &JsMediaPlayer) bool {
@@ -1204,6 +1576,9 @@ fn br_media_base_container_kind(base_m &string) int {
        *base_m == "audio/mpeg" || *base_m == "audio/mp3" || *base_m == "audio/ogg" ||
        *base_m == "audio/flac" || *base_m == "audio/aac" || *base_m == "audio/x-aac" {
         << 4
+    }
+    if *base_m == "application/vnd.apple.mpegurl" || *base_m == "application/x-mpegurl" || *base_m == "audio/mpegurl" {
+        << 5
     }
     << 0
 }
@@ -1255,7 +1630,7 @@ pub fn br_media_is_type_supported(mime_in &string) bool {
         << n_tok > 0
     }
 
-    if ckind == 1 || ckind == 2 { << true }
+    if ckind == 1 || ckind == 2 || ckind == 5 { << true }
     if base_m == "video/mp4" { << (vc & (1 | 2 | 4)) != 0 }
     if base_m == "video/webm" { << (vc & (4 | 256 | 1024)) != 0 }
     if base_m == "video/ogg" { << false }

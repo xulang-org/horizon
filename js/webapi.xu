@@ -2646,6 +2646,10 @@ fn js_call_native_dom_a(vm $&JsVm, meth string, aux int, args &[]JsVal, handled 
                 js_obj_set(vm, ctx, "textAlign", jv_str("left"))
                 js_obj_set(vm, ctx, "textBaseline", jv_str("alphabetic"))
                 js_obj_set(vm, ctx, "globalAlpha", jv_num(1.0))
+                js_obj_set(vm, ctx, "shadowBlur", jv_num(0.0))
+                js_obj_set(vm, ctx, "shadowColor", jv_str("rgba(0, 0, 0, 0)"))
+                js_obj_set(vm, ctx, "shadowOffsetX", jv_num(0.0))
+                js_obj_set(vm, ctx, "shadowOffsetY", jv_num(0.0))
                 js_obj_set(vm, ctx, "fillRect", jv_native("ctx.fillRect", ctx))
                 js_obj_set(vm, ctx, "strokeRect", jv_native("ctx.strokeRect", ctx))
                 js_obj_set(vm, ctx, "clearRect", jv_native("ctx.clearRect", ctx))
@@ -2675,7 +2679,7 @@ fn js_call_native_dom_a(vm $&JsVm, meth string, aux int, args &[]JsVal, handled 
                 js_obj_set(vm, ctx, "putImageData", jv_native("ctx.putImageData", ctx))
                 js_obj_set(vm, ctx, "createLinearGradient", jv_native("ctx.gradient", 0))
                 js_obj_set(vm, ctx, "createRadialGradient", jv_native("ctx.grad_rad", 0))
-                js_obj_set(vm, ctx, "createPattern", jv_native("Event", 0))
+                js_obj_set(vm, ctx, "createPattern", jv_native("ctx.createPattern", ctx))
                 js_obj_set(vm, ctx, "bezierCurveTo", jv_native("ctx.bezierCurveTo", ctx))
                 js_obj_set(vm, ctx, "quadraticCurveTo", jv_native("ctx.quadraticCurveTo", ctx))
                 js_obj_set(vm, ctx, "arcTo", jv_native("ctx.arcTo", ctx))
@@ -3006,6 +3010,7 @@ fn js_call_native_dom_b(vm $&JsVm, meth string, aux int, args &[]JsVal, handled 
                 }
                 vm.media_players[midx].paused = false
                 vm.media_players[midx].ended = false
+                vm.media_players[midx].was_playing = true
                 vm.media_players[midx].dirty = true
                 _ := hmedia.br_media_tick($&vm.media_players[midx], 20)
                 _ := js_dispatch_event(vm, aux, "play", "")
@@ -3020,6 +3025,7 @@ fn js_call_native_dom_b(vm $&JsVm, meth string, aux int, args &[]JsVal, handled 
             midx := js_media_ensure(vm, aux)
             if midx >= 0 {
                 vm.media_players[midx].paused = true
+                vm.media_players[midx].was_playing = false
                 vm.media_players[midx].dirty = true
                 _ := js_dispatch_event(vm, aux, "pause", "")
                 vm.dom.dirty = true
@@ -3343,7 +3349,7 @@ fn js_call_native_web_env(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&bool)
        *nm == "ctx.isPointInPath" ||
        *nm == "ctx.fill" || *nm == "ctx.stroke" ||
        *nm == "ctx.fillText" || *nm == "ctx.strokeText" ||
-       *nm == "ctx.getImageData" || *nm == "ctx.putImageData" {
+       *nm == "ctx.getImageData" || *nm == "ctx.putImageData" || *nm == "ctx.createPattern" {
         << js_canvas_dispatch(vm, nm, aux, args)
     }
     if *nm == "ctx.measureText" {
@@ -3370,16 +3376,7 @@ fn js_call_native_web_env(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&bool)
         << jv_obj(mo)
     }
     if *nm == "ctx.createImageData" {
-        w := hcore.aq_clamp_i(js_arg_int(args, 0, 1), 1, 256)
-        h := hcore.aq_clamp_i(js_arg_int(args, 1, 1), 1, 256)
-        $data := []JsVal{}
-        n_px := hcore.aq_min_i(w * h, 4096)
-        for pi in 0:(n_px * 4) { data.push(jv_num(0.0)) }
-        io := js_new_obj(vm, -1)
-        js_obj_set(vm, io, "width", jv_num(f64(w)))
-        js_obj_set(vm, io, "height", jv_num(f64(h)))
-        js_obj_set(vm, io, "data", jv_arr(js_new_arr(vm, data)))
-        << jv_obj(io)
+        << js_canvas_dispatch(vm, nm, aux, args)
     }
 
     // CSSOM & Computed Style & Selection
@@ -3814,6 +3811,9 @@ fn js_call_native_web_env(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&bool)
         << js_structured_clone(vm, &args[0], 0)
     }
 
+    if *nm == "ImageData" {
+        << js_canvas_ctor_image_data(vm, args)
+    }
     // TextEncoder / TextDecoder / URLSearchParams
     if *nm == "TextEncoder" {
         te := js_new_obj(vm, -1)
@@ -4923,7 +4923,8 @@ fn js_call_native_fetch_buf(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
         if args.len == 0 || args[0].kind == JS_NUM || args[0].kind == JS_UNDEF {
             $n := 0
             if args.len >= 1 && args[0].kind == JS_NUM { n = int(args[0].n) }
-            if n < 0 || n > 65536 { << js_throw_error(vm, "RangeError", "Invalid typed array length") }
+            max_ta_bytes := hcore.aq_sel_i(xu_target_os() == 6, 4194304, 67108864)
+            if n < 0 || n > max_ta_bytes / es { << js_throw_error(vm, "RangeError", "Invalid typed array length") }
             << js_make_ta_alloc(vm, tk, n)
         }
         if args[0].kind == JS_OBJ && args[0].id >= 0 && args[0].id < vm.objs.len && js_obj_get(vm, args[0].id, &"__buf_id").kind == JS_NUM {
@@ -5932,7 +5933,11 @@ fn js_call_native_collections(vm $&JsVm, fn_v &JsVal, this_v &JsVal, args &[]JsV
     if *nm == "Response" {
         $r_body := ""
         if args.len >= 1 && args[0].kind != JS_UNDEF && args[0].kind != JS_NULL {
-            r_body = js_to_str(vm, &args[0])
+            if args[0].kind == JS_TYPED_ARR || (args[0].kind == JS_OBJ && args[0].id >= 0 && js_obj_get(vm, args[0].id, &"__buf_id").kind == JS_NUM) {
+                r_body = js_extract_wasm_bytes(vm, &args[0], 0)
+            } else {
+                r_body = js_to_str(vm, &args[0])
+            }
         }
         $r_status := 200
         $r_st_txt := ""
@@ -6767,107 +6772,344 @@ fn js_call_native_web_ctors(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
     }
 
     // WebAssembly JS API
-    if *nm == "wasm.export" {
+    if *nm == "wasm.export" || *nm == "wasm.func" {
         iid := aux
-        ename := fn_v.extra + ""
         if iid < 0 || iid >= vm.wasm_insts.len || iid >= vm.wasm_inst_mods.len {
             vm.sig = JS_SIG_THROW
-            vm.sig_val = jv_str("WebAssembly: invalid instance")
+            vm.sig_val = js_make_error(vm, "RuntimeError", "WebAssembly: invalid instance")
             << jv_undef()
         }
         mid := vm.wasm_inst_mods[iid]
-        $wargs := []hwasm.WasmVal{}
-        $ft_idx := -1
-        for ei in 0:vm.wasm_mods[mid].exports.len {
-            if vm.wasm_mods[mid].exports[ei].kind == 0 && vm.wasm_mods[mid].exports[ei].name == ename {
-                fidx := vm.wasm_mods[mid].exports[ei].idx - vm.wasm_mods[mid].num_imported_funcs
-                if fidx >= 0 && fidx < vm.wasm_mods[mid].func_types.len {
-                    ft_idx = vm.wasm_mods[mid].func_types[fidx]
+        $fidx := -1
+        $ename := ""
+        if *nm == "wasm.func" {
+            fidx = fn_v.id
+        } else {
+            ename = fn_v.extra + ""
+            for ei in 0:vm.wasm_mods[mid].exports.len {
+                if vm.wasm_mods[mid].exports[ei].kind == 0 && vm.wasm_mods[mid].exports[ei].name == ename {
+                    fidx = vm.wasm_mods[mid].exports[ei].idx
+                    <-
                 }
-                <-
             }
         }
+        if fidx < 0 {
+            vm.sig = JS_SIG_THROW
+            vm.sig_val = js_make_error(vm, "RuntimeError", "WebAssembly: export not found: " + ename)
+            << jv_undef()
+        }
+        ft_idx := hwasm.wasm_func_type_idx(&vm.wasm_mods[mid], fidx)
+        $wargs := []hwasm.WasmVal{}
         if ft_idx >= 0 && ft_idx < vm.wasm_mods[mid].types.len {
             np := vm.wasm_mods[mid].types[ft_idx].params.len
             for pi in 0:np {
                 pt := vm.wasm_mods[mid].types[ft_idx].params[pi]
-                $dv := 0.0
-                if pi < args.len { dv = js_to_num(&args[pi]) }
-                if pt == hwasm.WASM_T_I32 || pt == hwasm.WASM_T_I64 {
-                    wargs.push(hwasm.WasmVal{kind: pt, iv: i64(dv), fv: 0.0})
-                } else {
-                    wargs.push(hwasm.WasmVal{kind: pt, iv: 0, fv: dv})
-                }
+                $av := jv_undef()
+                if pi < args.len { av = jv_clone(&args[pi]) }
+                $ok_a := true
+                wv := js_wasm_val_from_js(vm, pt, &av, $&ok_a)
+                if !ok_a { << jv_undef() }
+                wargs.push(wv)
             }
         } else {
             for ai in 0:args.len {
-                wargs.push(hwasm.WasmVal{kind: hwasm.WASM_T_I32, iv: i64(js_to_num(&args[ai])), fv: 0.0})
+                wargs.push(hwasm.WasmVal{kind: hwasm.WASM_T_I32, iv: js_to_i32(&args[ai]), fv: 0.0})
             }
         }
-        $wi := hwasm.wasm_instance_empty()
-        hwasm.wasm_swap_instance($&vm.wasm_insts[iid], $&wi)
-        rep := hwasm.wasm_call_export($&vm.wasm_mods[mid], $&wi, ename, &wargs)
-        hwasm.wasm_swap_instance($&vm.wasm_insts[iid], $&wi)
-        if !rep.ok {
-            vm.sig = JS_SIG_THROW
-            vm.sig_val = jv_str(rep.err + "")
-            << jv_undef()
-        }
-        if rep.results.len == 0 { << jv_undef() }
-        r0 := rep.results[0]
-        if r0.kind == hwasm.WASM_T_I32 || r0.kind == hwasm.WASM_T_I64 {
-            << jv_num(f64(r0.iv))
-        }
-        << jv_num(r0.fv)
+        << js_wasm_run_trampoline(vm, mid, iid, fidx, &wargs, *nm == "wasm.export", &ename)
     }
-    if *nm == "WebAssembly.validate" && args.len >= 1 {
+    if *nm == "wasm.mem.grow" {
+        if args.len < 1 { << js_throw_error(vm, "TypeError", "Memory.grow requires delta argument") }
+        delta := js_to_num(&args[0])
+        if delta != delta || delta < 0.0 || delta > 65536.0 {
+            << js_throw_error(vm, "RangeError", "WebAssembly.Memory.grow: invalid delta")
+        }
+        old_p := js_wasm_mem_grow_idx(vm, aux, int(delta))
+        if old_p < 0 {
+            << js_throw_error(vm, "RangeError", "WebAssembly.Memory.grow: failed to grow memory")
+        }
+        << jv_num(f64(old_p))
+    }
+    if *nm == "wasm.tbl.get" {
+        if aux < 0 || aux >= vm.wasm_tables.len { << jv_undef() }
+        if args.len < 1 { << js_throw_error(vm, "RangeError", "WebAssembly.Table.get: missing index") }
+        idx := int(js_to_num(&args[0]))
+        if idx < 0 || idx >= vm.wasm_tables[aux].entries.len {
+            << js_throw_error(vm, "RangeError", "WebAssembly.Table.get: index out of range")
+        }
+        << jv_clone(&vm.wasm_tables[aux].entries[idx])
+    }
+    if *nm == "wasm.tbl.set" {
+        if aux < 0 || aux >= vm.wasm_tables.len { << jv_undef() }
+        if args.len < 1 { << js_throw_error(vm, "RangeError", "WebAssembly.Table.set: missing index") }
+        idx := int(js_to_num(&args[0]))
+        if idx < 0 || idx >= vm.wasm_tables[aux].entries.len {
+            << js_throw_error(vm, "RangeError", "WebAssembly.Table.set: index out of range")
+        }
+        $sv := jv_null()
+        if args.len >= 2 { sv = jv_clone(&args[1]) }
+        vm.wasm_tables[aux].entries[idx] = jv_clone(&sv)
+        $target_fidx := -1
+        $fn_iid := -1
+        if sv.kind == JS_NATIVE && sv.s == "wasm.export" {
+            fn_iid = sv.aux
+            if fn_iid >= 0 && fn_iid < vm.wasm_inst_mods.len {
+                fmid := vm.wasm_inst_mods[fn_iid]
+                for ei in 0:vm.wasm_mods[fmid].exports.len {
+                    if vm.wasm_mods[fmid].exports[ei].kind == 0 && vm.wasm_mods[fmid].exports[ei].name == sv.extra {
+                        target_fidx = vm.wasm_mods[fmid].exports[ei].idx
+                        <-
+                    }
+                }
+            }
+        } else if sv.kind == JS_NATIVE && sv.s == "wasm.func" {
+            fn_iid = sv.aux
+            target_fidx = sv.id
+        }
+        for li in 0:vm.wasm_tables[aux].inst_ids.len {
+            tiid := vm.wasm_tables[aux].inst_ids[li]
+            if tiid >= 0 && tiid < vm.wasm_insts.len && idx < vm.wasm_insts[tiid].table.len {
+                if sv.kind == JS_NULL || sv.kind == JS_UNDEF {
+                    vm.wasm_insts[tiid].table[idx] = -1
+                } else if fn_iid == tiid && target_fidx >= 0 {
+                    vm.wasm_insts[tiid].table[idx] = target_fidx
+                }
+            }
+        }
+        << jv_undef()
+    }
+    if *nm == "wasm.tbl.grow" {
+        if aux < 0 || aux >= vm.wasm_tables.len { << jv_num(-1.0) }
+        if args.len < 1 { << js_throw_error(vm, "TypeError", "WebAssembly.Table.grow: missing delta") }
+        delta := int(js_to_num(&args[0]))
+        old_len := vm.wasm_tables[aux].entries.len
+        new_len := old_len + delta
+        eff_max := hcore.aq_sel_i(vm.wasm_tables[aux].max_len >= 0, hcore.aq_min_i(65536, vm.wasm_tables[aux].max_len), 65536)
+        if delta < 0 || new_len > eff_max {
+            << js_throw_error(vm, "RangeError", "WebAssembly.Table.grow: failed to grow table")
+        }
+        $fill_v := jv_null()
+        if args.len >= 2 { fill_v = jv_clone(&args[1]) }
+        for _ in 0:delta {
+            vm.wasm_tables[aux].entries.push(jv_clone(&fill_v))
+        }
+        for li in 0:vm.wasm_tables[aux].inst_ids.len {
+            tiid := vm.wasm_tables[aux].inst_ids[li]
+            if tiid >= 0 && tiid < vm.wasm_insts.len {
+                for _ in 0:delta { vm.wasm_insts[tiid].table.push(-1) }
+            }
+        }
+        << jv_num(f64(old_len))
+    }
+    if *nm == "wasm.glob.valueOf" {
+        << js_wasm_global_get_val(vm, aux)
+    }
+    if *nm == "WebAssembly.Module.exports" {
+        if args.len < 1 || args[0].kind != JS_OBJ || js_obj_get(vm, args[0].id, &"__ctor").s != "WebAssembly.Module" {
+            << js_throw_error(vm, "TypeError", "WebAssembly.Module.exports requires a WebAssembly.Module")
+        }
+        mid := int(js_obj_get(vm, args[0].id, &"__mid").n)
+        if mid < 0 || mid >= vm.wasm_mods.len { << jv_arr(js_new_arr(vm, []JsVal{})) }
+        $items := []JsVal{}
+        for ei in 0:vm.wasm_mods[mid].exports.len {
+            ex := &vm.wasm_mods[mid].exports[ei]
+            eo := js_new_obj(vm, -1)
+            js_obj_set(vm, eo, "name", jv_str(ex.name + ""))
+            $kstr := "function"
+            if ex.kind == 1 { kstr = "table" }
+            else if ex.kind == 2 { kstr = "memory" }
+            else if ex.kind == 3 { kstr = "global" }
+            js_obj_set(vm, eo, "kind", jv_str(kstr))
+            items.push(jv_obj(eo))
+        }
+        << jv_arr(js_new_arr(vm, items))
+    }
+    if *nm == "WebAssembly.Module.imports" {
+        if args.len < 1 || args[0].kind != JS_OBJ || js_obj_get(vm, args[0].id, &"__ctor").s != "WebAssembly.Module" {
+            << js_throw_error(vm, "TypeError", "WebAssembly.Module.imports requires a WebAssembly.Module")
+        }
+        mid := int(js_obj_get(vm, args[0].id, &"__mid").n)
+        if mid < 0 || mid >= vm.wasm_mods.len { << jv_arr(js_new_arr(vm, []JsVal{})) }
+        $items := []JsVal{}
+        for ii in 0:vm.wasm_mods[mid].imports.len {
+            im := &vm.wasm_mods[mid].imports[ii]
+            io := js_new_obj(vm, -1)
+            js_obj_set(vm, io, "module", jv_str(im.mod_name + ""))
+            js_obj_set(vm, io, "name", jv_str(im.field_name + ""))
+            $kstr := "function"
+            if im.kind == 1 { kstr = "table" }
+            else if im.kind == 2 { kstr = "memory" }
+            else if im.kind == 3 { kstr = "global" }
+            js_obj_set(vm, io, "kind", jv_str(kstr))
+            items.push(jv_obj(io))
+        }
+        << jv_arr(js_new_arr(vm, items))
+    }
+    if *nm == "WebAssembly.Module.customSections" {
+        if args.len < 2 || args[0].kind != JS_OBJ || js_obj_get(vm, args[0].id, &"__ctor").s != "WebAssembly.Module" {
+            << js_throw_error(vm, "TypeError", "WebAssembly.Module.customSections requires a WebAssembly.Module")
+        }
+        mid := int(js_obj_get(vm, args[0].id, &"__mid").n)
+        sname := js_to_str(vm, &args[1])
+        if mid < 0 || mid >= vm.wasm_mods.len { << jv_arr(js_new_arr(vm, []JsVal{})) }
+        $items := []JsVal{}
+        for ci in 0:vm.wasm_mods[mid].custom_names.len {
+            if vm.wasm_mods[mid].custom_names[ci] == sname && ci < vm.wasm_mods[mid].custom_starts.len && ci < vm.wasm_mods[mid].custom_lens.len {
+                st := vm.wasm_mods[mid].custom_starts[ci]
+                cl := vm.wasm_mods[mid].custom_lens[ci]
+                $bs := []u8{}
+                if st >= 0 && cl >= 0 && st + cl <= vm.wasm_mods[mid].raw.len {
+                    bs.reserve(cl)
+                    for bi in 0:cl { bs.push(u8(vm.wasm_mods[mid].raw[st + bi] & 255)) }
+                }
+                items.push(js_make_ab_obj_bytes(vm, bs))
+            }
+        }
+        << jv_arr(js_new_arr(vm, items))
+    }
+    if *nm == "WebAssembly.validate" {
+        if args.len < 1 { << jv_bool(false) }
         raw := js_extract_wasm_bytes(vm, &args[0], 0)
         if !hwasm.wasm_is_binary(&raw) { << jv_bool(false) }
         m := hwasm.wasm_decode_module(&raw)
         << jv_bool(m.ok)
     }
-    if *nm == "WebAssembly.compileStreaming" {
+    if *nm == "wstream.rej_cont" {
+        if aux >= 0 && aux < vm.objs.len {
+            opid := int(js_obj_get(vm, aux, &"__out_p").n)
+            $rval := jv_undef()
+            if args.len >= 1 { rval = jv_clone(&args[0]) }
+            js_promise_settle(vm, opid, true, rval)
+        }
+        << jv_undef()
+    }
+    if *nm == "wstream.resp_ok" {
+        if aux >= 0 && aux < vm.objs.len {
+            opid := int(js_obj_get(vm, aux, &"__out_p").n)
+            is_inst := js_obj_get(vm, aux, &"__is_inst").b
+            has_imp := js_obj_get(vm, aux, &"__has_imp").b
+            imp_v := js_obj_get(vm, aux, &"__imp")
+            $src_v := jv_undef()
+            if args.len >= 1 { src_v = jv_clone(&args[0]) }
+            $raw := ""
+            $lazy_cs := ""
+            $bad_status := false
+            $st_code := 200
+            if src_v.kind == JS_OBJ && src_v.id >= 0 && src_v.id < vm.objs.len {
+                ok_v := js_obj_get(vm, src_v.id, &"ok")
+                st_v := js_obj_get(vm, src_v.id, &"status")
+                if ok_v.kind == JS_BOOL && !ok_v.b {
+                    bad_status = true
+                    if st_v.kind == JS_NUM { st_code = int(st_v.n) }
+                } else if st_v.kind == JS_NUM && (int(st_v.n) < 200 || int(st_v.n) >= 300) {
+                    bad_status = true
+                    st_code = int(st_v.n)
+                }
+                lw_cs := js_obj_get(vm, src_v.id, &"__lazy_wasm_url")
+                if lw_cs.kind == JS_STR && lw_cs.s.len > 0 { lazy_cs = lw_cs.s + "" }
+                bv := js_obj_get(vm, src_v.id, &"__body")
+                if bv.kind == JS_STR { raw = bv.s + "" }
+                else { raw = js_extract_wasm_bytes(vm, &src_v, 0) }
+            } else {
+                raw = js_extract_wasm_bytes(vm, &src_v, 0)
+            }
+            if bad_status {
+                js_promise_settle(vm, opid, true, js_make_error(vm, "TypeError", "WebAssembly streaming: HTTP error status " + str(st_code)))
+                << jv_undef()
+            }
+            if raw.len == 0 && lazy_cs.len > 0 && !is_inst {
+                mo_l := js_new_obj(vm, -1)
+                js_obj_set(vm, mo_l, "__ctor", jv_str("WebAssembly.Module"))
+                js_obj_set(vm, mo_l, "__mid", jv_num(-1.0))
+                js_obj_set(vm, mo_l, "__lazy_wasm_url", jv_str(lazy_cs))
+                js_promise_settle(vm, opid, false, jv_obj(mo_l))
+                << jv_undef()
+            }
+            $merr := ""
+            if raw.len == 0 && lazy_cs.len > 0 {
+                lmid := js_wasm_fetch_and_wrap_url(vm, &lazy_cs, $&merr)
+                if lmid < 0 {
+                    js_promise_settle(vm, opid, true, js_make_error(vm, "CompileError", merr))
+                    << jv_undef()
+                }
+                mo_lf := js_new_obj(vm, -1)
+                js_obj_set(vm, mo_lf, "__ctor", jv_str("WebAssembly.Module"))
+                js_obj_set(vm, mo_lf, "__mid", jv_num(f64(lmid)))
+                $ek := ""
+                $ierr := ""
+                io := js_wasm_wrap_instance_ex(vm, lmid, has_imp, &imp_v, $&ek, $&ierr)
+                if io < 0 {
+                    js_promise_settle(vm, opid, true, js_make_error(vm, ek, ierr))
+                    << jv_undef()
+                }
+                pair := js_new_obj(vm, -1)
+                js_obj_set(vm, pair, "module", jv_obj(mo_lf))
+                js_obj_set(vm, pair, "instance", jv_obj(io))
+                js_promise_settle(vm, opid, false, jv_obj(pair))
+                << jv_undef()
+            }
+            mo := js_wasm_wrap_module(vm, &raw, $&merr)
+            if mo < 0 {
+                js_promise_settle(vm, opid, true, js_make_error(vm, "CompileError", merr))
+                << jv_undef()
+            }
+            if !is_inst {
+                js_promise_settle(vm, opid, false, jv_obj(mo))
+                << jv_undef()
+            }
+            mid := int(js_obj_get(vm, mo, &"__mid").n)
+            $ek := ""
+            $ierr := ""
+            io := js_wasm_wrap_instance_ex(vm, mid, has_imp, &imp_v, $&ek, $&ierr)
+            if io < 0 {
+                js_promise_settle(vm, opid, true, js_make_error(vm, ek, ierr))
+                << jv_undef()
+            }
+            pair := js_new_obj(vm, -1)
+            js_obj_set(vm, pair, "module", jv_obj(mo))
+            js_obj_set(vm, pair, "instance", jv_obj(io))
+            js_promise_settle(vm, opid, false, jv_obj(pair))
+        }
+        << jv_undef()
+    }
+    if *nm == "WebAssembly.compileStreaming" || *nm == "WebAssembly.instantiateStreaming" {
+        is_inst := *nm == "WebAssembly.instantiateStreaming"
         p := js_make_promise(vm)
         if args.len < 1 {
-            js_promise_settle(vm, p, true, jv_str("WebAssembly.compileStreaming: missing response"))
+            js_promise_settle(vm, p, true, js_make_error(vm, "TypeError", *nm + ": missing response"))
             << jv_obj(p)
         }
-        $src_v := jv_clone(&args[0])
+        ctx_o := js_new_obj(vm, -1)
+        js_obj_set(vm, ctx_o, "__out_p", jv_num(f64(p)))
+        js_obj_set(vm, ctx_o, "__is_inst", jv_bool(is_inst))
+        has_imp := is_inst && args.len >= 2 && args[1].kind != JS_UNDEF
+        js_obj_set(vm, ctx_o, "__has_imp", jv_bool(has_imp))
+        if has_imp { js_obj_set(vm, ctx_o, "__imp", jv_clone(&args[1])) }
+        else { js_obj_set(vm, ctx_o, "__imp", jv_undef()) }
+
+        src_v := &args[0]
         if src_v.kind == JS_OBJ && src_v.id >= 0 && js_obj_get(vm, src_v.id, &"__ctor").s == "Promise" {
-            if int(js_obj_get(vm, src_v.id, &"__state").n) == 1 {
-                src_v = js_obj_get(vm, src_v.id, &"__val")
+            pst := int(js_obj_get(vm, src_v.id, &"__state").n)
+            if pst == 1 {
+                rval := js_obj_get(vm, src_v.id, &"__val")
+                _ := js_call_val(vm, jv_native("wstream.resp_ok", ctx_o), jv_undef(), &[rval])
+                << jv_obj(p)
             }
-        }
-        $raw := ""
-        $lazy_cs := ""
-        if src_v.kind == JS_OBJ && src_v.id >= 0 {
-            lw_cs := js_obj_get(vm, src_v.id, &"__lazy_wasm_url")
-            if lw_cs.kind == JS_STR && lw_cs.s.len > 0 { lazy_cs = lw_cs.s + "" }
-            bv := js_obj_get(vm, src_v.id, &"__body")
-            if bv.kind == JS_STR { raw = bv.s + "" }
-            else { raw = js_extract_wasm_bytes(vm, &src_v, 0) }
-        }
-        if raw.len == 0 && lazy_cs.len > 0 {
-            mo_l := js_new_obj(vm, -1)
-            js_obj_set(vm, mo_l, "__ctor", jv_str("WebAssembly.Module"))
-            js_obj_set(vm, mo_l, "__mid", jv_num(-1.0))
-            js_obj_set(vm, mo_l, "__lazy_wasm_url", jv_str(lazy_cs))
-            js_promise_settle(vm, p, false, jv_obj(mo_l))
+            if pst == 2 {
+                eval := js_obj_get(vm, src_v.id, &"__err")
+                js_promise_settle(vm, p, true, eval)
+                << jv_obj(p)
+            }
+            _ := js_promise_then(vm, src_v.id, jv_native("wstream.resp_ok", ctx_o), jv_native("wstream.rej_cont", ctx_o))
             << jv_obj(p)
         }
-        $werr := ""
-        mo := js_wasm_wrap_module(vm, &raw, $&werr)
-        if mo < 0 {
-            js_promise_settle(vm, p, true, jv_str(werr))
-        } else {
-            js_promise_settle(vm, p, false, jv_obj(mo))
-        }
+        _ := js_call_val(vm, jv_native("wstream.resp_ok", ctx_o), jv_undef(), &[jv_clone(src_v)])
         << jv_obj(p)
     }
     if *nm == "WebAssembly.compile" {
         p := js_make_promise(vm)
         if args.len < 1 {
-            js_promise_settle(vm, p, true, jv_str("WebAssembly.compile: missing buffer"))
+            js_promise_settle(vm, p, true, js_make_error(vm, "TypeError", "WebAssembly.compile: missing buffer"))
             << jv_obj(p)
         }
         raw := js_extract_wasm_bytes(vm, &args[0], 0)
@@ -6885,7 +7127,7 @@ fn js_call_native_web_ctors(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
         $werr := ""
         mo := js_wasm_wrap_module(vm, &raw, $&werr)
         if mo < 0 {
-            js_promise_settle(vm, p, true, jv_str(werr))
+            js_promise_settle(vm, p, true, js_make_error(vm, "CompileError", werr))
         } else {
             js_promise_settle(vm, p, false, jv_obj(mo))
         }
@@ -6894,25 +7136,30 @@ fn js_call_native_web_ctors(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
     if *nm == "WebAssembly.instantiate" {
         p := js_make_promise(vm)
         if args.len < 1 {
-            js_promise_settle(vm, p, true, jv_str("WebAssembly.instantiate: missing argument"))
+            js_promise_settle(vm, p, true, js_make_error(vm, "TypeError", "WebAssembly.instantiate: missing argument"))
             << jv_obj(p)
         }
+        has_imp := args.len >= 2 && args[1].kind != JS_UNDEF
+        $imp_v := jv_undef()
+        if has_imp { imp_v = jv_clone(&args[1]) }
         if args[0].kind == JS_OBJ && js_obj_get(vm, args[0].id, &"__ctor").s == "WebAssembly.Module" {
             $mid := int(js_obj_get(vm, args[0].id, &"__mid").n)
             $ierr := ""
+            $ek := "LinkError"
             if mid < 0 && !vm.in_initial_load {
                 lw_i := js_obj_get(vm, args[0].id, &"__lazy_wasm_url")
                 if lw_i.kind == JS_STR && lw_i.s.len > 0 {
                     mid = js_wasm_fetch_and_wrap_url(vm, &lw_i.s, $&ierr)
                     if mid >= 0 { js_obj_set(vm, args[0].id, "__mid", jv_num(f64(mid))) }
+                    else { ek = "CompileError" }
                 }
             }
             if ierr.len > 0 && mid < 0 {
-                js_promise_settle(vm, p, true, jv_str(ierr))
+                js_promise_settle(vm, p, true, js_make_error(vm, ek, ierr))
             } else {
-                io := js_wasm_wrap_instance(vm, mid, $&ierr)
+                io := js_wasm_wrap_instance_ex(vm, mid, has_imp, &imp_v, $&ek, $&ierr)
                 if io < 0 {
-                    js_promise_settle(vm, p, true, jv_str(ierr))
+                    js_promise_settle(vm, p, true, js_make_error(vm, ek, ierr))
                 } else {
                     js_promise_settle(vm, p, false, jv_obj(io))
                 }
@@ -6923,14 +7170,15 @@ fn js_call_native_web_ctors(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
         $merr := ""
         mo := js_wasm_wrap_module(vm, &raw, $&merr)
         if mo < 0 {
-            js_promise_settle(vm, p, true, jv_str(merr))
+            js_promise_settle(vm, p, true, js_make_error(vm, "CompileError", merr))
             << jv_obj(p)
         }
         mid := int(js_obj_get(vm, mo, &"__mid").n)
+        $ek := "LinkError"
         $ierr := ""
-        io := js_wasm_wrap_instance(vm, mid, $&ierr)
+        io := js_wasm_wrap_instance_ex(vm, mid, has_imp, &imp_v, $&ek, $&ierr)
         if io < 0 {
-            js_promise_settle(vm, p, true, jv_str(ierr))
+            js_promise_settle(vm, p, true, js_make_error(vm, ek, ierr))
             << jv_obj(p)
         }
         pair := js_new_obj(vm, -1)
@@ -6940,46 +7188,96 @@ fn js_call_native_web_ctors(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
         << jv_obj(p)
     }
     if *nm == "WebAssembly.Module" {
-        $raw := ""
-        if args.len >= 1 { raw = js_extract_wasm_bytes(vm, &args[0], 0) }
+        if args.len < 1 {
+            << js_throw_error(vm, "TypeError", "WebAssembly.Module: missing buffer argument")
+        }
+        raw := js_extract_wasm_bytes(vm, &args[0], 0)
         $merr := ""
         mo := js_wasm_wrap_module(vm, &raw, $&merr)
         if mo < 0 {
             vm.sig = JS_SIG_THROW
-            vm.sig_val = jv_str(merr)
+            vm.sig_val = js_make_error(vm, "CompileError", merr)
             << jv_undef()
         }
         << jv_obj(mo)
     }
     if *nm == "WebAssembly.Instance" {
-        $mid := -1
-        if args.len >= 1 && args[0].kind == JS_OBJ && js_obj_get(vm, args[0].id, &"__ctor").s == "WebAssembly.Module" {
-            mid = int(js_obj_get(vm, args[0].id, &"__mid").n)
+        if args.len < 1 || args[0].kind != JS_OBJ || js_obj_get(vm, args[0].id, &"__ctor").s != "WebAssembly.Module" {
+            << js_throw_error(vm, "TypeError", "WebAssembly.Instance: first argument must be WebAssembly.Module")
         }
+        mid := int(js_obj_get(vm, args[0].id, &"__mid").n)
+        has_imp := args.len >= 2 && args[1].kind != JS_UNDEF
+        $imp_v := jv_undef()
+        if has_imp { imp_v = jv_clone(&args[1]) }
+        $ek := "LinkError"
         $ierr := ""
-        io := js_wasm_wrap_instance(vm, mid, $&ierr)
+        io := js_wasm_wrap_instance_ex(vm, mid, has_imp, &imp_v, $&ek, $&ierr)
         if io < 0 {
             vm.sig = JS_SIG_THROW
-            vm.sig_val = jv_str(ierr)
+            vm.sig_val = js_make_error(vm, ek, ierr)
             << jv_undef()
         }
         << jv_obj(io)
     }
-    if *nm == "WebAssembly.Memory" || *nm == "WebAssembly.Table" || *nm == "WebAssembly.Global" {
-        wo := js_new_obj(vm, -1)
-        js_obj_set(vm, wo, "__ctor", jv_str(*nm + ""))
-        if *nm == "WebAssembly.Memory" {
-            ab_o := js_new_obj(vm, -1)
-            js_obj_set(vm, ab_o, "__ctor", jv_str("ArrayBuffer"))
-            js_obj_set(vm, ab_o, "byteLength", jv_num(65536.0))
-            js_obj_set(vm, wo, "buffer", jv_obj(ab_o))
-        } else if *nm == "WebAssembly.Global" {
-            $gv := jv_num(0.0)
-            if args.len >= 2 { gv = jv_clone(&args[1]) }
-            js_obj_set(vm, wo, "value", gv)
+    if *nm == "WebAssembly.Memory" {
+        if args.len < 1 || args[0].kind != JS_OBJ {
+            << js_throw_error(vm, "TypeError", "WebAssembly.Memory requires a descriptor object")
         }
-        js_obj_set(vm, wo, "exports", jv_obj(js_new_obj(vm, -1)))
-        << jv_obj(wo)
+        iv := js_obj_get(vm, args[0].id, &"initial")
+        if iv.kind != JS_NUM {
+            << js_throw_error(vm, "TypeError", "WebAssembly.Memory descriptor requires initial")
+        }
+        init_p := int(iv.n)
+        cap_p := hcore.aq_sel_i(xu_target_os() == 6, hwasm.WASM_XUOS_MAX_PAGES, 2048)
+        $max_p := cap_p
+        mv := js_obj_get(vm, args[0].id, &"maximum")
+        if mv.kind == JS_NUM { max_p = int(mv.n) }
+        if init_p < 0 || max_p < 0 || init_p > max_p || max_p > 65536 || init_p > cap_p {
+            << js_throw_error(vm, "RangeError", "WebAssembly.Memory: invalid initial/maximum pages")
+        }
+        wmid := js_wasm_make_mem_obj(vm, init_p, max_p, &[]u8{})
+        << jv_obj(vm.wasm_mems[wmid].mem_oid)
+    }
+    if *nm == "WebAssembly.Table" {
+        if args.len < 1 || args[0].kind != JS_OBJ {
+            << js_throw_error(vm, "TypeError", "WebAssembly.Table requires a descriptor object")
+        }
+        el_s := js_to_str(vm, &js_obj_get(vm, args[0].id, &"element"))
+        if el_s != "anyfunc" && el_s != "funcref" && el_s != "externref" {
+            << js_throw_error(vm, "TypeError", "WebAssembly.Table: invalid element type")
+        }
+        iv := js_obj_get(vm, args[0].id, &"initial")
+        if iv.kind != JS_NUM {
+            << js_throw_error(vm, "TypeError", "WebAssembly.Table descriptor requires initial")
+        }
+        init_n := int(iv.n)
+        $max_n := -1
+        mv := js_obj_get(vm, args[0].id, &"maximum")
+        if mv.kind == JS_NUM { max_n = int(mv.n) }
+        if init_n < 0 || init_n > 65536 || (max_n >= 0 && init_n > max_n) {
+            << js_throw_error(vm, "RangeError", "WebAssembly.Table: invalid initial/maximum")
+        }
+        wtid := js_wasm_make_table_obj(vm, el_s, init_n, max_n)
+        << jv_obj(vm.wasm_tables[wtid].tbl_oid)
+    }
+    if *nm == "WebAssembly.Global" {
+        if args.len < 1 || args[0].kind != JS_OBJ {
+            << js_throw_error(vm, "TypeError", "WebAssembly.Global requires a descriptor object")
+        }
+        vs := js_to_str(vm, &js_obj_get(vm, args[0].id, &"value"))
+        vt := js_wasm_valtype_from_str(&vs)
+        if vt < 0 {
+            << js_throw_error(vm, "TypeError", "WebAssembly.Global: invalid value type: " + vs)
+        }
+        mut_b := js_to_bool(&js_obj_get(vm, args[0].id, &"mutable"))
+        $raw_init := jv_num(0.0)
+        if vt == hwasm.WASM_T_I64 { raw_init = jv_bigint("0") }
+        if args.len >= 2 && args[1].kind != JS_UNDEF { raw_init = jv_clone(&args[1]) }
+        $ok_g := true
+        wv := js_wasm_val_from_js(vm, vt, &raw_init, $&ok_g)
+        if !ok_g { << jv_undef() }
+        norm_init := js_wasm_val_to_js(vm, &wv)
+        << jv_obj(js_wasm_make_global_obj(vm, vt, mut_b, norm_init))
     }
     if *nm == "eval" && args.len >= 1 {
         code := js_to_str(vm, &args[0])
@@ -7050,25 +7348,66 @@ fn js_call_native_media_idb_et(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&
         }
         js_obj_set(vm, g, "c0", jv_num(0.0))
         js_obj_set(vm, g, "c1", jv_num(0.0))
+        js_obj_set(vm, g, "a0", jv_num(255.0))
+        js_obj_set(vm, g, "a1", jv_num(255.0))
         js_obj_set(vm, g, "has_c0", jv_bool(false))
         js_obj_set(vm, g, "has_c1", jv_bool(false))
+        js_obj_set(vm, g, "__stop_offs", jv_arr(js_new_arr(vm, []JsVal{})))
+        js_obj_set(vm, g, "__stop_rgbs", jv_arr(js_new_arr(vm, []JsVal{})))
+        js_obj_set(vm, g, "__stop_as", jv_arr(js_new_arr(vm, []JsVal{})))
         js_obj_set(vm, g, "addColorStop", jv_native("ctx.grad.addColorStop", g))
         << jv_obj(g)
     }
     if *nm == "ctx.grad.addColorStop" {
         if aux >= 0 && aux < vm.objs.len && args.len >= 2 {
             off := js_canvas_arg_f64(args, 0, 0.0)
+            if off < 0.0 || off > 1.0 || off != off {
+                << js_throw_dom_exc(vm, "IndexSizeError", 1, "Gradient offset out of range")
+            }
             cs := js_to_str(vm, &args[1])
             $rgb := 0
-            if hcore.br_parse_css_color(&cs, $&rgb) {
+            $ca := 255
+            if js_canvas_parse_rgba(&cs, $&rgb, $&ca) {
+                offs_v := js_obj_get(vm, aux, &"__stop_offs")
+                rgbs_v := js_obj_get(vm, aux, &"__stop_rgbs")
+                as_v := js_obj_get(vm, aux, &"__stop_as")
+                if offs_v.kind == JS_ARR && rgbs_v.kind == JS_ARR && as_v.kind == JS_ARR {
+                    oaid := offs_v.id
+                    raid := rgbs_v.id
+                    aaid := as_v.id
+                    // Insert sorted by offset
+                    $ins := vm.arrs[oaid].items.len
+                    for si in 0:vm.arrs[oaid].items.len {
+                        if off < vm.arrs[oaid].items[si].n {
+                            ins = si
+                            <-
+                        }
+                    }
+                    vm.arrs[oaid].items.push(jv_num(off))
+                    vm.arrs[raid].items.push(jv_num(f64(rgb)))
+                    vm.arrs[aaid].items.push(jv_num(f64(ca)))
+                    $mi := vm.arrs[oaid].items.len - 1
+                    while mi > ins {
+                        vm.arrs[oaid].items[mi] = vm.arrs[oaid].items[mi - 1]
+                        vm.arrs[raid].items[mi] = vm.arrs[raid].items[mi - 1]
+                        vm.arrs[aaid].items[mi] = vm.arrs[aaid].items[mi - 1]
+                        mi -= 1
+                    }
+                    vm.arrs[oaid].items[ins] = jv_num(off)
+                    vm.arrs[raid].items[ins] = jv_num(f64(rgb))
+                    vm.arrs[aaid].items[ins] = jv_num(f64(ca))
+                }
                 if !js_obj_get(vm, aux, &"has_c0").b || off <= 0.01 {
                     js_obj_set(vm, aux, "c0", jv_num(f64(rgb)))
+                    js_obj_set(vm, aux, "a0", jv_num(f64(ca)))
                     js_obj_set(vm, aux, "has_c0", jv_bool(true))
                     if !js_obj_get(vm, aux, &"has_c1").b {
                         js_obj_set(vm, aux, "c1", jv_num(f64(rgb)))
+                        js_obj_set(vm, aux, "a1", jv_num(f64(ca)))
                     }
                 } else {
                     js_obj_set(vm, aux, "c1", jv_num(f64(rgb)))
+                    js_obj_set(vm, aux, "a1", jv_num(f64(ca)))
                     js_obj_set(vm, aux, "has_c1", jv_bool(true))
                 }
             }
@@ -7387,13 +7726,17 @@ fn js_call_native_media_idb_et(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&
         }
         << jv_undef()
     }
-    if *nm == "tr.start" {
-        if aux >= 0 && aux < vm.objs.len { << jv_num(js_obj_get(vm, aux, &"__start").n) }
-        << jv_num(0.0)
-    }
-    if *nm == "tr.end" {
-        if aux >= 0 && aux < vm.objs.len { << jv_num(js_obj_get(vm, aux, &"__end").n) }
-        << jv_num(0.0)
+    if *nm == "tr.start" || *nm == "tr.end" {
+        if aux >= 0 && aux < vm.objs.len {
+            tr_len := int(js_obj_get(vm, aux, &"length").n)
+            idx := js_arg_int(args, 0, -1)
+            if args.len == 0 || idx < 0 || idx >= tr_len {
+                << js_throw_dom_exc(vm, "IndexSizeError", 1, "Failed to execute on 'TimeRanges': The index provided is greater than or equal to the maximum bound.")
+            }
+            if *nm == "tr.start" { << jv_num(js_obj_get(vm, aux, &"__start").n) }
+            << jv_num(js_obj_get(vm, aux, &"__end").n)
+        }
+        << js_throw_dom_exc(vm, "IndexSizeError", 1, "TimeRanges index out of range")
     }
     if *nm == "EventTarget" {
         et := js_new_obj(vm, -1)

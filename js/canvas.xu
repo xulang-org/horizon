@@ -5,6 +5,7 @@ hgfx #"github.com/xulang-org/horizon/gfx"
 hdom #"github.com/xulang-org/horizon/dom"
 hmedia #"github.com/xulang-org/horizon/media"
 hnet #"github.com/xulang-org/horizon/net"
+himg #"github.com/xulang-org/horizon/img"
 #encoding/base64
 #image
 #image/png
@@ -181,7 +182,11 @@ fn js_canvas_ensure(vm $&JsVm, dom_nid int) int {
         stk_fill: []JsVal{}, stk_stroke: []JsVal{}, stk_lw: []f64{}, stk_alpha: []f64{}, stk_font: []string{},
         stk_depth: 0,
         clip_active: false, clip_x0: 0, clip_y0: 0, clip_x1: cw, clip_y1: ch,
-        stk_clip_on: []bool{}, stk_cx0: []int{}, stk_cy0: []int{}, stk_cx1: []int{}, stk_cy1: []int{}
+        stk_clip_on: []bool{}, stk_cx0: []int{}, stk_cy0: []int{}, stk_cx1: []int{}, stk_cy1: []int{},
+        clip_mask: []u8{}, clip_mask_active: false,
+        stk_clip_mask: [][]u8{}, stk_clip_mask_active: []bool{},
+        stk_sh_blur: []f64{}, stk_sh_color: []string{}, stk_sh_ox: []f64{}, stk_sh_oy: []f64{},
+        stk_gco: []string{}
     })
     << vm.canvases.len - 1
 }
@@ -213,6 +218,8 @@ fn js_canvas_resize(vm $&JsVm, dom_nid int, new_w int, new_h int) {
     vm.canvases[cid].clip_y0 = 0
     vm.canvases[cid].clip_x1 = cw
     vm.canvases[cid].clip_y1 = ch
+    vm.canvases[cid].clip_mask = []u8{}
+    vm.canvases[cid].clip_mask_active = false
 }
 
 fn js_canvas_eff_bounds(b &JsCanvasBuf, ox0 $&int, oy0 $&int, ox1 $&int, oy1 $&int) {
@@ -226,6 +233,45 @@ fn js_canvas_eff_bounds(b &JsCanvasBuf, ox0 $&int, oy0 $&int, ox1 $&int, oy1 $&i
         *oy0 = 0
         *ox1 = b.w
         *oy1 = b.h
+    }
+}
+
+fn js_canvas_draw_line_op(b $&JsCanvasBuf, ix0 int, iy0 int, ix1 int, iy1 int, rgb int, a int, lw int, cx0 int, cy0 int, cx1 int, cy1 int, gco &string) {
+    $x0 := ix0
+    $y0 := iy0
+    dx := hcore.aq_abs_i(ix1 - ix0)
+    dy := hcore.aq_abs_i(iy1 - iy0)
+    sx := hcore.aq_sel_i(ix0 < ix1, 1, -1)
+    sy := hcore.aq_sel_i(iy0 < iy1, 1, -1)
+    $err := dx - dy
+    rad := hcore.aq_clamp_i((lw - 1) / 2, 0, 8)
+    steps := hcore.aq_min_i(2048, dx + dy + 2)
+    for _ in 0:steps {
+        if rad <= 0 {
+            if x0 >= cx0 && x0 < cx1 && y0 >= cy0 && y0 < cy1 {
+                js_canvas_blend_px_op(b, x0, y0, rgb, a, gco)
+            }
+        } else {
+            for oy in (0 - rad):(rad + 1) {
+                for ox in (0 - rad):(rad + 1) {
+                    px := x0 + ox
+                    py := y0 + oy
+                    if px >= cx0 && px < cx1 && py >= cy0 && py < cy1 {
+                        js_canvas_blend_px_op(b, px, py, rgb, a, gco)
+                    }
+                }
+            }
+        }
+        if x0 == ix1 && y0 == iy1 { <- }
+        e2 := err * 2
+        if e2 > (0 - dy) {
+            err -= dy
+            x0 += sx
+        }
+        if e2 < dx {
+            err += dx
+            y0 += sy
+        }
     }
 }
 
@@ -763,6 +809,7 @@ pub fn js_dom_rect_find(vm &JsVm, nid int, ox $&int, oy $&int, ow $&int, oh $&in
 fn js_canvas_blend_px(pix $&[]u32, w int, h int, x int, y int, rgb int, a int) {
     if x < 0 || x >= w || y < 0 || y >= h || a <= 0 { << }
     idx := y * w + x
+    if idx < 0 || idx >= pix.len { << }
     if a >= 255 {
         pix[idx] = u32(0xFF000000) | u32(rgb & 0xFFFFFF)
         <<
@@ -774,11 +821,177 @@ fn js_canvas_blend_px(pix $&[]u32, w int, h int, x int, y int, rgb int, a int) {
         <<
     }
     ia := 255 - a
-    nr := (((rgb >> 16) & 255) * a + int((dst >> u32(16)) & u32(255)) * ia + 127) >> 8
-    ng := (((rgb >> 8) & 255) * a + int((dst >> u32(8)) & u32(255)) * ia + 127) >> 8
-    nb := ((rgb & 255) * a + int(dst & u32(255)) * ia + 127) >> 8
-    na := hcore.aq_min_i(255, a + ((da * ia + 127) >> 8))
-    pix[idx] = (u32(na) << u32(24)) | u32(nr << 16) | u32(ng << 8) | u32(nb)
+    da_s := (da * ia + 127) / 255
+    na := a + da_s
+    if na <= 0 {
+        pix[idx] = u32(0)
+        <<
+    }
+    sr := (rgb >> 16) & 255
+    sg := (rgb >> 8) & 255
+    sb := rgb & 255
+    dr := int((dst >> u32(16)) & u32(255))
+    dg := int((dst >> u32(8)) & u32(255))
+    db := int(dst & u32(255))
+    nr := hcore.aq_clamp_i((sr * a + dr * da_s + na / 2) / na, 0, 255)
+    ng := hcore.aq_clamp_i((sg * a + dg * da_s + na / 2) / na, 0, 255)
+    nb := hcore.aq_clamp_i((sb * a + db * da_s + na / 2) / na, 0, 255)
+    pix[idx] = (u32(hcore.aq_min_i(255, na)) << u32(24)) | u32(nr << 16) | u32(ng << 8) | u32(nb)
+}
+
+fn js_canvas_blend_px_op(b $&JsCanvasBuf, x int, y int, rgb int, a_in int, gco &string) {
+    if x < 0 || x >= b.w || y < 0 || y >= b.h { << }
+    if b.clip_active {
+        if x < b.clip_x0 || x >= b.clip_x1 || y < b.clip_y0 || y >= b.clip_y1 { << }
+    }
+    idx := y * b.w + x
+    if idx < 0 || idx >= b.pixels.len { << }
+    $a := a_in
+    if b.clip_mask_active && idx < b.clip_mask.len {
+        cm := int(b.clip_mask[idx]) & 255
+        if cm <= 0 { << }
+        if cm < 255 { a = (a * cm + 127) / 255 }
+    }
+    if gco.len == 0 || *gco == "source-over" {
+        js_canvas_blend_px($&b.pixels, b.w, b.h, x, y, rgb, a)
+        <<
+    }
+    if *gco == "copy" {
+        if a <= 0 { b.pixels[idx] = u32(0) }
+        else { b.pixels[idx] = (u32(a & 255) << u32(24)) | u32(rgb & 0xFFFFFF) }
+        <<
+    }
+    dst := b.pixels[idx]
+    da := int((dst >> u32(24)) & u32(255))
+    dr := int((dst >> u32(16)) & u32(255))
+    dg := int((dst >> u32(8)) & u32(255))
+    db := int(dst & u32(255))
+    sr := (rgb >> 16) & 255
+    sg := (rgb >> 8) & 255
+    sb := rgb & 255
+    if *gco == "destination-over" {
+        if a <= 0 || da >= 255 { << }
+        if da == 0 {
+            b.pixels[idx] = (u32(a & 255) << u32(24)) | u32(rgb & 0xFFFFFF)
+            <<
+        }
+        ida := 255 - da
+        sa_s := (a * ida + 127) / 255
+        na := da + sa_s
+        if na <= 0 { << }
+        nr := hcore.aq_clamp_i((dr * da + sr * sa_s + na / 2) / na, 0, 255)
+        ng := hcore.aq_clamp_i((dg * da + sg * sa_s + na / 2) / na, 0, 255)
+        nb := hcore.aq_clamp_i((db * da + sb * sa_s + na / 2) / na, 0, 255)
+        b.pixels[idx] = (u32(hcore.aq_min_i(255, na)) << u32(24)) | u32(nr << 16) | u32(ng << 8) | u32(nb)
+        <<
+    }
+    if *gco == "source-in" {
+        na := (a * da + 127) / 255
+        if na <= 0 { b.pixels[idx] = u32(0) }
+        else { b.pixels[idx] = (u32(na) << u32(24)) | u32(rgb & 0xFFFFFF) }
+        <<
+    }
+    if *gco == "source-out" {
+        na := (a * (255 - da) + 127) / 255
+        if na <= 0 { b.pixels[idx] = u32(0) }
+        else { b.pixels[idx] = (u32(na) << u32(24)) | u32(rgb & 0xFFFFFF) }
+        <<
+    }
+    if *gco == "destination-in" {
+        na := (da * a + 127) / 255
+        if na <= 0 { b.pixels[idx] = u32(0) }
+        else { b.pixels[idx] = (u32(na) << u32(24)) | (dst & u32(0xFFFFFF)) }
+        <<
+    }
+    if *gco == "destination-out" {
+        na := (da * (255 - a) + 127) / 255
+        if na <= 0 { b.pixels[idx] = u32(0) }
+        else { b.pixels[idx] = (u32(na) << u32(24)) | (dst & u32(0xFFFFFF)) }
+        <<
+    }
+    if *gco == "source-atop" {
+        if da <= 0 { << }
+        ia := 255 - a
+        nr := (sr * a + dr * ia + 127) / 255
+        ng := (sg * a + dg * ia + 127) / 255
+        nb := (sb * a + db * ia + 127) / 255
+        b.pixels[idx] = (u32(da) << u32(24)) | u32(nr << 16) | u32(ng << 8) | u32(nb)
+        <<
+    }
+    if *gco == "destination-atop" {
+        if a <= 0 {
+            b.pixels[idx] = u32(0)
+            <<
+        }
+        ida := 255 - da
+        nr := (dr * da + sr * ida + 127) / 255
+        ng := (dg * da + sg * ida + 127) / 255
+        nb := (db * da + sb * ida + 127) / 255
+        b.pixels[idx] = (u32(a) << u32(24)) | u32(nr << 16) | u32(ng << 8) | u32(nb)
+        <<
+    }
+    if *gco == "xor" {
+        w_s := (a * (255 - da) + 127) / 255
+        w_d := (da * (255 - a) + 127) / 255
+        na := w_s + w_d
+        if na <= 0 { b.pixels[idx] = u32(0) }
+        else {
+            nr := hcore.aq_clamp_i((sr * w_s + dr * w_d + na / 2) / na, 0, 255)
+            ng := hcore.aq_clamp_i((sg * w_s + dg * w_d + na / 2) / na, 0, 255)
+            nb := hcore.aq_clamp_i((sb * w_s + db * w_d + na / 2) / na, 0, 255)
+            b.pixels[idx] = (u32(hcore.aq_min_i(255, na)) << u32(24)) | u32(nr << 16) | u32(ng << 8) | u32(nb)
+        }
+        <<
+    }
+    if a <= 0 { << }
+    $br := sr
+    $bg := sg
+    $bb := sb
+    if *gco == "screen" {
+        br = 255 - (((255 - dr) * (255 - sr) + 127) / 255)
+        bg = 255 - (((255 - dg) * (255 - sg) + 127) / 255)
+        bb = 255 - (((255 - db) * (255 - sb) + 127) / 255)
+    } else if *gco == "multiply" {
+        br = (dr * sr + 127) / 255
+        bg = (dg * sg + 127) / 255
+        bb = (db * sb + 127) / 255
+    } else if *gco == "darken" {
+        br = hcore.aq_min_i(dr, sr)
+        bg = hcore.aq_min_i(dg, sg)
+        bb = hcore.aq_min_i(db, sb)
+    } else if *gco == "lighten" {
+        br = hcore.aq_max_i(dr, sr)
+        bg = hcore.aq_max_i(dg, sg)
+        bb = hcore.aq_max_i(db, sb)
+    } else if *gco == "lighter" {
+        ps := (sr * a + 127) / 255
+        pg := (sg * a + 127) / 255
+        pb := (sb * a + 127) / 255
+        pd_r := (dr * da + 127) / 255
+        pd_g := (dg * da + 127) / 255
+        pd_b := (db * da + 127) / 255
+        na := hcore.aq_min_i(255, a + da)
+        if na <= 0 { << }
+        nr := hcore.aq_min_i(255, ((hcore.aq_min_i(255, ps + pd_r)) * 255 + na / 2) / na)
+        ng := hcore.aq_min_i(255, ((hcore.aq_min_i(255, pg + pd_g)) * 255 + na / 2) / na)
+        nb := hcore.aq_min_i(255, ((hcore.aq_min_i(255, pb + pd_b)) * 255 + na / 2) / na)
+        b.pixels[idx] = (u32(na) << u32(24)) | u32(nr << 16) | u32(ng << 8) | u32(nb)
+        <<
+    }
+    if da == 0 {
+        b.pixels[idx] = (u32(a & 255) << u32(24)) | u32(sr << 16) | u32(sg << 8) | u32(sb)
+        <<
+    }
+    // Straight-alpha blend over existing destination with blended RGB weighted by both alphas
+    w_both := (a * da + 127) / 255
+    w_s_only := (a * (255 - da) + 127) / 255
+    w_d_only := (da * (255 - a) + 127) / 255
+    na := hcore.aq_min_i(255, a + ((da * (255 - a) + 127) / 255))
+    if na <= 0 { << }
+    nr := hcore.aq_clamp_i((br * w_both + sr * w_s_only + dr * w_d_only + na / 2) / na, 0, 255)
+    ng := hcore.aq_clamp_i((bg * w_both + sg * w_s_only + dg * w_d_only + na / 2) / na, 0, 255)
+    nb := hcore.aq_clamp_i((bb * w_both + sb * w_s_only + db * w_d_only + na / 2) / na, 0, 255)
+    b.pixels[idx] = (u32(na) << u32(24)) | u32(nr << 16) | u32(ng << 8) | u32(nb)
 }
 
 fn js_canvas_fill_rect(pix $&[]u32, w int, h int, x0 int, y0 int, rw int, rh int, rgb int, a int, clear_mode bool) {
@@ -972,20 +1185,466 @@ fn js_canvas_fill_poly(pix $&[]u32, w int, h int, xs &[]f64, ys &[]f64, rgb int,
     js_canvas_fill_poly_clip(pix, w, h, xs, ys, rgb, a, 0, 0, w, h)
 }
 
+fn js_canvas_parse_rgba(s &string, out_rgb $&int, out_a $&int) bool {
+    if hcore.br_parse_css_rgba_raw(s, out_rgb, out_a) { << true }
+    $rgb := 0
+    if hcore.br_parse_css_color(s, $&rgb) {
+        *out_rgb = rgb
+        *out_a = 255
+        << true
+    }
+    << false
+}
+
 fn js_canvas_ctx_color(vm &JsVm, ctx_id int, prop string, out_rgb $&int, out_a $&int) {
     $rgb := 0x000000
-    $a := 255
+    $ca := 255
     cv := js_obj_get(vm, ctx_id, &prop)
     if cv.kind == JS_STR {
-        $parsed := 0
-        if hcore.br_parse_css_color(&cv.s, $&parsed) { rgb = parsed }
+        $parsed_rgb := 0
+        $parsed_a := 255
+        if js_canvas_parse_rgba(&cv.s, $&parsed_rgb, $&parsed_a) {
+            rgb = parsed_rgb
+            ca = parsed_a
+        }
     }
     ga := js_obj_get(vm, ctx_id, &"globalAlpha")
     if ga.kind == JS_NUM {
-        a = hcore.aq_clamp_i(int(ga.n * 255.0 + 0.5), 0, 255)
+        g255 := hcore.aq_clamp_i(int(ga.n * 255.0 + 0.5), 0, 255)
+        ca = (ca * g255 + 127) / 255
     }
     *out_rgb = rgb
-    *out_a = a
+    *out_a = ca
+}
+
+fn js_canvas_ctx_ga_255(vm &JsVm, ctx_id int) int {
+    ga := js_obj_get(vm, ctx_id, &"globalAlpha")
+    if ga.kind == JS_NUM {
+        << hcore.aq_clamp_i(int(ga.n * 255.0 + 0.5), 0, 255)
+    }
+    << 255
+}
+
+fn js_canvas_ctx_gco(vm &JsVm, ctx_id int) string {
+    v := js_obj_get(vm, ctx_id, &"globalCompositeOperation")
+    if v.kind != JS_STR { << "source-over" }
+    s := hcore.br_to_lower_ascii(&v.s)
+    if s.len == 0 { << "source-over" }
+    << s
+}
+
+fn js_canvas_extract_grad_stops(vm &JsVm, goid int, out_offs $&[]f64, out_rgbs $&[]int, out_as $&[]int) {
+    ov := js_obj_get(vm, goid, &"__stop_offs")
+    rv := js_obj_get(vm, goid, &"__stop_rgbs")
+    av := js_obj_get(vm, goid, &"__stop_as")
+    if ov.kind == JS_ARR && rv.kind == JS_ARR && av.kind == JS_ARR && ov.id >= 0 && ov.id < vm.arrs.len && vm.arrs[ov.id].items.len > 0 {
+        n := vm.arrs[ov.id].items.len
+        for i in 0:n {
+            out_offs.push(vm.arrs[ov.id].items[i].n)
+            out_rgbs.push(int(vm.arrs[rv.id].items[i].n))
+            out_as.push(int(vm.arrs[av.id].items[i].n))
+        }
+        <<
+    }
+    out_offs.push(0.0)
+    out_rgbs.push(int(js_obj_get(vm, goid, &"c0").n))
+    out_as.push(int(js_obj_get(vm, goid, &"a0").n))
+    out_offs.push(1.0)
+    out_rgbs.push(int(js_obj_get(vm, goid, &"c1").n))
+    out_as.push(int(js_obj_get(vm, goid, &"a1").n))
+}
+
+fn js_canvas_eval_grad_at(offs &[]f64, rgbs &[]int, stop_as &[]int, t_in f64, ga_255 int, out_rgb $&int, out_a $&int) {
+    n := offs.len
+    if n <= 0 {
+        *out_rgb = 0
+        *out_a = 0
+        <<
+    }
+    if n == 1 || t_in <= offs[0] {
+        *out_rgb = rgbs[0]
+        *out_a = (stop_as[0] * ga_255 + 127) / 255
+        <<
+    }
+    if t_in >= offs[n - 1] {
+        *out_rgb = rgbs[n - 1]
+        *out_a = (stop_as[n - 1] * ga_255 + 127) / 255
+        <<
+    }
+    for i in 1:n {
+        if t_in <= offs[i] {
+            span := math.max(0.0001, offs[i] - offs[i - 1])
+            frac := (t_in - offs[i - 1]) / span
+            *out_rgb = hcore.aq_lerp_rgb_q8(rgbs[i - 1], rgbs[i], int(frac * 256.0 + 0.5))
+            a_lerp := hcore.aq_clamp_i(int(f64(stop_as[i - 1]) + f64(stop_as[i] - stop_as[i - 1]) * frac + 0.5), 0, 255)
+            *out_a = (a_lerp * ga_255 + 127) / 255
+            <<
+        }
+    }
+    *out_rgb = rgbs[n - 1]
+    *out_a = (stop_as[n - 1] * ga_255 + 127) / 255
+}
+
+fn js_canvas_sample_pattern(pat &JsCanvasPattern, px int, py int, ga_255 int, out_rgb $&int, out_a $&int) bool {
+    if pat.w <= 0 || pat.h <= 0 || pat.pixels.len < pat.w * pat.h { << false }
+    $sx := px
+    $sy := py
+    if pat.repeat_x {
+        sx = px % pat.w
+        if sx < 0 { sx += pat.w }
+    } else if sx < 0 || sx >= pat.w {
+        << false
+    }
+    if pat.repeat_y {
+        sy = py % pat.h
+        if sy < 0 { sy += pat.h }
+    } else if sy < 0 || sy >= pat.h {
+        << false
+    }
+    c := pat.pixels[sy * pat.w + sx]
+    *out_rgb = int(c & u32(0xFFFFFF))
+    pa := int((c >> u32(24)) & u32(255))
+    *out_a = (pa * ga_255 + 127) / 255
+    << true
+}
+
+fn js_canvas_read_shadow(vm &JsVm, ctx_id int, out_rgb $&int, out_a $&int, out_blur $&int, out_ox $&int, out_oy $&int) bool {
+    sc_v := js_obj_get(vm, ctx_id, &"shadowColor")
+    if sc_v.kind != JS_STR || sc_v.s.len == 0 { << false }
+    $srgb := 0
+    $sa := 0
+    if !js_canvas_parse_rgba(&sc_v.s, $&srgb, $&sa) || sa <= 0 { << false }
+    sb_v := js_obj_get(vm, ctx_id, &"shadowBlur")
+    sox_v := js_obj_get(vm, ctx_id, &"shadowOffsetX")
+    soy_v := js_obj_get(vm, ctx_id, &"shadowOffsetY")
+    blur_f := hcore.aq_sel_f(sb_v.kind == JS_NUM && sb_v.n > 0.0, sb_v.n, 0.0)
+    ox_f := hcore.aq_sel_f(sox_v.kind == JS_NUM, sox_v.n, 0.0)
+    oy_f := hcore.aq_sel_f(soy_v.kind == JS_NUM, soy_v.n, 0.0)
+    if blur_f <= 0.0 && ox_f == 0.0 && oy_f == 0.0 { << false }
+    ga := js_canvas_ctx_ga_255(vm, ctx_id)
+    eff_a := (sa * ga + 127) / 255
+    if eff_a <= 0 { << false }
+    *out_rgb = srgb
+    *out_a = eff_a
+    *out_blur = hcore.aq_clamp_i(int(blur_f * 0.5 + 0.5), 0, 24)
+    *out_ox = int(math.round(ox_f))
+    *out_oy = int(math.round(oy_f))
+    << true
+}
+
+fn js_canvas_blur_mask(mask $&[]u8, w int, h int, rad int) {
+    if rad <= 0 || w <= 0 || h <= 0 || mask.len < w * h { << }
+    total := w * h
+    $tmp := []u8{}
+    tmp.reserve(total)
+    for _ in 0:total { tmp.push(u8(0)) }
+    win := 2 * rad + 1
+    for _ in 0:2 {
+        // Horizontal box pass mask -> tmp
+        for y in 0:h {
+            row := y * w
+            $sum := 0
+            for k in -rad:(rad + 1) {
+                sx := hcore.aq_clamp_i(k, 0, w - 1)
+                sum += int(mask[row + sx]) & 255
+            }
+            for x in 0:w {
+                tmp[row + x] = u8(hcore.aq_clamp_i((sum + win / 2) / win, 0, 255))
+                rm_x := hcore.aq_clamp_i(x - rad, 0, w - 1)
+                add_x := hcore.aq_clamp_i(x + rad + 1, 0, w - 1)
+                sum += (int(mask[row + add_x]) & 255) - (int(mask[row + rm_x]) & 255)
+            }
+        }
+        // Vertical box pass tmp -> mask
+        for x in 0:w {
+            $sum := 0
+            for k in -rad:(rad + 1) {
+                sy := hcore.aq_clamp_i(k, 0, h - 1)
+                sum += int(tmp[sy * w + x]) & 255
+            }
+            for y in 0:h {
+                mask[y * w + x] = u8(hcore.aq_clamp_i((sum + win / 2) / win, 0, 255))
+                rm_y := hcore.aq_clamp_i(y - rad, 0, h - 1)
+                add_y := hcore.aq_clamp_i(y + rad + 1, 0, h - 1)
+                sum += (int(tmp[add_y * w + x]) & 255) - (int(tmp[rm_y * w + x]) & 255)
+            }
+        }
+    }
+}
+
+fn js_canvas_emit_shadow_mask(b $&JsCanvasBuf, mask $&[]u8, w int, h int, sh_rgb int, sh_a int, blur_rad int, ox int, oy int, gco &string) {
+    if blur_rad > 0 { js_canvas_blur_mask(mask, w, h, blur_rad) }
+    for y in 0:h {
+        dy := y + oy
+        if dy < 0 || dy >= b.h { -> }
+        row := y * w
+        for x in 0:w {
+            ma := int(mask[row + x]) & 255
+            if ma <= 0 { -> }
+            dx := x + ox
+            if dx < 0 || dx >= b.w { -> }
+            ea := (ma * sh_a + 127) / 255
+            if ea > 0 { js_canvas_blend_px_op(b, dx, dy, sh_rgb, ea, gco) }
+        }
+    }
+}
+
+fn js_canvas_fill_poly_mask_buf(mask $&[]u8, w int, h int, xs &[]f64, ys &[]f64, cov int) {
+    n := xs.len
+    if n < 3 || ys.len < n || mask.len < w * h { << }
+    $miny := ys[0]
+    $maxy := ys[0]
+    for i in 1:n {
+        if ys[i] < miny { miny = ys[i] }
+        if ys[i] > maxy { maxy = ys[i] }
+    }
+    y0 := hcore.aq_clamp_i(int(math.floor(miny)), 0, h - 1)
+    y1 := hcore.aq_clamp_i(int(math.ceil(maxy)), 0, h - 1)
+    for py in y0:(y1 + 1) {
+        fy := f64(py) + 0.5
+        $nodes := []f64{}
+        $j := n - 1
+        for i in 0:n {
+            yi := ys[i]
+            yj := ys[j]
+            if (yi < fy && yj >= fy) || (yj < fy && yi >= fy) {
+                if yj != yi {
+                    nodes.push(xs[i] + (fy - yi) * (xs[j] - xs[i]) / (yj - yi))
+                }
+            }
+            j = i
+        }
+        for ki in 1:nodes.len {
+            kv := nodes[ki]
+            $kj := ki - 1
+            while kj >= 0 && nodes[kj] > kv {
+                nodes[kj + 1] = nodes[kj]
+                kj -= 1
+            }
+            nodes[kj + 1] = kv
+        }
+        row := py * w
+        $ni := 0
+        while ni + 1 < nodes.len {
+            xs0 := hcore.aq_clamp_i(int(math.ceil(nodes[ni] - 0.5)), 0, w)
+            xs1 := hcore.aq_clamp_i(int(math.floor(nodes[ni + 1] + 0.5)), 0, w)
+            for px in xs0:xs1 {
+                mask[row + px] = u8(cov)
+            }
+            ni += 2
+        }
+    }
+}
+
+fn js_canvas_max_imgdata_dim() int {
+    << hcore.aq_sel_i(xu_target_os() == 6, 1024, 4096)
+}
+
+fn js_canvas_max_imgdata_bytes() int {
+    << hcore.aq_sel_i(xu_target_os() == 6, 4194304, 67108864)
+}
+
+pub fn js_canvas_set_img_pix(vm $&JsVm, key &string, w int, h int, pixels &[]u32) {
+    if key.len == 0 || w <= 0 || h <= 0 || pixels.len < w * h { << }
+    for i in 0:vm.img_pix_urls.len {
+        if vm.img_pix_urls[i] == *key {
+            vm.img_pix_w[i] = w
+            vm.img_pix_h[i] = h
+            $cp := []u32{}
+            cp.reserve(w * h)
+            for pi in 0:(w * h) { cp.push(pixels[pi]) }
+            vm.img_pix_data[i] = cp
+            <<
+        }
+    }
+    $cp := []u32{}
+    cp.reserve(w * h)
+    for pi in 0:(w * h) { cp.push(pixels[pi]) }
+    vm.img_pix_urls.push(*key + "")
+    vm.img_pix_w.push(w)
+    vm.img_pix_h.push(h)
+    vm.img_pix_data.push(cp)
+}
+
+fn js_canvas_find_img_pix(vm &JsVm, key &string) int {
+    for i in 0:vm.img_pix_urls.len {
+        if vm.img_pix_urls[i] == *key { << i }
+    }
+    << -1
+}
+
+fn js_canvas_make_image_data_from_u8(vm $&JsVm, w int, h int, data []u8) JsVal {
+    dlen := data.len
+    abv := js_make_ab_obj_bytes(vm, data)
+    bid := int(js_obj_get(vm, abv.id, &"__buf_id").n)
+    tid := js_new_typed_arr(vm, TA_U8C, bid, abv.id, 0, dlen, 1)
+    io := js_new_obj(vm, -1)
+    js_obj_set(vm, io, "__ctor", jv_str("ImageData"))
+    js_obj_set(vm, io, "width", jv_num(f64(w)))
+    js_obj_set(vm, io, "height", jv_num(f64(h)))
+    js_obj_set(vm, io, "data", jv_typed_arr(tid, TA_U8C))
+    << jv_obj(io)
+}
+
+fn js_canvas_ctor_image_data(vm $&JsVm, args &[]JsVal) JsVal {
+    max_d := js_canvas_max_imgdata_dim()
+    max_b := js_canvas_max_imgdata_bytes()
+    if args.len == 0 {
+        << js_throw_error(vm, "TypeError", "ImageData requires width and height or a Uint8ClampedArray")
+    }
+    if args[0].kind == JS_TYPED_ARR && args[0].aux == TA_U8C {
+        tid := args[0].id
+        if tid < 0 || tid >= vm.typed_arrs.len {
+            << js_throw_error(vm, "TypeError", "Invalid Uint8ClampedArray for ImageData")
+        }
+        blen := vm.typed_arrs[tid].length
+        if blen <= 0 || (blen % 4) != 0 {
+            << js_throw_dom_exc(vm, "InvalidStateError", 11, "ImageData buffer byte length must be a positive multiple of 4")
+        }
+        sw := js_arg_int(args, 1, 0)
+        if sw <= 0 || sw > max_d {
+            << js_throw_dom_exc(vm, "IndexSizeError", 1, "Invalid ImageData width")
+        }
+        npx := blen / 4
+        if (npx % sw) != 0 {
+            << js_throw_dom_exc(vm, "IndexSizeError", 1, "ImageData buffer length does not match width")
+        }
+        calc_h := npx / sw
+        $sh := calc_h
+        if args.len >= 3 && args[2].kind != JS_UNDEF {
+            sh = js_arg_int(args, 2, 0)
+            if sh != calc_h {
+                << js_throw_dom_exc(vm, "IndexSizeError", 1, "ImageData height does not match data length")
+            }
+        }
+        if sh <= 0 || sh > max_d || blen > max_b {
+            << js_throw_dom_exc(vm, "IndexSizeError", 1, "Invalid ImageData dimensions")
+        }
+        io := js_new_obj(vm, -1)
+        js_obj_set(vm, io, "__ctor", jv_str("ImageData"))
+        js_obj_set(vm, io, "width", jv_num(f64(sw)))
+        js_obj_set(vm, io, "height", jv_num(f64(sh)))
+        js_obj_set(vm, io, "data", jv_clone(&args[0]))
+        << jv_obj(io)
+    }
+    sw := js_arg_int(args, 0, 0)
+    sh := js_arg_int(args, 1, 0)
+    if sw <= 0 || sh <= 0 || sw > max_d || sh > max_d || sw * sh > max_b / 4 {
+        << js_throw_dom_exc(vm, "IndexSizeError", 1, "Invalid ImageData dimensions")
+    }
+    abv := js_make_ab_obj_zero(vm, sw * sh * 4)
+    bid := int(js_obj_get(vm, abv.id, &"__buf_id").n)
+    tid := js_new_typed_arr(vm, TA_U8C, bid, abv.id, 0, sw * sh * 4, 1)
+    io := js_new_obj(vm, -1)
+    js_obj_set(vm, io, "__ctor", jv_str("ImageData"))
+    js_obj_set(vm, io, "width", jv_num(f64(sw)))
+    js_obj_set(vm, io, "height", jv_num(f64(sh)))
+    js_obj_set(vm, io, "data", jv_typed_arr(tid, TA_U8C))
+    << jv_obj(io)
+}
+
+fn js_canvas_extract_source_pixels(vm $&JsVm, src_v &JsVal, out_w $&int, out_h $&int, out_pix $&[]u32) bool {
+    *out_w = 0
+    *out_h = 0
+    if src_v.kind == JS_DOM {
+        src_nid := src_v.id
+        if src_nid < 0 || src_nid >= vm.dom.nodes.len { << false }
+        // 1) <canvas> source (including self-draw!)
+        for ci in 0:vm.canvases.len {
+            if vm.canvases[ci].dom_nid == src_nid {
+                sw := vm.canvases[ci].w
+                sh := vm.canvases[ci].h
+                if sw <= 0 || sh <= 0 || vm.canvases[ci].pixels.len < sw * sh { << false }
+                *out_w = sw
+                *out_h = sh
+                out_pix.reserve(sw * sh)
+                for pi in 0:(sw * sh) { out_pix.push(vm.canvases[ci].pixels[pi]) }
+                << true
+            }
+        }
+        tag := hcore.br_to_lower_ascii(&vm.dom.nodes[src_nid].tag)
+        if tag == "video" {
+            mkey := "media:" + str(vm.vm_id) + ":" + str(src_nid)
+            idx := js_canvas_find_img_pix(vm, &mkey)
+            if idx >= 0 && vm.img_pix_w[idx] > 0 && vm.img_pix_h[idx] > 0 {
+                sw := vm.img_pix_w[idx]
+                sh := vm.img_pix_h[idx]
+                *out_w = sw
+                *out_h = sh
+                out_pix.reserve(sw * sh)
+                for pi in 0:(sw * sh) { out_pix.push(vm.img_pix_data[idx][pi]) }
+                << true
+            }
+            << false
+        }
+        if tag == "img" || tag == "svg" {
+            $src_u := hdom.js_dom_get_attr(&vm.dom, src_nid, "src")
+            $idx := -1
+            if src_u.len > 0 {
+                res_u := hcore.aq_sel_s(hcore.aq_starts_with(&src_u, "data:"), src_u + "", hcore.br_resolve_url(&vm.url, &src_u))
+                idx = js_canvas_find_img_pix(vm, &res_u)
+                if idx < 0 { idx = js_canvas_find_img_pix(vm, &src_u) }
+                if idx < 0 && hcore.aq_starts_with(&res_u, "data:") {
+                    raw_d := hnet.br_wf_decode_data_url(&res_u)
+                    if raw_d.len > 0 {
+                        $dw := 0
+                        $dh := 0
+                        lt_ch := hcore.aq_ascii_char(60)
+                        $dpix := []u32{}
+                        if hcore.br_index_of_ci(&raw_d, lt_ch + "svg", 0) >= 0 {
+                            dpix = himg.br_rasterize_svg(&raw_d, 0, 0, 0x000000, $&dw, $&dh)
+                        } else {
+                            dpix = himg.br_decode_raster_scaled(&raw_d, 0, 0, $&dw, $&dh)
+                        }
+                        if dw > 0 && dh > 0 && dpix.len >= dw * dh {
+                            js_canvas_set_img_pix(vm, &res_u, dw, dh, &dpix)
+                            idx = js_canvas_find_img_pix(vm, &res_u)
+                        }
+                    }
+                }
+            }
+            if idx >= 0 && vm.img_pix_w[idx] > 0 && vm.img_pix_h[idx] > 0 {
+                sw := vm.img_pix_w[idx]
+                sh := vm.img_pix_h[idx]
+                *out_w = sw
+                *out_h = sh
+                out_pix.reserve(sw * sh)
+                for pi in 0:(sw * sh) { out_pix.push(vm.img_pix_data[idx][pi]) }
+                << true
+            }
+        }
+        << false
+    }
+    if src_v.kind == JS_OBJ && src_v.id >= 0 && src_v.id < vm.objs.len {
+        oid := src_v.id
+        iw := int(js_to_num(&js_obj_get(vm, oid, &"width")))
+        ih := int(js_to_num(&js_obj_get(vm, oid, &"height")))
+        dv := js_obj_get(vm, oid, &"data")
+        if iw > 0 && ih > 0 {
+            if dv.kind == JS_TYPED_ARR && dv.id >= 0 && dv.id < vm.typed_arrs.len {
+                ta := vm.typed_arrs[dv.id]
+                if ta.buf_id >= 0 && ta.buf_id < vm.bufs.len && ta.length >= iw * ih * 4 {
+                    bo := ta.byte_offset
+                    buf_len := vm.bufs[ta.buf_id].data.len
+                    if bo + iw * ih * 4 <= buf_len {
+                        *out_w = iw
+                        *out_h = ih
+                        out_pix.reserve(iw * ih)
+                        for pi in 0:(iw * ih) {
+                            off := bo + pi * 4
+                            r := int(vm.bufs[ta.buf_id].data[off]) & 255
+                            g := int(vm.bufs[ta.buf_id].data[off + 1]) & 255
+                            b := int(vm.bufs[ta.buf_id].data[off + 2]) & 255
+                            a := int(vm.bufs[ta.buf_id].data[off + 3]) & 255
+                            out_pix.push(hcore.aq_pack_rgba(r, g, b, a))
+                        }
+                        << true
+                    }
+                }
+            }
+        }
+    }
+    << false
 }
 
 fn js_canvas_xf(b &JsCanvasBuf, x f64, y f64, ox $&f64, oy $&f64) {
@@ -1063,8 +1722,10 @@ fn js_try_png_encode(img &image.RGBA) string {
 }
 
 fn js_encode_png_data_url(pix &[]u32, w_in int, h_in int) string {
-    w := hcore.aq_clamp_i(w_in, 1, 300)
-    h := hcore.aq_clamp_i(h_in, 1, 200)
+    max_w := hcore.aq_sel_i(xu_target_os() == 6, 640, 1280)
+    max_h := hcore.aq_sel_i(xu_target_os() == 6, 480, 720)
+    w := hcore.aq_clamp_i(w_in, 1, max_w)
+    h := hcore.aq_clamp_i(h_in, 1, max_h)
     $img := image.new_rgba(image.rect(0, 0, w, h))
     for py in 0:h {
         row_off := py * w_in
@@ -1162,6 +1823,7 @@ fn js_canvas_dispatch(vm $&JsVm, nm &string, ctx_id int, args &[]JsVal) JsVal {
             c_y0 := vm.canvases[cid].clip_y0
             c_x1 := vm.canvases[cid].clip_x1
             c_y1 := vm.canvases[cid].clip_y1
+            cm_on := vm.canvases[cid].clip_mask_active
             s_fill := jv_clone(&js_obj_get(vm, ctx_id, &"fillStyle"))
             s_stroke := jv_clone(&js_obj_get(vm, ctx_id, &"strokeStyle"))
             lw_v := js_obj_get(vm, ctx_id, &"lineWidth")
@@ -1170,7 +1832,23 @@ fn js_canvas_dispatch(vm $&JsVm, nm &string, ctx_id int, args &[]JsVal) JsVal {
             s_alpha := hcore.aq_sel_f(ga_v.kind == JS_NUM, ga_v.n, 1.0)
             f_v := js_obj_get(vm, ctx_id, &"font")
             s_font := hcore.aq_sel_s(f_v.kind == JS_STR, f_v.s + "", "10px sans-serif")
+            sb_v := js_obj_get(vm, ctx_id, &"shadowBlur")
+            s_sb := hcore.aq_sel_f(sb_v.kind == JS_NUM, sb_v.n, 0.0)
+            sc_v := js_obj_get(vm, ctx_id, &"shadowColor")
+            s_sc := hcore.aq_sel_s(sc_v.kind == JS_STR, sc_v.s + "", "rgba(0, 0, 0, 0)")
+            sox_v := js_obj_get(vm, ctx_id, &"shadowOffsetX")
+            s_sox := hcore.aq_sel_f(sox_v.kind == JS_NUM, sox_v.n, 0.0)
+            soy_v := js_obj_get(vm, ctx_id, &"shadowOffsetY")
+            s_soy := hcore.aq_sel_f(soy_v.kind == JS_NUM, soy_v.n, 0.0)
+            s_gco := js_canvas_ctx_gco(vm, ctx_id)
             if d < vm.canvases[cid].stk_a.len {
+                $cm_copy_d := []u8{}
+                if cm_on {
+                    cm_copy_d.reserve(vm.canvases[cid].clip_mask.len)
+                    for mi in 0:vm.canvases[cid].clip_mask.len {
+                        cm_copy_d.push(vm.canvases[cid].clip_mask[mi])
+                    }
+                }
                 vm.canvases[cid].stk_a[d] = ma
                 vm.canvases[cid].stk_b[d] = mb
                 vm.canvases[cid].stk_c[d] = mc
@@ -1187,7 +1865,21 @@ fn js_canvas_dispatch(vm $&JsVm, nm &string, ctx_id int, args &[]JsVal) JsVal {
                 vm.canvases[cid].stk_cy0[d] = c_y0
                 vm.canvases[cid].stk_cx1[d] = c_x1
                 vm.canvases[cid].stk_cy1[d] = c_y1
+                vm.canvases[cid].stk_clip_mask[d] = cm_copy_d
+                vm.canvases[cid].stk_clip_mask_active[d] = cm_on
+                vm.canvases[cid].stk_sh_blur[d] = s_sb
+                vm.canvases[cid].stk_sh_color[d] = s_sc
+                vm.canvases[cid].stk_sh_ox[d] = s_sox
+                vm.canvases[cid].stk_sh_oy[d] = s_soy
+                vm.canvases[cid].stk_gco[d] = s_gco
             } else {
+                $cm_copy_p := []u8{}
+                if cm_on {
+                    cm_copy_p.reserve(vm.canvases[cid].clip_mask.len)
+                    for mi in 0:vm.canvases[cid].clip_mask.len {
+                        cm_copy_p.push(vm.canvases[cid].clip_mask[mi])
+                    }
+                }
                 vm.canvases[cid].stk_a.push(ma)
                 vm.canvases[cid].stk_b.push(mb)
                 vm.canvases[cid].stk_c.push(mc)
@@ -1204,6 +1896,13 @@ fn js_canvas_dispatch(vm $&JsVm, nm &string, ctx_id int, args &[]JsVal) JsVal {
                 vm.canvases[cid].stk_cy0.push(c_y0)
                 vm.canvases[cid].stk_cx1.push(c_x1)
                 vm.canvases[cid].stk_cy1.push(c_y1)
+                vm.canvases[cid].stk_clip_mask.push(cm_copy_p)
+                vm.canvases[cid].stk_clip_mask_active.push(cm_on)
+                vm.canvases[cid].stk_sh_blur.push(s_sb)
+                vm.canvases[cid].stk_sh_color.push(s_sc)
+                vm.canvases[cid].stk_sh_ox.push(s_sox)
+                vm.canvases[cid].stk_sh_oy.push(s_soy)
+                vm.canvases[cid].stk_gco.push(s_gco)
             }
             vm.canvases[cid].stk_depth = d + 1
         }
@@ -1225,6 +1924,27 @@ fn js_canvas_dispatch(vm $&JsVm, nm &string, ctx_id int, args &[]JsVal) JsVal {
                 vm.canvases[cid].clip_y0 = vm.canvases[cid].stk_cy0[d]
                 vm.canvases[cid].clip_x1 = vm.canvases[cid].stk_cx1[d]
                 vm.canvases[cid].clip_y1 = vm.canvases[cid].stk_cy1[d]
+            }
+            if d < vm.canvases[cid].stk_clip_mask_active.len {
+                r_cmon := vm.canvases[cid].stk_clip_mask_active[d]
+                vm.canvases[cid].clip_mask_active = r_cmon
+                if r_cmon && d < vm.canvases[cid].stk_clip_mask.len {
+                    $rcm := []u8{}
+                    rcm.reserve(vm.canvases[cid].stk_clip_mask[d].len)
+                    for mi in 0:vm.canvases[cid].stk_clip_mask[d].len {
+                        rcm.push(vm.canvases[cid].stk_clip_mask[d][mi])
+                    }
+                    vm.canvases[cid].clip_mask = rcm
+                } else {
+                    vm.canvases[cid].clip_mask = []u8{}
+                }
+            }
+            if d < vm.canvases[cid].stk_sh_blur.len {
+                js_obj_set(vm, ctx_id, "shadowBlur", jv_num(vm.canvases[cid].stk_sh_blur[d]))
+                js_obj_set(vm, ctx_id, "shadowColor", jv_str(vm.canvases[cid].stk_sh_color[d] + ""))
+                js_obj_set(vm, ctx_id, "shadowOffsetX", jv_num(vm.canvases[cid].stk_sh_ox[d]))
+                js_obj_set(vm, ctx_id, "shadowOffsetY", jv_num(vm.canvases[cid].stk_sh_oy[d]))
+                js_obj_set(vm, ctx_id, "globalCompositeOperation", jv_str(vm.canvases[cid].stk_gco[d] + ""))
             }
             if d < vm.canvases[cid].stk_fill.len {
                 r_fill := jv_clone(&vm.canvases[cid].stk_fill[d])
@@ -1252,8 +1972,14 @@ fn js_canvas_dispatch(vm $&JsVm, nm &string, ctx_id int, args &[]JsVal) JsVal {
         << jv_obj(mo)
     }
     if *nm == "ctx.clip" {
+        is_evenodd := args.len >= 1 && hcore.br_to_lower_ascii(&js_to_str(vm, &args[0])) == "evenodd"
         n_cp := vm.canvases[cid].path_x.len
-        if n_cp >= 2 {
+        if n_cp >= 2 && cw > 0 && ch > 0 {
+            total := cw * ch
+            $new_mask := []u8{}
+            new_mask.reserve(total)
+            for _ in 0:total { new_mask.push(u8(0)) }
+
             $min_x := vm.canvases[cid].path_x[0]
             $max_x := vm.canvases[cid].path_x[0]
             $min_y := vm.canvases[cid].path_y[0]
@@ -1270,6 +1996,74 @@ fn js_canvas_dispatch(vm $&JsVm, nm &string, ctx_id int, args &[]JsVal) JsVal {
             ny0 := hcore.aq_clamp_i(int(math.floor(min_y)), 0, ch)
             nx1 := hcore.aq_clamp_i(int(math.ceil(max_x)), 0, cw)
             ny1 := hcore.aq_clamp_i(int(math.ceil(max_y)), 0, ch)
+
+            // Collect closed edges across all subpaths for scanline winding/evenodd test
+            $ex0 := []f64{}
+            $ey0 := []f64{}
+            $ex1 := []f64{}
+            $ey1 := []f64{}
+            $sub_s := 0
+            for pi in 1:n_cp {
+                if pi < vm.canvases[cid].path_break.len && vm.canvases[cid].path_break[pi] {
+                    if pi - 1 > sub_s {
+                        ex0.push(vm.canvases[cid].path_x[pi - 1])
+                        ey0.push(vm.canvases[cid].path_y[pi - 1])
+                        ex1.push(vm.canvases[cid].path_x[sub_s])
+                        ey1.push(vm.canvases[cid].path_y[sub_s])
+                    }
+                    sub_s = pi
+                } else {
+                    ex0.push(vm.canvases[cid].path_x[pi - 1])
+                    ey0.push(vm.canvases[cid].path_y[pi - 1])
+                    ex1.push(vm.canvases[cid].path_x[pi])
+                    ey1.push(vm.canvases[cid].path_y[pi])
+                }
+            }
+            if n_cp - 1 > sub_s {
+                ex0.push(vm.canvases[cid].path_x[n_cp - 1])
+                ey0.push(vm.canvases[cid].path_y[n_cp - 1])
+                ex1.push(vm.canvases[cid].path_x[sub_s])
+                ey1.push(vm.canvases[cid].path_y[sub_s])
+            }
+            for py in ny0:ny1 {
+                fy := f64(py) + 0.5
+                row := py * cw
+                for px in nx0:nx1 {
+                    fx := f64(px) + 0.5
+                    $wind := 0
+                    for ei in 0:ex0.len {
+                        y0 := ey0[ei]
+                        y1 := ey1[ei]
+                        if (y0 <= fy && y1 > fy) || (y1 <= fy && y0 > fy) {
+                            ix := ex0[ei] + (fy - y0) * (ex1[ei] - ex0[ei]) / (y1 - y0)
+                            if fx < ix {
+                                if is_evenodd { wind += 1 }
+                                else if y0 <= fy { wind += 1 }
+                                else { wind -= 1 }
+                            }
+                        }
+                    }
+                    $inside := false
+                    if is_evenodd { inside = (wind & 1) != 0 }
+                    else { inside = wind != 0 }
+                    if inside { new_mask[row + px] = u8(255) }
+                }
+            }
+
+            if vm.canvases[cid].clip_mask_active && vm.canvases[cid].clip_mask.len == total {
+                for i in 0:total {
+                    old_v := int(vm.canvases[cid].clip_mask[i]) & 255
+                    cur_v := int(new_mask[i]) & 255
+                    vm.canvases[cid].clip_mask[i] = u8(hcore.aq_min_i(old_v, cur_v))
+                }
+            } else {
+                $cp := []u8{}
+                cp.reserve(total)
+                for i in 0:total { cp.push(new_mask[i]) }
+                vm.canvases[cid].clip_mask = cp
+                vm.canvases[cid].clip_mask_active = true
+            }
+
             if vm.canvases[cid].clip_active {
                 vm.canvases[cid].clip_x0 = hcore.aq_max_i(vm.canvases[cid].clip_x0, nx0)
                 vm.canvases[cid].clip_y0 = hcore.aq_max_i(vm.canvases[cid].clip_y0, ny0)
@@ -1284,6 +2078,31 @@ fn js_canvas_dispatch(vm $&JsVm, nm &string, ctx_id int, args &[]JsVal) JsVal {
             }
         }
         << jv_undef()
+    }
+    if *nm == "ctx.createPattern" {
+        if args.len == 0 { << jv_null() }
+        $sw := 0
+        $sh := 0
+        $spix := []u32{}
+        if !js_canvas_extract_source_pixels(vm, &args[0], $&sw, $&sh, $&spix) {
+            << jv_null()
+        }
+        rep_s := hcore.br_to_lower_ascii(&js_arg_str(vm, args, 1, "repeat"))
+        $rx := true
+        $ry := true
+        if rep_s == "repeat-x" { ry = false }
+        else if rep_s == "repeat-y" { rx = false }
+        else if rep_s == "no-repeat" {
+            rx = false
+            ry = false
+        }
+        pid := vm.canvas_patterns.len
+        vm.canvas_patterns.push(JsCanvasPattern{w: sw, h: sh, pixels: spix, repeat_x: rx, repeat_y: ry})
+        po := js_new_obj(vm, -1)
+        js_obj_set(vm, po, "__ctor", jv_str("CanvasPattern"))
+        js_obj_set(vm, po, "__pat", jv_bool(true))
+        js_obj_set(vm, po, "__pat_id", jv_num(f64(pid)))
+        << jv_obj(po)
     }
     if *nm == "ctx.translate" {
         tx := js_canvas_arg_f64(args, 0, 0.0)
@@ -1516,114 +2335,114 @@ fn js_canvas_dispatch(vm $&JsVm, nm &string, ctx_id int, args &[]JsVal) JsVal {
         << jv_undef()
     }
     if *nm == "ctx.drawImage" {
-        if args.len >= 3 && args[0].kind == JS_DOM {
-            src_nid := args[0].id
-            $scid := -1
-            for ci in 0:vm.canvases.len {
-                if vm.canvases[ci].dom_nid == src_nid {
-                    scid = ci
-                    <-
+        if args.len >= 3 {
+            $sw := 0
+            $sh := 0
+            $spix := []u32{}
+            if js_canvas_extract_source_pixels(vm, &args[0], $&sw, $&sh, $&spix) && sw > 0 && sh > 0 && spix.len >= sw * sh {
+                $sx := 0.0
+                $sy := 0.0
+                $ssw := f64(sw)
+                $ssh := f64(sh)
+                $dx := 0.0
+                $dy := 0.0
+                $dw := f64(sw)
+                $dh := f64(sh)
+                if args.len >= 9 {
+                    sx = js_canvas_arg_f64(args, 1, 0.0)
+                    sy = js_canvas_arg_f64(args, 2, 0.0)
+                    ssw = js_canvas_arg_f64(args, 3, f64(sw))
+                    ssh = js_canvas_arg_f64(args, 4, f64(sh))
+                    dx = js_canvas_arg_f64(args, 5, 0.0)
+                    dy = js_canvas_arg_f64(args, 6, 0.0)
+                    dw = js_canvas_arg_f64(args, 7, ssw)
+                    dh = js_canvas_arg_f64(args, 8, ssh)
+                } else {
+                    dx = js_canvas_arg_f64(args, 1, 0.0)
+                    dy = js_canvas_arg_f64(args, 2, 0.0)
+                    if args.len >= 5 {
+                        dw = js_canvas_arg_f64(args, 3, f64(sw))
+                        dh = js_canvas_arg_f64(args, 4, f64(sh))
+                    }
                 }
-            }
-            if scid >= 0 && scid != cid {
-                dx := int(js_canvas_arg_f64(args, 1, 0.0) + vm.canvases[cid].m_e)
-                dy := int(js_canvas_arg_f64(args, 2, 0.0) + vm.canvases[cid].m_f)
-                sw := vm.canvases[scid].w
-                sh := vm.canvases[scid].h
-                dw := hcore.aq_clamp_i(hcore.aq_sel_i(args.len >= 5, int(js_canvas_arg_f64(args, 3, f64(sw))), sw), 0, cw)
-                dh := hcore.aq_clamp_i(hcore.aq_sel_i(args.len >= 5, int(js_canvas_arg_f64(args, 4, f64(sh))), sh), 0, ch)
-                if dw > 0 && dh > 0 && sw > 0 && sh > 0 && vm.canvases[scid].pixels.len >= sw * sh && vm.canvases[cid].pixels.len >= cw * ch {
+                if dw > 0.0 && dh > 0.0 && ssw > 0.0 && ssh > 0.0 {
+                    $x0 := 0.0
+                    $y0 := 0.0
+                    $x1 := 0.0
+                    $y1 := 0.0
+                    $x2 := 0.0
+                    $y2 := 0.0
+                    $x3 := 0.0
+                    $y3 := 0.0
+                    js_canvas_xf(&vm.canvases[cid], dx, dy, $&x0, $&y0)
+                    js_canvas_xf(&vm.canvases[cid], dx + dw, dy, $&x1, $&y1)
+                    js_canvas_xf(&vm.canvases[cid], dx + dw, dy + dh, $&x2, $&y2)
+                    js_canvas_xf(&vm.canvases[cid], dx, dy + dh, $&x3, $&y3)
                     $cx0 := 0
                     $cy0 := 0
                     $cx1 := cw
                     $cy1 := ch
                     js_canvas_eff_bounds(&vm.canvases[cid], $&cx0, $&cy0, $&cx1, $&cy1)
-                    rx_s := hcore.aq_max_i(0, cx0 - dx)
-                    rx_e := hcore.aq_min_i(dw, cx1 - dx)
-                    ry_s := hcore.aq_max_i(0, cy0 - dy)
-                    ry_e := hcore.aq_min_i(dh, cy1 - dy)
-                    if rx_s < rx_e && ry_s < ry_e {
-                        unsafe {
-                            src_u := usize(*((&vm.canvases[scid].pixels) as *raw u64))
-                            dst_u := usize(*((&vm.canvases[cid].pixels) as *raw u64))
-                            if dw == sw && dh == sh {
-                                for ry in ry_s:ry_e {
-                                    $sp_u := src_u + usize((ry * sw + rx_s) * 4)
-                                    $dp_u := dst_u + usize(((dy + ry) * cw + dx + rx_s) * 4)
-                                    end_dp := dst_u + usize(((dy + ry) * cw + dx + rx_e) * 4)
-                                    while dp_u < end_dp {
-                                        sp := *(sp_u as *raw u32)
-                                        pa := int((sp >> u32(24)) & u32(255))
-                                        if pa >= 255 {
-                                            *(dp_u as *raw u32) = sp
-                                        } else if pa > 0 {
-                                            dp := *(dp_u as *raw u32)
-                                            da := int((dp >> u32(24)) & u32(255))
-                                            if da == 0 {
-                                                *(dp_u as *raw u32) = sp
-                                            } else {
-                                                pav := u32(pa)
-                                                ia := u32(255 - pa)
-                                                s_rb := sp & u32(0x00FF00FF)
-                                                sg_u := (sp >> u32(8)) & u32(255)
-                                                rb := ((s_rb * pav + (dp & u32(0x00FF00FF)) * ia + u32(0x007F007F)) >> u32(8)) & u32(0x00FF00FF)
-                                                g := (sg_u * pav + ((dp >> u32(8)) & u32(255)) * ia + u32(127)) & u32(0x0000FF00)
-                                                $na := u32(255)
-                                                if da < 255 {
-                                                    na = u32(hcore.aq_min_i(255, pa + ((da * (255 - pa) + 127) >> 8)))
-                                                }
-                                                *(dp_u as *raw u32) = (na << u32(24)) | rb | g
-                                            }
-                                        }
-                                        sp_u += usize(4)
-                                        dp_u += usize(4)
-                                    }
-                                }
-                            } else {
-                                u_step := (sw << 16) / dw
-                                v_step := (sh << 16) / dh
-                                for ry in ry_s:ry_e {
-                                    $sy := (ry * v_step) >> 16
-                                    if sy >= sh { sy = sh - 1 }
-                                    srow_u := src_u + usize(sy * sw * 4)
-                                    $dp_u := dst_u + usize(((dy + ry) * cw + dx + rx_s) * 4)
-                                    $u := rx_s * u_step
-                                    $rx := rx_s
-                                    while rx < rx_e {
-                                        $sx := u >> 16
-                                        if sx >= sw { sx = sw - 1 }
-                                        sp := *((srow_u + usize(sx * 4)) as *raw u32)
-                                        pa := int((sp >> u32(24)) & u32(255))
-                                        if pa >= 255 {
-                                            *(dp_u as *raw u32) = sp
-                                        } else if pa > 0 {
-                                            dp := *(dp_u as *raw u32)
-                                            da := int((dp >> u32(24)) & u32(255))
-                                            if da == 0 {
-                                                *(dp_u as *raw u32) = sp
-                                            } else {
-                                                pav := u32(pa)
-                                                ia := u32(255 - pa)
-                                                s_rb := sp & u32(0x00FF00FF)
-                                                sg_u := (sp >> u32(8)) & u32(255)
-                                                rb := ((s_rb * pav + (dp & u32(0x00FF00FF)) * ia + u32(0x007F007F)) >> u32(8)) & u32(0x00FF00FF)
-                                                g := (sg_u * pav + ((dp >> u32(8)) & u32(255)) * ia + u32(127)) & u32(0x0000FF00)
-                                                $na := u32(255)
-                                                if da < 255 {
-                                                    na = u32(hcore.aq_min_i(255, pa + ((da * (255 - pa) + 127) >> 8)))
-                                                }
-                                                *(dp_u as *raw u32) = (na << u32(24)) | rb | g
-                                            }
-                                        }
-                                        u += u_step
-                                        dp_u += usize(4)
-                                        rx += 1
+                    bx0 := hcore.aq_clamp_i(int(math.floor(math.min(math.min(x0, x1), math.min(x2, x3)))), cx0, cx1)
+                    by0 := hcore.aq_clamp_i(int(math.floor(math.min(math.min(y0, y1), math.min(y2, y3)))), cy0, cy1)
+                    bx1 := hcore.aq_clamp_i(int(math.ceil(math.max(math.max(x0, x1), math.max(x2, x3)))), cx0, cx1)
+                    by1 := hcore.aq_clamp_i(int(math.ceil(math.max(math.max(y0, y1), math.max(y2, y3)))), cy0, cy1)
+                    ma := vm.canvases[cid].m_a
+                    mb := vm.canvases[cid].m_b
+                    mc := vm.canvases[cid].m_c
+                    md := vm.canvases[cid].m_d
+                    me := vm.canvases[cid].m_e
+                    mf := vm.canvases[cid].m_f
+                    det := ma * md - mb * mc
+                    if math.abs(det) > 0.000001 && bx0 < bx1 && by0 < by1 {
+                        inv_det := 1.0 / det
+                        ga := js_canvas_ctx_ga_255(vm, ctx_id)
+                        gco := js_canvas_ctx_gco(vm, ctx_id)
+                        $sh_rgb := 0
+                        $sh_a := 0
+                        $sh_blur := 0
+                        $sh_ox := 0
+                        $sh_oy := 0
+                        has_sh := js_canvas_read_shadow(vm, ctx_id, $&sh_rgb, $&sh_a, $&sh_blur, $&sh_ox, $&sh_oy)
+                        $sh_mask := []u8{}
+                        if has_sh {
+                            sh_mask.reserve(cw * ch)
+                            for _ in 0:(cw * ch) { sh_mask.push(u8(0)) }
+                            for py in by0:by1 {
+                                fy := f64(py) + 0.5 - mf
+                                row := py * cw
+                                for px in bx0:bx1 {
+                                    fx := f64(px) + 0.5 - me
+                                    ux := (md * fx - mc * fy) * inv_det
+                                    uy := (-mb * fx + ma * fy) * inv_det
+                                    if ux >= dx && ux < dx + dw && uy >= dy && uy < dy + dh {
+                                        spx := hcore.aq_clamp_i(int(math.floor(sx + ((ux - dx) / dw) * ssw)), 0, sw - 1)
+                                        spy := hcore.aq_clamp_i(int(math.floor(sy + ((uy - dy) / dh) * ssh)), 0, sh - 1)
+                                        pa := int((spix[spy * sw + spx] >> u32(24)) & u32(255))
+                                        if pa > 0 { sh_mask[row + px] = u8(pa) }
                                     }
                                 }
                             }
+                            js_canvas_emit_shadow_mask($&vm.canvases[cid], $&sh_mask, cw, ch, sh_rgb, sh_a, sh_blur, sh_ox, sh_oy, &gco)
                         }
+                        for py in by0:by1 {
+                            fy := f64(py) + 0.5 - mf
+                            for px in bx0:bx1 {
+                                fx := f64(px) + 0.5 - me
+                                ux := (md * fx - mc * fy) * inv_det
+                                uy := (-mb * fx + ma * fy) * inv_det
+                                if ux >= dx && ux < dx + dw && uy >= dy && uy < dy + dh {
+                                    spx := hcore.aq_clamp_i(int(math.floor(sx + ((ux - dx) / dw) * ssw)), 0, sw - 1)
+                                    spy := hcore.aq_clamp_i(int(math.floor(sy + ((uy - dy) / dh) * ssh)), 0, sh - 1)
+                                    c := spix[spy * sw + spx]
+                                    crgb := int(c & u32(0xFFFFFF))
+                                    ca := (int((c >> u32(24)) & u32(255)) * ga + 127) / 255
+                                    js_canvas_blend_px_op($&vm.canvases[cid], px, py, crgb, ca, &gco)
+                                }
+                            }
+                        }
+                        vm.canvases[cid].dirty = true
                     }
-                    vm.canvases[cid].dirty = true
                 }
             }
         }
@@ -1654,12 +2473,59 @@ fn js_canvas_dispatch(vm $&JsVm, nm &string, ctx_id int, args &[]JsVal) JsVal {
         $rgb := 0
         $a := 255
         js_canvas_ctx_color(vm, ctx_id, "fillStyle", $&rgb, $&a)
+        ga_255 := js_canvas_ctx_ga_255(vm, ctx_id)
+        gco_s := js_canvas_ctx_gco(vm, ctx_id)
         $cx0 := 0
         $cy0 := 0
         $cx1 := cw
         $cy1 := ch
         js_canvas_eff_bounds(&vm.canvases[cid], $&cx0, $&cy0, $&cx1, $&cy1)
+        $sh_rgb := 0
+        $sh_a := 0
+        $sh_blur := 0
+        $sh_ox := 0
+        $sh_oy := 0
+        has_sh := js_canvas_read_shadow(vm, ctx_id, $&sh_rgb, $&sh_a, $&sh_blur, $&sh_ox, $&sh_oy)
         is_rot := math.abs(vm.canvases[cid].m_b) > 0.001 || math.abs(vm.canvases[cid].m_c) > 0.001
+        fs_v := js_obj_get(vm, ctx_id, &"fillStyle")
+        is_grad := fs_v.kind == JS_OBJ && js_obj_get(vm, fs_v.id, &"__grad").b
+        is_pat := fs_v.kind == JS_OBJ && js_obj_get(vm, fs_v.id, &"__pat").b
+        if has_sh {
+            $sh_mask := []u8{}
+            sh_mask.reserve(cw * ch)
+            for _ in 0:(cw * ch) { sh_mask.push(u8(0)) }
+            if is_rot {
+                $x0 := 0.0
+                $y0 := 0.0
+                $x1 := 0.0
+                $y1 := 0.0
+                $x2 := 0.0
+                $y2 := 0.0
+                $x3 := 0.0
+                $y3 := 0.0
+                js_canvas_xf(&vm.canvases[cid], fx, fy, $&x0, $&y0)
+                js_canvas_xf(&vm.canvases[cid], fx + frw, fy, $&x1, $&y1)
+                js_canvas_xf(&vm.canvases[cid], fx + frw, fy + frh, $&x2, $&y2)
+                js_canvas_xf(&vm.canvases[cid], fx, fy + frh, $&x3, $&y3)
+                js_canvas_fill_poly_mask_buf($&sh_mask, cw, ch, &[x0, x1, x2, x3], &[y0, y1, y2, y3], 255)
+            } else {
+                $ox0 := 0.0
+                $oy0 := 0.0
+                $ox1 := 0.0
+                $oy1 := 0.0
+                js_canvas_xf(&vm.canvases[cid], fx, fy, $&ox0, $&oy0)
+                js_canvas_xf(&vm.canvases[cid], fx + frw, fy + frh, $&ox1, $&oy1)
+                sx0 := hcore.aq_clamp_i(int(math.min(ox0, ox1) + 0.5), 0, cw)
+                sy0 := hcore.aq_clamp_i(int(math.min(oy0, oy1) + 0.5), 0, ch)
+                sx1 := hcore.aq_clamp_i(int(math.max(ox0, ox1) + 0.5), 0, cw)
+                sy1 := hcore.aq_clamp_i(int(math.max(oy0, oy1) + 0.5), 0, ch)
+                for py in sy0:sy1 {
+                    row := py * cw
+                    for px in sx0:sx1 { sh_mask[row + px] = u8(255) }
+                }
+            }
+            js_canvas_emit_shadow_mask($&vm.canvases[cid], $&sh_mask, cw, ch, sh_rgb, sh_a, sh_blur, sh_ox, sh_oy, &gco_s)
+        }
         if is_rot {
             $x0 := 0.0
             $y0 := 0.0
@@ -1675,7 +2541,22 @@ fn js_canvas_dispatch(vm $&JsVm, nm &string, ctx_id int, args &[]JsVal) JsVal {
             js_canvas_xf(&vm.canvases[cid], fx, fy + frh, $&x3, $&y3)
             xs := [x0, x1, x2, x3]
             ys := [y0, y1, y2, y3]
-            js_canvas_fill_poly_clip($&vm.canvases[cid].pixels, cw, ch, &xs, &ys, rgb, a, cx0, cy0, cx1, cy1)
+            if a >= 255 && !vm.canvases[cid].clip_mask_active && gco_s == "source-over" && !is_grad && !is_pat {
+                js_canvas_fill_poly_clip($&vm.canvases[cid].pixels, cw, ch, &xs, &ys, rgb, a, cx0, cy0, cx1, cy1)
+            } else {
+                $rmask := []u8{}
+                rmask.reserve(cw * ch)
+                for _ in 0:(cw * ch) { rmask.push(u8(0)) }
+                js_canvas_fill_poly_mask_buf($&rmask, cw, ch, &xs, &ys, 255)
+                for py in cy0:cy1 {
+                    row := py * cw
+                    for px in cx0:cx1 {
+                        if rmask[row + px] > 0 {
+                            js_canvas_blend_px_op($&vm.canvases[cid], px, py, rgb, a, &gco_s)
+                        }
+                    }
+                }
+            }
         } else {
             $ox0 := 0.0
             $oy0 := 0.0
@@ -1690,28 +2571,67 @@ fn js_canvas_dispatch(vm $&JsVm, nm &string, ctx_id int, args &[]JsVal) JsVal {
             irw := hcore.aq_max_i(0, ex - ix)
             irh := hcore.aq_max_i(0, ey - iy)
             if irw > 0 && irh > 0 {
-                fs_v := js_obj_get(vm, ctx_id, &"fillStyle")
-                if fs_v.kind == JS_OBJ && js_obj_get(vm, fs_v.id, &"__grad").b {
+                if is_pat {
+                    pid := int(js_obj_get(vm, fs_v.id, &"__pat_id").n)
+                    if pid >= 0 && pid < vm.canvas_patterns.len {
+                        for py in iy:ey {
+                            for px in ix:ex {
+                                $prgb := 0
+                                $pa := 0
+                                if js_canvas_sample_pattern(&vm.canvas_patterns[pid], px, py, ga_255, $&prgb, $&pa) {
+                                    js_canvas_blend_px_op($&vm.canvases[cid], px, py, prgb, pa, &gco_s)
+                                }
+                            }
+                        }
+                    }
+                } else if is_grad {
                     goid := fs_v.id
                     gx0 := js_obj_get(vm, goid, &"x0").n
                     gy0 := js_obj_get(vm, goid, &"y0").n
                     gx1 := js_obj_get(vm, goid, &"x1").n
                     gy1 := js_obj_get(vm, goid, &"y1").n
-                    c0 := int(js_obj_get(vm, goid, &"c0").n)
-                    c1 := int(js_obj_get(vm, goid, &"c1").n)
-                    if js_obj_get(vm, goid, &"__grad_rad").b {
-                        gr1 := js_obj_get(vm, goid, &"r1").n
-                        js_canvas_fill_rect_rad($&vm.canvases[cid].pixels, cw, ch, ix, iy, irw, irh, gx1, gy1, gr1, c0, c1, a)
+                    gr1 := js_obj_get(vm, goid, &"r1").n
+                    is_rad := js_obj_get(vm, goid, &"__grad_rad").b
+                    $offs := []f64{}
+                    $s_rgbs := []int{}
+                    $s_as := []int{}
+                    js_canvas_extract_grad_stops(vm, goid, $&offs, $&s_rgbs, $&s_as)
+                    if is_rad {
+                        denom := math.max(1.0, gr1)
+                        for py in iy:ey {
+                            fyy := f64(py) + 0.5 - gy1
+                            for px in ix:ex {
+                                fxx := f64(px) + 0.5 - gx1
+                                t := math.sqrt(fxx * fxx + fyy * fyy) / denom
+                                $grgb := 0
+                                $ga_p := 0
+                                js_canvas_eval_grad_at(&offs, &s_rgbs, &s_as, t, ga_255, $&grgb, $&ga_p)
+                                js_canvas_blend_px_op($&vm.canvases[cid], px, py, grgb, ga_p, &gco_s)
+                            }
+                        }
                     } else {
-                        js_canvas_fill_rect_grad($&vm.canvases[cid].pixels, cw, ch, ix, iy, irw, irh, gx0, gy0, gx1, gy1, c0, c1, a)
+                        dx_g := gx1 - gx0
+                        dy_g := gy1 - gy0
+                        len2 := dx_g * dx_g + dy_g * dy_g
+                        inv_l2 := hcore.aq_sel_f(len2 > 0.0001, 1.0 / len2, 0.0)
+                        for py in iy:ey {
+                            fyy := f64(py) + 0.5 - gy0
+                            for px in ix:ex {
+                                t := ((f64(px) + 0.5 - gx0) * dx_g + fyy * dy_g) * inv_l2
+                                $grgb := 0
+                                $ga_p := 0
+                                js_canvas_eval_grad_at(&offs, &s_rgbs, &s_as, t, ga_255, $&grgb, $&ga_p)
+                                js_canvas_blend_px_op($&vm.canvases[cid], px, py, grgb, ga_p, &gco_s)
+                            }
+                        }
                     }
+                } else if a >= 255 && !vm.canvases[cid].clip_mask_active && gco_s == "source-over" {
+                    js_canvas_fill_rect($&vm.canvases[cid].pixels, cw, ch, ix, iy, irw, irh, rgb, a, false)
                 } else {
-                    gco_v := js_obj_get(vm, ctx_id, &"globalCompositeOperation")
-                    gco_s := hcore.br_to_lower_ascii(&js_to_str(vm, &gco_v))
-                    if gco_s.len == 0 || gco_s == "source-over" {
-                        js_canvas_fill_rect($&vm.canvases[cid].pixels, cw, ch, ix, iy, irw, irh, rgb, a, false)
-                    } else {
-                        js_canvas_fill_rect_blend($&vm.canvases[cid].pixels, cw, ch, ix, iy, irw, irh, rgb, a, &gco_s)
+                    for py in iy:ey {
+                        for px in ix:ex {
+                            js_canvas_blend_px_op($&vm.canvases[cid], px, py, rgb, a, &gco_s)
+                        }
                     }
                 }
             }
@@ -1739,7 +2659,18 @@ fn js_canvas_dispatch(vm $&JsVm, nm &string, ctx_id int, args &[]JsVal) JsVal {
         y := hcore.aq_max_i(cy0, int(math.min(oy0, oy1) + 0.5))
         ex := hcore.aq_min_i(cx1, int(math.max(ox0, ox1) + 0.5))
         ey := hcore.aq_min_i(cy1, int(math.max(oy0, oy1) + 0.5))
-        js_canvas_fill_rect($&vm.canvases[cid].pixels, cw, ch, x, y, hcore.aq_max_i(0, ex - x), hcore.aq_max_i(0, ey - y), 0, 0, true)
+        if vm.canvases[cid].clip_mask_active && vm.canvases[cid].clip_mask.len == cw * ch {
+            for py in y:ey {
+                row := py * cw
+                for px in x:ex {
+                    if vm.canvases[cid].clip_mask[row + px] > 0 {
+                        vm.canvases[cid].pixels[row + px] = u32(0)
+                    }
+                }
+            }
+        } else {
+            js_canvas_fill_rect($&vm.canvases[cid].pixels, cw, ch, x, y, hcore.aq_max_i(0, ex - x), hcore.aq_max_i(0, ey - y), 0, 0, true)
+        }
         vm.canvases[cid].dirty = true
         << jv_undef()
     }
@@ -1771,10 +2702,18 @@ fn js_canvas_dispatch(vm $&JsVm, nm &string, ctx_id int, args &[]JsVal) JsVal {
         js_canvas_xf(&vm.canvases[cid], fx + frw, fy, $&x1, $&y1)
         js_canvas_xf(&vm.canvases[cid], fx + frw, fy + frh, $&x2, $&y2)
         js_canvas_xf(&vm.canvases[cid], fx, fy + frh, $&x3, $&y3)
-        js_canvas_draw_line_clip($&vm.canvases[cid].pixels, cw, ch, int(x0 + 0.5), int(y0 + 0.5), int(x1 + 0.5), int(y1 + 0.5), rgb, a, lw, cx0, cy0, cx1, cy1)
-        js_canvas_draw_line_clip($&vm.canvases[cid].pixels, cw, ch, int(x1 + 0.5), int(y1 + 0.5), int(x2 + 0.5), int(y2 + 0.5), rgb, a, lw, cx0, cy0, cx1, cy1)
-        js_canvas_draw_line_clip($&vm.canvases[cid].pixels, cw, ch, int(x2 + 0.5), int(y2 + 0.5), int(x3 + 0.5), int(y3 + 0.5), rgb, a, lw, cx0, cy0, cx1, cy1)
-        js_canvas_draw_line_clip($&vm.canvases[cid].pixels, cw, ch, int(x3 + 0.5), int(y3 + 0.5), int(x0 + 0.5), int(y0 + 0.5), rgb, a, lw, cx0, cy0, cx1, cy1)
+        gco_s := js_canvas_ctx_gco(vm, ctx_id)
+        if !vm.canvases[cid].clip_mask_active && gco_s == "source-over" {
+            js_canvas_draw_line_clip($&vm.canvases[cid].pixels, cw, ch, int(x0 + 0.5), int(y0 + 0.5), int(x1 + 0.5), int(y1 + 0.5), rgb, a, lw, cx0, cy0, cx1, cy1)
+            js_canvas_draw_line_clip($&vm.canvases[cid].pixels, cw, ch, int(x1 + 0.5), int(y1 + 0.5), int(x2 + 0.5), int(y2 + 0.5), rgb, a, lw, cx0, cy0, cx1, cy1)
+            js_canvas_draw_line_clip($&vm.canvases[cid].pixels, cw, ch, int(x2 + 0.5), int(y2 + 0.5), int(x3 + 0.5), int(y3 + 0.5), rgb, a, lw, cx0, cy0, cx1, cy1)
+            js_canvas_draw_line_clip($&vm.canvases[cid].pixels, cw, ch, int(x3 + 0.5), int(y3 + 0.5), int(x0 + 0.5), int(y0 + 0.5), rgb, a, lw, cx0, cy0, cx1, cy1)
+        } else {
+            js_canvas_draw_line_op($&vm.canvases[cid], int(x0 + 0.5), int(y0 + 0.5), int(x1 + 0.5), int(y1 + 0.5), rgb, a, lw, cx0, cy0, cx1, cy1, &gco_s)
+            js_canvas_draw_line_op($&vm.canvases[cid], int(x1 + 0.5), int(y1 + 0.5), int(x2 + 0.5), int(y2 + 0.5), rgb, a, lw, cx0, cy0, cx1, cy1, &gco_s)
+            js_canvas_draw_line_op($&vm.canvases[cid], int(x2 + 0.5), int(y2 + 0.5), int(x3 + 0.5), int(y3 + 0.5), rgb, a, lw, cx0, cy0, cx1, cy1, &gco_s)
+            js_canvas_draw_line_op($&vm.canvases[cid], int(x3 + 0.5), int(y3 + 0.5), int(x0 + 0.5), int(y0 + 0.5), rgb, a, lw, cx0, cy0, cx1, cy1, &gco_s)
+        }
         vm.canvases[cid].dirty = true
         << jv_undef()
     }
@@ -1915,19 +2854,42 @@ fn js_canvas_dispatch(vm $&JsVm, nm &string, ctx_id int, args &[]JsVal) JsVal {
         $ry := rx
         $rot := 0.0
         $a0 := js_canvas_arg_f64(args, 3, 0.0)
-        $a1 := js_canvas_arg_f64(args, 4, 6.2831853)
+        $a1 := js_canvas_arg_f64(args, 4, 6.283185307179586)
+        $ccw := args.len >= 6 && js_to_bool(&args[5])
         if *nm == "ctx.ellipse" {
             ry = js_canvas_arg_f64(args, 3, rx)
             rot = js_canvas_arg_f64(args, 4, 0.0)
             a0 = js_canvas_arg_f64(args, 5, 0.0)
-            a1 = js_canvas_arg_f64(args, 6, 6.2831853)
+            a1 = js_canvas_arg_f64(args, 6, 6.283185307179586)
+            ccw = args.len >= 8 && js_to_bool(&args[7])
         }
         if rx > 0.0 && ry > 0.0 {
+            tau := 6.283185307179586
+            $sweep := 0.0
+            if !ccw {
+                if a1 - a0 >= tau {
+                    sweep = tau
+                } else {
+                    $d := a1 - a0
+                    while d < 0.0 { d += tau }
+                    while d > tau { d -= tau }
+                    sweep = d
+                }
+            } else {
+                if a0 - a1 >= tau {
+                    sweep = -tau
+                } else {
+                    $d := a1 - a0
+                    while d > 0.0 { d -= tau }
+                    while d < -tau { d += tau }
+                    sweep = d
+                }
+            }
             cr := math.cos(rot)
             sr := math.sin(rot)
-            segs := 24
+            segs := hcore.aq_clamp_i(int(math.ceil(math.abs(sweep) * 18.0 / 3.141592653589793)), 8, 64)
             for si in 0:(segs + 1) {
-                ang := a0 + (a1 - a0) * f64(si) / f64(segs)
+                ang := a0 + sweep * f64(si) / f64(segs)
                 lx := rx * math.cos(ang)
                 ly := ry * math.sin(ang)
                 px := cx + lx * cr - ly * sr
@@ -1949,31 +2911,182 @@ fn js_canvas_dispatch(vm $&JsVm, nm &string, ctx_id int, args &[]JsVal) JsVal {
         $rgb := 0
         $a := 255
         js_canvas_ctx_color(vm, ctx_id, "fillStyle", $&rgb, $&a)
+        ga_255 := js_canvas_ctx_ga_255(vm, ctx_id)
+        gco_s := js_canvas_ctx_gco(vm, ctx_id)
         fs_v := js_obj_get(vm, ctx_id, &"fillStyle")
-        if fs_v.kind == JS_OBJ && js_obj_get(vm, fs_v.id, &"__grad").b {
+        is_grad := fs_v.kind == JS_OBJ && js_obj_get(vm, fs_v.id, &"__grad").b
+        is_pat := fs_v.kind == JS_OBJ && js_obj_get(vm, fs_v.id, &"__pat").b
+        if is_grad {
             rgb = int(js_obj_get(vm, fs_v.id, &"c0").n)
+            a = (int(js_obj_get(vm, fs_v.id, &"a0").n) * ga_255 + 127) / 255
         }
+        is_eo := args.len >= 1 && hcore.br_to_lower_ascii(&js_to_str(vm, &args[0])) == "evenodd"
         $cx0 := 0
         $cy0 := 0
         $cx1 := cw
         $cy1 := ch
         js_canvas_eff_bounds(&vm.canvases[cid], $&cx0, $&cy0, $&cx1, $&cy1)
         np_c := vm.canvases[cid].path_x.len
-        $sub_xs := []f64{}
-        $sub_ys := []f64{}
-        for pi in 0:np_c {
-            if pi > 0 && pi < vm.canvases[cid].path_break.len && vm.canvases[cid].path_break[pi] {
-                if sub_xs.len >= 3 {
-                    js_canvas_fill_poly_clip($&vm.canvases[cid].pixels, cw, ch, &sub_xs, &sub_ys, rgb, a, cx0, cy0, cx1, cy1)
+        $sh_rgb := 0
+        $sh_a := 0
+        $sh_blur := 0
+        $sh_ox := 0
+        $sh_oy := 0
+        has_sh := js_canvas_read_shadow(vm, ctx_id, $&sh_rgb, $&sh_a, $&sh_blur, $&sh_ox, $&sh_oy)
+        if has_sh && np_c >= 3 && cw > 0 && ch > 0 {
+            $sh_mask := []u8{}
+            sh_mask.reserve(cw * ch)
+            for _ in 0:(cw * ch) { sh_mask.push(u8(0)) }
+            $sub_xs := []f64{}
+            $sub_ys := []f64{}
+            for pi in 0:np_c {
+                if pi > 0 && pi < vm.canvases[cid].path_break.len && vm.canvases[cid].path_break[pi] {
+                    if sub_xs.len >= 3 { js_canvas_fill_poly_mask_buf($&sh_mask, cw, ch, &sub_xs, &sub_ys, 255) }
+                    sub_xs = []f64{}
+                    sub_ys = []f64{}
                 }
-                sub_xs = []f64{}
-                sub_ys = []f64{}
+                sub_xs.push(vm.canvases[cid].path_x[pi])
+                sub_ys.push(vm.canvases[cid].path_y[pi])
             }
-            sub_xs.push(vm.canvases[cid].path_x[pi])
-            sub_ys.push(vm.canvases[cid].path_y[pi])
+            if sub_xs.len >= 3 { js_canvas_fill_poly_mask_buf($&sh_mask, cw, ch, &sub_xs, &sub_ys, 255) }
+            js_canvas_emit_shadow_mask($&vm.canvases[cid], $&sh_mask, cw, ch, sh_rgb, sh_a, sh_blur, sh_ox, sh_oy, &gco_s)
         }
-        if sub_xs.len >= 3 {
-            js_canvas_fill_poly_clip($&vm.canvases[cid].pixels, cw, ch, &sub_xs, &sub_ys, rgb, a, cx0, cy0, cx1, cy1)
+        if a >= 255 && !vm.canvases[cid].clip_mask_active && gco_s == "source-over" && !is_pat && !is_grad && !is_eo {
+            $sub_xs := []f64{}
+            $sub_ys := []f64{}
+            for pi in 0:np_c {
+                if pi > 0 && pi < vm.canvases[cid].path_break.len && vm.canvases[cid].path_break[pi] {
+                    if sub_xs.len >= 3 {
+                        js_canvas_fill_poly_clip($&vm.canvases[cid].pixels, cw, ch, &sub_xs, &sub_ys, rgb, a, cx0, cy0, cx1, cy1)
+                    }
+                    sub_xs = []f64{}
+                    sub_ys = []f64{}
+                }
+                sub_xs.push(vm.canvases[cid].path_x[pi])
+                sub_ys.push(vm.canvases[cid].path_y[pi])
+            }
+            if sub_xs.len >= 3 {
+                js_canvas_fill_poly_clip($&vm.canvases[cid].pixels, cw, ch, &sub_xs, &sub_ys, rgb, a, cx0, cy0, cx1, cy1)
+            }
+        } else if np_c >= 3 && cx0 < cx1 && cy0 < cy1 {
+            $fmask := []u8{}
+            fmask.reserve(cw * ch)
+            for _ in 0:(cw * ch) { fmask.push(u8(0)) }
+            if is_eo {
+                // Full evenodd multi-subpath winding mask
+                $ex0 := []f64{}
+                $ey0 := []f64{}
+                $ex1 := []f64{}
+                $ey1 := []f64{}
+                $ss := 0
+                for pi in 1:np_c {
+                    if pi < vm.canvases[cid].path_break.len && vm.canvases[cid].path_break[pi] {
+                        if pi - 1 > ss {
+                            ex0.push(vm.canvases[cid].path_x[pi - 1])
+                            ey0.push(vm.canvases[cid].path_y[pi - 1])
+                            ex1.push(vm.canvases[cid].path_x[ss])
+                            ey1.push(vm.canvases[cid].path_y[ss])
+                        }
+                        ss = pi
+                    } else {
+                        ex0.push(vm.canvases[cid].path_x[pi - 1])
+                        ey0.push(vm.canvases[cid].path_y[pi - 1])
+                        ex1.push(vm.canvases[cid].path_x[pi])
+                        ey1.push(vm.canvases[cid].path_y[pi])
+                    }
+                }
+                if np_c - 1 > ss {
+                    ex0.push(vm.canvases[cid].path_x[np_c - 1])
+                    ey0.push(vm.canvases[cid].path_y[np_c - 1])
+                    ex1.push(vm.canvases[cid].path_x[ss])
+                    ey1.push(vm.canvases[cid].path_y[ss])
+                }
+                for py in cy0:cy1 {
+                    fy := f64(py) + 0.5
+                    row := py * cw
+                    for px in cx0:cx1 {
+                        fx := f64(px) + 0.5
+                        $crs := 0
+                        for ei in 0:ex0.len {
+                            if (ey0[ei] <= fy && ey1[ei] > fy) || (ey1[ei] <= fy && ey0[ei] > fy) {
+                                ix := ex0[ei] + (fy - ey0[ei]) * (ex1[ei] - ex0[ei]) / (ey1[ei] - ey0[ei])
+                                if fx < ix { crs += 1 }
+                            }
+                        }
+                        if (crs & 1) != 0 { fmask[row + px] = u8(255) }
+                    }
+                }
+            } else {
+                $sub_xs := []f64{}
+                $sub_ys := []f64{}
+                for pi in 0:np_c {
+                    if pi > 0 && pi < vm.canvases[cid].path_break.len && vm.canvases[cid].path_break[pi] {
+                        if sub_xs.len >= 3 { js_canvas_fill_poly_mask_buf($&fmask, cw, ch, &sub_xs, &sub_ys, 255) }
+                        sub_xs = []f64{}
+                        sub_ys = []f64{}
+                    }
+                    sub_xs.push(vm.canvases[cid].path_x[pi])
+                    sub_ys.push(vm.canvases[cid].path_y[pi])
+                }
+                if sub_xs.len >= 3 { js_canvas_fill_poly_mask_buf($&fmask, cw, ch, &sub_xs, &sub_ys, 255) }
+            }
+            $pat_id := -1
+            if is_pat { pat_id = int(js_obj_get(vm, fs_v.id, &"__pat_id").n) }
+            $g_offs := []f64{}
+            $g_rgbs := []int{}
+            $g_as := []int{}
+            $g_rad := false
+            $gx0 := 0.0
+            $gy0 := 0.0
+            $gx1 := 0.0
+            $gy1 := 0.0
+            $gr1 := 1.0
+            $gdx := 0.0
+            $gdy := 0.0
+            $ginv_l2 := 0.0
+            if is_grad {
+                goid := fs_v.id
+                gx0 = js_obj_get(vm, goid, &"x0").n
+                gy0 = js_obj_get(vm, goid, &"y0").n
+                gx1 = js_obj_get(vm, goid, &"x1").n
+                gy1 = js_obj_get(vm, goid, &"y1").n
+                gr1 = math.max(1.0, js_obj_get(vm, goid, &"r1").n)
+                g_rad = js_obj_get(vm, goid, &"__grad_rad").b
+                gdx = gx1 - gx0
+                gdy = gy1 - gy0
+                gl2 := gdx * gdx + gdy * gdy
+                if gl2 > 0.0001 { ginv_l2 = 1.0 / gl2 }
+                js_canvas_extract_grad_stops(vm, goid, $&g_offs, $&g_rgbs, $&g_as)
+            }
+            for py in cy0:cy1 {
+                row := py * cw
+                for px in cx0:cx1 {
+                    if fmask[row + px] > 0 {
+                        if pat_id >= 0 && pat_id < vm.canvas_patterns.len {
+                            $prgb := 0
+                            $pa := 0
+                            if js_canvas_sample_pattern(&vm.canvas_patterns[pat_id], px, py, ga_255, $&prgb, $&pa) {
+                                js_canvas_blend_px_op($&vm.canvases[cid], px, py, prgb, pa, &gco_s)
+                            }
+                        } else if is_grad {
+                            $t := 0.0
+                            if g_rad {
+                                fx := f64(px) + 0.5 - gx1
+                                fy := f64(py) + 0.5 - gy1
+                                t = math.sqrt(fx * fx + fy * fy) / gr1
+                            } else {
+                                t = ((f64(px) + 0.5 - gx0) * gdx + (f64(py) + 0.5 - gy0) * gdy) * ginv_l2
+                            }
+                            $grgb := 0
+                            $ga_p := 0
+                            js_canvas_eval_grad_at(&g_offs, &g_rgbs, &g_as, t, ga_255, $&grgb, $&ga_p)
+                            js_canvas_blend_px_op($&vm.canvases[cid], px, py, grgb, ga_p, &gco_s)
+                        } else {
+                            js_canvas_blend_px_op($&vm.canvases[cid], px, py, rgb, a, &gco_s)
+                        }
+                    }
+                }
+            }
         }
         vm.canvases[cid].dirty = true
         << jv_undef()
@@ -1990,6 +3103,8 @@ fn js_canvas_dispatch(vm $&JsVm, nm &string, ctx_id int, args &[]JsVal) JsVal {
         $cx1 := cw
         $cy1 := ch
         js_canvas_eff_bounds(&vm.canvases[cid], $&cx0, $&cy0, $&cx1, $&cy1)
+        gco_s := js_canvas_ctx_gco(vm, ctx_id)
+        use_fast := !vm.canvases[cid].clip_mask_active && gco_s == "source-over"
         n := vm.canvases[cid].path_x.len
         for pi in 1:n {
             if pi < vm.canvases[cid].path_break.len && vm.canvases[cid].path_break[pi] {
@@ -1999,7 +3114,11 @@ fn js_canvas_dispatch(vm $&JsVm, nm &string, ctx_id int, args &[]JsVal) JsVal {
             y0 := int(vm.canvases[cid].path_y[pi - 1] + 0.5)
             x1 := int(vm.canvases[cid].path_x[pi] + 0.5)
             y1 := int(vm.canvases[cid].path_y[pi] + 0.5)
-            js_canvas_draw_line_clip($&vm.canvases[cid].pixels, cw, ch, x0, y0, x1, y1, rgb, a, lw, cx0, cy0, cx1, cy1)
+            if use_fast {
+                js_canvas_draw_line_clip($&vm.canvases[cid].pixels, cw, ch, x0, y0, x1, y1, rgb, a, lw, cx0, cy0, cx1, cy1)
+            } else {
+                js_canvas_draw_line_op($&vm.canvases[cid], x0, y0, x1, y1, rgb, a, lw, cx0, cy0, cx1, cy1, &gco_s)
+            }
         }
         vm.canvases[cid].dirty = true
         << jv_undef()
@@ -2025,90 +3144,203 @@ fn js_canvas_dispatch(vm $&JsVm, nm &string, ctx_id int, args &[]JsVal) JsVal {
         $cx1 := cw
         $cy1 := ch
         js_canvas_eff_bounds(&vm.canvases[cid], $&cx0, $&cy0, $&cx1, $&cy1)
-        if js_canvas_ensure_font(vm) {
-            js_canvas_draw_ttf_text(vm, cid, &txt, ox, oy, sz_px, rgb, a, &ta_s, &tb_s, cx0, cy0, cx1, cy1)
-        } else {
-            tx := int(ox + 0.5)
-            ty := int(oy + 0.5)
-            sc := js_canvas_font_scale(vm, ctx_id)
-            $dx_align := 0
-            tw := txt.len * 6 * sc
-            if ta_s == "center" { dx_align = 0 - tw / 2 }
-            else if ta_s == "right" || ta_s == "end" { dx_align = 0 - tw }
-            js_canvas_draw_text($&vm.canvases[cid].pixels, cw, ch, &txt, tx + dx_align, ty, rgb, a, sc)
+        gco_s := js_canvas_ctx_gco(vm, ctx_id)
+        $sh_rgb := 0
+        $sh_a := 0
+        $sh_blur := 0
+        $sh_ox := 0
+        $sh_oy := 0
+        has_sh := js_canvas_read_shadow(vm, ctx_id, $&sh_rgb, $&sh_a, $&sh_blur, $&sh_ox, $&sh_oy)
+        if !vm.canvases[cid].clip_mask_active && !has_sh && gco_s == "source-over" {
+            if js_canvas_ensure_font(vm) {
+                js_canvas_draw_ttf_text(vm, cid, &txt, ox, oy, sz_px, rgb, a, &ta_s, &tb_s, cx0, cy0, cx1, cy1)
+            } else {
+                tx := int(ox + 0.5)
+                ty := int(oy + 0.5)
+                sc := js_canvas_font_scale(vm, ctx_id)
+                $dx_align := 0
+                tw := txt.len * 6 * sc
+                if ta_s == "center" { dx_align = 0 - tw / 2 }
+                else if ta_s == "right" || ta_s == "end" { dx_align = 0 - tw }
+                js_canvas_draw_text($&vm.canvases[cid].pixels, cw, ch, &txt, tx + dx_align, ty, rgb, a, sc)
+            }
+        } else if cw > 0 && ch > 0 {
+            total := cw * ch
+            $saved_px := []u32{}
+            saved_px.reserve(total)
+            for idx in 0:total { saved_px.push(vm.canvases[cid].pixels[idx]) }
+            $scratch := []u32{}
+            scratch.resize_zero(total)
+            vm.canvases[cid].pixels = scratch
+            if js_canvas_ensure_font(vm) {
+                js_canvas_draw_ttf_text(vm, cid, &txt, ox, oy, sz_px, 0xFFFFFF, 255, &ta_s, &tb_s, cx0, cy0, cx1, cy1)
+            } else {
+                tx := int(ox + 0.5)
+                ty := int(oy + 0.5)
+                sc := js_canvas_font_scale(vm, ctx_id)
+                $dx_align := 0
+                tw := txt.len * 6 * sc
+                if ta_s == "center" { dx_align = 0 - tw / 2 }
+                else if ta_s == "right" || ta_s == "end" { dx_align = 0 - tw }
+                js_canvas_draw_text($&vm.canvases[cid].pixels, cw, ch, &txt, tx + dx_align, ty, 0xFFFFFF, 255, sc)
+            }
+            $rendered := []u32{}
+            rendered.reserve(total)
+            for idx in 0:total { rendered.push(vm.canvases[cid].pixels[idx]) }
+            vm.canvases[cid].pixels = saved_px
+            if has_sh {
+                $sh_mask := []u8{}
+                sh_mask.reserve(total)
+                for idx in 0:total {
+                    cov := int((rendered[idx] >> u32(24)) & u32(255))
+                    sh_mask.push(u8((cov * a + 127) / 255))
+                }
+                js_canvas_emit_shadow_mask($&vm.canvases[cid], $&sh_mask, cw, ch, sh_rgb, sh_a, sh_blur, sh_ox, sh_oy, &gco_s)
+            }
+            for py in cy0:cy1 {
+                row := py * cw
+                for px in cx0:cx1 {
+                    cov := int((rendered[row + px] >> u32(24)) & u32(255))
+                    if cov > 0 {
+                        ea := (cov * a + 127) / 255
+                        if ea > 0 { js_canvas_blend_px_op($&vm.canvases[cid], px, py, rgb, ea, &gco_s) }
+                    }
+                }
+            }
         }
         vm.canvases[cid].dirty = true
         << jv_undef()
     }
+    if *nm == "ctx.createImageData" {
+        max_d := js_canvas_max_imgdata_dim()
+        max_b := js_canvas_max_imgdata_bytes()
+        $w := 1
+        $h := 1
+        if args.len >= 1 && args[0].kind == JS_OBJ && args[0].id >= 0 && args[0].id < vm.objs.len {
+            w = hcore.aq_clamp_i(int(js_to_num(&js_obj_get(vm, args[0].id, &"width"))), 1, max_d)
+            h = hcore.aq_clamp_i(int(js_to_num(&js_obj_get(vm, args[0].id, &"height"))), 1, max_d)
+        } else {
+            w = hcore.aq_clamp_i(js_arg_int(args, 0, 1), 1, max_d)
+            h = hcore.aq_clamp_i(js_arg_int(args, 1, 1), 1, max_d)
+        }
+        if w * h * 4 > max_b {
+            << js_throw_dom_exc(vm, "IndexSizeError", 1, "ImageData buffer size exceeds limit")
+        }
+        abv := js_make_ab_obj_zero(vm, w * h * 4)
+        bid := int(js_obj_get(vm, abv.id, &"__buf_id").n)
+        tid := js_new_typed_arr(vm, TA_U8C, bid, abv.id, 0, w * h * 4, 1)
+        io := js_new_obj(vm, -1)
+        js_obj_set(vm, io, "__ctor", jv_str("ImageData"))
+        js_obj_set(vm, io, "width", jv_num(f64(w)))
+        js_obj_set(vm, io, "height", jv_num(f64(h)))
+        js_obj_set(vm, io, "data", jv_typed_arr(tid, TA_U8C))
+        << jv_obj(io)
+    }
     if *nm == "ctx.getImageData" {
+        max_d := js_canvas_max_imgdata_dim()
+        max_b := js_canvas_max_imgdata_bytes()
         sx := int(js_canvas_arg_f64(args, 0, 0.0))
         sy := int(js_canvas_arg_f64(args, 1, 0.0))
-        sw := hcore.aq_clamp_i(int(js_canvas_arg_f64(args, 2, 1.0)), 1, 256)
-        sh := hcore.aq_clamp_i(int(js_canvas_arg_f64(args, 3, 1.0)), 1, 256)
-        max_px := 4096
-        $data := []JsVal{}
-        $cnt := 0
+        sw := hcore.aq_clamp_i(int(js_canvas_arg_f64(args, 2, 1.0)), 1, max_d)
+        sh := hcore.aq_clamp_i(int(js_canvas_arg_f64(args, 3, 1.0)), 1, max_d)
+        if sw * sh * 4 > max_b {
+            << js_throw_dom_exc(vm, "IndexSizeError", 1, "getImageData size exceeds limit")
+        }
+        $bytes := []u8{}
+        bytes.reserve(sw * sh * 4)
         for row in 0:sh {
             py := sy + row
             for col in 0:sw {
-                if cnt >= max_px { <- }
                 px := sx + col
-                if px >= 0 && px < cw && py >= 0 && py < ch {
+                if px >= 0 && px < cw && py >= 0 && py < ch && py * cw + px < vm.canvases[cid].pixels.len {
                     p := vm.canvases[cid].pixels[py * cw + px]
                     pa := int((p >> u32(24)) & u32(255))
                     pr := int((p >> u32(16)) & u32(255))
                     pg := int((p >> u32(8)) & u32(255))
                     pb := int(p & u32(255))
-                    data.push(jv_num(f64(pr)))
-                    data.push(jv_num(f64(pg)))
-                    data.push(jv_num(f64(pb)))
-                    data.push(jv_num(f64(pa)))
+                    bytes.push(u8(pr))
+                    bytes.push(u8(pg))
+                    bytes.push(u8(pb))
+                    bytes.push(u8(pa))
                 } else {
-                    data.push(jv_num(0.0))
-                    data.push(jv_num(0.0))
-                    data.push(jv_num(0.0))
-                    data.push(jv_num(0.0))
+                    bytes.push(u8(0))
+                    bytes.push(u8(0))
+                    bytes.push(u8(0))
+                    bytes.push(u8(0))
                 }
-                cnt += 1
             }
-            if cnt >= max_px { <- }
         }
-        io := js_new_obj(vm, -1)
-        js_obj_set(vm, io, "width", jv_num(f64(sw)))
-        js_obj_set(vm, io, "height", jv_num(f64(sh)))
-        js_obj_set(vm, io, "data", jv_arr(js_new_arr(vm, data)))
-        << jv_obj(io)
+        << js_canvas_make_image_data_from_u8(vm, sw, sh, bytes)
     }
     if *nm == "ctx.putImageData" {
         if args.len >= 1 && args[0].kind == JS_OBJ && args[0].id >= 0 && args[0].id < vm.objs.len {
             id_oid := args[0].id
             dx := int(js_canvas_arg_f64(args, 1, 0.0))
             dy := int(js_canvas_arg_f64(args, 2, 0.0))
-            iw := hcore.aq_clamp_i(int(js_to_num(&js_obj_get(vm, id_oid, &"width"))), 0, 256)
-            ih := hcore.aq_clamp_i(int(js_to_num(&js_obj_get(vm, id_oid, &"height"))), 0, 256)
+            max_d := js_canvas_max_imgdata_dim()
+            iw := hcore.aq_clamp_i(int(js_to_num(&js_obj_get(vm, id_oid, &"width"))), 0, max_d)
+            ih := hcore.aq_clamp_i(int(js_to_num(&js_obj_get(vm, id_oid, &"height"))), 0, max_d)
+            $drx0 := 0
+            $dry0 := 0
+            $drx1 := iw
+            $dry1 := ih
+            if args.len >= 7 {
+                dtx := int(js_canvas_arg_f64(args, 3, 0.0))
+                dty := int(js_canvas_arg_f64(args, 4, 0.0))
+                dtw := int(js_canvas_arg_f64(args, 5, f64(iw)))
+                dth := int(js_canvas_arg_f64(args, 6, f64(ih)))
+                drx0 = hcore.aq_clamp_i(dtx, 0, iw)
+                dry0 = hcore.aq_clamp_i(dty, 0, ih)
+                drx1 = hcore.aq_clamp_i(dtx + dtw, 0, iw)
+                dry1 = hcore.aq_clamp_i(dty + dth, 0, ih)
+            }
             dv := js_obj_get(vm, id_oid, &"data")
-            if iw > 0 && ih > 0 && dv.kind == JS_ARR && dv.id >= 0 && dv.id < vm.arrs.len {
-                aid := dv.id
-                dlen := vm.arrs[aid].items.len
-                for row in 0:ih {
-                    py := dy + row
-                    if py < 0 || py >= ch { -> }
-                    for col in 0:iw {
-                        px := dx + col
-                        if px < 0 || px >= cw { -> }
-                        base := (row * iw + col) * 4
-                        if base + 3 >= dlen { <- }
-                        b1 := base + 1
-                        b2 := base + 2
-                        b3 := base + 3
-                        r := hcore.aq_clamp_i(int(js_to_num(&vm.arrs[aid].items[base])), 0, 255)
-                        g := hcore.aq_clamp_i(int(js_to_num(&vm.arrs[aid].items[b1])), 0, 255)
-                        b := hcore.aq_clamp_i(int(js_to_num(&vm.arrs[aid].items[b2])), 0, 255)
-                        a := hcore.aq_clamp_i(int(js_to_num(&vm.arrs[aid].items[b3])), 0, 255)
-                        vm.canvases[cid].pixels[py * cw + px] = (u32(a) << u32(24)) | (u32(r) << u32(16)) | (u32(g) << u32(8)) | u32(b)
+            if iw > 0 && ih > 0 && drx0 < drx1 && dry0 < dry1 {
+                if dv.kind == JS_TYPED_ARR && dv.id >= 0 && dv.id < vm.typed_arrs.len {
+                    ta := vm.typed_arrs[dv.id]
+                    if ta.buf_id >= 0 && ta.buf_id < vm.bufs.len {
+                        bo := ta.byte_offset
+                        buf_len := vm.bufs[ta.buf_id].data.len
+                        for row in dry0:dry1 {
+                            py := dy + row
+                            if py < 0 || py >= ch { -> }
+                            for col in drx0:drx1 {
+                                px := dx + col
+                                if px < 0 || px >= cw { -> }
+                                base := bo + (row * iw + col) * 4
+                                if base + 3 >= buf_len { -> }
+                                r := int(vm.bufs[ta.buf_id].data[base]) & 255
+                                g := int(vm.bufs[ta.buf_id].data[base + 1]) & 255
+                                b := int(vm.bufs[ta.buf_id].data[base + 2]) & 255
+                                a := int(vm.bufs[ta.buf_id].data[base + 3]) & 255
+                                vm.canvases[cid].pixels[py * cw + px] = (u32(a) << u32(24)) | (u32(r) << u32(16)) | (u32(g) << u32(8)) | u32(b)
+                            }
+                        }
+                        vm.canvases[cid].dirty = true
                     }
+                } else if dv.kind == JS_ARR && dv.id >= 0 && dv.id < vm.arrs.len {
+                    aid := dv.id
+                    dlen := vm.arrs[aid].items.len
+                    for row in dry0:dry1 {
+                        py := dy + row
+                        if py < 0 || py >= ch { -> }
+                        for col in drx0:drx1 {
+                            px := dx + col
+                            if px < 0 || px >= cw { -> }
+                            base := (row * iw + col) * 4
+                            if base + 3 >= dlen { -> }
+                            b1 := base + 1
+                            b2 := base + 2
+                            b3 := base + 3
+                            r := hcore.aq_clamp_i(int(js_to_num(&vm.arrs[aid].items[base])), 0, 255)
+                            g := hcore.aq_clamp_i(int(js_to_num(&vm.arrs[aid].items[b1])), 0, 255)
+                            b := hcore.aq_clamp_i(int(js_to_num(&vm.arrs[aid].items[b2])), 0, 255)
+                            a := hcore.aq_clamp_i(int(js_to_num(&vm.arrs[aid].items[b3])), 0, 255)
+                            vm.canvases[cid].pixels[py * cw + px] = (u32(a) << u32(24)) | (u32(r) << u32(16)) | (u32(g) << u32(8)) | u32(b)
+                        }
+                    }
+                    vm.canvases[cid].dirty = true
                 }
-                vm.canvases[cid].dirty = true
             }
         }
         << jv_undef()
@@ -2175,7 +3407,7 @@ fn js_mse_dispatch(vm $&JsVm, oid int, ev_type string) {
     _ := js_et_dispatch(vm, oid, jv_obj(ev))
 }
 
-fn js_make_time_ranges(vm $&JsVm, start_s f64, end_s f64) JsVal {
+pub fn js_make_time_ranges(vm $&JsVm, start_s f64, end_s f64) JsVal {
     tr := js_new_obj(vm, -1)
     has_r := end_s > start_s
     js_obj_set(vm, tr, "length", jv_num(hcore.aq_sel_f(has_r, 1.0, 0.0)))
@@ -2272,6 +3504,58 @@ pub fn js_media_find(vm &JsVm, nid int) int {
     << -1
 }
 
+pub fn js_media_dispatch_lifecycle(vm $&JsVm, pi int, now_ms int) {
+    if pi < 0 || pi >= vm.media_players.len { << }
+    nid := vm.media_players[pi].nid
+    if vm.media_players[pi].error_code > 0 && vm.media_players[pi].ev_stage >= 0 {
+        vm.media_players[pi].ev_stage = -1
+        _ := js_dispatch_event(vm, nid, "error", "")
+        <<
+    }
+    if vm.media_players[pi].ev_stage < 1 && vm.media_players[pi].src.len > 0 {
+        vm.media_players[pi].ev_stage = 1
+        _ := js_dispatch_event(vm, nid, "loadstart", "")
+    }
+    if vm.media_players[pi].ready_state >= 1 && vm.media_players[pi].ev_stage < 2 {
+        vm.media_players[pi].ev_stage = 2
+        _ := js_dispatch_event(vm, nid, "durationchange", "")
+        _ := js_dispatch_event(vm, nid, "loadedmetadata", "")
+    }
+    if vm.media_players[pi].ready_state >= 2 && vm.media_players[pi].ev_stage < 3 {
+        vm.media_players[pi].ev_stage = 3
+        _ := js_dispatch_event(vm, nid, "loadeddata", "")
+    }
+    if vm.media_players[pi].ready_state >= 3 && vm.media_players[pi].ev_stage < 4 {
+        vm.media_players[pi].ev_stage = 4
+        vm.media_players[pi].ready_state = 4
+        _ := js_dispatch_event(vm, nid, "canplay", "")
+        _ := js_dispatch_event(vm, nid, "canplaythrough", "")
+    }
+    paused := vm.media_players[pi].paused
+    ended := vm.media_players[pi].ended
+    if !paused && !vm.media_players[pi].was_playing {
+        vm.media_players[pi].was_playing = true
+        _ := js_dispatch_event(vm, nid, "play", "")
+        if vm.media_players[pi].ready_state >= 2 {
+            _ := js_dispatch_event(vm, nid, "playing", "")
+        }
+    } else if paused && vm.media_players[pi].was_playing && !ended {
+        vm.media_players[pi].was_playing = false
+        _ := js_dispatch_event(vm, nid, "pause", "")
+    }
+    if ended && !vm.media_players[pi].was_ended {
+        vm.media_players[pi].was_ended = true
+        vm.media_players[pi].was_playing = false
+        _ := js_dispatch_event(vm, nid, "ended", "")
+    } else if !ended {
+        vm.media_players[pi].was_ended = false
+    }
+    if !paused && now_ms - vm.media_players[pi].last_time_ev_ms >= 250 {
+        vm.media_players[pi].last_time_ev_ms = now_ms
+        _ := js_dispatch_event(vm, nid, "timeupdate", "")
+    }
+}
+
 pub fn js_media_collect_src(doc &hdom.JsDomDoc, nid int) string {
     s := hdom.js_dom_get_attr(doc, nid, "src")
     if s.len > 0 {
@@ -2284,6 +3568,11 @@ pub fn js_media_collect_src(doc &hdom.JsDomDoc, nid int) string {
             if cid >= 0 && cid < doc.nodes.len && doc.nodes[cid].tag == "source" {
                 ss := hdom.js_dom_get_attr(doc, cid, "src")
                 if ss.len > 0 {
+                    st := strings.trim_space(&hdom.js_dom_get_attr(doc, cid, "type"))
+                    if st.len > 0 && hmedia.br_media_can_play_type(&st).len == 0 {
+                        i = i + 1
+                        ->
+                    }
                     << ss
                 }
             }
@@ -2304,24 +3593,29 @@ pub fn js_media_load_from_dom(vm $&JsVm, nid int, fire_events bool) {
         vm.media_players[idx].loaded_src = ""
         vm.media_players[idx].ready_state = 0
         vm.media_players[idx].network_state = 0
+        vm.media_players[idx].ev_stage = 0
         vm.media_players[idx].dirty = true
         <<
     }
     if vm.media_players[idx].loaded_src == raw_src && (vm.media_players[idx].ready_state >= 4 || hcore.aq_starts_with(&raw_src, "blob:xumse:")) {
         <<
     }
+    vm.media_players[idx].ev_stage = 0
     if fire_events {
+        vm.media_players[idx].ev_stage = 1
         _ := js_dispatch_event(vm, nid, "loadstart", "")
     }
     if hcore.aq_starts_with(&raw_src, "data:") {
         $mime := ""
         bytes := hmedia.br_media_decode_data_uri(&raw_src, $&mime)
         vm.media_players[idx].loaded_src = raw_src + ""
-        if hmedia.br_media_load_bytes($&vm.media_players[idx], &bytes, mime) {
-            if fire_events {
-                _ := js_dispatch_event(vm, nid, "loadedmetadata", "")
-                _ := js_dispatch_event(vm, nid, "loadeddata", "")
-                _ := js_dispatch_event(vm, nid, "canplay", "")
+        ok_b := hmedia.br_media_load_bytes($&vm.media_players[idx], &bytes, mime)
+        if fire_events {
+            if ok_b {
+                js_media_dispatch_lifecycle(vm, idx, int(time.now() / 1000000))
+            } else {
+                vm.media_players[idx].ev_stage = -1
+                _ := js_dispatch_event(vm, nid, "error", "")
             }
         }
     } else if hcore.aq_starts_with(&raw_src, "blob:xumse:") {
@@ -2338,11 +3632,13 @@ pub fn js_media_load_from_dom(vm $&JsVm, nid int, fire_events bool) {
             vm.media_players[idx].loaded_src = raw_src + ""
             b_mime := hcore.aq_sel_s(bid < vm.blob_types.len, vm.blob_types[bid] + "", "")
             b_raw2 := vm.blobs[bid] + ""
-            if hmedia.br_media_load_string($&vm.media_players[idx], &b_raw2, b_mime) {
-                if fire_events {
-                    _ := js_dispatch_event(vm, nid, "loadedmetadata", "")
-                    _ := js_dispatch_event(vm, nid, "loadeddata", "")
-                    _ := js_dispatch_event(vm, nid, "canplay", "")
+            ok_s := hmedia.br_media_load_string($&vm.media_players[idx], &b_raw2, b_mime)
+            if fire_events {
+                if ok_s {
+                    js_media_dispatch_lifecycle(vm, idx, int(time.now() / 1000000))
+                } else {
+                    vm.media_players[idx].ev_stage = -1
+                    _ := js_dispatch_event(vm, nid, "error", "")
                 }
             }
         }

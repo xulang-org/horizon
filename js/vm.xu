@@ -151,7 +151,21 @@ pub fn js_vm_bare() JsVm {
         gc_threshold: 4096,
         gc_collections: 0,
         gc_reclaimed: 0,
-        gc_in_progress: false
+        gc_in_progress: false,
+        canvas_patterns: []JsCanvasPattern{},
+        img_pix_urls: []string{},
+        img_pix_w: []int{},
+        img_pix_h: []int{},
+        img_pix_data: [][]u32{},
+        wasm_compile_err_proto: -1,
+        wasm_link_err_proto: -1,
+        wasm_runtime_err_proto: -1,
+        wasm_mems: []JsWasmMem{},
+        wasm_tables: []JsWasmTable{},
+        wasm_globals: []JsWasmGlobal{},
+        wasm_host_fns: []JsVal{},
+        wasm_inst_mem_ids: []int{},
+        wasm_inst_tbl_ids: []int{}
     }
 }
 
@@ -316,7 +330,21 @@ pub fn js_vm_new_ex(url string, html &string, page_dark bool, is_private bool) J
         gc_threshold: 4096,
         gc_collections: 0,
         gc_reclaimed: 0,
-        gc_in_progress: false
+        gc_in_progress: false,
+        canvas_patterns: []JsCanvasPattern{},
+        img_pix_urls: []string{},
+        img_pix_w: []int{},
+        img_pix_h: []int{},
+        img_pix_data: [][]u32{},
+        wasm_compile_err_proto: -1,
+        wasm_link_err_proto: -1,
+        wasm_runtime_err_proto: -1,
+        wasm_mems: []JsWasmMem{},
+        wasm_tables: []JsWasmTable{},
+        wasm_globals: []JsWasmGlobal{},
+        wasm_host_fns: []JsVal{},
+        wasm_inst_mem_ids: []int{},
+        wasm_inst_tbl_ids: []int{}
     }
     $uh_i := 0
     while uh_i < url.len {
@@ -560,6 +588,15 @@ pub fn js_vm_new_ex(url string, html &string, page_dark bool, is_private bool) J
     agp := js_new_obj($&vm, ep_o)
     vm.agg_err_proto = agp
     js_obj_set($&vm, agp, "name", jv_str("AggregateError"))
+    wcp := js_new_obj($&vm, ep_o)
+    vm.wasm_compile_err_proto = wcp
+    js_obj_set($&vm, wcp, "name", jv_str("CompileError"))
+    wlp := js_new_obj($&vm, ep_o)
+    vm.wasm_link_err_proto = wlp
+    js_obj_set($&vm, wlp, "name", jv_str("LinkError"))
+    wrp := js_new_obj($&vm, ep_o)
+    vm.wasm_runtime_err_proto = wrp
+    js_obj_set($&vm, wrp, "name", jv_str("RuntimeError"))
 
     // localStorage (per-origin persisted via /tmp/horizon_ls.txt) & sessionStorage
     ls_orig := hcore.br_storage_origin_key(&vm.url)
@@ -701,12 +738,15 @@ pub fn js_vm_new_ex(url string, html &string, page_dark bool, is_private bool) J
     js_obj_set($&vm, wa, "compile", jv_native("WebAssembly.compile", 0))
     js_obj_set($&vm, wa, "compileStreaming", jv_native("WebAssembly.compileStreaming", 0))
     js_obj_set($&vm, wa, "instantiate", jv_native("WebAssembly.instantiate", 0))
-    js_obj_set($&vm, wa, "instantiateStreaming", jv_native("WebAssembly.instantiate", 0))
+    js_obj_set($&vm, wa, "instantiateStreaming", jv_native("WebAssembly.instantiateStreaming", 0))
     js_obj_set($&vm, wa, "Module", jv_native("WebAssembly.Module", 0))
     js_obj_set($&vm, wa, "Instance", jv_native("WebAssembly.Instance", 0))
     js_obj_set($&vm, wa, "Memory", jv_native("WebAssembly.Memory", 0))
     js_obj_set($&vm, wa, "Table", jv_native("WebAssembly.Table", 0))
     js_obj_set($&vm, wa, "Global", jv_native("WebAssembly.Global", 0))
+    js_obj_set($&vm, wa, "CompileError", jv_native("WebAssembly.CompileError", 0))
+    js_obj_set($&vm, wa, "LinkError", jv_native("WebAssembly.LinkError", 0))
+    js_obj_set($&vm, wa, "RuntimeError", jv_native("WebAssembly.RuntimeError", 0))
 
     // Bind all core & HTML5Test globals to both window and global_env
     js_bind_global($&vm, win, genv, "window", jv_obj(win))
@@ -791,6 +831,7 @@ pub fn js_vm_new_ex(url string, html &string, page_dark bool, is_private bool) J
     js_bind_global($&vm, win, genv, "Int8Array", jv_native("Int8Array", TA_I8))
     js_bind_global($&vm, win, genv, "Uint8Array", jv_native("Uint8Array", TA_U8))
     js_bind_global($&vm, win, genv, "Uint8ClampedArray", jv_native("Uint8ClampedArray", TA_U8C))
+    js_bind_global($&vm, win, genv, "ImageData", jv_native("ImageData", 0))
     js_bind_global($&vm, win, genv, "Int16Array", jv_native("Int16Array", TA_I16))
     js_bind_global($&vm, win, genv, "Uint16Array", jv_native("Uint16Array", TA_U16))
     js_bind_global($&vm, win, genv, "Int32Array", jv_native("Int32Array", TA_I32))
@@ -1219,7 +1260,11 @@ pub fn js_vm_clone(src &JsVm) JsVm {
             stk_fill: s_fill, stk_stroke: s_stroke, stk_lw: s_lw, stk_alpha: s_alpha, stk_font: s_font,
             stk_depth: c.stk_depth,
             clip_active: c.clip_active, clip_x0: c.clip_x0, clip_y0: c.clip_y0, clip_x1: c.clip_x1, clip_y1: c.clip_y1,
-            stk_clip_on: sco, stk_cx0: scx0, stk_cy0: scy0, stk_cx1: scx1, stk_cy1: scy1
+            stk_clip_on: sco, stk_cx0: scx0, stk_cy0: scy0, stk_cx1: scx1, stk_cy1: scy1,
+            clip_mask: []u8{}, clip_mask_active: false,
+            stk_clip_mask: [][]u8{}, stk_clip_mask_active: []bool{},
+            stk_sh_blur: []f64{}, stk_sh_color: []string{}, stk_sh_ox: []f64{}, stk_sh_oy: []f64{},
+            stk_gco: []string{}
         })
     }
     $wmods := []hwasm.WasmModule{}
@@ -1228,6 +1273,37 @@ pub fn js_vm_clone(src &JsVm) JsVm {
     for i in 0:src.wasm_insts.len { winsts.push(hwasm.wasm_clone_instance(&src.wasm_insts[i])) }
     $wimods := []int{}
     for i in 0:src.wasm_inst_mods.len { wimods.push(src.wasm_inst_mods[i]) }
+    $wmems_c := []JsWasmMem{}
+    for i in 0:src.wasm_mems.len {
+        mm := &src.wasm_mems[i]
+        $iids := []int{}
+        for k in 0:mm.inst_ids.len { iids.push(mm.inst_ids[k]) }
+        wmems_c.push(JsWasmMem{pages: mm.pages, max_pages: mm.max_pages, ab_oid: mm.ab_oid, buf_id: mm.buf_id, mem_oid: mm.mem_oid, inst_ids: iids})
+    }
+    $wtbls_c := []JsWasmTable{}
+    for i in 0:src.wasm_tables.len {
+        tb := &src.wasm_tables[i]
+        $ents := []JsVal{}
+        for k in 0:tb.entries.len { ents.push(jv_clone(&tb.entries[k])) }
+        $iids := []int{}
+        for k in 0:tb.inst_ids.len { iids.push(tb.inst_ids[k]) }
+        wtbls_c.push(JsWasmTable{elem: tb.elem + "", max_len: tb.max_len, entries: ents, tbl_oid: tb.tbl_oid, inst_ids: iids})
+    }
+    $wgbs_c := []JsWasmGlobal{}
+    for i in 0:src.wasm_globals.len {
+        gb := &src.wasm_globals[i]
+        $iids := []int{}
+        for k in 0:gb.inst_ids.len { iids.push(gb.inst_ids[k]) }
+        $gidxs := []int{}
+        for k in 0:gb.inst_gidxs.len { gidxs.push(gb.inst_gidxs[k]) }
+        wgbs_c.push(JsWasmGlobal{val_type: gb.val_type, is_mut: gb.is_mut, val: jv_clone(&gb.val), inst_ids: iids, inst_gidxs: gidxs})
+    }
+    $whfns_c := []JsVal{}
+    for i in 0:src.wasm_host_fns.len { whfns_c.push(jv_clone(&src.wasm_host_fns[i])) }
+    $wimem_c := []int{}
+    for i in 0:src.wasm_inst_mem_ids.len { wimem_c.push(src.wasm_inst_mem_ids[i]) }
+    $witbl_c := []int{}
+    for i in 0:src.wasm_inst_tbl_ids.len { witbl_c.push(src.wasm_inst_tbl_ids[i]) }
     $ti_c := []f64{}
     for i in 0:src.timer_intervals.len { ti_c.push(src.timer_intervals[i]) }
     $targs_c := []JsTimerArgs{}
@@ -1516,7 +1592,21 @@ pub fn js_vm_clone(src &JsVm) JsVm {
         gc_threshold: src.gc_threshold,
         gc_collections: 0,
         gc_reclaimed: 0,
-        gc_in_progress: false
+        gc_in_progress: false,
+        canvas_patterns: []JsCanvasPattern{},
+        img_pix_urls: []string{},
+        img_pix_w: []int{},
+        img_pix_h: []int{},
+        img_pix_data: [][]u32{},
+        wasm_compile_err_proto: src.wasm_compile_err_proto,
+        wasm_link_err_proto: src.wasm_link_err_proto,
+        wasm_runtime_err_proto: src.wasm_runtime_err_proto,
+        wasm_mems: wmems_c,
+        wasm_tables: wtbls_c,
+        wasm_globals: wgbs_c,
+        wasm_host_fns: whfns_c,
+        wasm_inst_mem_ids: wimem_c,
+        wasm_inst_tbl_ids: witbl_c
     }
 }
 
@@ -2853,6 +2943,25 @@ fn js_get_prop_recv_impl(vm $&JsVm, obj JsVal, key &string, receiver JsVal) JsVa
                 }
             }
         }
+        if obj.id >= 0 && obj.id < vm.objs.len && (*key == "buffer" || *key == "length" || *key == "value") {
+            ct_w := js_obj_get(vm, obj.id, &"__ctor")
+            if *key == "buffer" && ct_w.kind == JS_STR && ct_w.s == "WebAssembly.Memory" {
+                wmid := int(js_obj_get(vm, obj.id, &"__wmid").n)
+                if wmid >= 0 && wmid < vm.wasm_mems.len {
+                    << jv_obj(vm.wasm_mems[wmid].ab_oid)
+                }
+            } else if *key == "length" && ct_w.kind == JS_STR && ct_w.s == "WebAssembly.Table" {
+                wtid := int(js_obj_get(vm, obj.id, &"__wtid").n)
+                if wtid >= 0 && wtid < vm.wasm_tables.len {
+                    << jv_num(f64(vm.wasm_tables[wtid].entries.len))
+                }
+            } else if *key == "value" && ct_w.kind == JS_STR && ct_w.s == "WebAssembly.Global" {
+                wgid := int(js_obj_get(vm, obj.id, &"__wgid").n)
+                if wgid >= 0 && wgid < vm.wasm_globals.len {
+                    << js_wasm_global_get_val(vm, wgid)
+                }
+            }
+        }
         if *key == "__proto__" && obj.id >= 0 && obj.id < vm.objs.len {
             pr0 := vm.objs[obj.id].proto
             if pr0 == -1 {
@@ -3121,8 +3230,14 @@ fn js_get_prop_recv_impl(vm $&JsVm, obj JsVal, key &string, receiver JsVal) JsVa
         if obj.kind == JS_NATIVE && *key == "prototype" {
             if obj.s == "Error" || obj.s == "TypeError" || obj.s == "ReferenceError" ||
                obj.s == "RangeError" || obj.s == "SyntaxError" || obj.s == "URIError" ||
-               obj.s == "EvalError" || obj.s == "AggregateError" {
+               obj.s == "EvalError" || obj.s == "AggregateError" ||
+               obj.s == "WebAssembly.CompileError" || obj.s == "WebAssembly.LinkError" || obj.s == "WebAssembly.RuntimeError" {
                 << jv_obj(js_err_proto_for_name(vm, &obj.s))
+            }
+        }
+        if obj.kind == JS_NATIVE && obj.s == "WebAssembly.Module" {
+            if *key == "exports" || *key == "imports" || *key == "customSections" {
+                << jv_native("WebAssembly.Module." + *key, 0)
             }
         }
         if obj.kind == JS_NATIVE && obj.s == "Promise" {
@@ -3803,7 +3918,7 @@ fn js_get_prop_recv_impl(vm $&JsVm, obj JsVal, key &string, receiver JsVal) JsVa
         if *key == "paused" || *key == "ended" || *key == "currentTime" || *key == "duration" ||
            *key == "volume" || *key == "muted" || *key == "loop" || *key == "autoplay" ||
            *key == "controls" || *key == "playbackRate" || *key == "readyState" || *key == "networkState" ||
-           *key == "videoWidth" || *key == "videoHeight" || *key == "currentSrc" || *key == "error" {
+           *key == "videoWidth" || *key == "videoHeight" || *key == "currentSrc" || *key == "error" || *key == "seeking" {
             midx := js_media_ensure(vm, nid)
             if midx >= 0 {
                 if *key == "error" {
@@ -3815,6 +3930,7 @@ fn js_get_prop_recv_impl(vm $&JsVm, obj JsVal, key &string, receiver JsVal) JsVa
                     << jv_obj(eo)
                 }
                 mp := &vm.media_players[midx]
+                if *key == "seeking" { << jv_bool(mp.seeking) }
                 if *key == "paused" { << jv_bool(mp.paused) }
                 if *key == "ended" { << jv_bool(mp.ended) }
                 if *key == "currentTime" { << jv_num(f64(mp.current_time_ms) / 1000.0) }
@@ -3835,7 +3951,7 @@ fn js_get_prop_recv_impl(vm $&JsVm, obj JsVal, key &string, receiver JsVal) JsVa
                 if *key == "currentSrc" { << jv_str(mp.src + "") }
             }
             if *key == "paused" { << jv_bool(true) }
-            if *key == "ended" || *key == "muted" || *key == "loop" || *key == "autoplay" || *key == "controls" { << jv_bool(false) }
+            if *key == "ended" || *key == "muted" || *key == "loop" || *key == "autoplay" || *key == "controls" || *key == "seeking" { << jv_bool(false) }
             if *key == "volume" || *key == "playbackRate" { << jv_num(1.0) }
             if *key == "currentSrc" { << jv_str("") }
             if *key == "error" { << jv_null() }
@@ -4392,8 +4508,25 @@ fn js_get_prop_recv_impl(vm $&JsVm, obj JsVal, key &string, receiver JsVal) JsVa
            *key == "onbeforescriptexecute" || *key == "onafterscriptexecute" {
             << jv_null()
         }
-        if *key == "textTracks" || *key == "audioTracks" || *key == "videoTracks" ||
-           *key == "elements" || *key == "buffered" || *key == "seekable" || *key == "played" {
+        if *key == "buffered" || *key == "seekable" || *key == "played" {
+            midx := js_media_ensure(vm, nid)
+            if midx >= 0 {
+                dur_s := f64(vm.media_players[midx].duration_ms) / 1000.0
+                cur_s := f64(vm.media_players[midx].current_time_ms) / 1000.0
+                rs := vm.media_players[midx].ready_state
+                if *key == "buffered" && rs >= 2 && dur_s > 0.0 {
+                    << js_make_time_ranges(vm, 0.0, dur_s)
+                }
+                if *key == "seekable" && dur_s > 0.0 {
+                    << js_make_time_ranges(vm, 0.0, dur_s)
+                }
+                if *key == "played" && cur_s > 0.0 {
+                    << js_make_time_ranges(vm, 0.0, cur_s)
+                }
+            }
+            << js_make_time_ranges(vm, 0.0, 0.0)
+        }
+        if *key == "textTracks" || *key == "audioTracks" || *key == "videoTracks" || *key == "elements" {
             << jv_arr(js_new_arr(vm, []JsVal{}))
         }
         if *key == "getElementById" || *key == "querySelector" || *key == "querySelectorAll" || *key == "closest" ||
@@ -4505,6 +4638,13 @@ fn js_set_prop_recv(vm $&JsVm, obj JsVal, key string, val JsVal, receiver JsVal)
                 << true
             }
             << true
+        }
+        if rkey == "value" && obj.id >= 0 && obj.id < vm.objs.len && js_obj_get(vm, obj.id, &"__ctor").s == "WebAssembly.Global" {
+            wgid := int(js_obj_get(vm, obj.id, &"__wgid").n)
+            if wgid >= 0 && wgid < vm.wasm_globals.len {
+                js_wasm_global_set_val(vm, wgid, &val)
+                << vm.sig == JS_SIG_NONE
+            }
         }
         $cur := obj.id
         for g in 0:64 {
@@ -4845,8 +4985,10 @@ fn js_set_prop_recv(vm $&JsVm, obj JsVal, key string, val JsVal, receiver JsVal)
                     sec := js_to_num(&val)
                     if !math.is_nan(sec) && !math.is_inf(sec) {
                         ms := int(math.round(sec * 1000.0))
+                        vm.media_players[midx].seeking = true
                         _ := js_dispatch_event(vm, nid, "seeking", "")
                         hmedia.br_media_seek($&vm.media_players[midx], ms)
+                        vm.media_players[midx].seeking = false
                         _ := js_dispatch_event(vm, nid, "seeked", "")
                         _ := js_dispatch_event(vm, nid, "timeupdate", "")
                         vm.dom.dirty = true
@@ -5065,6 +5207,9 @@ pub fn js_vm_release(vm $&JsVm) {
     js_es_close_all(vm)
     js_rtc_close_all(vm)
     js_ws_close_all(vm)
+    for i in 0:vm.wasm_mods.len {
+        hwasm.wasm_module_release_jit($&vm.wasm_mods[i])
+    }
     for i in 0:vm.wasm_insts.len {
         vm.wasm_insts[i].mem = []u8{}
     }
@@ -5128,6 +5273,12 @@ pub fn js_vm_release(vm $&JsVm) {
     vm.wasm_mods = []hwasm.WasmModule{}
     vm.wasm_insts = []hwasm.WasmInstance{}
     vm.wasm_inst_mods = []int{}
+    vm.wasm_mems = []JsWasmMem{}
+    vm.wasm_tables = []JsWasmTable{}
+    vm.wasm_globals = []JsWasmGlobal{}
+    vm.wasm_host_fns = []JsVal{}
+    vm.wasm_inst_mem_ids = []int{}
+    vm.wasm_inst_tbl_ids = []int{}
     vm.wasm_mod_keys = []string{}
     vm.wasm_url_keys = []string{}
     vm.wasm_url_mids = []int{}

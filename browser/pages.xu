@@ -1244,30 +1244,7 @@ fn br_copy_u32_from_ptr(dst $&[]u32, src_u usize, n int) {
 
 pub fn (br $&AqBrowserState) sync_tab_canvases(ti int) {
     if ti < 0 || ti >= br.tabs.len { << }
-    n_cv := br.tabs[ti].js_vm.canvases.len
-    for i in 0:n_cv {
-        if !br.tabs[ti].js_vm.canvases[i].dirty { -> }
-        cw := br.tabs[ti].js_vm.canvases[i].w
-        ch := br.tabs[ti].js_vm.canvases[i].h
-        pl := br.tabs[ti].js_vm.canvases[i].pixels.len
-        if cw <= 0 || ch <= 0 || pl < cw * ch { -> }
-        ck := "canvas:" + str(br.tabs[ti].js_vm.vm_id) + ":" + str(br.tabs[ti].js_vm.canvases[i].dom_nid)
-        $src_u := usize(0)
-        unsafe { src_u = usize(*((&br.tabs[ti].js_vm.canvases[i].pixels) as *raw u64)) }
-        ex := himg.br_cache_find(&br.img_cache, &ck)
-        if ex >= 0 {
-            br.img_cache[ex].w = cw
-            br.img_cache[ex].h = ch
-            br.img_cache[ex].ok = true
-            br_copy_u32_from_ptr($&br.img_cache[ex].pixels, src_u, pl)
-            br.img_cache[ex].is_opaque = himg.br_pixels_all_opaque(&br.img_cache[ex].pixels)
-        } else {
-            $pix_copy := []u32{}
-            br_copy_u32_from_ptr($&pix_copy, src_u, pl)
-            _ := himg.br_cache_store($&br.img_cache, ck, cw, ch, true, pix_copy)
-        }
-        br.tabs[ti].js_vm.canvases[i].dirty = false
-    }
+    hengine.eng_sync_vm_canvases($&br.tabs[ti].js_vm, $&br.img_cache)
     hjs.br_sync_vm_imgs_out($&br.tabs[ti].js_vm, $&br.img_cache)
     br.sync_tab_media(ti)
 }
@@ -1375,7 +1352,7 @@ pub fn (br $&AqBrowserState) sync_tab_media(ti int) {
                 }
             }
             if sub_body.len > 0 {
-                br.tabs[ti].js_vm.media_players[i].subtitles = container.parse_subtitles(&sub_body)
+                br.tabs[ti].js_vm.media_players[i].subtitles = hmedia.br_media_parse_webvtt(&sub_body)
                 br.tabs[ti].js_vm.media_players[i].dirty = true
             }
         }
@@ -1393,9 +1370,31 @@ pub fn (br $&AqBrowserState) sync_tab_media(ti int) {
                 himg.br_cache_store_raw($&br.img_cache, raw_k, raw_body + "")
             }
             if raw_body.len >= 7 && hcore.aq_starts_with(&raw_body, "#EXTM3U") {
-                seg_u := hmedia.br_media_parse_hls_first_segment(&raw_body, &res_u)
-                if seg_u.len > 0 {
+                $pl := hmedia.br_media_parse_hls_playlist(&raw_body, &res_u)
+                if pl.is_master && pl.variant_url.len > 0 {
+                    $vst := 0
+                    $verr := ""
+                    v_body := hnet.br_fetch_binary_asset_for(&base_u, &pl.variant_url, $&vst, $&verr)
+                    if v_body.len >= 7 && hcore.aq_starts_with(&v_body, "#EXTM3U") {
+                        pl = hmedia.br_media_parse_hls_playlist(&v_body, &pl.variant_url)
+                    }
+                }
+                if pl.seg_urls.len > 0 {
                     br.tabs[ti].js_vm.media_players[i].is_hls = true
+                    seg_u := pl.seg_urls[0] + ""
+                    $surls_cp := []string{}
+                    for ui in 0:pl.seg_urls.len { surls_cp.push(pl.seg_urls[ui] + "") }
+                    $sdurs_cp := []f64{}
+                    for di in 0:pl.seg_durs.len { sdurs_cp.push(pl.seg_durs[di]) }
+                    br.tabs[ti].js_vm.media_players[i].hls_pl = hmedia.BrHlsPlaylist{
+                        base_url: pl.base_url + "",
+                        seg_urls: surls_cp,
+                        seg_durs: sdurs_cp,
+                        cur_seg: pl.cur_seg,
+                        total_dur: pl.total_dur,
+                        is_master: pl.is_master,
+                        variant_url: pl.variant_url + ""
+                    }
                     $seg_body := ""
                     skey := "raw:" + seg_u
                     shit := himg.br_cache_find(&br.img_cache, &skey)
@@ -1407,21 +1406,14 @@ pub fn (br $&AqBrowserState) sync_tab_media(ti int) {
                         seg_body = hnet.br_fetch_binary_asset_for(&base_u, &seg_u, $&sst, $&serr)
                         himg.br_cache_store_raw($&br.img_cache, skey, seg_body + "")
                     }
-                    if seg_body.len >= 7 && hcore.aq_starts_with(&seg_body, "#EXTM3U") {
-                        seg2_u := hmedia.br_media_parse_hls_first_segment(&seg_body, &seg_u)
-                        if seg2_u.len > 0 {
-                            $sst2 := 0
-                            $serr2 := ""
-                            seg2 := hnet.br_fetch_binary_asset_for(&base_u, &seg2_u, $&sst2, $&serr2)
-                            if seg2.len > 0 { seg_body = seg2 }
-                        }
-                    }
                     if seg_body.len > 0 { raw_body = seg_body }
                 }
             }
             br.tabs[ti].js_vm.media_players[i].loaded_src = need_net_src + ""
             if raw_body.len > 0 {
                 _ := hmedia.br_media_load_string($&br.tabs[ti].js_vm.media_players[i], &raw_body, "")
+            } else {
+                br.tabs[ti].js_vm.media_players[i].error_code = 2
             }
             if xu_target_os() == 6 && !br.xum_bridge_down && hmedia.br_media_needs_host_transcode(&br.tabs[ti].js_vm.media_players[i]) &&
                (hcore.aq_starts_with(&res_u, "http://") || hcore.aq_starts_with(&res_u, "https://")) {
@@ -1438,6 +1430,26 @@ pub fn (br $&AqBrowserState) sync_tab_media(ti int) {
                 }
             }
         }
+        if br.tabs[ti].js_vm.media_players[i].hls_need_next && br.tabs[ti].js_vm.media_players[i].hls_next_url.len > 0 {
+            next_u := br.tabs[ti].js_vm.media_players[i].hls_next_url + ""
+            $ns_body := ""
+            nskey := "raw:" + next_u
+            nshit := himg.br_cache_find(&br.img_cache, &nskey)
+            if nshit >= 0 {
+                ns_body = br.img_cache[nshit].raw_body + ""
+            } else if hcore.aq_starts_with(&next_u, "http://") || hcore.aq_starts_with(&next_u, "https://") || hcore.aq_starts_with(&next_u, "file://") {
+                $nsst := 0
+                $nserr := ""
+                ns_body = hnet.br_fetch_binary_asset_for(&base_u, &next_u, $&nsst, $&nserr)
+                himg.br_cache_store_raw($&br.img_cache, nskey, ns_body + "")
+            }
+            if ns_body.len > 0 {
+                _ := hmedia.br_media_load_hls_next_segment($&br.tabs[ti].js_vm.media_players[i], &ns_body)
+            } else {
+                br.tabs[ti].js_vm.media_players[i].hls_need_next = false
+            }
+        }
+        hjs.js_media_dispatch_lifecycle($&br.tabs[ti].js_vm, i, br.anim_tick)
         nid_m := br.tabs[ti].js_vm.media_players[i].nid
         is_vid := br.tabs[ti].js_vm.media_players[i].is_video
         $bw := hcore.aq_sel_i(is_vid, 300, 300)
@@ -1453,7 +1465,7 @@ pub fn (br $&AqBrowserState) sync_tab_media(ti int) {
         br.tabs[ti].js_vm.media_players[i].box_w = bw
         br.tabs[ti].js_vm.media_players[i].box_h = bh
 
-        ck := "media:" + str(nid_m)
+        ck := "media:" + str(br.tabs[ti].js_vm.vm_id) + ":" + str(nid_m)
         ex := himg.br_cache_find(&br.img_cache, &ck)
         if !br.tabs[ti].js_vm.media_players[i].dirty && ex >= 0 && br.img_cache[ex].w == bw && br.img_cache[ex].h == bh {
             ->
@@ -1507,6 +1519,23 @@ pub fn (br &AqBrowserState) has_active_ws() bool {
     << false
 }
 
+pub fn (br &AqBrowserState) has_active_async_net() bool {
+    for ti in 0:br.tabs.len {
+        vm := &br.tabs[ti].js_vm
+        for fi in 0:vm.async_fetches.len {
+            if !vm.async_fetches[fi].done { << true }
+        }
+        for ei in 0:vm.event_sources.len {
+            if !vm.event_sources[ei].closed { << true }
+        }
+    }
+    << false
+}
+
+pub fn (br &AqBrowserState) has_anim_gifs() bool {
+    << himg.br_img_cache_has_anim_gifs(&br.img_cache)
+}
+
 pub fn (br $&AqBrowserState) tick_tab_media(ti int, dt_ms int) bool {
     if ti < 0 || ti >= br.tabs.len || dt_ms <= 0 { << false }
     $any_active := false
@@ -1534,27 +1563,7 @@ pub fn (br $&AqBrowserState) tick_tab_media(ti int, dt_ms int) bool {
 }
 
 fn br_sync_vm_canvases(vm $&hjs.JsVm, img_cache $&[]himg.AqImgCacheEntry) {
-    for i in 0:vm.canvases.len {
-        cb := &vm.canvases[i]
-        if !cb.dirty || cb.w <= 0 || cb.h <= 0 || cb.pixels.len < cb.w * cb.h { -> }
-        ck := "canvas:" + str(vm.vm_id) + ":" + str(cb.dom_nid)
-        pl := cb.pixels.len
-        $src_u := usize(0)
-        unsafe { src_u = usize(*((&cb.pixels) as *raw u64)) }
-        ex := himg.br_cache_find(img_cache, &ck)
-        if ex >= 0 {
-            img_cache[ex].w = cb.w
-            img_cache[ex].h = cb.h
-            img_cache[ex].ok = true
-            br_copy_u32_from_ptr($&img_cache[ex].pixels, src_u, pl)
-            img_cache[ex].is_opaque = himg.br_pixels_all_opaque(&img_cache[ex].pixels)
-        } else {
-            $pix_copy := []u32{}
-            br_copy_u32_from_ptr($&pix_copy, src_u, pl)
-            _ := himg.br_cache_store(img_cache, ck, cb.w, cb.h, true, pix_copy)
-        }
-        vm.canvases[i].dirty = false
-    }
+    hengine.eng_sync_vm_canvases(vm, img_cache)
 }
 
 fn br_has_valid_pending_nav(url &string, pending_nav &string) bool {
@@ -1583,11 +1592,7 @@ pub fn br_eval_script_with_ast_cache(vm $&hjs.JsVm, code &string, src_url &strin
 }
 
 fn br_pages_push_ext_css(vm $&hjs.JsVm, css &string) {
-    if css.len == 0 { << }
-    for ci in 0:vm.ext_css_texts.len {
-        if vm.ext_css_texts[ci] == *css { << }
-    }
-    vm.ext_css_texts.push(*css + "")
+    hengine.eng_push_ext_css_vm(vm, css)
 }
 
 fn br_pages_expand_css_imports(
@@ -1611,73 +1616,13 @@ fn br_pages_expand_css_imports(
     css_budget_us int,
     depth int
 ) {
-    if depth >= 4 || css.len == 0 || hcore.br_index_of_ci(css, "@import", 0) < 0 { << }
-    imps := hstyle.br_css_extract_imports(css)
-    for ii in 0:imps.len {
-        imp := &imps[ii]
-        if imp.supports.len > 0 && !hstyle.br_eval_supports_cond(&imp.supports, 0) { -> }
-        if imp.media.len > 0 && !hstyle.br_eval_media_query_vh(&imp.media, page_dark, css_vw, css_vh) { -> }
-        u_low := hcore.br_to_lower_ascii(&imp.url)
-        $sub := ""
-        $sub_base := *sheet_url + ""
-        if hcore.aq_starts_with(&u_low, "data:") {
-            if hjs.js_vm_csp_allows_url(vm, "style-src", &imp.url) {
-                sub = hnet.br_decode_data_uri_asset(&imp.url)
-            }
-        } else {
-            css_u := hcore.br_resolve_url(sheet_url, &imp.url)
-            if css_u.len == 0 || !hcore.br_is_allowed_target_url(doc_url, &css_u) { -> }
-            $cs_pol_hdrs := ""
-            if !hjs.js_vm_csp_allows_url(vm, "style-src", &css_u) || !hengine.eng_eval_net_policy(net_rules, &css_u, $&cs_pol_hdrs) {
-                hnet.br_push_net_log(net_log, hcore.AqNetLogEntry{method: "GET", url: hnet.br_strip_url_userinfo(&css_u), status: 403, remote_ip: "policy-blocked", bytes: 0, hops: 0, set_ck_cnt: 0, has_auth: false, tls_verified: false})
-                himg.br_cache_store_raw(img_cache, "raw:" + css_u, "")
-                ->
-            }
-            $dup_u := false
-            for su in 0:css_seen_u.len {
-                if css_seen_u[su] == css_u {
-                    dup_u = true
-                    <-
-                }
-            }
-            if dup_u { -> }
-            css_seen_u.push(css_u + "")
-            sub_base = css_u + ""
-            ckey := "raw:" + css_u
-            chit := himg.br_cache_find(img_cache, &ckey)
-            if chit >= 0 {
-                sub = img_cache[chit].raw_body + ""
-            } else if offline_mode {
-                himg.br_cache_store_raw(img_cache, ckey, "")
-            } else if *css_fetched < css_max_sheets && *css_bytes < css_max_bytes && int(time.now() / 1000) - t_css_js0 < css_budget_us {
-                $cs_st := 0
-                $cs_err := ""
-                sub = hnet.br_fetch_binary_asset_for(doc_url, &css_u, $&cs_st, $&cs_err)
-                himg.br_cache_store_raw(img_cache, ckey, sub + "")
-                *css_fetched += 1
-            }
-        }
-        if sub.len > 0 && *css_bytes + sub.len <= css_max_bytes {
-            sh_l := hcore.br_to_lower_ascii(&strings.trim_space(&sub))
-            if !hcore.aq_starts_with(&sh_l, "<!doctype") && !hcore.aq_starts_with(&sh_l, "<html") &&
-               !hcore.aq_starts_with(&sh_l, "<head") && !hcore.aq_starts_with(&sh_l, "<body") {
-                *css_bytes += sub.len
-                br_pages_expand_css_imports(
-                    vm, &sub, &sub_base, doc_url, page_dark, css_vw, css_vh, offline_mode,
-                    img_cache, net_log, net_rules, css_seen_u, css_fetched, css_max_sheets, css_bytes, css_max_bytes, t_css_js0, css_budget_us, depth + 1
-                )
-                $wrapped := sub + ""
-                if imp.layer.len > 0 {
-                    if imp.layer == "__anon" { wrapped = "@layer {\n" + wrapped + "\n}" }
-                    else { wrapped = "@layer " + imp.layer + " {\n" + wrapped + "\n}" }
-                }
-                if imp.media.len > 0 {
-                    wrapped = "@media " + imp.media + " {\n" + wrapped + "\n}"
-                }
-                br_pages_push_ext_css(vm, &wrapped)
-            }
-        }
-    }
+    hengine.eng_expand_css_imports_vm(
+        vm, css, sheet_url, doc_url, page_dark, css_vw, css_vh,
+        offline_mode, false, !offline_mode,
+        img_cache, net_log, net_rules, &[]hengine.EngineRouteRule{},
+        css_seen_u, css_fetched, css_max_sheets, css_bytes, css_max_bytes,
+        t_css_js0, css_budget_us, depth
+    )
 }
 
 pub fn br_init_page_js_priv_ha_meta(
@@ -1718,39 +1663,13 @@ pub fn br_init_page_js_priv_ha_meta(
         if san_cua.len > 0 { active_ua = san_cua }
     }
     hjs.js_vm_set_user_agent($&vm, &active_ua)
-    hash_key := *url + "#" + str(raw_html.len) + "#" + str(img_cache.len) + "#" + str(net_log.len)
-    $cand := hcore.br_fnv1a_hash(&hash_key) & 0x3FFFFFFF
-    if cand <= 0 { cand = 1 }
-    $probe := 0
-    while probe < 64 {
-        pfx := "canvas:" + str(cand) + ":"
-        $used := false
-        for ci in 0:img_cache.len {
-            if hcore.aq_starts_with(&img_cache[ci].key, pfx + "") {
-                used = true
-                <-
-            }
-        }
-        if !used { <- }
-        cand += 1
-        probe += 1
-    }
+    cand := hengine.eng_alloc_unique_vm_id(url, raw_html.len, img_cache, net_log.len)
     vm.vm_id = cand
     vm.dom.vm_id = cand
     hjs.js_set_viewport_size($&vm, hcore.aq_max_i(320, hplat.aq_fb_w() - 16), hcore.aq_max_i(80, hplat.aq_fb_h() - 122))
     hjs.js_set_dpr($&vm, f64(hplat.aq_fb_dpr()))
     eff_base := hdom.js_dom_extract_base_href(&vm.dom, url)
-    $ck_tls := false
-    $ck_host := ""
-    $ck_port := 80
-    $ck_path := "/"
-    if !hcore.br_parse_net_url(url, $&ck_tls, $&ck_host, $&ck_port, $&ck_path) {
-        ck_host = hcore.br_host_from_url(url)
-    }
-    if ck_host.len > 0 {
-        vm.doc_cookie = hnet.br_cookie_header_for_req(cookies, &ck_host, &ck_path, ck_tls, true)
-        vm.req_cookie_hdr = hnet.br_cookie_header_for_req(cookies, &ck_host, &ck_path, ck_tls, false)
-    }
+    hengine.eng_vm_inject_cookies($&vm, url, cookies)
     if hcore.br_is_remote_url(url) || hcore.br_index_of_ci(raw_html, "stylesheet", 0) >= 0 || hcore.br_index_of_ci(raw_html, "@import", 0) >= 0 {
         css_vw := hcore.aq_max_i(320, hplat.aq_fb_w() - 16)
         css_vh := hcore.aq_sel_i(hplat.aq_fb_h() > 160, hplat.aq_fb_h() - 122, 720)
@@ -1787,9 +1706,7 @@ pub fn br_init_page_js_priv_ha_meta(
             if (cs_dark && !cs_light && !page_dark) || (cs_light && !cs_dark && page_dark) { -> }
             if lmedia.len > 0 && !hstyle.br_eval_media_query_vh(&lmedia, page_dark, css_vw, css_vh) { -> }
             lh_low := hcore.br_to_lower_ascii(&lhref)
-            if hcore.br_index_of(&lh_low, "fonts.googleapis", 0) >= 0 ||
-               hcore.br_index_of(&lh_low, "fonts.gstatic", 0) >= 0 ||
-               hcore.br_index_of(&lh_low, "high_contrast", 0) >= 0 ||
+            if hcore.br_index_of(&lh_low, "high_contrast", 0) >= 0 ||
                hcore.br_index_of(&lh_low, "colorblind", 0) >= 0 ||
                hcore.br_index_of(&lh_low, "tritanopia", 0) >= 0 ||
                hcore.br_index_of(&lh_low, "dark_dimmed", 0) >= 0 ||
@@ -2242,51 +2159,7 @@ pub fn br_finish_deferred_js(
 }
 
 fn br_extract_meta_refresh(html &string, base_url &string) string {
-    lt_ch := hcore.aq_ascii_char(60)
-    scan_lim := hcore.aq_min_i(html.len, 8192)
-    $pos := 0
-    for mg in 0:24 {
-        mo := hcore.br_index_of_ci(html, lt_ch + "meta", pos)
-        if mo < 0 || mo >= scan_lim { <- }
-        mgt := hcore.br_find_tag_end(html, mo)
-        if mgt < 0 || mgt > scan_lim { <- }
-        mbody := (*html)[mo + 5 : mgt]
-        pos = mgt + 1
-        he := hcore.br_to_lower_ascii(&strings.trim_space(&hcore.br_extract_attr(&mbody, "http-equiv")))
-        if he == "refresh" {
-            ct := strings.trim_space(&hcore.br_extract_url_attr(&mbody, "content"))
-            $delay := 0
-            $di := 0
-            while di < ct.len {
-                c := ct[di] & 255
-                if c >= 48 && c <= 57 {
-                    delay = delay * 10 + (c - 48)
-                    di += 1
-                } else {
-                    <-
-                }
-            }
-            if delay > 2 { -> }
-            ui := hcore.br_index_of_ci(&ct, "url=", 0)
-            if ui >= 0 && ui + 4 < ct.len {
-                $u_raw := strings.trim_space(&ct[ui + 4 : ct.len])
-                if u_raw.len >= 2 {
-                    fc := u_raw[0] & 255
-                    lc := u_raw[u_raw.len - 1] & 255
-                    if (fc == 34 && lc == 34) || (fc == 39 && lc == 39) {
-                        u_raw = strings.trim_space(&u_raw[1 : u_raw.len - 1])
-                    }
-                }
-                if u_raw.len > 0 {
-                    res := hcore.br_resolve_url(base_url, &u_raw)
-                    if res.len > 0 && res != *base_url && hcore.br_is_allowed_target_url(base_url, &res) {
-                        << res
-                    }
-                }
-            }
-        }
-    }
-    << ""
+    << hengine.eng_extract_meta_refresh(html, base_url)
 }
 
 fn br_fetch_and_init_doc_priv_ha(
@@ -3128,11 +3001,7 @@ pub fn aq_browser_state_new_loading(init_url string) AqBrowserState {
         prev_anim_y0: hplat.aq_fb_h(),
         prev_anim_y1: 0,
         xum_bridge_down: false,
-        loaded_webfonts: []string{},
-        last_wf_cache_len: 0,
-        wf_fams: []string{},
-        wf_stacks: []font.FontStack{},
-        wf_reset_pending: false,
+        webfonts: hengine.eng_webfonts_new(),
         bookmarks_bar_mode: br_pref_bookmarks_bar_mode(),
         show_status_bar: br_pref_show_status_bar(),
         cmd_palette_open: false,
@@ -3225,11 +3094,7 @@ pub fn aq_browser_state_new(is_macos bool) AqBrowserState {
         prev_anim_y0: hplat.aq_fb_h(),
         prev_anim_y1: 0,
         xum_bridge_down: false,
-        loaded_webfonts: []string{},
-        last_wf_cache_len: 0,
-        wf_fams: []string{},
-        wf_stacks: []font.FontStack{},
-        wf_reset_pending: false,
+        webfonts: hengine.eng_webfonts_new(),
         bookmarks_bar_mode: br_pref_bookmarks_bar_mode(),
         show_status_bar: br_pref_show_status_bar(),
         cmd_palette_open: false,
@@ -3369,11 +3234,20 @@ pub fn br_gc_img_cache(br $&AqBrowserState, keep_host &string) {
                 ok: br.img_cache[i].ok,
                 is_opaque: br.img_cache[i].is_opaque,
                 pixels: []u32{},
-                raw_body: ""
+                raw_body: "",
+                anim_pixels: []u32{},
+                anim_delays: []int{},
+                anim_frame_count: br.img_cache[i].anim_frame_count,
+                anim_idx: br.img_cache[i].anim_idx,
+                anim_next_ms: br.img_cache[i].anim_next_ms,
+                anim_loop: br.img_cache[i].anim_loop,
+                anim_loops_done: br.img_cache[i].anim_loops_done
             }
             unsafe {
                 hcore.wasm_swap_desc((&ent.pixels) as *raw u64, (&br.img_cache[i].pixels) as *raw u64)
                 hcore.wasm_swap_desc((&ent.raw_body) as *raw u64, (&br.img_cache[i].raw_body) as *raw u64)
+                hcore.wasm_swap_desc((&ent.anim_pixels) as *raw u64, (&br.img_cache[i].anim_pixels) as *raw u64)
+                hcore.wasm_swap_desc((&ent.anim_delays) as *raw u64, (&br.img_cache[i].anim_delays) as *raw u64)
             }
             new_cache.push(ent)
         } else {
@@ -3434,12 +3308,10 @@ pub fn br_gc_browser_resources(br $&AqBrowserState, keep_host &string) {
             wf_cnt += 1
         }
     }
-    if (wf_cnt == 0 || wf_cnt < br.loaded_webfonts.len) && (br.loaded_webfonts.len > 0 || br.wf_stacks.len > 0 || br.wf_fams.len > 0) {
-        br.loaded_webfonts = []string{}
-        br.wf_fams = []string{}
-        br.wf_stacks = []font.FontStack{}
-        br.last_wf_cache_len = -1
-        br.wf_reset_pending = true
+    if (wf_cnt == 0 || wf_cnt < br.webfonts.loaded.len) && (br.webfonts.loaded.len > 0 || br.webfonts.stacks.len > 0 || br.webfonts.fams.len > 0) {
+        br.webfonts = hengine.eng_webfonts_new()
+        br.webfonts.last_cache_len = -1
+        br.webfonts.reset_pending = true
     }
 }
 

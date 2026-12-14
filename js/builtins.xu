@@ -1191,11 +1191,12 @@ fn js_promise_settle(vm $&JsVm, pid int, is_rej bool, val JsVal) {
 
 fn js_extract_wasm_bytes(vm &JsVm, v &JsVal, depth int) string {
     if depth > 4 { << "" }
+    max_w := hcore.aq_sel_i(xu_target_os() == 6, 4194304, 33554432)
     if v.kind == JS_STR { << v.s + "" }
     if v.kind == JS_ARR && v.id >= 0 && v.id < vm.arrs.len {
         $out := ""
         aid := v.id
-        n := hcore.aq_min_i(vm.arrs[aid].items.len, 262144)
+        n := hcore.aq_min_i(vm.arrs[aid].items.len, max_w)
         for i in 0:n {
             b := int(js_to_num(&vm.arrs[aid].items[i])) & 255
             out.push_byte(b)
@@ -1205,10 +1206,13 @@ fn js_extract_wasm_bytes(vm &JsVm, v &JsVal, depth int) string {
     if v.kind == JS_TYPED_ARR && v.id >= 0 && v.id < vm.typed_arrs.len {
         tid := v.id
         ta := &vm.typed_arrs[tid]
+        if ta.ab_oid >= 0 && ta.ab_oid < vm.objs.len && js_obj_get(vm, ta.ab_oid, &"detached").b {
+            << ""
+        }
         bid := ta.buf_id
         if bid >= 0 && bid < vm.bufs.len {
             b := &vm.bufs[bid].data
-            blen := hcore.aq_min_i(ta.length * ta.elem_size, 262144)
+            blen := hcore.aq_min_i(ta.length * ta.elem_size, max_w)
             $out := ""
             for i in 0:blen {
                 if ta.byte_offset + i < b.len { out.push_byte(int(b[ta.byte_offset + i])) }
@@ -1218,6 +1222,7 @@ fn js_extract_wasm_bytes(vm &JsVm, v &JsVal, depth int) string {
         << ""
     }
     if v.kind == JS_OBJ && v.id >= 0 && v.id < vm.objs.len {
+        if js_obj_get(vm, v.id, &"detached").b { << "" }
         bv := js_obj_get(vm, v.id, &"__bytes")
         if bv.kind == JS_STR && bv.s.len > 0 { << bv.s + "" }
         bid_v := js_obj_get(vm, v.id, &"__buf_id")
@@ -1225,7 +1230,12 @@ fn js_extract_wasm_bytes(vm &JsVm, v &JsVal, depth int) string {
             bid := int(bid_v.n)
             if bid >= 0 && bid < vm.bufs.len {
                 bo := hcore.aq_max_i(0, int(js_obj_get(vm, v.id, &"__bo").n))
-                bl := hcore.aq_min_i(vm.bufs[bid].data.len - bo, 262144)
+                $rem := hcore.aq_max_i(0, vm.bufs[bid].data.len - bo)
+                blv0 := js_obj_get(vm, v.id, &"byteLength")
+                if blv0.kind == JS_NUM {
+                    rem = hcore.aq_min_i(rem, hcore.aq_max_i(0, int(blv0.n)))
+                }
+                bl := hcore.aq_min_i(rem, max_w)
                 $out := ""
                 for i in 0:bl { out.push_byte(int(vm.bufs[bid].data[bo + i])) }
                 << out
@@ -1242,7 +1252,7 @@ fn js_extract_wasm_bytes(vm &JsVm, v &JsVal, depth int) string {
         if lv.kind == JS_NUM { n = int(lv.n) }
         else if blv.kind == JS_NUM { n = int(blv.n) }
         if n > 0 {
-            if n > 262144 { n = 262144 }
+            if n > max_w { n = max_w }
             $out := ""
             for i in 0:n {
                 iv := js_obj_get(vm, v.id, &str(i))
@@ -1346,36 +1356,705 @@ fn js_worker_bind_session(vm $&JsVm, wk_oid int, mid int, err_out $&string) int 
     << sid
 }
 
-fn js_wasm_wrap_instance(vm $&JsVm, mid int, err_out $&string) int {
+fn js_wasm_valtype_name(vt int) string {
+    if vt == hwasm.WASM_T_I32 { << "i32" }
+    if vt == hwasm.WASM_T_I64 { << "i64" }
+    if vt == hwasm.WASM_T_F32 { << "f32" }
+    if vt == hwasm.WASM_T_F64 { << "f64" }
+    if vt == hwasm.WASM_T_FUNCREF { << "anyfunc" }
+    if vt == hwasm.WASM_T_EXTERNREF { << "externref" }
+    << "i32"
+}
+
+fn js_wasm_valtype_from_str(s &string) int {
+    if *s == "i32" { << hwasm.WASM_T_I32 }
+    if *s == "i64" { << hwasm.WASM_T_I64 }
+    if *s == "f32" { << hwasm.WASM_T_F32 }
+    if *s == "f64" { << hwasm.WASM_T_F64 }
+    if *s == "anyfunc" || *s == "funcref" { << hwasm.WASM_T_FUNCREF }
+    if *s == "externref" { << hwasm.WASM_T_EXTERNREF }
+    << -1
+}
+
+fn js_wasm_i64_from_js(vm $&JsVm, v &JsVal, ok $&bool) i64 {
+    if v.kind != JS_BIGINT {
+        *ok = false
+        _ := js_throw_error(vm, "TypeError", "Cannot convert value to a BigInt")
+        << i64(0)
+    }
+    s := js_bi_as_int_n(64, &v.s, true)
+    $neg := false
+    $i := 0
+    if s.len > 0 && (s[0] & 255) == 45 {
+        neg = true
+        i = 1
+    }
+    $acc := u64(0)
+    while i < s.len {
+        c := (s[i] & 255) - 48
+        if c >= 0 && c <= 9 {
+            acc = acc * u64(10) + u64(c)
+        }
+        i += 1
+    }
+    if neg { << i64(u64(0) - acc) }
+    << i64(acc)
+}
+
+fn js_wasm_i64_to_dec(v i64) string {
+    if v == i64(0) { << "0" }
+    neg := v < i64(0)
+    $mag := u64(v)
+    if neg { mag = u64(0) - u64(v) }
+    $digs := []int{}
+    while mag > u64(0) {
+        rem := int(mag % u64(10))
+        digs.push(48 + rem)
+        mag = mag / u64(10)
+    }
+    $out := hcore.aq_sel_s(neg, "-", "")
+    $i := digs.len - 1
+    while i >= 0 {
+        out.push_byte(digs[i])
+        i -= 1
+    }
+    << out
+}
+
+fn js_wasm_val_from_js(vm $&JsVm, wtype int, v &JsVal, ok $&bool) hwasm.WasmVal {
+    *ok = true
+    if wtype == hwasm.WASM_T_I64 {
+        iv := js_wasm_i64_from_js(vm, v, ok)
+        << hwasm.WasmVal{kind: hwasm.WASM_T_I64, iv: iv, fv: 0.0}
+    }
+    dv := js_to_num(v)
+    if wtype == hwasm.WASM_T_I32 {
+        i32v := js_to_i32(&jv_num(dv))
+        << hwasm.WasmVal{kind: hwasm.WASM_T_I32, iv: i32v, fv: 0.0}
+    }
+    << hwasm.WasmVal{kind: wtype, iv: i64(0), fv: dv}
+}
+
+fn js_wasm_val_to_js(vm $&JsVm, wv &hwasm.WasmVal) JsVal {
+    _ := vm
+    if wv.kind == hwasm.WASM_T_I64 {
+        << jv_bigint(js_wasm_i64_to_dec(wv.iv))
+    }
+    if wv.kind == hwasm.WASM_T_I32 {
+        $iv := wv.iv & i64(0xFFFFFFFF)
+        if (iv & i64(0x80000000)) != 0 { iv = iv - i64(0x100000000) }
+        << jv_num(f64(iv))
+    }
+    << jv_num(wv.fv)
+}
+
+fn js_wasm_detach_ab(vm $&JsVm, ab_oid int, old_bid int) {
+    if ab_oid >= 0 && ab_oid < vm.objs.len {
+        js_obj_set(vm, ab_oid, "detached", jv_bool(true))
+        js_obj_set(vm, ab_oid, "byteLength", jv_num(0.0))
+    }
+    if old_bid >= 0 && old_bid < vm.bufs.len {
+        vm.bufs[old_bid].data = []u8{}
+    }
+}
+
+fn js_wasm_make_mem_obj(vm $&JsVm, pages int, max_pages int, init_bytes &[]u8) int {
+    blen := pages * hwasm.WASM_PAGE_SIZE
+    $buf := []u8{}
+    buf.reserve(blen)
+    for bi in 0:blen {
+        if bi < init_bytes.len { buf.push(init_bytes[bi]) }
+        else { buf.push(u8(0)) }
+    }
+    abv := js_make_ab_obj_bytes(vm, buf)
+    bid := int(js_obj_get(vm, abv.id, &"__buf_id").n)
+    wmid := vm.wasm_mems.len
+    mem_o := js_new_obj(vm, -1)
+    vm.wasm_mems.push(JsWasmMem{
+        pages: pages, max_pages: max_pages,
+        ab_oid: abv.id, buf_id: bid, mem_oid: mem_o, inst_ids: []int{}
+    })
+    js_obj_set(vm, mem_o, "__ctor", jv_str("WebAssembly.Memory"))
+    js_obj_set(vm, mem_o, "__wmid", jv_num(f64(wmid)))
+    js_obj_set(vm, mem_o, "buffer", abv)
+    js_obj_set(vm, mem_o, "grow", jv_native("wasm.mem.grow", wmid))
+    << wmid
+}
+
+fn js_wasm_sync_mem_to_inst(vm $&JsVm, iid int) {
+    if iid < 0 || iid >= vm.wasm_inst_mem_ids.len || iid >= vm.wasm_insts.len { << }
+    wmid := vm.wasm_inst_mem_ids[iid]
+    if wmid < 0 || wmid >= vm.wasm_mems.len { << }
+    bid := vm.wasm_mems[wmid].buf_id
+    if bid < 0 || bid >= vm.bufs.len { << }
+    need := vm.bufs[bid].data.len
+    if vm.wasm_insts[iid].mem.len != need {
+        $cp := []u8{}
+        cp.reserve(need)
+        for bi in 0:need { cp.push(vm.bufs[bid].data[bi]) }
+        vm.wasm_insts[iid].mem = cp
+        vm.wasm_insts[iid].mem_pages = vm.wasm_mems[wmid].pages
+    } else {
+        for bi in 0:need {
+            vm.wasm_insts[iid].mem[bi] = vm.bufs[bid].data[bi]
+        }
+    }
+}
+
+fn js_wasm_sync_mem_from_inst(vm $&JsVm, iid int) {
+    if iid < 0 || iid >= vm.wasm_inst_mem_ids.len || iid >= vm.wasm_insts.len { << }
+    wmid := vm.wasm_inst_mem_ids[iid]
+    if wmid < 0 || wmid >= vm.wasm_mems.len { << }
+    old_bid := vm.wasm_mems[wmid].buf_id
+    old_ab := vm.wasm_mems[wmid].ab_oid
+    nlen := vm.wasm_insts[iid].mem.len
+    if old_bid < 0 || old_bid >= vm.bufs.len || vm.bufs[old_bid].data.len != nlen {
+        js_wasm_detach_ab(vm, old_ab, old_bid)
+        $cp := []u8{}
+        cp.reserve(nlen)
+        for bi in 0:nlen { cp.push(vm.wasm_insts[iid].mem[bi]) }
+        abv := js_make_ab_obj_bytes(vm, cp)
+        nbid := int(js_obj_get(vm, abv.id, &"__buf_id").n)
+        vm.wasm_mems[wmid].ab_oid = abv.id
+        vm.wasm_mems[wmid].buf_id = nbid
+        vm.wasm_mems[wmid].pages = vm.wasm_insts[iid].mem_pages
+        js_obj_set(vm, vm.wasm_mems[wmid].mem_oid, "buffer", abv)
+        for li in 0:vm.wasm_mems[wmid].inst_ids.len {
+            oiid := vm.wasm_mems[wmid].inst_ids[li]
+            if oiid != iid && oiid >= 0 && oiid < vm.wasm_insts.len {
+                js_wasm_sync_mem_to_inst(vm, oiid)
+            }
+        }
+    } else {
+        for bi in 0:nlen {
+            vm.bufs[old_bid].data[bi] = vm.wasm_insts[iid].mem[bi]
+        }
+    }
+}
+
+fn js_wasm_mem_grow_idx(vm $&JsVm, wmid int, delta int) int {
+    if wmid < 0 || wmid >= vm.wasm_mems.len { << -1 }
+    if delta < 0 { << -1 }
+    old_p := vm.wasm_mems[wmid].pages
+    new_p := old_p + delta
+    cap_p := hcore.aq_sel_i(xu_target_os() == 6, hwasm.WASM_XUOS_MAX_PAGES, 2048)
+    eff_max := hcore.aq_min_i(cap_p, vm.wasm_mems[wmid].max_pages)
+    if new_p > eff_max { << -1 }
+    if delta == 0 { << old_p }
+    old_bid := vm.wasm_mems[wmid].buf_id
+    old_ab := vm.wasm_mems[wmid].ab_oid
+    new_len := new_p * hwasm.WASM_PAGE_SIZE
+    $nb := []u8{}
+    nb.reserve(new_len)
+    if old_bid >= 0 && old_bid < vm.bufs.len {
+        for bi in 0:vm.bufs[old_bid].data.len { nb.push(vm.bufs[old_bid].data[bi]) }
+    }
+    while nb.len < new_len { nb.push(u8(0)) }
+    js_wasm_detach_ab(vm, old_ab, old_bid)
+    abv := js_make_ab_obj_bytes(vm, nb)
+    nbid := int(js_obj_get(vm, abv.id, &"__buf_id").n)
+    vm.wasm_mems[wmid].pages = new_p
+    vm.wasm_mems[wmid].ab_oid = abv.id
+    vm.wasm_mems[wmid].buf_id = nbid
+    js_obj_set(vm, vm.wasm_mems[wmid].mem_oid, "buffer", abv)
+    for li in 0:vm.wasm_mems[wmid].inst_ids.len {
+        js_wasm_sync_mem_to_inst(vm, vm.wasm_mems[wmid].inst_ids[li])
+    }
+    << old_p
+}
+
+fn js_wasm_make_table_obj(vm $&JsVm, elem string, initial int, max_len int) int {
+    $ents := []JsVal{}
+    ents.reserve(initial)
+    for _ in 0:initial { ents.push(jv_null()) }
+    wtid := vm.wasm_tables.len
+    tbl_o := js_new_obj(vm, -1)
+    vm.wasm_tables.push(JsWasmTable{
+        elem: elem + "", max_len: max_len, entries: ents, tbl_oid: tbl_o, inst_ids: []int{}
+    })
+    js_obj_set(vm, tbl_o, "__ctor", jv_str("WebAssembly.Table"))
+    js_obj_set(vm, tbl_o, "__wtid", jv_num(f64(wtid)))
+    js_obj_set(vm, tbl_o, "get", jv_native("wasm.tbl.get", wtid))
+    js_obj_set(vm, tbl_o, "set", jv_native("wasm.tbl.set", wtid))
+    js_obj_set(vm, tbl_o, "grow", jv_native("wasm.tbl.grow", wtid))
+    << wtid
+}
+
+fn js_wasm_make_global_obj(vm $&JsVm, val_type int, is_mut bool, init_v JsVal) int {
+    wgid := vm.wasm_globals.len
+    go := js_new_obj(vm, -1)
+    vm.wasm_globals.push(JsWasmGlobal{
+        val_type: val_type, is_mut: is_mut, val: init_v, inst_ids: []int{}, inst_gidxs: []int{}
+    })
+    js_obj_set(vm, go, "__ctor", jv_str("WebAssembly.Global"))
+    js_obj_set(vm, go, "__wgid", jv_num(f64(wgid)))
+    js_obj_set(vm, go, "valueOf", jv_native("wasm.glob.valueOf", wgid))
+    << go
+}
+
+fn js_wasm_global_get_val(vm &JsVm, wgid int) JsVal {
+    if wgid < 0 || wgid >= vm.wasm_globals.len { << jv_undef() }
+    gb := &vm.wasm_globals[wgid]
+    if gb.inst_ids.len > 0 && gb.inst_gidxs.len > 0 {
+        iid := gb.inst_ids[0]
+        gidx := gb.inst_gidxs[0]
+        if iid >= 0 && iid < vm.wasm_insts.len && gidx >= 0 && gidx < vm.wasm_insts[iid].globals.len {
+            wv := vm.wasm_insts[iid].globals[gidx]
+            if wv.kind == hwasm.WASM_T_I64 { << jv_bigint(js_wasm_i64_to_dec(wv.iv)) }
+            if wv.kind == hwasm.WASM_T_I32 {
+                $iv := wv.iv & i64(0xFFFFFFFF)
+                if (iv & i64(0x80000000)) != 0 { iv = iv - i64(0x100000000) }
+                << jv_num(f64(iv))
+            }
+            << jv_num(wv.fv)
+        }
+    }
+    << jv_clone(&gb.val)
+}
+
+fn js_wasm_global_set_val(vm $&JsVm, wgid int, val &JsVal) {
+    if wgid < 0 || wgid >= vm.wasm_globals.len { << }
+    if !vm.wasm_globals[wgid].is_mut {
+        _ := js_throw_error(vm, "TypeError", "WebAssembly.Global is immutable")
+        <<
+    }
+    vt := vm.wasm_globals[wgid].val_type
+    $ok := true
+    wv := js_wasm_val_from_js(vm, vt, val, $&ok)
+    if !ok { << }
+    js_v := js_wasm_val_to_js(vm, &wv)
+    vm.wasm_globals[wgid].val = js_v
+    for li in 0:vm.wasm_globals[wgid].inst_ids.len {
+        iid := vm.wasm_globals[wgid].inst_ids[li]
+        gidx := vm.wasm_globals[wgid].inst_gidxs[li]
+        if iid >= 0 && iid < vm.wasm_insts.len && gidx >= 0 && gidx < vm.wasm_insts[iid].globals.len {
+            vm.wasm_insts[iid].globals[gidx] = wv
+        }
+    }
+}
+
+fn js_wasm_sync_globals_from_inst(vm $&JsVm, iid int) {
+    if iid < 0 || iid >= vm.wasm_insts.len { << }
+    for wg in 0:vm.wasm_globals.len {
+        for li in 0:vm.wasm_globals[wg].inst_ids.len {
+            if vm.wasm_globals[wg].inst_ids[li] == iid {
+                gidx := vm.wasm_globals[wg].inst_gidxs[li]
+                if gidx >= 0 && gidx < vm.wasm_insts[iid].globals.len {
+                    wv := vm.wasm_insts[iid].globals[gidx]
+                    vm.wasm_globals[wg].val = js_wasm_val_to_js(vm, &wv)
+                }
+            }
+        }
+    }
+}
+
+fn js_wasm_run_trampoline(
+    vm $&JsVm,
+    mid int,
+    iid int,
+    func_idx int,
+    wargs &[]hwasm.WasmVal,
+    is_export bool,
+    ename &string
+) JsVal {
+    if iid < 0 || iid >= vm.wasm_insts.len || mid < 0 || mid >= vm.wasm_mods.len {
+        vm.sig = JS_SIG_THROW
+        vm.sig_val = js_make_error(vm, "RuntimeError", "WebAssembly: invalid instance")
+        << jv_undef()
+    }
+    js_wasm_sync_mem_to_inst(vm, iid)
+    $wi := hwasm.wasm_instance_empty()
+    hwasm.wasm_swap_instance($&vm.wasm_insts[iid], $&wi)
+    $ck := hwasm.wasm_empty_checkpoint()
+    if is_export {
+        ck = hwasm.wasm_exec_start_export($&vm.wasm_mods[mid], $&wi, *ename + "", wargs)
+    } else {
+        ck = hwasm.wasm_exec_start_func($&vm.wasm_mods[mid], $&wi, func_idx, wargs)
+    }
+    hwasm.wasm_swap_instance($&vm.wasm_insts[iid], $&wi)
+    js_wasm_sync_mem_from_inst(vm, iid)
+    js_wasm_sync_globals_from_inst(vm, iid)
+
+    while ck.yielded {
+        hid := ck.yield_host_id
+        $fn_val := jv_undef()
+        if hid >= 0 && hid < vm.wasm_host_fns.len {
+            fn_val = jv_clone(&vm.wasm_host_fns[hid])
+        }
+        $js_args := []JsVal{}
+        for ai in 0:ck.yield_args.len {
+            js_args.push(js_wasm_val_to_js(vm, &ck.yield_args[ai]))
+        }
+        rv := js_call_val(vm, fn_val, jv_undef(), &js_args)
+        if vm.sig != JS_SIG_NONE {
+            << jv_undef()
+        }
+        $host_res := []hwasm.WasmVal{}
+        nr := ck.yield_res_types.len
+        if nr == 1 {
+            $ok := true
+            wv := js_wasm_val_from_js(vm, ck.yield_res_types[0], &rv, $&ok)
+            if !ok { << jv_undef() }
+            host_res.push(wv)
+        } else if nr > 1 {
+            for ri in 0:nr {
+                $elem_v := jv_undef()
+                if rv.kind == JS_ARR || rv.kind == JS_OBJ {
+                    elem_v = js_get_prop(vm, jv_clone(&rv), &str(ri))
+                    if vm.sig != JS_SIG_NONE { << jv_undef() }
+                }
+                $ok := true
+                wv := js_wasm_val_from_js(vm, ck.yield_res_types[ri], &elem_v, $&ok)
+                if !ok { << jv_undef() }
+                host_res.push(wv)
+            }
+        }
+        js_wasm_sync_mem_to_inst(vm, iid)
+        hwasm.wasm_swap_instance($&vm.wasm_insts[iid], $&wi)
+        hwasm.wasm_exec_resume($&vm.wasm_mods[mid], $&wi, $&ck, &host_res)
+        hwasm.wasm_swap_instance($&vm.wasm_insts[iid], $&wi)
+        js_wasm_sync_mem_from_inst(vm, iid)
+        js_wasm_sync_globals_from_inst(vm, iid)
+    }
+
+    if !ck.ok {
+        vm.sig = JS_SIG_THROW
+        vm.sig_val = js_make_error(vm, "RuntimeError", ck.err + "")
+        << jv_undef()
+    }
+    if ck.results.len == 0 { << jv_undef() }
+    if ck.results.len == 1 {
+        << js_wasm_val_to_js(vm, &ck.results[0])
+    }
+    $out_arr := []JsVal{}
+    for ri in 0:ck.results.len {
+        out_arr.push(js_wasm_val_to_js(vm, &ck.results[ri]))
+    }
+    << jv_arr(js_new_arr(vm, out_arr))
+}
+
+fn js_wasm_wrap_instance_ex(
+    vm $&JsVm,
+    mid int,
+    has_imports bool,
+    imp_val &JsVal,
+    err_kind_out $&string,
+    err_out $&string
+) int {
+    *err_kind_out = "LinkError"
+    *err_out = ""
     if mid < 0 || mid >= vm.wasm_mods.len {
+        *err_kind_out = "TypeError"
         *err_out = "WebAssembly: invalid module"
         << -1
     }
-    inst := hwasm.wasm_instantiate_limited($&vm.wasm_mods[mid], 200000)
+    if has_imports && imp_val.kind != JS_OBJ && imp_val.kind != JS_FUNC {
+        *err_kind_out = "TypeError"
+        *err_out = "WebAssembly: importObject must be an object"
+        << -1
+    }
+
+    $binds := hwasm.WasmImportBindings{
+        func_host_ids: []int{},
+        has_mem: false, mem: []u8{}, mem_pages: 0, mem_max_pages: 0,
+        has_table: false, table: []int{}, table_max: 65536,
+        global_vals: []hwasm.WasmVal{}
+    }
+    $imp_wmid := -1
+    $imp_wtid := -1
+    $imp_wgids := []int{}
+    $imp_gidxs := []int{}
+
+    n_imp := vm.wasm_mods[mid].imports.len
+    $g_counter := 0
+    for ii in 0:n_imp {
+        mod_n := vm.wasm_mods[mid].imports[ii].mod_name + ""
+        fld_n := vm.wasm_mods[mid].imports[ii].field_name + ""
+        ikind := vm.wasm_mods[mid].imports[ii].kind
+        $fv := jv_undef()
+        $found := false
+        if has_imports {
+            mv := js_get_prop(vm, jv_clone(imp_val), &mod_n)
+            if vm.sig == JS_SIG_NONE && (mv.kind == JS_OBJ || mv.kind == JS_FUNC) {
+                fv = js_get_prop(vm, jv_clone(&mv), &fld_n)
+                if vm.sig == JS_SIG_NONE && fv.kind != JS_UNDEF {
+                    found = true
+                }
+            }
+            if vm.sig != JS_SIG_NONE {
+                vm.sig = JS_SIG_NONE
+                vm.sig_val = jv_undef()
+                *err_out = "Import resolution threw for " + mod_n + "." + fld_n
+                << -1
+            }
+        }
+        if ikind == 0 {
+            if !found {
+                $has_builtin := false
+                if !has_imports && ii < vm.wasm_mods[mid].import_host_ids.len && vm.wasm_mods[mid].import_host_ids[ii] != 0 {
+                    has_builtin = true
+                }
+                if !has_builtin {
+                    *err_out = "LinkError: missing function import " + mod_n + "." + fld_n
+                    << -1
+                }
+                binds.func_host_ids.push(-1)
+            } else if !js_is_callable_vm(vm, &fv) {
+                *err_out = "LinkError: import " + mod_n + "." + fld_n + " is not a function"
+                << -1
+            } else {
+                hid := vm.wasm_host_fns.len
+                vm.wasm_host_fns.push(jv_clone(&fv))
+                binds.func_host_ids.push(hid)
+            }
+        } else if ikind == 1 {
+            if !found || fv.kind != JS_OBJ || js_obj_get(vm, fv.id, &"__ctor").s != "WebAssembly.Table" {
+                *err_out = "LinkError: missing or invalid WebAssembly.Table import " + mod_n + "." + fld_n
+                << -1
+            }
+            wtid := int(js_obj_get(vm, fv.id, &"__wtid").n)
+            if wtid < 0 || wtid >= vm.wasm_tables.len {
+                *err_out = "LinkError: invalid table import"
+                << -1
+            }
+            im_tmin := vm.wasm_mods[mid].imports[ii].table_min
+            im_tmax := vm.wasm_mods[mid].imports[ii].table_max
+            im_thm := vm.wasm_mods[mid].imports[ii].table_has_max
+            if vm.wasm_tables[wtid].entries.len < im_tmin {
+                *err_out = "LinkError: imported table smaller than module minimum"
+                << -1
+            }
+            if im_thm && (vm.wasm_tables[wtid].max_len < 0 || vm.wasm_tables[wtid].max_len > im_tmax) {
+                *err_out = "LinkError: imported table maximum incompatible"
+                << -1
+            }
+            $tidxs := []int{}
+            for ti in 0:vm.wasm_tables[wtid].entries.len { tidxs.push(-1) }
+            binds.has_table = true
+            binds.table = tidxs
+            binds.table_max = hcore.aq_sel_i(vm.wasm_tables[wtid].max_len >= 0, vm.wasm_tables[wtid].max_len, 65536)
+            imp_wtid = wtid
+        } else if ikind == 2 {
+            if !found || fv.kind != JS_OBJ || js_obj_get(vm, fv.id, &"__ctor").s != "WebAssembly.Memory" {
+                *err_out = "LinkError: missing or invalid WebAssembly.Memory import " + mod_n + "." + fld_n
+                << -1
+            }
+            wmid := int(js_obj_get(vm, fv.id, &"__wmid").n)
+            if wmid < 0 || wmid >= vm.wasm_mems.len {
+                *err_out = "LinkError: invalid memory import"
+                << -1
+            }
+            im_mmin := vm.wasm_mods[mid].imports[ii].mem_min
+            im_mmax := vm.wasm_mods[mid].imports[ii].mem_max
+            im_mhm := vm.wasm_mods[mid].imports[ii].mem_has_max
+            if vm.wasm_mems[wmid].pages < im_mmin {
+                *err_out = "LinkError: imported memory smaller than module minimum"
+                << -1
+            }
+            if im_mhm && vm.wasm_mems[wmid].max_pages > im_mmax {
+                *err_out = "LinkError: imported memory maximum incompatible"
+                << -1
+            }
+            bid := vm.wasm_mems[wmid].buf_id
+            $mbytes := []u8{}
+            if bid >= 0 && bid < vm.bufs.len {
+                mbytes.reserve(vm.bufs[bid].data.len)
+                for bi in 0:vm.bufs[bid].data.len { mbytes.push(vm.bufs[bid].data[bi]) }
+            }
+            binds.has_mem = true
+            binds.mem = mbytes
+            binds.mem_pages = vm.wasm_mems[wmid].pages
+            binds.mem_max_pages = vm.wasm_mems[wmid].max_pages
+            imp_wmid = wmid
+        } else if ikind == 3 {
+            gvt := vm.wasm_mods[mid].imports[ii].global_type
+            gmut := vm.wasm_mods[mid].imports[ii].global_mut
+            if !found {
+                *err_out = "LinkError: missing global import " + mod_n + "." + fld_n
+                << -1
+            }
+            if fv.kind == JS_OBJ && js_obj_get(vm, fv.id, &"__ctor").s == "WebAssembly.Global" {
+                wgid := int(js_obj_get(vm, fv.id, &"__wgid").n)
+                if wgid < 0 || wgid >= vm.wasm_globals.len {
+                    *err_out = "LinkError: invalid global import"
+                    << -1
+                }
+                if vm.wasm_globals[wgid].val_type != gvt || vm.wasm_globals[wgid].is_mut != gmut {
+                    *err_out = "LinkError: imported global type/mutability mismatch"
+                    << -1
+                }
+                cur_gv := js_wasm_global_get_val(vm, wgid)
+                $ok_g := true
+                wv := js_wasm_val_from_js(vm, gvt, &cur_gv, $&ok_g)
+                if !ok_g {
+                    *err_out = "LinkError: invalid global value"
+                    << -1
+                }
+                binds.global_vals.push(wv)
+                imp_wgids.push(wgid)
+                imp_gidxs.push(g_counter)
+            } else {
+                if gmut {
+                    *err_out = "LinkError: mutable global import must be WebAssembly.Global"
+                    << -1
+                }
+                if gvt == hwasm.WASM_T_I64 && fv.kind != JS_BIGINT {
+                    *err_out = "LinkError: i64 global import requires BigInt"
+                    << -1
+                }
+                if gvt != hwasm.WASM_T_I64 && fv.kind != JS_NUM {
+                    *err_out = "LinkError: global import must be numeric"
+                    << -1
+                }
+                $ok_g := true
+                wv := js_wasm_val_from_js(vm, gvt, &fv, $&ok_g)
+                if !ok_g {
+                    *err_out = "LinkError: global conversion failed"
+                    << -1
+                }
+                binds.global_vals.push(wv)
+            }
+            g_counter += 1
+        }
+    }
+
+    inst := hwasm.wasm_instantiate_with_imports($&vm.wasm_mods[mid], 200000, &binds, false)
     if !inst.ok {
+        *err_kind_out = "RuntimeError"
+        if hcore.br_index_of(&inst.err, "exceeds", 0) >= 0 || hcore.br_index_of(&inst.err, "out of bounds", 0) >= 0 {
+            *err_kind_out = "LinkError"
+        }
         *err_out = inst.err + ""
         << -1
     }
     iid := vm.wasm_insts.len
     vm.wasm_insts.push(inst)
     vm.wasm_inst_mods.push(mid)
+
+    // Wire instance memory
+    $use_wmid := imp_wmid
+    if use_wmid >= 0 {
+        vm.wasm_mems[use_wmid].inst_ids.push(iid)
+        js_wasm_detach_ab(vm, vm.wasm_mems[use_wmid].ab_oid, vm.wasm_mems[use_wmid].buf_id)
+        $cp_m := []u8{}
+        cp_m.reserve(vm.wasm_insts[iid].mem.len)
+        for bi in 0:vm.wasm_insts[iid].mem.len { cp_m.push(vm.wasm_insts[iid].mem[bi]) }
+        abv := js_make_ab_obj_bytes(vm, cp_m)
+        vm.wasm_mems[use_wmid].ab_oid = abv.id
+        vm.wasm_mems[use_wmid].buf_id = int(js_obj_get(vm, abv.id, &"__buf_id").n)
+        vm.wasm_mems[use_wmid].pages = vm.wasm_insts[iid].mem_pages
+        js_obj_set(vm, vm.wasm_mems[use_wmid].mem_oid, "buffer", abv)
+    } else if vm.wasm_mods[mid].has_mem {
+        use_wmid = js_wasm_make_mem_obj(vm, vm.wasm_insts[iid].mem_pages, vm.wasm_insts[iid].mem_max_pages, &vm.wasm_insts[iid].mem)
+        vm.wasm_mems[use_wmid].inst_ids.push(iid)
+    }
+    while vm.wasm_inst_mem_ids.len < iid { vm.wasm_inst_mem_ids.push(-1) }
+    vm.wasm_inst_mem_ids.push(use_wmid)
+
+    // Wire instance table
+    $use_wtid := imp_wtid
+    if use_wtid >= 0 {
+        vm.wasm_tables[use_wtid].inst_ids.push(iid)
+    } else if vm.wasm_mods[mid].has_table {
+        tl := vm.wasm_insts[iid].table.len
+        use_wtid = js_wasm_make_table_obj(vm, "anyfunc", tl, vm.wasm_insts[iid].table_max)
+        vm.wasm_tables[use_wtid].inst_ids.push(iid)
+    }
+    if use_wtid >= 0 && use_wtid < vm.wasm_tables.len {
+        tl := vm.wasm_insts[iid].table.len
+        while vm.wasm_tables[use_wtid].entries.len < tl {
+            vm.wasm_tables[use_wtid].entries.push(jv_null())
+        }
+        for ti in 0:tl {
+            fidx := vm.wasm_insts[iid].table[ti]
+            if fidx >= 0 {
+                $ename := ""
+                for ei in 0:vm.wasm_mods[mid].exports.len {
+                    if vm.wasm_mods[mid].exports[ei].kind == 0 && vm.wasm_mods[mid].exports[ei].idx == fidx {
+                        ename = vm.wasm_mods[mid].exports[ei].name + ""
+                        <-
+                    }
+                }
+                if ename.len > 0 {
+                    vm.wasm_tables[use_wtid].entries[ti] = JsVal{kind: JS_NATIVE, b: false, n: 0.0, s: "wasm.export", extra: ename, id: 0, aux: iid}
+                } else {
+                    vm.wasm_tables[use_wtid].entries[ti] = JsVal{kind: JS_NATIVE, b: false, n: 0.0, s: "wasm.func", extra: str(fidx), id: fidx, aux: iid}
+                }
+            }
+        }
+    }
+    while vm.wasm_inst_tbl_ids.len < iid { vm.wasm_inst_tbl_ids.push(-1) }
+    vm.wasm_inst_tbl_ids.push(use_wtid)
+
+    // Link imported global objects to this instance
+    for gi in 0:imp_wgids.len {
+        wgid := imp_wgids[gi]
+        if wgid >= 0 && wgid < vm.wasm_globals.len {
+            vm.wasm_globals[wgid].inst_ids.push(iid)
+            vm.wasm_globals[wgid].inst_gidxs.push(imp_gidxs[gi])
+        }
+    }
+
+    // Run start function through cooperative trampoline so imports can execute
+    if vm.wasm_mods[mid].start_func >= 0 {
+        _ := js_wasm_run_trampoline(vm, mid, iid, vm.wasm_mods[mid].start_func, &[]hwasm.WasmVal{}, false, &"")
+        if vm.sig == JS_SIG_THROW {
+            *err_kind_out = "RuntimeError"
+            sv := js_obj_get(vm, vm.sig_val.id, &"message")
+            if sv.kind == JS_STR && sv.s.len > 0 { *err_out = sv.s + "" }
+            else { *err_out = js_to_str(vm, &vm.sig_val) }
+            vm.sig = JS_SIG_NONE
+            vm.sig_val = jv_undef()
+            << -1
+        }
+    }
+
     ex_o := js_new_obj(vm, -1)
     ne := vm.wasm_mods[mid].exports.len
     for ei in 0:ne {
-        if vm.wasm_mods[mid].exports[ei].kind == 0 {
-            ename := vm.wasm_mods[mid].exports[ei].name + ""
+        ek := vm.wasm_mods[mid].exports[ei].kind
+        ename := vm.wasm_mods[mid].exports[ei].name + ""
+        eidx := vm.wasm_mods[mid].exports[ei].idx
+        if ek == 0 {
             wfn := JsVal{kind: JS_NATIVE, b: false, n: 0.0, s: "wasm.export", extra: ename + "", id: 0, aux: iid}
             js_obj_set(vm, ex_o, ename, wfn)
-        } else if vm.wasm_mods[mid].exports[ei].kind == 2 {
-            ename := vm.wasm_mods[mid].exports[ei].name + ""
-            mem_o := js_new_obj(vm, -1)
-            ab_o := js_new_obj(vm, -1)
-            blen := vm.wasm_insts[iid].mem.len
-            js_obj_set(vm, ab_o, "__ctor", jv_str("ArrayBuffer"))
-            js_obj_set(vm, ab_o, "byteLength", jv_num(f64(blen)))
-            js_obj_set(vm, mem_o, "__ctor", jv_str("WebAssembly.Memory"))
-            js_obj_set(vm, mem_o, "buffer", jv_obj(ab_o))
-            js_obj_set(vm, ex_o, ename, jv_obj(mem_o))
+        } else if ek == 1 && use_wtid >= 0 && use_wtid < vm.wasm_tables.len {
+            js_obj_set(vm, ex_o, ename, jv_obj(vm.wasm_tables[use_wtid].tbl_oid))
+        } else if ek == 2 && use_wmid >= 0 && use_wmid < vm.wasm_mems.len {
+            js_obj_set(vm, ex_o, ename, jv_obj(vm.wasm_mems[use_wmid].mem_oid))
+        } else if ek == 3 && eidx >= 0 && eidx < vm.wasm_insts[iid].globals.len {
+            $exp_go := -1
+            for gi in 0:imp_gidxs.len {
+                if imp_gidxs[gi] == eidx && gi < imp_wgids.len {
+                    exp_go = vm.wasm_globals[imp_wgids[gi]].inst_ids[0]
+                    $existing_oid := -1
+                    for oi in 0:vm.objs.len {
+                        if js_obj_get(vm, oi, &"__ctor").s == "WebAssembly.Global" && int(js_obj_get(vm, oi, &"__wgid").n) == imp_wgids[gi] {
+                            existing_oid = oi
+                            <-
+                        }
+                    }
+                    exp_go = existing_oid
+                    <-
+                }
+            }
+            if exp_go < 0 {
+                wv := vm.wasm_insts[iid].globals[eidx]
+                gdef_mut := eidx < vm.wasm_mods[mid].globals.len && vm.wasm_mods[mid].globals[eidx].is_mut
+                init_js := js_wasm_val_to_js(vm, &wv)
+                exp_go = js_wasm_make_global_obj(vm, wv.kind, gdef_mut, init_js)
+                new_wgid := vm.wasm_globals.len - 1
+                vm.wasm_globals[new_wgid].inst_ids.push(iid)
+                vm.wasm_globals[new_wgid].inst_gidxs.push(eidx)
+            }
+            js_obj_set(vm, ex_o, ename, jv_obj(exp_go))
+        }
+    }
+    js_obj_ensure_pflags(vm, ex_o)
+    vm.objs[ex_o].seal_level = 3
+    for ki in 0:vm.objs[ex_o].pflags.len {
+        if !js_is_internal_key(&vm.objs[ex_o].keys[ki]) {
+            vm.objs[ex_o].pflags[ki] = vm.objs[ex_o].pflags[ki] & ((-1) ^ (JS_PF_WRITABLE | JS_PF_CONFIG))
         }
     }
     io := js_new_obj(vm, -1)
@@ -1384,6 +2063,11 @@ fn js_wasm_wrap_instance(vm $&JsVm, mid int, err_out $&string) int {
     js_obj_set(vm, io, "__mid", jv_num(f64(mid)))
     js_obj_set(vm, io, "exports", jv_obj(ex_o))
     << io
+}
+
+fn js_wasm_wrap_instance(vm $&JsVm, mid int, err_out $&string) int {
+    $ek := ""
+    << js_wasm_wrap_instance_ex(vm, mid, false, &jv_undef(), $&ek, err_out)
 }
 
 fn js_eval_nested_in_env(vm $&JsVm, src &string, env_id int) JsVal {
@@ -2471,7 +3155,8 @@ fn js_ab_transfer_impl(vm $&JsVm, ab_oid int, args &[]JsVal, keep_resiz bool) Js
     if args.len >= 1 && args[0].kind != JS_UNDEF {
         new_len = js_arg_int(args, 0, 0)
     }
-    if new_len < 0 || new_len > 262144 {
+    max_ab_bytes := hcore.aq_sel_i(xu_target_os() == 6, 4194304, 67108864)
+    if new_len < 0 || new_len > max_ab_bytes {
         << js_throw_error(vm, "RangeError", "Invalid ArrayBuffer length")
     }
     new_resiz := keep_resiz && was_resiz
@@ -4984,8 +5669,13 @@ fn js_call_native_core(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal, hand
         << jv_bool(false)
     }
     if *nm == "Error" || *nm == "TypeError" || *nm == "ReferenceError" ||
-       *nm == "RangeError" || *nm == "SyntaxError" || *nm == "URIError" || *nm == "EvalError" {
-        eo := js_make_error(vm, *nm + "", js_arg_str(vm, args, 0, ""))
+       *nm == "RangeError" || *nm == "SyntaxError" || *nm == "URIError" || *nm == "EvalError" ||
+       *nm == "WebAssembly.CompileError" || *nm == "WebAssembly.LinkError" || *nm == "WebAssembly.RuntimeError" {
+        $kn := *nm + ""
+        if kn == "WebAssembly.CompileError" { kn = "CompileError" }
+        else if kn == "WebAssembly.LinkError" { kn = "LinkError" }
+        else if kn == "WebAssembly.RuntimeError" { kn = "RuntimeError" }
+        eo := js_make_error(vm, kn, js_arg_str(vm, args, 0, ""))
         if args.len >= 2 { js_apply_err_cause(vm, &eo, &args[1]) }
         if vm.sig != JS_SIG_NONE { << jv_undef() }
         << eo

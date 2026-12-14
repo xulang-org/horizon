@@ -2,6 +2,7 @@
 
 hcore #"github.com/xulang-org/horizon/core"
 hplat #"github.com/xulang-org/horizon/platform"
+hgfx #"github.com/xulang-org/horizon/gfx"
 himg #"github.com/xulang-org/horizon/img"
 hstyle #"github.com/xulang-org/horizon/style"
 #errors
@@ -148,12 +149,117 @@ pub fn engine_fonts_load(include_cjk_icons bool) EngineFonts {
 /// Bind font stack pointers to SVG rasterizer AFTER `ef` sits in its stable slot.
 pub fn engine_fonts_bind_svg(ef $&EngineFonts) {
     if !ef.ready { << }
-    unsafe {
-        himg.br_img_set_font_stacks(
-            (($&ef.fstack) as *raw font.FontStack) as usize,
-            (($&ef.fatlas) as *raw font.GlyphAtlas) as usize,
-            (($&ef.mfstack) as *raw font.FontStack) as usize,
-            (($&ef.matlas) as *raw font.GlyphAtlas) as usize
-        )
+        unsafe {
+            himg.br_img_set_font_stacks(
+                (($&ef.fstack) as *raw font.FontStack) as usize,
+                (($&ef.fatlas) as *raw font.GlyphAtlas) as usize,
+                (($&ef.mfstack) as *raw font.FontStack) as usize,
+                (($&ef.matlas) as *raw font.GlyphAtlas) as usize
+            )
+        }
+}
+
+pub struct EngineWebFonts {
+    pub loaded []string
+    pub fams []string
+    pub stacks []font.FontStack
+    pub last_cache_len int
+    pub reset_pending bool
+}
+
+pub fn eng_webfonts_new() EngineWebFonts {
+    << EngineWebFonts{
+        loaded: []string{},
+        fams: []string{},
+        stacks: []font.FontStack{},
+        last_cache_len: -1,
+        reset_pending: false
     }
+}
+
+pub fn eng_webfonts_reset(wf $&EngineWebFonts, fstack $&font.FontStack) {
+    $base_faces := []font.FontFace{}
+    for fi in 0:fstack.faces.len {
+        if fstack.faces[fi].id < 100 {
+            base_faces.push(fstack.faces[fi].clone())
+        }
+    }
+    fstack.faces = base_faces
+    hgfx.aq_glyph_l1_clear()
+    wf.loaded = []string{}
+    wf.fams = []string{}
+    wf.stacks = []font.FontStack{}
+    wf.last_cache_len = -1
+    wf.reset_pending = false
+}
+
+pub fn eng_webfonts_add_face(
+    wf $&EngineWebFonts,
+    fstack $&font.FontStack,
+    raw &string,
+    face_id int,
+    fam &string
+) bool {
+    fbytes := font.bytes_from_string(raw)
+    face := font.parse_ttf(&fbytes, 0, face_id) >>> (err) {
+        _ := err
+        << false
+    }
+    if face.metrics.units_per_em <= 0 || face.metrics.num_glyphs <= 0 {
+        << false
+    }
+    if fam.len > 0 {
+        $slot := -1
+        for wi in 0:wf.fams.len {
+            if wf.fams[wi] == *fam {
+                slot = wi
+                <-
+            }
+        }
+        if slot < 0 {
+            wf.fams.push(*fam + "")
+            wf.stacks.push(font.new_font_stack())
+            slot = wf.stacks.len - 1
+        }
+        // Append face so unicode-range / weight subsets augment instead of overwriting
+        wf.stacks[slot].faces.push(face.clone())
+    }
+    _ := fstack.add_face(face)
+    << true
+}
+
+pub fn eng_webfonts_sync(wf $&EngineWebFonts, fstack $&font.FontStack, img_cache &[]himg.AqImgCacheEntry) bool {
+    $changed := false
+    if wf.reset_pending {
+        eng_webfonts_reset(wf, fstack)
+        changed = true
+    }
+    n := img_cache.len
+    if n == wf.last_cache_len { << changed }
+    for i in 0:n {
+        ekey := img_cache[i].key + ""
+        raw_len := img_cache[i].raw_body.len
+        if !hcore.aq_starts_with(&ekey, "wf:") || raw_len < 12 { -> }
+        $seen := false
+        for li in 0:wf.loaded.len {
+            if wf.loaded[li] == ekey {
+                seen = true
+                <-
+            }
+        }
+        if seen { -> }
+        wf.loaded.push(ekey + "")
+        $fam := ""
+        bar := hcore.br_index_of(&ekey, "|", 3)
+        if bar > 3 {
+            fam = ekey[3:bar]
+        }
+        fid := 100 + wf.loaded.len
+        raw_s := img_cache[i].raw_body + ""
+        if eng_webfonts_add_face(wf, fstack, &raw_s, fid, &fam) {
+            changed = true
+        }
+    }
+    wf.last_cache_len = n
+    << changed
 }
