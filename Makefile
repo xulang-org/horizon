@@ -124,3 +124,9 @@ all-targets: macos-arm64 macos-x64 linux-x64 windows-x64 xuos-x64 xuos-arm64
 
 clean:
 	rm -rf build
+
+.PHONY: site site-serve
+site:
+	python3 ../xulang-org/site-kit/build.py --repo . --output site/dist
+site-serve: site
+	python3 -m http.server 8090 --bind 127.0.0.1 --directory site/dist
