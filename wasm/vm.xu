@@ -19,6 +19,8 @@ pub const WASM_T_FUNCREF = 0x70
 
 pub const WASM_T_EXTERNREF = 0x6F
 
+pub const WASM_T_V128 = 0x7B
+
 const WASM_T_UNKNOWN = -1
 
 const WASM_MAX_PAGES = 2048
@@ -178,7 +180,7 @@ const WOP_I64_ADD_LOAD = 69
 
 const WOP_LGET_I64_STORE = 70
 
-// Tier 2 Cold Out-of-Line opcodes (71..75 in wasm_exec_cold_op)
+// Tier 2 Cold Out-of-Line opcodes (71..77 in wasm_exec_cold_op)
 const WOP_JNZ_RET = 71
 
 const WOP_CALL_IND = 72
@@ -189,6 +191,10 @@ const WOP_COLD_ALU = 74
 
 const WOP_COLD_FLOAT = 75
 
+const WOP_COLD_SIMD = 76
+
+const WOP_COLD_REF_TBL = 77
+
 const WOP_DEAD_NOP = 255
 
 const WSUB_FC_TRUNC = 0x106
@@ -198,6 +204,28 @@ const WSUB_MEM_INIT = 0x107
 const WSUB_MEM_COPY = 0x108
 
 const WSUB_MEM_FILL = 0x109
+
+const WSUB_DATA_DROP = 0x10A
+
+const WSUB_TBL_INIT = 0x110
+
+const WSUB_ELEM_DROP = 0x111
+
+const WSUB_TBL_COPY = 0x112
+
+const WSUB_TBL_GROW = 0x113
+
+const WSUB_TBL_SIZE = 0x114
+
+const WSUB_TBL_FILL = 0x115
+
+const WSUB_REF_IS_NULL = 0x116
+
+const WSUB_REF_FUNC = 0x117
+
+const WSUB_TBL_GET = 0x118
+
+const WSUB_TBL_SET = 0x119
 
 const WSUB_BR_TABLE = 0x105
 
@@ -296,20 +324,42 @@ pub struct WasmGlobalDef {
     pub is_mut bool
     pub init_iv i64
     pub init_fv f64
+    pub init_hi i64
     pub init_global_idx int
 }
 
 pub struct WasmDataSeg {
     pub mem_idx int
     pub offset int
+    pub offset_global_idx int
     pub data_start int
     pub data_len int
 }
 
+pub struct WasmTableDef {
+    pub elem_type int
+    pub min_len int
+    pub max_len int
+    pub has_max bool
+    pub is_imported bool
+}
+
+pub struct WasmTable {
+    pub elem_type int
+    pub entries []i64
+    pub has_max bool
+    pub max_len int
+}
+
 pub struct WasmElemSeg {
+    pub mode int
+    pub elem_type int
     pub table_idx int
     pub offset int
+    pub offset_global_idx int
     pub func_idxs []int
+    pub item_refs []i64
+    pub item_gidxs []int
 }
 
 pub struct WasmJumpEntry {
@@ -372,6 +422,10 @@ pub struct WasmModule {
     pub data_count int
     pub custom_starts []int
     pub custom_lens []int
+    pub tables []WasmTableDef
+    pub declared_funcs []bool
+    pub global_slot_offs []int
+    pub jit_disabled bool
 }
 
 pub struct WasmImportBindings {
@@ -383,6 +437,7 @@ pub struct WasmImportBindings {
     pub has_table bool
     pub table []int
     pub table_max int
+    pub tables []WasmTable
     pub global_vals []WasmVal
 }
 
@@ -390,6 +445,7 @@ pub struct WasmVal {
     pub kind int
     pub iv i64
     pub fv f64
+    pub hi i64
 }
 
 pub struct WasmCtrlFrame {
@@ -463,6 +519,9 @@ pub struct WasmInstance {
     pub yield_drop_ret bool
     pub yield_args []WasmVal
     pub yield_res_types []int
+    pub tables []WasmTable
+    pub data_dropped []bool
+    pub elem_dropped []bool
 }
 
 pub struct WasmExecCheckpoint {
@@ -664,7 +723,20 @@ pub fn wasm_clone_module(src &WasmModule) WasmModule {
     for i in 0:src.elems.len {
         $fis := []int{}
         for k in 0:src.elems[i].func_idxs.len { fis.push(src.elems[i].func_idxs[k]) }
-        el.push(WasmElemSeg{table_idx: src.elems[i].table_idx, offset: src.elems[i].offset, func_idxs: fis})
+        $irs := []i64{}
+        for k in 0:src.elems[i].item_refs.len { irs.push(src.elems[i].item_refs[k]) }
+        $igs := []int{}
+        for k in 0:src.elems[i].item_gidxs.len { igs.push(src.elems[i].item_gidxs[k]) }
+        el.push(WasmElemSeg{
+            mode: src.elems[i].mode,
+            elem_type: src.elems[i].elem_type,
+            table_idx: src.elems[i].table_idx,
+            offset: src.elems[i].offset,
+            offset_global_idx: src.elems[i].offset_global_idx,
+            func_idxs: fis,
+            item_refs: irs,
+            item_gidxs: igs
+        })
     }
     $cds := []WasmCodeBody{}
     for i in 0:src.codes.len {
@@ -742,6 +814,12 @@ pub fn wasm_clone_module(src &WasmModule) WasmModule {
             jfa.push(u64(0))
         }
     }
+    $tdefs := []WasmTableDef{}
+    for i in 0:src.tables.len { tdefs.push(src.tables[i]) }
+    $dfuncs := []bool{}
+    for i in 0:src.declared_funcs.len { dfuncs.push(src.declared_funcs[i]) }
+    $gsoffs := []int{}
+    for i in 0:src.global_slot_offs.len { gsoffs.push(src.global_slot_offs[i]) }
     if src.has_jit { wasm_jit_mod_acquire() }
     << WasmModule{
         ok: src.ok, err: src.err + "", raw: src.raw + "", version: src.version,
@@ -760,7 +838,11 @@ pub fn wasm_clone_module(src &WasmModule) WasmModule {
         table_max: src.table_max,
         data_count: src.data_count,
         custom_starts: csts,
-        custom_lens: clns
+        custom_lens: clns,
+        tables: tdefs,
+        declared_funcs: dfuncs,
+        global_slot_offs: gsoffs,
+        jit_disabled: src.jit_disabled
     }
 }
 
@@ -821,6 +903,9 @@ pub fn wasm_swap_module(a $&WasmModule, b $&WasmModule) {
     t_dc := a.data_count
     a.data_count = b.data_count
     b.data_count = t_dc
+    t_jd := a.jit_disabled
+    a.jit_disabled = b.jit_disabled
+    b.jit_disabled = t_jd
     unsafe {
         hcore.wasm_swap_desc((&a.err) as *raw u64, (&b.err) as *raw u64)
         hcore.wasm_swap_desc((&a.raw) as *raw u64, (&b.raw) as *raw u64)
@@ -845,6 +930,9 @@ pub fn wasm_swap_module(a $&WasmModule, b $&WasmModule) {
         hcore.wasm_swap_desc((&a.fn_total_locals) as *raw u64, (&b.fn_total_locals) as *raw u64)
         hcore.wasm_swap_desc((&a.fast_fn) as *raw u64, (&b.fast_fn) as *raw u64)
         hcore.wasm_swap_desc((&a.jit_fn_addrs) as *raw u64, (&b.jit_fn_addrs) as *raw u64)
+        hcore.wasm_swap_desc((&a.tables) as *raw u64, (&b.tables) as *raw u64)
+        hcore.wasm_swap_desc((&a.declared_funcs) as *raw u64, (&b.declared_funcs) as *raw u64)
+        hcore.wasm_swap_desc((&a.global_slot_offs) as *raw u64, (&b.global_slot_offs) as *raw u64)
     }
 }
 
@@ -868,7 +956,8 @@ pub fn wasm_instance_empty() WasmInstance {
         rt_cf_depth: 0, rt_steps: 0, rt_next_poll: 0, rt_bb_pc: usize(0), rt_done: false,
         use_host_yield: false, host_func_ids: []int{}, table_max: 65536,
         yield_active: false, yield_callee: -1, yield_host_id: -1, yield_drop_ret: false,
-        yield_args: []WasmVal{}, yield_res_types: []int{}
+        yield_args: []WasmVal{}, yield_res_types: []int{},
+        tables: []WasmTable{}, data_dropped: []bool{}, elem_dropped: []bool{}
     }
 }
 
@@ -958,6 +1047,9 @@ pub fn wasm_swap_instance(a $&WasmInstance, b $&WasmInstance) {
         hcore.wasm_swap_desc((&a.host_func_ids) as *raw u64, (&b.host_func_ids) as *raw u64)
         hcore.wasm_swap_desc((&a.yield_args) as *raw u64, (&b.yield_args) as *raw u64)
         hcore.wasm_swap_desc((&a.yield_res_types) as *raw u64, (&b.yield_res_types) as *raw u64)
+        hcore.wasm_swap_desc((&a.tables) as *raw u64, (&b.tables) as *raw u64)
+        hcore.wasm_swap_desc((&a.data_dropped) as *raw u64, (&b.data_dropped) as *raw u64)
+        hcore.wasm_swap_desc((&a.elem_dropped) as *raw u64, (&b.elem_dropped) as *raw u64)
     }
 }
 
@@ -994,6 +1086,21 @@ pub fn wasm_clone_instance(src &WasmInstance) WasmInstance {
     for i in 0:src.cf_raw.len { cfrw.push(src.cf_raw[i]) }
     $hfids := []int{}
     for i in 0:src.host_func_ids.len { hfids.push(src.host_func_ids[i]) }
+    $tbls_c := []WasmTable{}
+    for i in 0:src.tables.len {
+        $ents_c := []i64{}
+        for k in 0:src.tables[i].entries.len { ents_c.push(src.tables[i].entries[k]) }
+        tbls_c.push(WasmTable{
+            elem_type: src.tables[i].elem_type,
+            entries: ents_c,
+            has_max: src.tables[i].has_max,
+            max_len: src.tables[i].max_len
+        })
+    }
+    $dd_c := []bool{}
+    for i in 0:src.data_dropped.len { dd_c.push(src.data_dropped[i]) }
+    $ed_c := []bool{}
+    for i in 0:src.elem_dropped.len { ed_c.push(src.elem_dropped[i]) }
     << WasmInstance{
         ok: src.ok, err: src.err + "", halted: src.halted, exit_code: src.exit_code,
         steps: src.steps, step_limit: src.step_limit, mem: mem_c,
@@ -1015,7 +1122,8 @@ pub fn wasm_clone_instance(src &WasmInstance) WasmInstance {
         rt_cf_depth: 0, rt_steps: 0, rt_next_poll: 0, rt_bb_pc: usize(0), rt_done: false,
         use_host_yield: src.use_host_yield, host_func_ids: hfids, table_max: src.table_max,
         yield_active: false, yield_callee: -1, yield_host_id: -1, yield_drop_ret: false,
-        yield_args: []WasmVal{}, yield_res_types: []int{}
+        yield_args: []WasmVal{}, yield_res_types: []int{},
+        tables: tbls_c, data_dropped: dd_c, elem_dropped: ed_c
     }
 }
 
@@ -1176,16 +1284,33 @@ fn wasm_nearest(a f64) f64 {
     fl := math.floor(a)
     diff := a - fl
     if diff < 0.5 { << fl }
-    if diff > 0.5 { << fl + 1.0 }
+    if diff > 0.5 {
+        r := fl + 1.0
+        if r == 0.0 && a < 0.0 { << -0.0 }
+        << r
+    }
     // Exact half: round to even
     half := fl * 0.5
     if half == math.floor(half) { << fl }
-    << fl + 1.0
+    r2 := fl + 1.0
+    if r2 == 0.0 && a < 0.0 { << -0.0 }
+    << r2
 }
 
-fn wasm_eval_const_expr(raw &string, pos $&int, lim int, ok $&bool, out_iv $&i64, out_fv $&f64, out_type $&int, out_gidx $&int) {
+fn wasm_eval_const_expr_ex(
+    raw &string,
+    pos $&int,
+    lim int,
+    ok $&bool,
+    out_iv $&i64,
+    out_fv $&f64,
+    out_hi $&i64,
+    out_type $&int,
+    out_gidx $&int
+) {
     *out_iv = i64(0)
     *out_fv = 0.0
+    *out_hi = i64(0)
     *out_type = WASM_T_UNKNOWN
     *out_gidx = -1
     $got_val := false
@@ -1231,12 +1356,44 @@ fn wasm_eval_const_expr(raw &string, pos $&int, lim int, ok $&bool, out_iv $&i64
             gidx := wasm_read_leb_u32(raw, pos, lim, ok)
             *out_gidx = gidx
             *out_type = WASM_T_UNKNOWN
+        } else if op == 0xD0 {
+            if *pos >= lim {
+                *ok = false
+                <<
+            }
+            rt := wasm_u8(raw, *pos)
+            *pos += 1
+            if rt != WASM_T_FUNCREF && rt != WASM_T_EXTERNREF {
+                *ok = false
+                <<
+            }
+            *out_iv = i64(0)
+            *out_type = rt
+        } else if op == 0xD2 {
+            fidx := wasm_read_leb_u32(raw, pos, lim, ok)
+            *out_iv = i64(fidx + 1)
+            *out_type = WASM_T_FUNCREF
+        } else if op == 0xFD {
+            sub := wasm_read_leb_u32(raw, pos, lim, ok)
+            if !(*ok) || sub != 12 || *pos + 16 > lim {
+                *ok = false
+                <<
+            }
+            *out_iv = wasm_u64_le(raw, *pos)
+            *out_hi = wasm_u64_le(raw, *pos + 8)
+            *out_type = WASM_T_V128
+            *pos += 16
         } else {
             *ok = false
             <<
         }
     }
     *ok = false
+}
+
+fn wasm_eval_const_expr(raw &string, pos $&int, lim int, ok $&bool, out_iv $&i64, out_fv $&f64, out_type $&int, out_gidx $&int) {
+    $dummy_hi := i64(0)
+    wasm_eval_const_expr_ex(raw, pos, lim, ok, out_iv, out_fv, $&dummy_hi, out_type, out_gidx)
 }
 
 pub fn wasm_module_empty() WasmModule {
@@ -1261,7 +1418,11 @@ pub fn wasm_module_empty() WasmModule {
         table_max: 65536,
         data_count: -1,
         custom_starts: []int{},
-        custom_lens: []int{}
+        custom_lens: []int{},
+        tables: []WasmTableDef{},
+        declared_funcs: []bool{},
+        global_slot_offs: []int{},
+        jit_disabled: false
     }
 }
 
@@ -1432,15 +1593,18 @@ pub fn wasm_decode_module(raw &string) WasmModule {
                         m.err = "invalid table limits"
                         << m
                     }
-                    if m.has_table {
-                        m.err = "multiple tables not supported"
-                        << m
+                    m.tables.push(WasmTableDef{
+                        elem_type: im_telem, min_len: im_tmin,
+                        max_len: hcore.aq_sel_i(im_thm, im_tmax, 65536),
+                        has_max: im_thm, is_imported: true
+                    })
+                    if m.tables.len == 1 {
+                        m.has_table = true
+                        m.table_is_imported = true
+                        m.table_min = im_tmin
+                        m.table_has_max = im_thm
+                        if im_thm { m.table_max = im_tmax }
                     }
-                    m.has_table = true
-                    m.table_is_imported = true
-                    m.table_min = im_tmin
-                    m.table_has_max = im_thm
-                    if im_thm { m.table_max = im_tmax }
                 } else if kind == 2 {
                     if pos + 1 > sec_end {
                         m.err = "truncated memory import"
@@ -1490,7 +1654,7 @@ pub fn wasm_decode_module(raw &string) WasmModule {
                     im_gmut = mut_b != 0
                     m.globals.push(WasmGlobalDef{
                         val_type: im_gvt, is_mut: im_gmut,
-                        init_iv: i64(0), init_fv: 0.0, init_global_idx: -1
+                        init_iv: i64(0), init_fv: 0.0, init_hi: i64(0), init_global_idx: -1
                     })
                     m.num_imported_globals += 1
                 }
@@ -1513,8 +1677,8 @@ pub fn wasm_decode_module(raw &string) WasmModule {
             }
         } else if sec_id == 4 {
             cnt := wasm_read_leb_u32(raw, $&pos, sec_end, $&ok)
-            if !ok || cnt < 0 || cnt > 1 || (cnt > 0 && m.has_table) {
-                m.err = "multiple tables not supported"
+            if !ok || cnt < 0 || cnt > 1024 || m.tables.len + cnt > 1024 {
+                m.err = "invalid table count"
                 << m
             }
             for ti in 0:cnt {
@@ -1547,10 +1711,16 @@ pub fn wasm_decode_module(raw &string) WasmModule {
                     m.err = "invalid table limits"
                     << m
                 }
-                m.has_table = true
-                m.table_min = tmin
-                m.table_has_max = thm
-                if thm { m.table_max = tmax }
+                m.tables.push(WasmTableDef{
+                    elem_type: et, min_len: tmin, max_len: tmax,
+                    has_max: thm, is_imported: false
+                })
+                if m.tables.len == 1 {
+                    m.has_table = true
+                    m.table_min = tmin
+                    m.table_has_max = thm
+                    if thm { m.table_max = tmax }
+                }
             }
         } else if sec_id == 5 {
             cnt := wasm_read_leb_u32(raw, $&pos, sec_end, $&ok)
@@ -1602,16 +1772,17 @@ pub fn wasm_decode_module(raw &string) WasmModule {
                 mut_f := mut_b != 0
                 $iv := i64(0)
                 $fv := 0.0
+                $ihi := i64(0)
                 $et := WASM_T_UNKNOWN
                 $eg := -1
-                wasm_eval_const_expr(raw, $&pos, sec_end, $&ok, $&iv, $&fv, $&et, $&eg)
+                wasm_eval_const_expr_ex(raw, $&pos, sec_end, $&ok, $&iv, $&fv, $&ihi, $&et, $&eg)
                 if !ok || (eg < 0 && et != vt) {
                     m.err = "invalid global initializer expression"
                     << m
                 }
                 m.globals.push(WasmGlobalDef{
                     val_type: vt, is_mut: mut_f,
-                    init_iv: iv, init_fv: fv, init_global_idx: eg
+                    init_iv: iv, init_fv: fv, init_hi: ihi, init_global_idx: eg
                 })
             }
         } else if sec_id == 7 {
@@ -1654,30 +1825,114 @@ pub fn wasm_decode_module(raw &string) WasmModule {
                     m.err = "truncated elem section"
                     << m
                 }
-                tidx := wasm_read_leb_u32(raw, $&pos, sec_end, $&ok)
+                flags := wasm_read_leb_u32(raw, $&pos, sec_end, $&ok)
+                if !ok || flags < 0 || flags > 7 {
+                    m.err = "invalid elem segment flags"
+                    << m
+                }
+                $tidx := 0
                 $off_iv := i64(0)
                 $off_fv := 0.0
                 $off_et := WASM_T_UNKNOWN
                 $off_eg := -1
-                wasm_eval_const_expr(raw, $&pos, sec_end, $&ok, $&off_iv, $&off_fv, $&off_et, $&off_eg)
-                if !ok || (off_eg < 0 && off_et != WASM_T_I32) {
-                    m.err = "invalid elem offset expression"
-                    << m
+                $el_et := WASM_T_FUNCREF
+                if flags == 0 || flags == 4 {
+                    wasm_eval_const_expr(raw, $&pos, sec_end, $&ok, $&off_iv, $&off_fv, $&off_et, $&off_eg)
+                    if !ok || (off_eg < 0 && off_et != WASM_T_I32) {
+                        m.err = "invalid elem offset expression"
+                        << m
+                    }
+                } else if flags == 2 || flags == 6 {
+                    tidx = wasm_read_leb_u32(raw, $&pos, sec_end, $&ok)
+                    wasm_eval_const_expr(raw, $&pos, sec_end, $&ok, $&off_iv, $&off_fv, $&off_et, $&off_eg)
+                    if !ok || (off_eg < 0 && off_et != WASM_T_I32) {
+                        m.err = "invalid elem offset expression"
+                        << m
+                    }
+                }
+                if flags == 1 || flags == 2 || flags == 3 {
+                    if pos >= sec_end {
+                        m.err = "truncated elemkind"
+                        << m
+                    }
+                    ek := wasm_u8(raw, pos)
+                    pos += 1
+                    if ek != 0x00 {
+                        m.err = "invalid elemkind"
+                        << m
+                    }
+                    el_et = WASM_T_FUNCREF
+                } else if flags >= 5 {
+                    if pos >= sec_end {
+                        m.err = "truncated elem reftype"
+                        << m
+                    }
+                    el_et = wasm_u8(raw, pos)
+                    pos += 1
+                    if el_et != WASM_T_FUNCREF && el_et != WASM_T_EXTERNREF {
+                        m.err = "invalid elem reftype"
+                        << m
+                    }
                 }
                 nf := wasm_read_leb_u32(raw, $&pos, sec_end, $&ok)
                 if !ok || nf < 0 || nf > 65536 {
-                    m.err = "invalid elem func count"
+                    m.err = "invalid elem item count"
                     << m
                 }
                 $fidxs := []int{}
-                for fi in 0:nf {
-                    if !ok || pos >= sec_end {
-                        m.err = "truncated elem indices"
-                        << m
+                $irefs := []i64{}
+                $igidxs := []int{}
+                if flags <= 3 {
+                    for fi in 0:nf {
+                        if !ok || pos >= sec_end {
+                            m.err = "truncated elem indices"
+                            << m
+                        }
+                        fidx := wasm_read_leb_u32(raw, $&pos, sec_end, $&ok)
+                        fidxs.push(fidx)
+                        irefs.push(i64(fidx + 1))
+                        igidxs.push(-1)
                     }
-                    fidxs.push(wasm_read_leb_u32(raw, $&pos, sec_end, $&ok))
+                } else {
+                    for fi in 0:nf {
+                        if !ok || pos >= sec_end {
+                            m.err = "truncated elem expression"
+                            << m
+                        }
+                        $it_iv := i64(0)
+                        $it_fv := 0.0
+                        $it_hi := i64(0)
+                        $it_et := WASM_T_UNKNOWN
+                        $it_eg := -1
+                        wasm_eval_const_expr_ex(raw, $&pos, sec_end, $&ok, $&it_iv, $&it_fv, $&it_hi, $&it_et, $&it_eg)
+                        if !ok {
+                            m.err = "invalid elem item expression"
+                            << m
+                        }
+                        if it_eg >= 0 {
+                            fidxs.push(-1)
+                            irefs.push(i64(0))
+                            igidxs.push(it_eg)
+                        } else {
+                            if it_et != el_et {
+                                m.err = "elem expression type mismatch"
+                                << m
+                            }
+                            if it_iv > i64(0) && el_et == WASM_T_FUNCREF {
+                                fidxs.push(int(it_iv - i64(1)))
+                            } else {
+                                fidxs.push(-1)
+                            }
+                            irefs.push(it_iv)
+                            igidxs.push(-1)
+                        }
+                    }
                 }
-                m.elems.push(WasmElemSeg{table_idx: tidx, offset: int(off_iv), func_idxs: fidxs})
+                m.elems.push(WasmElemSeg{
+                    mode: flags, elem_type: el_et, table_idx: tidx,
+                    offset: int(off_iv), offset_global_idx: off_eg,
+                    func_idxs: fidxs, item_refs: irefs, item_gidxs: igidxs
+                })
             }
         } else if sec_id == 10 {
             cnt := wasm_read_leb_u32(raw, $&pos, sec_end, $&ok)
@@ -1761,7 +2016,11 @@ pub fn wasm_decode_module(raw &string) WasmModule {
                     m.err = "truncated data segment bytes"
                     << m
                 }
-                m.datas.push(WasmDataSeg{mem_idx: midx, offset: int(off_iv), data_start: pos, data_len: dlen})
+                m.datas.push(WasmDataSeg{
+                    mem_idx: midx, offset: int(off_iv),
+                    offset_global_idx: off_eg,
+                    data_start: pos, data_len: dlen
+                })
                 pos += dlen
             }
         } else if sec_id == 12 {
@@ -1867,6 +2126,57 @@ pub fn wasm_decode_module(raw &string) WasmModule {
     m.import_host_ids = ihids
     m.import_type_idxs = itidxs
 
+    $gsoffs := []int{}
+    $gcur := 0
+    for gi in 0:m.globals.len {
+        gt := m.globals[gi].val_type
+        gsoffs.push(gcur)
+        gcur += wasm_val_slots(gt)
+        if gt == WASM_T_V128 || gt == WASM_T_FUNCREF || gt == WASM_T_EXTERNREF {
+            m.jit_disabled = true
+        }
+    }
+    m.global_slot_offs = gsoffs
+
+    if m.tables.len > 1 { m.jit_disabled = true }
+    for ti in 0:m.tables.len {
+        if m.tables[ti].elem_type != WASM_T_FUNCREF { m.jit_disabled = true }
+    }
+    for ti in 0:m.types.len {
+        for pi in 0:m.types[ti].params.len {
+            pt := m.types[ti].params[pi]
+            if pt == WASM_T_V128 || pt == WASM_T_FUNCREF || pt == WASM_T_EXTERNREF { m.jit_disabled = true }
+        }
+        for ri in 0:m.types[ti].results.len {
+            rt := m.types[ti].results[ri]
+            if rt == WASM_T_V128 || rt == WASM_T_FUNCREF || rt == WASM_T_EXTERNREF { m.jit_disabled = true }
+        }
+    }
+
+    total_all_funcs := m.num_imported_funcs + m.func_types.len
+    $dfuncs := []bool{}
+    for fi in 0:total_all_funcs { dfuncs.push(false) }
+    for gi in 0:m.globals.len {
+        g := &m.globals[gi]
+        if g.val_type == WASM_T_FUNCREF && g.init_global_idx < 0 && g.init_iv > i64(0) {
+            rf := int(g.init_iv - i64(1))
+            if rf >= 0 && rf < dfuncs.len { dfuncs[rf] = true }
+        }
+    }
+    for ei in 0:m.exports.len {
+        if m.exports[ei].kind == 0 {
+            xf := m.exports[ei].idx
+            if xf >= 0 && xf < dfuncs.len { dfuncs[xf] = true }
+        }
+    }
+    for eli in 0:m.elems.len {
+        for fi in 0:m.elems[eli].func_idxs.len {
+            ef := m.elems[eli].func_idxs[fi]
+            if ef >= 0 && ef < dfuncs.len { dfuncs[ef] = true }
+        }
+    }
+    m.declared_funcs = dfuncs
+
     nf := m.func_types.len
     $fnp := []int{}
     $fnr := []int{}
@@ -1885,13 +2195,18 @@ pub fn wasm_decode_module(raw &string) WasmModule {
         $np := 0
         $nr := 0
         if ft >= 0 && ft < m.types.len {
-            np = m.types[ft].params.len
-            nr = m.types[ft].results.len
+            for pi in 0:m.types[ft].params.len { np += wasm_val_slots(m.types[ft].params[pi]) }
+            for ri in 0:m.types[ft].results.len { nr += wasm_val_slots(m.types[ft].results[ri]) }
             fcan.push(m.type_canon[ft])
         } else {
             fcan.push(-1)
         }
-        nl := m.codes[di].local_types.len
+        $nl := 0
+        for li in 0:m.codes[di].local_types.len {
+            lt := m.codes[di].local_types[li]
+            if lt == WASM_T_V128 || lt == WASM_T_FUNCREF || lt == WASM_T_EXTERNREF { m.jit_disabled = true }
+            nl += wasm_val_slots(lt)
+        }
         tot := np + nl
         fnp.push(np)
         fnr.push(nr)
@@ -1911,7 +2226,7 @@ pub fn wasm_decode_module(raw &string) WasmModule {
     m.fast_fn = ffn
     m.jit_fn_addrs = jfa
 
-    val_err := wasm_validate_module(&m)
+    val_err := wasm_validate_module($&m)
     if val_err.len > 0 {
         m.err = val_err
         m.ok = false
@@ -1994,7 +2309,7 @@ fn wasm_vframe_label_types(cf &WasmVFrame) &[]int {
     << &cf.result_types
 }
 
-fn wasm_validate_func(m &WasmModule, def_idx int) string {
+fn wasm_validate_func(m $&WasmModule, def_idx int) string {
     if def_idx < 0 || def_idx >= m.codes.len || def_idx >= m.func_types.len {
         << "wasm validation: invalid function index"
     }
@@ -2160,9 +2475,10 @@ fn wasm_validate_func(m &WasmModule, def_idx int) string {
         } else if op == 0x11 {
             tidx_i := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
             tbl_i := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
-            if !ok || !m.has_table || tbl_i != 0 || tidx_i < 0 || tidx_i >= m.types.len {
+            if !ok || tbl_i < 0 || tbl_i >= m.tables.len || m.tables[tbl_i].elem_type != WASM_T_FUNCREF || tidx_i < 0 || tidx_i >= m.types.len {
                 << "wasm validation: invalid call_indirect"
             }
+            if tbl_i != 0 { m.jit_disabled = true }
             _ := wasm_vpop(&tstk, $&tsp, cur_h, unreach, WASM_T_I32, $&ok)
             if !ok { << "wasm validation: type mismatch on call_indirect index" }
             wasm_vpop_list(&tstk, $&tsp, cur_h, unreach, &m.types[tidx_i].params, $&ok)
@@ -2176,7 +2492,24 @@ fn wasm_validate_func(m &WasmModule, def_idx int) string {
             t1 := wasm_vpop(&tstk, $&tsp, cur_h, unreach, WASM_T_UNKNOWN, $&ok)
             t2 := wasm_vpop(&tstk, $&tsp, cur_h, unreach, t1, $&ok)
             if !ok { << "wasm validation: type mismatch on select" }
-            wasm_vpush($&tstk, $&tsp, hcore.aq_sel_i(t2 == WASM_T_UNKNOWN, t1, t2))
+            rt := hcore.aq_sel_i(t2 == WASM_T_UNKNOWN, t1, t2)
+            if rt == WASM_T_FUNCREF || rt == WASM_T_EXTERNREF {
+                << "wasm validation: untyped select does not allow reference type"
+            }
+            if rt == WASM_T_V128 { m.jit_disabled = true }
+            wasm_vpush($&tstk, $&tsp, rt)
+        } else if op == 0x1C {
+            cnt := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
+            if !ok || cnt != 1 || pc >= end { << "wasm validation: invalid typed select arity" }
+            vt := wasm_u8(&m.raw, pc)
+            pc += 1
+            if !wasm_validate_valtype(vt) { << "wasm validation: invalid typed select valtype" }
+            if vt == WASM_T_V128 || vt == WASM_T_FUNCREF || vt == WASM_T_EXTERNREF { m.jit_disabled = true }
+            _ := wasm_vpop(&tstk, $&tsp, cur_h, unreach, WASM_T_I32, $&ok)
+            _ := wasm_vpop(&tstk, $&tsp, cur_h, unreach, vt, $&ok)
+            _ := wasm_vpop(&tstk, $&tsp, cur_h, unreach, vt, $&ok)
+            if !ok { << "wasm validation: type mismatch on typed select" }
+            wasm_vpush($&tstk, $&tsp, vt)
         } else if op >= 0x20 && op <= 0x22 {
             idx := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
             if !ok || idx < 0 || idx >= all_locals.len { << "wasm validation: invalid local index" }
@@ -2201,6 +2534,20 @@ fn wasm_validate_func(m &WasmModule, def_idx int) string {
             } else {
                 _ := wasm_vpop(&tstk, $&tsp, cur_h, unreach, gt, $&ok)
                 if !ok { << "wasm validation: type mismatch on global.set" }
+            }
+        } else if op == 0x25 || op == 0x26 {
+            tidx := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
+            if !ok || tidx < 0 || tidx >= m.tables.len { << "wasm validation: invalid table index" }
+            m.jit_disabled = true
+            et := m.tables[tidx].elem_type
+            if op == 0x25 {
+                _ := wasm_vpop(&tstk, $&tsp, cur_h, unreach, WASM_T_I32, $&ok)
+                if !ok { << "wasm validation: type mismatch on table.get" }
+                wasm_vpush($&tstk, $&tsp, et)
+            } else {
+                _ := wasm_vpop(&tstk, $&tsp, cur_h, unreach, et, $&ok)
+                _ := wasm_vpop(&tstk, $&tsp, cur_h, unreach, WASM_T_I32, $&ok)
+                if !ok { << "wasm validation: type mismatch on table.set" }
             }
         } else if op >= 0x28 && op <= 0x3E {
             align := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
@@ -2333,6 +2680,27 @@ fn wasm_validate_func(m &WasmModule, def_idx int) string {
             _ := wasm_vpop(&tstk, $&tsp, cur_h, unreach, in_t, $&ok)
             if !ok { << "wasm validation: type mismatch on conversion op 0x" + str(op) }
             wasm_vpush($&tstk, $&tsp, out_t)
+        } else if op == 0xD0 {
+            if pc >= end { << "wasm validation: truncated ref.null" }
+            ht := wasm_u8(&m.raw, pc)
+            pc += 1
+            if ht != WASM_T_FUNCREF && ht != WASM_T_EXTERNREF { << "wasm validation: invalid ref.null heap type" }
+            m.jit_disabled = true
+            wasm_vpush($&tstk, $&tsp, ht)
+        } else if op == 0xD1 {
+            m.jit_disabled = true
+            rt := wasm_vpop(&tstk, $&tsp, cur_h, unreach, WASM_T_UNKNOWN, $&ok)
+            if !ok || (rt != WASM_T_UNKNOWN && rt != WASM_T_FUNCREF && rt != WASM_T_EXTERNREF) {
+                << "wasm validation: type mismatch on ref.is_null"
+            }
+            wasm_vpush($&tstk, $&tsp, WASM_T_I32)
+        } else if op == 0xD2 {
+            fidx := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
+            if !ok || fidx < 0 || fidx >= total_funcs || fidx >= m.declared_funcs.len || !m.declared_funcs[fidx] {
+                << "wasm validation: undeclared or invalid ref.func index"
+            }
+            m.jit_disabled = true
+            wasm_vpush($&tstk, $&tsp, WASM_T_FUNCREF)
         } else if op == 0xFC {
             sub := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
             if !ok { << "wasm validation: malformed 0xFC sub-opcode" }
@@ -2343,6 +2711,7 @@ fn wasm_validate_func(m &WasmModule, def_idx int) string {
                 if !ok { << "wasm validation: type mismatch on trunc_sat" }
                 wasm_vpush($&tstk, $&tsp, out_t)
             } else if sub == 8 {
+                if m.data_count < 0 { << "wasm validation: data count section required" }
                 didx := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
                 midx := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
                 if !ok || !m.has_mem || midx != 0 || didx < 0 || didx >= m.datas.len {
@@ -2353,6 +2722,7 @@ fn wasm_validate_func(m &WasmModule, def_idx int) string {
                 _ := wasm_vpop(&tstk, $&tsp, cur_h, unreach, WASM_T_I32, $&ok)
                 if !ok { << "wasm validation: type mismatch on memory.init" }
             } else if sub == 9 {
+                if m.data_count < 0 { << "wasm validation: data count section required" }
                 didx := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
                 if !ok || didx < 0 || didx >= m.datas.len { << "wasm validation: invalid data.drop" }
             } else if sub == 10 {
@@ -2370,12 +2740,62 @@ fn wasm_validate_func(m &WasmModule, def_idx int) string {
                 _ := wasm_vpop(&tstk, $&tsp, cur_h, unreach, WASM_T_I32, $&ok)
                 _ := wasm_vpop(&tstk, $&tsp, cur_h, unreach, WASM_T_I32, $&ok)
                 if !ok { << "wasm validation: type mismatch on memory.fill" }
+            } else if sub == 12 {
+                eidx := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
+                tidx := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
+                if !ok || eidx < 0 || eidx >= m.elems.len || tidx < 0 || tidx >= m.tables.len || m.elems[eidx].elem_type != m.tables[tidx].elem_type {
+                    << "wasm validation: invalid table.init"
+                }
+                m.jit_disabled = true
+                _ := wasm_vpop(&tstk, $&tsp, cur_h, unreach, WASM_T_I32, $&ok)
+                _ := wasm_vpop(&tstk, $&tsp, cur_h, unreach, WASM_T_I32, $&ok)
+                _ := wasm_vpop(&tstk, $&tsp, cur_h, unreach, WASM_T_I32, $&ok)
+                if !ok { << "wasm validation: type mismatch on table.init" }
             } else if sub == 13 {
                 eidx := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
                 if !ok || eidx < 0 || eidx >= m.elems.len { << "wasm validation: invalid elem.drop" }
+                m.jit_disabled = true
+            } else if sub == 14 {
+                dst_t := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
+                src_t := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
+                if !ok || dst_t < 0 || dst_t >= m.tables.len || src_t < 0 || src_t >= m.tables.len || m.tables[dst_t].elem_type != m.tables[src_t].elem_type {
+                    << "wasm validation: invalid table.copy"
+                }
+                m.jit_disabled = true
+                _ := wasm_vpop(&tstk, $&tsp, cur_h, unreach, WASM_T_I32, $&ok)
+                _ := wasm_vpop(&tstk, $&tsp, cur_h, unreach, WASM_T_I32, $&ok)
+                _ := wasm_vpop(&tstk, $&tsp, cur_h, unreach, WASM_T_I32, $&ok)
+                if !ok { << "wasm validation: type mismatch on table.copy" }
+            } else if sub == 15 {
+                tidx := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
+                if !ok || tidx < 0 || tidx >= m.tables.len { << "wasm validation: invalid table.grow" }
+                m.jit_disabled = true
+                _ := wasm_vpop(&tstk, $&tsp, cur_h, unreach, WASM_T_I32, $&ok)
+                _ := wasm_vpop(&tstk, $&tsp, cur_h, unreach, m.tables[tidx].elem_type, $&ok)
+                if !ok { << "wasm validation: type mismatch on table.grow" }
+                wasm_vpush($&tstk, $&tsp, WASM_T_I32)
+            } else if sub == 16 {
+                tidx := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
+                if !ok || tidx < 0 || tidx >= m.tables.len { << "wasm validation: invalid table.size" }
+                m.jit_disabled = true
+                wasm_vpush($&tstk, $&tsp, WASM_T_I32)
+            } else if sub == 17 {
+                tidx := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
+                if !ok || tidx < 0 || tidx >= m.tables.len { << "wasm validation: invalid table.fill" }
+                m.jit_disabled = true
+                _ := wasm_vpop(&tstk, $&tsp, cur_h, unreach, WASM_T_I32, $&ok)
+                _ := wasm_vpop(&tstk, $&tsp, cur_h, unreach, m.tables[tidx].elem_type, $&ok)
+                _ := wasm_vpop(&tstk, $&tsp, cur_h, unreach, WASM_T_I32, $&ok)
+                if !ok { << "wasm validation: type mismatch on table.fill" }
             } else {
                 << "wasm validation: unsupported 0xFC sub-opcode " + str(sub)
             }
+        } else if op == 0xFD {
+            sub := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
+            if !ok { << "wasm validation: malformed 0xFD SIMD sub-opcode" }
+            m.jit_disabled = true
+            s_err := wasm_validate_simd_op(m, sub, &m.raw, $&pc, end, $&tstk, $&tsp, cur_h, unreach, $&ok)
+            if s_err.len > 0 { << s_err }
         } else {
             << "wasm validation: unsupported opcode 0x" + str(op)
         }
@@ -2387,7 +2807,7 @@ fn wasm_validate_func(m &WasmModule, def_idx int) string {
     << ""
 }
 
-fn wasm_validate_module(m &WasmModule) string {
+fn wasm_validate_module(m $&WasmModule) string {
     total_funcs := m.num_imported_funcs + m.codes.len
     for ti in 0:m.types.len {
         for pi in 0:m.types[ti].params.len {
@@ -2413,6 +2833,9 @@ fn wasm_validate_module(m &WasmModule) string {
             if g.init_global_idx >= m.num_imported_globals || m.globals[g.init_global_idx].is_mut || m.globals[g.init_global_idx].val_type != g.val_type {
                 << "wasm validation: invalid global initializer global.get"
             }
+        } else if g.val_type == WASM_T_FUNCREF && g.init_iv > i64(0) {
+            rf := int(g.init_iv - i64(1))
+            if rf < 0 || rf >= total_funcs { << "wasm validation: invalid global ref.func index" }
         }
     }
     if m.start_func >= 0 {
@@ -2425,21 +2848,45 @@ fn wasm_validate_module(m &WasmModule) string {
     for ei in 0:m.exports.len {
         ex := &m.exports[ei]
         if ex.kind == 0 && (ex.idx < 0 || ex.idx >= total_funcs) { << "wasm validation: invalid export func index" }
-        else if ex.kind == 1 && (!m.has_table || ex.idx != 0) { << "wasm validation: invalid export table index" }
+        else if ex.kind == 1 && (ex.idx < 0 || ex.idx >= m.tables.len) { << "wasm validation: invalid export table index" }
         else if ex.kind == 2 && (!m.has_mem || ex.idx != 0) { << "wasm validation: invalid export memory index" }
         else if ex.kind == 3 && (ex.idx < 0 || ex.idx >= m.globals.len) { << "wasm validation: invalid export global index" }
     }
     for eli in 0:m.elems.len {
         el := &m.elems[eli]
-        if !m.has_table || el.table_idx != 0 { << "wasm validation: invalid elem table index" }
+        is_act := el.mode == 0 || el.mode == 2 || el.mode == 4 || el.mode == 6
+        if is_act {
+            if el.table_idx < 0 || el.table_idx >= m.tables.len { << "wasm validation: invalid elem table index" }
+            if m.tables[el.table_idx].elem_type != el.elem_type { << "wasm validation: elem table type mismatch" }
+            if el.offset_global_idx >= 0 {
+                og := el.offset_global_idx
+                if og >= m.num_imported_globals || m.globals[og].is_mut || m.globals[og].val_type != WASM_T_I32 {
+                    << "wasm validation: invalid elem offset global.get"
+                }
+            }
+        }
         for fki in 0:el.func_idxs.len {
             fidx := el.func_idxs[fki]
-            if fidx < 0 || fidx >= total_funcs { << "wasm validation: invalid elem func index" }
+            if fidx >= total_funcs { << "wasm validation: invalid elem func index" }
+        }
+        for gki in 0:el.item_gidxs.len {
+            ig := el.item_gidxs[gki]
+            if ig >= 0 {
+                if ig >= m.num_imported_globals || m.globals[ig].is_mut || m.globals[ig].val_type != el.elem_type {
+                    << "wasm validation: invalid elem item global.get"
+                }
+            }
         }
     }
     for di in 0:m.datas.len {
         ds := &m.datas[di]
         if ds.mem_idx > 0 || (ds.mem_idx == 0 && !m.has_mem) { << "wasm validation: invalid data memory index" }
+        if ds.mem_idx >= 0 && ds.offset_global_idx >= 0 {
+            dg := ds.offset_global_idx
+            if dg >= m.num_imported_globals || m.globals[dg].is_mut || m.globals[dg].val_type != WASM_T_I32 {
+                << "wasm validation: invalid data offset global.get"
+            }
+        }
     }
     for ci in 0:m.codes.len {
         ferr := wasm_validate_func(m, ci)
@@ -2600,7 +3047,7 @@ pub fn wasm_mem_grow(inst $&WasmInstance, delta int) int {
 pub fn wasm_instantiate(m $&WasmModule) WasmInstance {
     binds := WasmImportBindings{
         func_host_ids: []int{}, has_mem: false, mem: []u8{}, mem_pages: 0, mem_max_pages: 0,
-        has_table: false, table: []int{}, table_max: 65536, global_vals: []WasmVal{}
+        has_table: false, table: []int{}, table_max: 65536, tables: []WasmTable{}, global_vals: []WasmVal{}
     }
     << wasm_instantiate_with_imports(m, WASM_MAX_STEPS, &binds, true)
 }
@@ -2608,7 +3055,7 @@ pub fn wasm_instantiate(m $&WasmModule) WasmInstance {
 pub fn wasm_instantiate_limited(m $&WasmModule, step_limit int) WasmInstance {
     binds := WasmImportBindings{
         func_host_ids: []int{}, has_mem: false, mem: []u8{}, mem_pages: 0, mem_max_pages: 0,
-        has_table: false, table: []int{}, table_max: 65536, global_vals: []WasmVal{}
+        has_table: false, table: []int{}, table_max: 65536, tables: []WasmTable{}, global_vals: []WasmVal{}
     }
     << wasm_instantiate_with_imports(m, step_limit, &binds, true)
 }
@@ -2681,50 +3128,107 @@ pub fn wasm_instantiate_with_imports(
         g := &m.globals[gi]
         if gi < binds.global_vals.len {
             gv := binds.global_vals[gi]
-            inst.globals.push(WasmVal{kind: g.val_type, iv: gv.iv, fv: gv.fv})
+            inst.globals.push(WasmVal{kind: g.val_type, iv: gv.iv, fv: gv.fv, hi: gv.hi})
         } else if g.init_global_idx >= 0 && g.init_global_idx < inst.globals.len {
             src_g := inst.globals[g.init_global_idx]
-            inst.globals.push(WasmVal{kind: g.val_type, iv: src_g.iv, fv: src_g.fv})
+            inst.globals.push(WasmVal{kind: g.val_type, iv: src_g.iv, fv: src_g.fv, hi: src_g.hi})
         } else {
-            inst.globals.push(WasmVal{kind: g.val_type, iv: g.init_iv, fv: g.init_fv})
+            inst.globals.push(WasmVal{kind: g.val_type, iv: g.init_iv, fv: g.init_fv, hi: g.init_hi})
         }
     }
 
-    // Initialize function table (capped at 65536 entries)
-    if binds.has_table && m.table_is_imported {
-        if binds.table.len < m.table_min {
-            inst.err = "imported table smaller than module minimum"
-            << inst
-        }
-        $tc := []int{}
-        for ti in 0:binds.table.len { tc.push(binds.table[ti]) }
-        inst.table = tc
-        inst.table_max = hcore.aq_min_i(m.table_max, binds.table_max)
-    } else {
-        if m.table_min < 0 || m.table_min > 65536 {
+    // Initialize tables (multi-table + legacy table 0 mirror)
+    $tbls := []WasmTable{}
+    for ti in 0:m.tables.len {
+        td := &m.tables[ti]
+        $tmax := hcore.aq_sel_i(td.has_max, hcore.aq_min_i(65536, td.max_len), 65536)
+        if td.min_len < 0 || td.min_len > 65536 {
             inst.err = "wasm table size exceeds sandbox cap"
             << inst
         }
-        inst.table_max = hcore.aq_min_i(65536, m.table_max)
-        if m.table_min > 0 {
-            inst.table.reserve(m.table_min)
-            for ti in 0:m.table_min { inst.table.push(-1) }
+        $ents := []i64{}
+        if ti < binds.tables.len && td.is_imported {
+            bt := &binds.tables[ti]
+            if bt.elem_type != td.elem_type {
+                inst.err = "imported table element type mismatch"
+                << inst
+            }
+            if bt.entries.len < td.min_len {
+                inst.err = "imported table smaller than module minimum"
+                << inst
+            }
+            if td.has_max && (!bt.has_max || bt.max_len > td.max_len) {
+                inst.err = "imported table maximum incompatible with module limits"
+                << inst
+            }
+            for ei in 0:bt.entries.len { ents.push(bt.entries[ei]) }
+            tmax = hcore.aq_sel_i(bt.has_max, hcore.aq_min_i(tmax, bt.max_len), tmax)
+        } else if ti == 0 && binds.has_table && td.is_imported && td.elem_type == WASM_T_FUNCREF {
+            if binds.table.len < td.min_len {
+                inst.err = "imported table smaller than module minimum"
+                << inst
+            }
+            for ei in 0:binds.table.len {
+                fv := binds.table[ei]
+                ents.push(wasm_sel_i64(fv >= 0, i64(fv + 1), i64(0)))
+            }
+            tmax = hcore.aq_min_i(tmax, binds.table_max)
+        } else {
+            ents.reserve(td.min_len)
+            for ei in 0:td.min_len { ents.push(i64(0)) }
         }
+        tbls.push(WasmTable{
+            elem_type: td.elem_type, entries: ents,
+            has_max: td.has_max || (ti < binds.tables.len && td.is_imported && binds.tables[ti].has_max),
+            max_len: tmax
+        })
     }
+    inst.tables = tbls
+    if inst.tables.len > 0 { inst.table_max = inst.tables[0].max_len }
+    else { inst.table_max = hcore.aq_min_i(65536, m.table_max) }
+
+    $ddrops := []bool{}
+    for di in 0:m.datas.len { ddrops.push(false) }
+    inst.data_dropped = ddrops
+    $edrops := []bool{}
     for ei in 0:m.elems.len {
         el := &m.elems[ei]
-        if el.offset < 0 || el.offset > 65536 || el.offset + el.func_idxs.len > 65536 {
-            inst.err = "wasm element segment out of bounds"
-            << inst
-        }
-        need := el.offset + el.func_idxs.len
-        while inst.table.len < need { inst.table.push(-1) }
-        for fi in 0:el.func_idxs.len {
-            idx := el.offset + fi
-            if idx >= 0 && idx < inst.table.len {
-                inst.table[idx] = el.func_idxs[fi]
+        edrops.push(el.mode == 3 || el.mode == 7)
+    }
+    inst.elem_dropped = edrops
+
+    for ei in 0:m.elems.len {
+        el := &m.elems[ei]
+        is_act := el.mode == 0 || el.mode == 2 || el.mode == 4 || el.mode == 6
+        if is_act {
+            $eoff := el.offset
+            if el.offset_global_idx >= 0 && el.offset_global_idx < inst.globals.len {
+                eoff = int(wasm_u32(inst.globals[el.offset_global_idx].iv))
             }
+            tidx := el.table_idx
+            if tidx < 0 || tidx >= inst.tables.len || eoff < 0 || eoff + el.item_refs.len > inst.tables[tidx].entries.len {
+                inst.err = "out of bounds table access"
+                << inst
+            }
+            for fi in 0:el.item_refs.len {
+                $val := el.item_refs[fi]
+                if fi < el.item_gidxs.len {
+                    gi := el.item_gidxs[fi]
+                    if gi >= 0 && gi < inst.globals.len { val = inst.globals[gi].iv }
+                }
+                inst.tables[tidx].entries[eoff + fi] = val
+            }
+            inst.elem_dropped[ei] = true
         }
+    }
+    if inst.tables.len > 0 && inst.tables[0].elem_type == WASM_T_FUNCREF {
+        $tc := []int{}
+        tc.reserve(inst.tables[0].entries.len)
+        for ti in 0:inst.tables[0].entries.len {
+            ev := inst.tables[0].entries[ti]
+            tc.push(hcore.aq_sel_i(ev > i64(0), int(ev - i64(1)), -1))
+        }
+        inst.table = tc
     }
 
     // Copy active data segments into linear memory via bulk 64-bit word copy
@@ -2737,13 +3241,18 @@ pub fn wasm_instantiate_with_imports(
     for di in 0:m.datas.len {
         ds := &m.datas[di]
         if ds.mem_idx >= 0 {
-            if ds.offset < 0 || ds.data_len < 0 || ds.offset + ds.data_len > inst.mem.len {
-                inst.err = "wasm data segment out of bounds"
+            $doff := ds.offset
+            if ds.offset_global_idx >= 0 && ds.offset_global_idx < inst.globals.len {
+                doff = int(wasm_u32(inst.globals[ds.offset_global_idx].iv))
+            }
+            if doff < 0 || ds.data_len < 0 || doff + ds.data_len > inst.mem.len {
+                inst.err = "out of bounds memory access"
                 << inst
             }
             if ds.data_len > 0 && m_ptr != u64(0) && raw_ptr != u64(0) {
-                wasm_fast_copy(usize(m_ptr) + usize(ds.offset), usize(raw_ptr) + usize(ds.data_start), ds.data_len)
+                wasm_fast_copy(usize(m_ptr) + usize(doff), usize(raw_ptr) + usize(ds.data_start), ds.data_len)
             }
+            inst.data_dropped[di] = true
         }
     }
 
@@ -2871,7 +3380,7 @@ fn wasm_push_val(stk $&WasmStack, v WasmVal) {
 }
 
 fn wasm_pop_val(stk $&WasmStack) WasmVal {
-    if stk.sp <= 0 { << WasmVal{kind: WASM_T_I32, iv: i64(0), fv: 0.0} }
+    if stk.sp <= 0 { << WasmVal{kind: WASM_T_I32, iv: i64(0), fv: 0.0, hi: i64(0)} }
     stk.sp -= 1
     << stk.vals[stk.sp]
 }
@@ -2945,7 +3454,7 @@ fn wasm_wasi_write_str_vec(inst $&WasmInstance, is_env bool, ptrs_addr int, buf_
 }
 
 fn wasm_wasi_ret(code int) []WasmVal {
-    << [WasmVal{kind: WASM_T_I32, iv: i64(code), fv: 0.0}]
+    << [WasmVal{kind: WASM_T_I32, iv: i64(code), fv: 0.0, hi: i64(0)}]
 }
 
 fn wasm_handle_fd5_chunk(inst $&WasmInstance, chunk &string) bool {
@@ -3333,7 +3842,7 @@ fn wasm_call_host(
     $res := []WasmVal{}
     if tidx >= 0 && tidx < m.types.len {
         for ri in 0:m.types[tidx].results.len {
-            res.push(WasmVal{kind: m.types[tidx].results[ri], iv: i64(0), fv: 0.0})
+            res.push(WasmVal{kind: m.types[tidx].results[ri], iv: i64(0), fv: 0.0, hi: i64(0)})
         }
     }
     << res
@@ -3346,11 +3855,37 @@ fn wasm_val_to_bits(v &WasmVal) i64 {
     << v.iv
 }
 
+fn wasm_sel_i64(c bool, a i64, b i64) i64 {
+    if c { << a }
+    << b
+}
+
+fn wasm_min_i64(a i64, b i64) i64 {
+    if a < b { << a }
+    << b
+}
+
+fn wasm_max_i64(a i64, b i64) i64 {
+    if a > b { << a }
+    << b
+}
+
+fn wasm_val_slots(vt int) int {
+    if vt == WASM_T_V128 { << 2 }
+    << 1
+}
+
 fn wasm_bits_to_val(kind int, b i64) WasmVal {
-    if kind == WASM_T_F32 { << WasmVal{kind: WASM_T_F32, iv: i64(0), fv: wasm_f32_from_bits(b)} }
-    if kind == WASM_T_F64 { << WasmVal{kind: WASM_T_F64, iv: i64(0), fv: wasm_f64_from_bits(b)} }
-    if kind == WASM_T_I32 { << WasmVal{kind: WASM_T_I32, iv: wasm_sext32(b), fv: 0.0} }
-    << WasmVal{kind: WASM_T_I64, iv: b, fv: 0.0}
+    if kind == WASM_T_F32 { << WasmVal{kind: WASM_T_F32, iv: i64(0), fv: wasm_f32_from_bits(b), hi: i64(0)} }
+    if kind == WASM_T_F64 { << WasmVal{kind: WASM_T_F64, iv: i64(0), fv: wasm_f64_from_bits(b), hi: i64(0)} }
+    if kind == WASM_T_I32 { << WasmVal{kind: WASM_T_I32, iv: wasm_sext32(b), fv: 0.0, hi: i64(0)} }
+    if kind == WASM_T_FUNCREF || kind == WASM_T_EXTERNREF { << WasmVal{kind: kind, iv: b, fv: 0.0, hi: i64(0)} }
+    << WasmVal{kind: kind, iv: b, fv: 0.0, hi: i64(0)}
+}
+
+fn wasm_bits_to_val_pair(kind int, lo i64, hi i64) WasmVal {
+    if kind == WASM_T_V128 { << WasmVal{kind: WASM_T_V128, iv: lo, fv: 0.0, hi: hi} }
+    << wasm_bits_to_val(kind, lo)
 }
 
 pub fn wasm_func_type_idx(m &WasmModule, func_idx int) int {
@@ -3440,6 +3975,12 @@ fn wasm_ir_zero_end(ir &[]WasmIr, np int, tot int) int {
             lb := int(m >> u64(32)) >> 3
             if la > max_idx { max_idx = la }
             if lb > max_idx { max_idx = lb }
+        } else if op == WOP_COLD_SIMD {
+            sub := int((m >> u64(8)) & u64(0xFFFFFF))
+            if sub == WSIMD_V128_LOCAL_GET || sub == WSIMD_V128_LOCAL_SET || sub == WSIMD_V128_LOCAL_TEE {
+                la := int(ir[k].imm) + 1
+                if la > max_idx { max_idx = la }
+            }
         } else if op == WOP_MEMCPY_Q || op == WOP_LGET_ADD_C_TEE {
             la := int((m >> u64(8)) & u64(0xFFFFF)) >> 3
             lb := int((m >> u64(28)) & u64(0xFFFFF)) >> 3
@@ -4217,10 +4758,47 @@ fn wasm_peephole_ir(
     << out
 }
 
+fn wasm_tv_push(stk $&[]int, sp $&int, vt int) {
+    if *sp < stk.len { stk[*sp] = vt } else { stk.push(vt) }
+    *sp += 1
+}
+
+fn wasm_tv_pop(stk &[]int, sp $&int) int {
+    if *sp <= 0 { << WASM_T_I32 }
+    *sp -= 1
+    << stk[*sp]
+}
+
 fn wasm_compile_ir(m $&WasmModule, def_idx int) {
     if !m.ok || def_idx < 0 || def_idx >= m.codes.len || m.codes[def_idx].ir_ready { << }
     tidx := m.func_types[def_idx]
-    ret_arity := m.types[tidx].results.len
+    $ret_arity := 0
+    $fn_rts := []int{}
+    if tidx >= 0 && tidx < m.types.len {
+        for ri in 0:m.types[tidx].results.len {
+            rt := m.types[tidx].results[ri]
+            fn_rts.push(rt)
+            ret_arity += wasm_val_slots(rt)
+        }
+    }
+    $l_offs := []int{}
+    $l_types := []int{}
+    $ls_cur := 0
+    if tidx >= 0 && tidx < m.types.len {
+        for pi in 0:m.types[tidx].params.len {
+            pt := m.types[tidx].params[pi]
+            l_offs.push(ls_cur)
+            l_types.push(pt)
+            ls_cur += wasm_val_slots(pt)
+        }
+    }
+    for li in 0:m.codes[def_idx].local_types.len {
+        lt := m.codes[def_idx].local_types[li]
+        l_offs.push(ls_cur)
+        l_types.push(lt)
+        ls_cur += wasm_val_slots(lt)
+    }
+
     code_start := m.codes[def_idx].code_start
     end := m.codes[def_idx].code_end
 
@@ -4234,8 +4812,13 @@ fn wasm_compile_ir(m $&WasmModule, def_idx int) {
         outer_unreachable: false, ir_start: 0, jz_ir: -1, has_else: false,
         ip_fixups: []int{}, bt_fixups: []int{}
     })
+    $vf_vh := [0]
+    $vf_pts := [[]int{}]
+    $vf_rts := [fn_rts]
     $cfsp := 1
 
+    $tv_stk := []int{}
+    $tv_sp := 0
     $pc := code_start
     $cur_sp := 0
     $max_sp := 8
@@ -4255,42 +4838,65 @@ fn wasm_compile_ir(m $&WasmModule, def_idx int) {
         } else if op == 0x02 || op == 0x03 || op == 0x04 {
             $bt_p := 0
             $bt_r := 0
+            $f_pts := []int{}
+            $f_rts := []int{}
             if pc < end {
                 b0 := wasm_u8(&m.raw, pc)
                 if b0 == 0x40 {
                     pc += 1
-                } else if b0 == 0x7F || b0 == 0x7E || b0 == 0x7D || b0 == 0x7C || b0 == 0x7B {
-                    bt_r = 1
+                } else if wasm_validate_valtype(b0) {
+                    bt_r = wasm_val_slots(b0)
+                    f_rts.push(b0)
                     pc += 1
                 } else {
                     bt_idx := int(wasm_read_leb_i32(&m.raw, $&pc, end, $&ok))
                     if bt_idx >= 0 && bt_idx < m.types.len {
-                        bt_p = m.types[bt_idx].params.len
-                        bt_r = m.types[bt_idx].results.len
+                        for pi in 0:m.types[bt_idx].params.len {
+                            pt := m.types[bt_idx].params[pi]
+                            f_pts.push(pt)
+                            bt_p += wasm_val_slots(pt)
+                        }
+                        for ri in 0:m.types[bt_idx].results.len {
+                            rt := m.types[bt_idx].results[ri]
+                            f_rts.push(rt)
+                            bt_r += wasm_val_slots(rt)
+                        }
                     }
                 }
             }
             $jz_idx := -1
             if op == 0x04 && !cur_unreach {
                 cur_sp -= 1
+                _ := wasm_tv_pop(&tv_stk, $&tv_sp)
                 jz_idx = ir.len
                 ir.push(wasm_mk_ir(WOP_BR_COND, i64(-1), 0, 0))
             }
-            if cfsp < cframes.len {
-                cframes[cfsp] = WasmCompFrame{
-                    op: op, param_arity: bt_p, result_arity: bt_r,
-                    entry_sp: cur_sp - bt_p, outer_unreachable: cur_unreach,
-                    ir_start: ir.len, jz_ir: jz_idx, has_else: false,
-                    ip_fixups: []int{}, bt_fixups: []int{}
-                }
-            } else {
+            $vh := tv_sp - f_pts.len
+            if cur_unreach || vh < 0 { vh = hcore.aq_max_i(0, tv_sp) }
+            if cur_unreach {
+                for pi in 0:f_pts.len { wasm_tv_push($&tv_stk, $&tv_sp, f_pts[pi]) }
+            }
+            if cfsp >= cframes.len {
                 cframes.push(WasmCompFrame{
                     op: op, param_arity: bt_p, result_arity: bt_r,
                     entry_sp: cur_sp - bt_p, outer_unreachable: cur_unreach,
                     ir_start: ir.len, jz_ir: jz_idx, has_else: false,
                     ip_fixups: []int{}, bt_fixups: []int{}
                 })
+                vf_vh.push(vh)
+                vf_pts.push([]int{})
+                vf_rts.push([]int{})
+            } else {
+                cframes[cfsp] = WasmCompFrame{
+                    op: op, param_arity: bt_p, result_arity: bt_r,
+                    entry_sp: cur_sp - bt_p, outer_unreachable: cur_unreach,
+                    ir_start: ir.len, jz_ir: jz_idx, has_else: false,
+                    ip_fixups: []int{}, bt_fixups: []int{}
+                }
+                vf_vh[cfsp] = vh
             }
+            vf_pts[cfsp] = f_pts
+            vf_rts[cfsp] = f_rts
             cfsp += 1
         } else if op == 0x05 {
             if cfsp > 1 {
@@ -4305,6 +4911,8 @@ fn wasm_compile_ir(m $&WasmModule, def_idx int) {
                 }
                 cur_unreach = cframes[cfi].outer_unreachable
                 cur_sp = cframes[cfi].entry_sp + cframes[cfi].param_arity
+                tv_sp = vf_vh[cfi]
+                for pi in 0:vf_pts[cfi].len { wasm_tv_push($&tv_stk, $&tv_sp, vf_pts[cfi][pi]) }
             }
         } else if op == 0x0B {
             if cfsp <= 1 {
@@ -4329,11 +4937,16 @@ fn wasm_compile_ir(m $&WasmModule, def_idx int) {
             cur_unreach = cframes[cfi].outer_unreachable
             cur_sp = cframes[cfi].entry_sp + cframes[cfi].result_arity
             if cur_sp > max_sp { max_sp = cur_sp }
+            tv_sp = vf_vh[cfi]
+            for ri in 0:vf_rts[cfi].len { wasm_tv_push($&tv_stk, $&tv_sp, vf_rts[cfi][ri]) }
             cfsp -= 1
         } else if op == 0x0C || op == 0x0D {
             lbl := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
             if !cur_unreach {
-                if op == 0x0D { cur_sp -= 1 }
+                if op == 0x0D {
+                    cur_sp -= 1
+                    _ := wasm_tv_pop(&tv_stk, $&tv_sp)
+                }
                 if lbl >= cfsp - 1 {
                     if op == 0x0C {
                         ir.push(wasm_mk_ir(WOP_RET, i64(0), 0, 0))
@@ -4374,6 +4987,7 @@ fn wasm_compile_ir(m $&WasmModule, def_idx int) {
             }
             if !cur_unreach {
                 cur_sp -= 1
+                _ := wasm_tv_pop(&tv_stk, $&tv_sp)
                 bt_base := bt_ips.len
                 for ti in 0:lbls.len {
                     lbl := lbls[ti]
@@ -4406,8 +5020,9 @@ fn wasm_compile_ir(m $&WasmModule, def_idx int) {
             }
         } else if op == 0x10 || op == 0x11 {
             $callee_or_type := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
+            $tbl_idx := 0
             if op == 0x11 {
-                _ := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
+                tbl_idx = wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
             }
             if !cur_unreach {
                 $ctidx := callee_or_type
@@ -4415,12 +5030,20 @@ fn wasm_compile_ir(m $&WasmModule, def_idx int) {
                     ctidx = wasm_func_type_idx(m, callee_or_type)
                 } else {
                     cur_sp -= 1
+                    _ := wasm_tv_pop(&tv_stk, $&tv_sp)
                 }
                 $np := 0
                 $nr := 0
                 if ctidx >= 0 && ctidx < m.types.len {
-                    np = m.types[ctidx].params.len
-                    nr = m.types[ctidx].results.len
+                    for pi in 0:m.types[ctidx].params.len {
+                        np += wasm_val_slots(m.types[ctidx].params[pi])
+                        _ := wasm_tv_pop(&tv_stk, $&tv_sp)
+                    }
+                    for ri in 0:m.types[ctidx].results.len {
+                        rt := m.types[ctidx].results[ri]
+                        nr += wasm_val_slots(rt)
+                        wasm_tv_push($&tv_stk, $&tv_sp, rt)
+                    }
                 }
                 cur_sp = cur_sp - np + nr
                 if cur_sp > max_sp { max_sp = cur_sp }
@@ -4428,40 +5051,124 @@ fn wasm_compile_ir(m $&WasmModule, def_idx int) {
                     call_aux := (np & 0x7FFFFF) | hcore.aq_sel_i(nr == 1, 0x800000, 0)
                     ir.push(wasm_mk_ir(WOP_CALL, i64(callee_or_type), call_aux, 0))
                 } else {
-                    ir.push(wasm_mk_ir(WOP_CALL_IND, i64(callee_or_type), np, nr))
+                    ir.push(wasm_mk_ir(WOP_CALL_IND, i64(callee_or_type), np, tbl_idx))
                 }
             }
         } else if op == 0x1A {
             if !cur_unreach {
-                cur_sp -= 1
-                ir.push(wasm_mk_ir(WOP_DROP, i64(0), 0, 0))
+                dt := wasm_tv_pop(&tv_stk, $&tv_sp)
+                if dt == WASM_T_V128 {
+                    cur_sp -= 2
+                    ir.push(wasm_mk_ir(WOP_DROP, i64(0), 0, 0))
+                    ir.push(wasm_mk_ir(WOP_DROP, i64(0), 0, 0))
+                } else {
+                    cur_sp -= 1
+                    ir.push(wasm_mk_ir(WOP_DROP, i64(0), 0, 0))
+                }
             }
-        } else if op == 0x1B {
+        } else if op == 0x1B || op == 0x1C {
+            $sel_vt := WASM_T_UNKNOWN
+            if op == 0x1C {
+                cnt := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
+                for si in 0:cnt {
+                    if pc < end {
+                        sel_vt = wasm_u8(&m.raw, pc)
+                        pc += 1
+                    }
+                }
+            }
             if !cur_unreach {
-                cur_sp -= 2
-                ir.push(wasm_mk_ir(WOP_SELECT, i64(0), 0, 0))
+                _ := wasm_tv_pop(&tv_stk, $&tv_sp)
+                t1 := wasm_tv_pop(&tv_stk, $&tv_sp)
+                t2 := wasm_tv_pop(&tv_stk, $&tv_sp)
+                rt := hcore.aq_sel_i(sel_vt != WASM_T_UNKNOWN, sel_vt, hcore.aq_sel_i(t1 != WASM_T_UNKNOWN, t1, t2))
+                wasm_tv_push($&tv_stk, $&tv_sp, rt)
+                if rt == WASM_T_V128 {
+                    cur_sp -= 3
+                    ir.push(wasm_mk_ir(WOP_COLD_SIMD, i64(0), WSIMD_V128_SELECT, 0))
+                } else {
+                    cur_sp -= 2
+                    ir.push(wasm_mk_ir(WOP_SELECT, i64(0), 0, 0))
+                }
             }
         } else if op >= 0x20 && op <= 0x24 {
             idx := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
             if !cur_unreach {
-                if op == 0x20 || op == 0x23 {
-                    cur_sp += 1
-                    if cur_sp > max_sp { max_sp = cur_sp }
-                } else if op == 0x21 || op == 0x24 {
-                    cur_sp -= 1
+                $vt := WASM_T_I32
+                $slot := idx
+                if op <= 0x22 {
+                    if idx >= 0 && idx < l_types.len {
+                        vt = l_types[idx]
+                        slot = l_offs[idx]
+                    }
+                } else if idx >= 0 && idx < m.globals.len {
+                    vt = m.globals[idx].val_type
+                    if idx < m.global_slot_offs.len { slot = m.global_slot_offs[idx] }
                 }
-                $wop := WOP_LOCAL_GET
-                if op == 0x21 { wop = WOP_LOCAL_SET }
-                else if op == 0x22 { wop = WOP_LOCAL_TEE }
-                else if op == 0x23 { wop = WOP_GLOBAL_GET }
-                else if op == 0x24 { wop = WOP_GLOBAL_SET }
-                ir.push(wasm_mk_ir(wop, i64(idx), 0, 0))
+                if vt == WASM_T_V128 {
+                    if op == 0x20 || op == 0x23 {
+                        cur_sp += 2
+                        if cur_sp > max_sp { max_sp = cur_sp }
+                        wasm_tv_push($&tv_stk, $&tv_sp, WASM_T_V128)
+                    } else if op == 0x21 || op == 0x24 {
+                        cur_sp -= 2
+                        _ := wasm_tv_pop(&tv_stk, $&tv_sp)
+                    }
+                    $sub := WSIMD_V128_LOCAL_GET
+                    if op == 0x21 { sub = WSIMD_V128_LOCAL_SET }
+                    else if op == 0x22 { sub = WSIMD_V128_LOCAL_TEE }
+                    else if op == 0x23 { sub = WSIMD_V128_GLOBAL_GET }
+                    else if op == 0x24 { sub = WSIMD_V128_GLOBAL_SET }
+                    ir.push(wasm_mk_ir(WOP_COLD_SIMD, i64(slot), sub, 0))
+                } else {
+                    if op == 0x20 || op == 0x23 {
+                        cur_sp += 1
+                        if cur_sp > max_sp { max_sp = cur_sp }
+                        wasm_tv_push($&tv_stk, $&tv_sp, vt)
+                    } else if op == 0x21 || op == 0x24 {
+                        cur_sp -= 1
+                        _ := wasm_tv_pop(&tv_stk, $&tv_sp)
+                    }
+                    $wop := WOP_LOCAL_GET
+                    if op == 0x21 { wop = WOP_LOCAL_SET }
+                    else if op == 0x22 { wop = WOP_LOCAL_TEE }
+                    else if op == 0x23 { wop = WOP_GLOBAL_GET }
+                    else if op == 0x24 { wop = WOP_GLOBAL_SET }
+                    ir.push(wasm_mk_ir(wop, i64(slot), 0, 0))
+                }
+            }
+        } else if op == 0x25 || op == 0x26 {
+            tidx_t := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
+            if !cur_unreach {
+                $et := WASM_T_FUNCREF
+                if tidx_t >= 0 && tidx_t < m.tables.len { et = m.tables[tidx_t].elem_type }
+                if op == 0x25 {
+                    _ := wasm_tv_pop(&tv_stk, $&tv_sp)
+                    wasm_tv_push($&tv_stk, $&tv_sp, et)
+                    ir.push(wasm_mk_ir(WOP_COLD_REF_TBL, i64(tidx_t), WSUB_TBL_GET, 0))
+                } else {
+                    cur_sp -= 2
+                    _ := wasm_tv_pop(&tv_stk, $&tv_sp)
+                    _ := wasm_tv_pop(&tv_stk, $&tv_sp)
+                    ir.push(wasm_mk_ir(WOP_COLD_REF_TBL, i64(tidx_t), WSUB_TBL_SET, 0))
+                }
             }
         } else if op >= 0x28 && op <= 0x3E {
             _ := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
             off := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
             if !cur_unreach {
-                if op >= 0x36 { cur_sp -= 2 }
+                if op >= 0x36 {
+                    cur_sp -= 2
+                    _ := wasm_tv_pop(&tv_stk, $&tv_sp)
+                    _ := wasm_tv_pop(&tv_stk, $&tv_sp)
+                } else {
+                    _ := wasm_tv_pop(&tv_stk, $&tv_sp)
+                    $lt := WASM_T_I32
+                    if op == 0x29 || (op >= 0x30 && op <= 0x35) { lt = WASM_T_I64 }
+                    else if op == 0x2A { lt = WASM_T_F32 }
+                    else if op == 0x2B { lt = WASM_T_F64 }
+                    wasm_tv_push($&tv_stk, $&tv_sp, lt)
+                }
                 if op == 0x28 { ir.push(wasm_mk_ir(WOP_I32_LOAD, i64(off), 0, 0)) }
                 else if op == 0x29 { ir.push(wasm_mk_ir(WOP_I64_LOAD, i64(off), 0, 0)) }
                 else if op == 0x2D || op == 0x31 { ir.push(wasm_mk_ir(WOP_I32_LOAD8_U, i64(off), 0, 0)) }
@@ -4476,6 +5183,7 @@ fn wasm_compile_ir(m $&WasmModule, def_idx int) {
                 if op == 0x3F {
                     cur_sp += 1
                     if cur_sp > max_sp { max_sp = cur_sp }
+                    wasm_tv_push($&tv_stk, $&tv_sp, WASM_T_I32)
                 }
                 ir.push(wasm_mk_ir(WOP_COLD_MEM, i64(0), op, 0))
             }
@@ -4484,6 +5192,7 @@ fn wasm_compile_ir(m $&WasmModule, def_idx int) {
             if !cur_unreach {
                 cur_sp += 1
                 if cur_sp > max_sp { max_sp = cur_sp }
+                wasm_tv_push($&tv_stk, $&tv_sp, WASM_T_I32)
                 ir.push(wasm_mk_ir(WOP_CONST, wasm_sext32(v), 0, 0))
             }
         } else if op == 0x42 {
@@ -4491,6 +5200,7 @@ fn wasm_compile_ir(m $&WasmModule, def_idx int) {
             if !cur_unreach {
                 cur_sp += 1
                 if cur_sp > max_sp { max_sp = cur_sp }
+                wasm_tv_push($&tv_stk, $&tv_sp, WASM_T_I64)
                 ir.push(wasm_mk_ir(WOP_CONST, v, 0, 0))
             }
         } else if op == 0x43 {
@@ -4499,6 +5209,7 @@ fn wasm_compile_ir(m $&WasmModule, def_idx int) {
             if !cur_unreach {
                 cur_sp += 1
                 if cur_sp > max_sp { max_sp = cur_sp }
+                wasm_tv_push($&tv_stk, $&tv_sp, WASM_T_F32)
                 ir.push(wasm_mk_ir(WOP_CONST, v, 0, 0))
             }
         } else if op == 0x44 {
@@ -4507,12 +5218,38 @@ fn wasm_compile_ir(m $&WasmModule, def_idx int) {
             if !cur_unreach {
                 cur_sp += 1
                 if cur_sp > max_sp { max_sp = cur_sp }
+                wasm_tv_push($&tv_stk, $&tv_sp, WASM_T_F64)
                 ir.push(wasm_mk_ir(WOP_CONST, v, 0, 0))
+            }
+        } else if op == 0xD0 {
+            ht := wasm_u8(&m.raw, pc)
+            pc += 1
+            if !cur_unreach {
+                cur_sp += 1
+                if cur_sp > max_sp { max_sp = cur_sp }
+                wasm_tv_push($&tv_stk, $&tv_sp, ht)
+                ir.push(wasm_mk_ir(WOP_CONST, i64(0), 0, 0))
+            }
+        } else if op == 0xD1 {
+            if !cur_unreach {
+                _ := wasm_tv_pop(&tv_stk, $&tv_sp)
+                wasm_tv_push($&tv_stk, $&tv_sp, WASM_T_I32)
+                ir.push(wasm_mk_ir(WOP_I64_EQZ, i64(0), 0, 0))
+            }
+        } else if op == 0xD2 {
+            fidx := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
+            if !cur_unreach {
+                cur_sp += 1
+                if cur_sp > max_sp { max_sp = cur_sp }
+                wasm_tv_push($&tv_stk, $&tv_sp, WASM_T_FUNCREF)
+                ir.push(wasm_mk_ir(WOP_CONST, i64(fidx + 1), 0, 0))
             }
         } else if op == 0xFC {
             sub := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
             if sub <= 7 {
                 if !cur_unreach {
+                    _ := wasm_tv_pop(&tv_stk, $&tv_sp)
+                    wasm_tv_push($&tv_stk, $&tv_sp, hcore.aq_sel_i(sub <= 3, WASM_T_I32, WASM_T_I64))
                     ir.push(wasm_mk_ir(WOP_COLD_FLOAT, i64(sub), WSUB_FC_TRUNC, 0))
                 }
             } else if sub == 8 {
@@ -4520,31 +5257,112 @@ fn wasm_compile_ir(m $&WasmModule, def_idx int) {
                 _ := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
                 if !cur_unreach {
                     cur_sp -= 3
+                    _ := wasm_tv_pop(&tv_stk, $&tv_sp)
+                    _ := wasm_tv_pop(&tv_stk, $&tv_sp)
+                    _ := wasm_tv_pop(&tv_stk, $&tv_sp)
                     ir.push(wasm_mk_ir(WOP_COLD_MEM, i64(didx), WSUB_MEM_INIT, 0))
                 }
-            } else if sub == 9 || sub == 13 {
-                _ := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
+            } else if sub == 9 {
+                didx := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
+                if !cur_unreach {
+                    ir.push(wasm_mk_ir(WOP_COLD_MEM, i64(didx), WSUB_DATA_DROP, 0))
+                }
             } else if sub == 10 {
                 _ := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
                 _ := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
                 if !cur_unreach {
                     cur_sp -= 3
+                    _ := wasm_tv_pop(&tv_stk, $&tv_sp)
+                    _ := wasm_tv_pop(&tv_stk, $&tv_sp)
+                    _ := wasm_tv_pop(&tv_stk, $&tv_sp)
                     ir.push(wasm_mk_ir(WOP_COLD_MEM, i64(0), WSUB_MEM_COPY, 0))
                 }
             } else if sub == 11 {
                 _ := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
                 if !cur_unreach {
                     cur_sp -= 3
+                    _ := wasm_tv_pop(&tv_stk, $&tv_sp)
+                    _ := wasm_tv_pop(&tv_stk, $&tv_sp)
+                    _ := wasm_tv_pop(&tv_stk, $&tv_sp)
                     ir.push(wasm_mk_ir(WOP_COLD_MEM, i64(0), WSUB_MEM_FILL, 0))
+                }
+            } else if sub == 12 {
+                eidx := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
+                tidx_t := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
+                if !cur_unreach {
+                    cur_sp -= 3
+                    _ := wasm_tv_pop(&tv_stk, $&tv_sp)
+                    _ := wasm_tv_pop(&tv_stk, $&tv_sp)
+                    _ := wasm_tv_pop(&tv_stk, $&tv_sp)
+                    ir.push(wasm_mk_ir(WOP_COLD_REF_TBL, i64(eidx), WSUB_TBL_INIT, tidx_t))
+                }
+            } else if sub == 13 {
+                eidx := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
+                if !cur_unreach {
+                    ir.push(wasm_mk_ir(WOP_COLD_REF_TBL, i64(eidx), WSUB_ELEM_DROP, 0))
+                }
+            } else if sub == 14 {
+                dst_t := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
+                src_t := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
+                if !cur_unreach {
+                    cur_sp -= 3
+                    _ := wasm_tv_pop(&tv_stk, $&tv_sp)
+                    _ := wasm_tv_pop(&tv_stk, $&tv_sp)
+                    _ := wasm_tv_pop(&tv_stk, $&tv_sp)
+                    ir.push(wasm_mk_ir(WOP_COLD_REF_TBL, i64(src_t), WSUB_TBL_COPY, dst_t))
+                }
+            } else if sub == 15 {
+                tidx_t := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
+                if !cur_unreach {
+                    cur_sp -= 1
+                    _ := wasm_tv_pop(&tv_stk, $&tv_sp)
+                    _ := wasm_tv_pop(&tv_stk, $&tv_sp)
+                    wasm_tv_push($&tv_stk, $&tv_sp, WASM_T_I32)
+                    ir.push(wasm_mk_ir(WOP_COLD_REF_TBL, i64(tidx_t), WSUB_TBL_GROW, 0))
+                }
+            } else if sub == 16 {
+                tidx_t := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
+                if !cur_unreach {
+                    cur_sp += 1
+                    if cur_sp > max_sp { max_sp = cur_sp }
+                    wasm_tv_push($&tv_stk, $&tv_sp, WASM_T_I32)
+                    ir.push(wasm_mk_ir(WOP_COLD_REF_TBL, i64(tidx_t), WSUB_TBL_SIZE, 0))
+                }
+            } else if sub == 17 {
+                tidx_t := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
+                if !cur_unreach {
+                    cur_sp -= 3
+                    _ := wasm_tv_pop(&tv_stk, $&tv_sp)
+                    _ := wasm_tv_pop(&tv_stk, $&tv_sp)
+                    _ := wasm_tv_pop(&tv_stk, $&tv_sp)
+                    ir.push(wasm_mk_ir(WOP_COLD_REF_TBL, i64(tidx_t), WSUB_TBL_FILL, 0))
                 }
             } else {
                 if !cur_unreach {
                     ir.push(wasm_mk_ir(WOP_COLD_FLOAT, i64(sub), op, 0))
                 }
             }
+        } else if op == 0xFD {
+            sub := wasm_read_leb_u32(&m.raw, $&pc, end, $&ok)
+            wasm_compile_simd_op(m, sub, $&pc, end, cur_unreach, $&cur_sp, $&max_sp, $&tv_stk, $&tv_sp, $&ir, $&ok)
         } else if !cur_unreach {
             is_bin := (op >= 0x46 && op <= 0x4F) || (op >= 0x51 && op <= 0x66) || (op >= 0x6A && op <= 0x78) || (op >= 0x7C && op <= 0x8A) || (op >= 0x92 && op <= 0x98) || (op >= 0xA0 && op <= 0xA6)
-            if is_bin { cur_sp -= 1 }
+            if is_bin {
+                cur_sp -= 1
+                _ := wasm_tv_pop(&tv_stk, $&tv_sp)
+                _ := wasm_tv_pop(&tv_stk, $&tv_sp)
+            } else {
+                _ := wasm_tv_pop(&tv_stk, $&tv_sp)
+            }
+            $pt := WASM_T_I32
+            if op == 0x79 || op == 0x7A || op == 0x7B || (op >= 0x7C && op <= 0x8A) || (op >= 0xAC && op <= 0xB1) || op == 0xBD || (op >= 0xC2 && op <= 0xC4) {
+                pt = WASM_T_I64
+            } else if (op >= 0x8B && op <= 0x98) || (op >= 0xB2 && op <= 0xB6) || op == 0xBE {
+                pt = WASM_T_F32
+            } else if (op >= 0x99 && op <= 0xA6) || (op >= 0xB7 && op <= 0xBB) || op == 0xBF {
+                pt = WASM_T_F64
+            }
+            wasm_tv_push($&tv_stk, $&tv_sp, pt)
             if op == 0x45 { ir.push(wasm_mk_ir(WOP_I32_EQZ, i64(0), 0, 0)) }
             else if op >= 0x46 && op <= 0x4F { ir.push(wasm_mk_ir(WOP_I32_CMP, i64(0), op - 0x46, 0)) }
             else if op == 0x50 { ir.push(wasm_mk_ir(WOP_I64_EQZ, i64(0), 0, 0)) }
@@ -4577,7 +5395,7 @@ fn wasm_compile_ir(m $&WasmModule, def_idx int) {
         }
     }
 
-    g0_mut := m.globals.len > 0 && m.globals[0].is_mut
+    g0_mut := m.globals.len > 0 && m.globals[0].is_mut && m.globals[0].val_type == WASM_T_I32
     opt_ir := wasm_peephole_ir(&ir, $&bt_ips, &bt_drops, g0_mut)
     m.codes[def_idx].ir = opt_ir
     m.codes[def_idx].bt_ips = bt_ips
@@ -4818,9 +5636,19 @@ fn wasm_ir_bulk_mem(
 ) {
     n_b := int(wasm_u32(n_in))
     dst_p := int(wasm_u32(dst_in))
+    if op == WSUB_DATA_DROP {
+        if didx >= 0 && didx < inst.data_dropped.len { inst.data_dropped[didx] = true }
+        <<
+    }
     if op == WSUB_MEM_INIT {
         src_off := int(wasm_u32(arg2))
-        if didx < 0 || didx >= m.datas.len || n_b < 0 || dst_p < 0 || dst_p + n_b > inst.mem.len || src_off < 0 || src_off + n_b > m.datas[didx].data_len {
+        $seg_len := 0
+        if didx >= 0 && didx < m.datas.len {
+            if didx >= inst.data_dropped.len || !inst.data_dropped[didx] {
+                seg_len = m.datas[didx].data_len
+            }
+        }
+        if didx < 0 || didx >= m.datas.len || n_b < 0 || dst_p < 0 || dst_p + n_b > inst.mem.len || src_off < 0 || src_off + n_b > seg_len {
             inst.err = "out of bounds memory access"
             inst.halted = true
             <<
@@ -4934,6 +5762,10 @@ fn wasm_exec_cold_mem(
             delta := int(wasm_sext32(*p))
             *p = i64(wasm_mem_grow(inst, delta))
         }
+        <<
+    }
+    if raw_op == WSUB_DATA_DROP {
+        wasm_ir_bulk_mem(m, inst, raw_op, int(imm), i64(0), i64(0), i64(0), steps, lim_steps)
         <<
     }
     if raw_op == WSUB_MEM_INIT || raw_op == WSUB_MEM_COPY || raw_op == WSUB_MEM_FILL {
@@ -5282,12 +6114,18 @@ fn wasm_call_host_fast(
     ctidx := wasm_func_type_idx(m, callee)
     $cargs := []WasmVal{}
     arg_base := *sp - cnp
-    for pi in 0:cnp {
-        $pt := WASM_T_I32
-        if ctidx >= 0 && ctidx < m.types.len && pi < m.types[ctidx].params.len {
-            pt = m.types[ctidx].params[pi]
+    $soff := arg_base
+    if ctidx >= 0 && ctidx < m.types.len {
+        for pi in 0:m.types[ctidx].params.len {
+            pt := m.types[ctidx].params[pi]
+            if pt == WASM_T_V128 {
+                cargs.push(wasm_bits_to_val_pair(pt, inst.vm_stk[soff], inst.vm_stk[soff + 1]))
+                soff += 2
+            } else {
+                cargs.push(wasm_bits_to_val(pt, inst.vm_stk[soff]))
+                soff += 1
+            }
         }
-        cargs.push(wasm_bits_to_val(pt, inst.vm_stk[arg_base + pi]))
     }
     *sp = arg_base
     inst.steps = *steps
@@ -5297,6 +6135,10 @@ fn wasm_call_host_fast(
         for ri in 0:cres.len {
             unsafe { *((stk_u + usize(*sp * 8)) as *raw i64) = wasm_val_to_bits(&cres[ri]) }
             *sp += 1
+            if cres[ri].kind == WASM_T_V128 {
+                unsafe { *((stk_u + usize(*sp * 8)) as *raw i64) = cres[ri].hi }
+                *sp += 1
+            }
         }
     }
     << hcore.aq_min_i(lim_steps, *steps + 65536)
@@ -5325,12 +6167,24 @@ fn wasm_call_slow(
             $yargs := []WasmVal{}
             $arg_base := sp - cnp
             if arg_base < 0 { arg_base = 0 }
-            for pi in 0:cnp {
-                $pt := WASM_T_I32
-                if ctidx >= 0 && ctidx < m.types.len && pi < m.types[ctidx].params.len {
-                    pt = m.types[ctidx].params[pi]
+            $soff := arg_base
+            if ctidx >= 0 && ctidx < m.types.len {
+                for pi in 0:m.types[ctidx].params.len {
+                    pt := m.types[ctidx].params[pi]
+                    if pt == WASM_T_V128 {
+                        $lo := i64(0)
+                        if soff >= 0 && soff < inst.vm_stk.len { lo = inst.vm_stk[soff] }
+                        $hi := i64(0)
+                        if soff + 1 >= 0 && soff + 1 < inst.vm_stk.len { hi = inst.vm_stk[soff + 1] }
+                        yargs.push(wasm_bits_to_val_pair(pt, lo, hi))
+                        soff += 2
+                    } else {
+                        $lo := i64(0)
+                        if soff >= 0 && soff < inst.vm_stk.len { lo = inst.vm_stk[soff] }
+                        yargs.push(wasm_bits_to_val(pt, lo))
+                        soff += 1
+                    }
                 }
-                yargs.push(wasm_bits_to_val(pt, inst.vm_stk[arg_base + pi]))
             }
             $yrts := []int{}
             if ctidx >= 0 && ctidx < m.types.len {
@@ -5427,6 +6281,210 @@ fn wasm_call_slow(
     inst.rt_bb_pc = c_ir
 }
 
+fn wasm_sync_tbl0_legacy(inst $&WasmInstance) {
+    if inst.tables.len > 0 && inst.tables[0].elem_type == WASM_T_FUNCREF {
+        $tc := []int{}
+        tc.reserve(inst.tables[0].entries.len)
+        for ti in 0:inst.tables[0].entries.len {
+            ev := inst.tables[0].entries[ti]
+            tc.push(hcore.aq_sel_i(ev > i64(0), int(ev - i64(1)), -1))
+        }
+        inst.table = tc
+    }
+}
+
+fn wasm_exec_cold_ref_tbl(
+    m &WasmModule,
+    inst $&WasmInstance,
+    meta u64,
+    imm i64,
+    stk_u usize,
+    sp $&int,
+    steps $&int,
+    lim_steps int
+) {
+    sub := int((meta >> u64(8)) & u64(0xFFFFFF))
+    ext := int(meta >> u64(32))
+    if sub == WSUB_TBL_GET {
+        tidx := int(imm)
+        $iv := i64(0)
+        unsafe { iv = *((stk_u + usize((*sp - 1) * 8)) as *raw i64) }
+        idx := int(wasm_u32(iv))
+        if tidx < 0 || tidx >= inst.tables.len || idx < 0 || idx >= inst.tables[tidx].entries.len {
+            inst.err = "out of bounds table access"
+            inst.halted = true
+            <<
+        }
+        unsafe { *((stk_u + usize((*sp - 1) * 8)) as *raw i64) = inst.tables[tidx].entries[idx] }
+        <<
+    }
+    if sub == WSUB_TBL_SET {
+        tidx := int(imm)
+        *sp -= 2
+        $idx_v := i64(0)
+        $val := i64(0)
+        unsafe {
+            idx_v = *((stk_u + usize(*sp * 8)) as *raw i64)
+            val = *((stk_u + usize((*sp + 1) * 8)) as *raw i64)
+        }
+        idx := int(wasm_u32(idx_v))
+        if tidx < 0 || tidx >= inst.tables.len || idx < 0 || idx >= inst.tables[tidx].entries.len {
+            inst.err = "out of bounds table access"
+            inst.halted = true
+            <<
+        }
+        inst.tables[tidx].entries[idx] = val
+        if tidx == 0 { wasm_sync_tbl0_legacy(inst) }
+        <<
+    }
+    if sub == WSUB_TBL_SIZE {
+        tidx := int(imm)
+        $sz := 0
+        if tidx >= 0 && tidx < inst.tables.len { sz = inst.tables[tidx].entries.len }
+        unsafe { *((stk_u + usize(*sp * 8)) as *raw i64) = i64(sz) }
+        *sp += 1
+        <<
+    }
+    if sub == WSUB_TBL_GROW {
+        tidx := int(imm)
+        *sp -= 1
+        $init_val := i64(0)
+        $delta_v := i64(0)
+        unsafe {
+            init_val = *((stk_u + usize((*sp - 1) * 8)) as *raw i64)
+            delta_v = *((stk_u + usize(*sp * 8)) as *raw i64)
+        }
+        du := wasm_u32(delta_v)
+        $res := i64(-1)
+        if tidx >= 0 && tidx < inst.tables.len && du <= i64(65536) {
+            cur_len := inst.tables[tidx].entries.len
+            max_lim := hcore.aq_sel_i(inst.tables[tidx].has_max, hcore.aq_min_i(65536, inst.tables[tidx].max_len), 65536)
+            if cur_len + int(du) <= max_lim {
+                for gi in 0:int(du) { inst.tables[tidx].entries.push(init_val) }
+                if tidx == 0 { wasm_sync_tbl0_legacy(inst) }
+                res = i64(cur_len)
+            }
+        }
+        unsafe { *((stk_u + usize((*sp - 1) * 8)) as *raw i64) = wasm_sext32(res) }
+        <<
+    }
+    if sub == WSUB_ELEM_DROP {
+        eidx := int(imm)
+        if eidx >= 0 && eidx < inst.elem_dropped.len { inst.elem_dropped[eidx] = true }
+        <<
+    }
+    if sub == WSUB_TBL_FILL {
+        tidx := int(imm)
+        *sp -= 3
+        $a0 := i64(0)
+        $val := i64(0)
+        $a2 := i64(0)
+        unsafe {
+            a0 = *((stk_u + usize(*sp * 8)) as *raw i64)
+            val = *((stk_u + usize((*sp + 1) * 8)) as *raw i64)
+            a2 = *((stk_u + usize((*sp + 2) * 8)) as *raw i64)
+        }
+        dst := int(wasm_u32(a0))
+        n := int(wasm_u32(a2))
+        if tidx < 0 || tidx >= inst.tables.len || n < 0 || dst < 0 || dst + n > inst.tables[tidx].entries.len {
+            inst.err = "out of bounds table access"
+            inst.halted = true
+            <<
+        }
+        *steps += n
+        if *steps > lim_steps {
+            inst.err = "step limit exceeded"
+            inst.halted = true
+            <<
+        }
+        for fi in 0:n { inst.tables[tidx].entries[dst + fi] = val }
+        if tidx == 0 { wasm_sync_tbl0_legacy(inst) }
+        <<
+    }
+    if sub == WSUB_TBL_COPY {
+        src_t := int(imm)
+        dst_t := ext
+        *sp -= 3
+        $a0 := i64(0)
+        $a1 := i64(0)
+        $a2 := i64(0)
+        unsafe {
+            a0 = *((stk_u + usize(*sp * 8)) as *raw i64)
+            a1 = *((stk_u + usize((*sp + 1) * 8)) as *raw i64)
+            a2 = *((stk_u + usize((*sp + 2) * 8)) as *raw i64)
+        }
+        dst := int(wasm_u32(a0))
+        src := int(wasm_u32(a1))
+        n := int(wasm_u32(a2))
+        if dst_t < 0 || dst_t >= inst.tables.len || src_t < 0 || src_t >= inst.tables.len || n < 0 || dst < 0 || src < 0 || dst + n > inst.tables[dst_t].entries.len || src + n > inst.tables[src_t].entries.len {
+            inst.err = "out of bounds table access"
+            inst.halted = true
+            <<
+        }
+        *steps += n
+        if *steps > lim_steps {
+            inst.err = "step limit exceeded"
+            inst.halted = true
+            <<
+        }
+        if dst <= src || dst_t != src_t {
+            for ci in 0:n { inst.tables[dst_t].entries[dst + ci] = inst.tables[src_t].entries[src + ci] }
+        } else {
+            $ci := n - 1
+            while ci >= 0 {
+                inst.tables[dst_t].entries[dst + ci] = inst.tables[src_t].entries[src + ci]
+                ci -= 1
+            }
+        }
+        if dst_t == 0 { wasm_sync_tbl0_legacy(inst) }
+        <<
+    }
+    if sub == WSUB_TBL_INIT {
+        eidx := int(imm)
+        tidx := ext
+        *sp -= 3
+        $a0 := i64(0)
+        $a1 := i64(0)
+        $a2 := i64(0)
+        unsafe {
+            a0 = *((stk_u + usize(*sp * 8)) as *raw i64)
+            a1 = *((stk_u + usize((*sp + 1) * 8)) as *raw i64)
+            a2 = *((stk_u + usize((*sp + 2) * 8)) as *raw i64)
+        }
+        dst := int(wasm_u32(a0))
+        src := int(wasm_u32(a1))
+        n := int(wasm_u32(a2))
+        $seg_len := 0
+        if eidx >= 0 && eidx < m.elems.len {
+            if eidx >= inst.elem_dropped.len || !inst.elem_dropped[eidx] {
+                seg_len = m.elems[eidx].item_refs.len
+            }
+        }
+        if eidx < 0 || eidx >= m.elems.len || tidx < 0 || tidx >= inst.tables.len || n < 0 || dst < 0 || src < 0 || dst + n > inst.tables[tidx].entries.len || src + n > seg_len {
+            inst.err = "out of bounds table access"
+            inst.halted = true
+            <<
+        }
+        *steps += n
+        if *steps > lim_steps {
+            inst.err = "step limit exceeded"
+            inst.halted = true
+            <<
+        }
+        el := &m.elems[eidx]
+        for ci in 0:n {
+            si := src + ci
+            $val := el.item_refs[si]
+            if si < el.item_gidxs.len {
+                gi := el.item_gidxs[si]
+                if gi >= 0 && gi < inst.globals.len { val = inst.globals[gi].iv }
+            }
+            inst.tables[tidx].entries[dst + ci] = val
+        }
+        if tidx == 0 { wasm_sync_tbl0_legacy(inst) }
+    }
+}
+
 fn wasm_exec_cold_op(
     m $&WasmModule,
     inst $&WasmInstance,
@@ -5494,12 +6552,33 @@ fn wasm_exec_cold_op(
         inst.rt_spp = spp
         $tidx_v := 0
         unsafe { tidx_v = int(*(spp as *raw i64) & i64(0xFFFFFFFF)) }
-        if tidx_v < 0 || tidx_v >= inst.table.len || inst.table[tidx_v] < 0 {
-            inst.err = "call_indirect out of bounds"
+        tbl_idx := int(meta >> u64(32))
+        $callee := -1
+        if tbl_idx >= 0 && tbl_idx < inst.tables.len {
+            if tidx_v < 0 || tidx_v >= inst.tables[tbl_idx].entries.len {
+                inst.err = "call_indirect out of bounds"
+                inst.halted = true
+                <<
+            }
+            entry_v := inst.tables[tbl_idx].entries[tidx_v]
+            if entry_v <= i64(0) {
+                inst.err = "uninitialized table element"
+                inst.halted = true
+                <<
+            }
+            callee = int(entry_v - i64(1))
+        } else if tbl_idx == 0 {
+            if tidx_v < 0 || tidx_v >= inst.table.len || inst.table[tidx_v] < 0 {
+                inst.err = "call_indirect out of bounds"
+                inst.halted = true
+                <<
+            }
+            callee = inst.table[tidx_v]
+        } else {
+            inst.err = "call_indirect invalid table"
             inst.halted = true
             <<
         }
-        callee := inst.table[tidx_v]
         want_tidx := int(imm)
         if !wasm_check_sig_match(m, want_tidx, callee) {
             inst.err = "indirect call type mismatch"
@@ -5522,6 +6601,18 @@ fn wasm_exec_cold_op(
         raw_op := int((meta >> u64(8)) & u64(0xFFFFFF))
         $sp := int((spp - stk_u) >> usize(3))
         wasm_exec_cold_alu(inst, raw_op, stk_u, $&sp)
+        inst.rt_spp = stk_u + usize(sp * 8)
+    } else if op == WOP_COLD_SIMD {
+        $sp := int((spp - stk_u) >> usize(3))
+        lb_idx := int((lbp - stk_u) >> usize(3))
+        wasm_exec_simd_op(m, inst, meta, imm, lb_idx, $&sp)
+        inst.rt_spp = stk_u + usize(sp * 8)
+    } else if op == WOP_COLD_REF_TBL {
+        $sp := int((spp - stk_u) >> usize(3))
+        $st := inst.rt_steps + int((pc - inst.rt_bb_pc) >> usize(4))
+        wasm_exec_cold_ref_tbl(m, inst, meta, imm, stk_u, $&sp, $&st, lim_steps)
+        inst.rt_steps = st
+        inst.rt_bb_pc = pc
         inst.rt_spp = stk_u + usize(sp * 8)
     } else {
         raw_op := int((meta >> u64(8)) & u64(0xFFFFFF))
@@ -5564,7 +6655,7 @@ fn wasm_exec_ir_run(
     resume bool,
     ck $&WasmExecCheckpoint
 ) int {
-    if !resume && !inst.use_host_yield && hplat.wasm_jit_supported() {
+    if !resume && !inst.use_host_yield && !m.jit_disabled && hplat.wasm_jit_supported() {
         jit_sp := wasm_jit_try_exec(m, inst, func_idx, entry_sp, depth)
         if jit_sp >= 0 { << jit_sp }
     }
@@ -6788,22 +7879,42 @@ fn wasm_exec_ir_run(
 }
 
 fn wasm_sync_globals_in(inst $&WasmInstance) {
-    if inst.vm_globals.len != inst.globals.len {
+    $need_slots := 0
+    for gi in 0:inst.globals.len { need_slots += wasm_val_slots(inst.globals[gi].kind) }
+    if inst.vm_globals.len != need_slots {
         inst.vm_globals = []i64{}
         for gi in 0:inst.globals.len {
             inst.vm_globals.push(wasm_val_to_bits(&inst.globals[gi]))
+            if inst.globals[gi].kind == WASM_T_V128 {
+                inst.vm_globals.push(inst.globals[gi].hi)
+            }
         }
     } else {
+        $si := 0
         for gi in 0:inst.globals.len {
-            inst.vm_globals[gi] = wasm_val_to_bits(&inst.globals[gi])
+            inst.vm_globals[si] = wasm_val_to_bits(&inst.globals[gi])
+            si += 1
+            if inst.globals[gi].kind == WASM_T_V128 {
+                inst.vm_globals[si] = inst.globals[gi].hi
+                si += 1
+            }
         }
     }
 }
 
 fn wasm_sync_globals_out(inst $&WasmInstance) {
+    $si := 0
     for gi in 0:inst.globals.len {
-        if gi < inst.vm_globals.len {
-            inst.globals[gi] = wasm_bits_to_val(inst.globals[gi].kind, inst.vm_globals[gi])
+        if inst.globals[gi].kind == WASM_T_V128 {
+            if si + 1 < inst.vm_globals.len {
+                inst.globals[gi] = wasm_bits_to_val_pair(WASM_T_V128, inst.vm_globals[si], inst.vm_globals[si + 1])
+            }
+            si += 2
+        } else {
+            if si < inst.vm_globals.len {
+                inst.globals[gi] = wasm_bits_to_val(inst.globals[gi].kind, inst.vm_globals[si])
+            }
+            si += 1
         }
     }
 }
@@ -6836,24 +7947,48 @@ fn wasm_exec_func(
         << []WasmVal{}
     }
     wasm_sync_globals_in(inst)
-    np := m.types[tidx].params.len
-    ret_arity := m.types[tidx].results.len
+    $np := 0
+    for pi in 0:m.types[tidx].params.len { np += wasm_val_slots(m.types[tidx].params[pi]) }
+    $ret_slots := 0
     $res_types := []int{}
-    for ri in 0:ret_arity { res_types.push(m.types[tidx].results[ri]) }
+    for ri in 0:m.types[tidx].results.len {
+        rt := m.types[tidx].results[ri]
+        res_types.push(rt)
+        ret_slots += wasm_val_slots(rt)
+    }
     while inst.vm_stk.len < np + 8 { inst.vm_stk.push(i64(0)) }
-    for pi in 0:np {
-        if pi < args.len {
-            inst.vm_stk[pi] = wasm_val_to_bits(&args[pi])
+    $sp_in := 0
+    for pi in 0:m.types[tidx].params.len {
+        pt := m.types[tidx].params[pi]
+        if pt == WASM_T_V128 {
+            if pi < args.len {
+                inst.vm_stk[sp_in] = args[pi].iv
+                inst.vm_stk[sp_in + 1] = args[pi].hi
+            } else {
+                inst.vm_stk[sp_in] = i64(0)
+                inst.vm_stk[sp_in + 1] = i64(0)
+            }
+            sp_in += 2
         } else {
-            inst.vm_stk[pi] = i64(0)
+            if pi < args.len { inst.vm_stk[sp_in] = wasm_val_to_bits(&args[pi]) }
+            else { inst.vm_stk[sp_in] = i64(0) }
+            sp_in += 1
         }
     }
     end_sp := wasm_exec_ir(m, inst, func_idx, np, depth)
     wasm_sync_globals_out(inst)
     $out := []WasmVal{}
-    if !inst.halted && ret_arity > 0 && end_sp >= ret_arity {
-        for ri in 0:ret_arity {
-            out.push(wasm_bits_to_val(res_types[ri], inst.vm_stk[end_sp - ret_arity + ri]))
+    if !inst.halted && ret_slots > 0 && end_sp >= ret_slots {
+        $roff := end_sp - ret_slots
+        for ri in 0:res_types.len {
+            rt := res_types[ri]
+            if rt == WASM_T_V128 {
+                out.push(wasm_bits_to_val_pair(rt, inst.vm_stk[roff], inst.vm_stk[roff + 1]))
+                roff += 2
+            } else {
+                out.push(wasm_bits_to_val(rt, inst.vm_stk[roff]))
+                roff += 1
+            }
         }
     }
     << out
@@ -6967,11 +8102,26 @@ pub fn wasm_exec_start_func(
     inst.steps = 0
     inst.yield_active = false
     wasm_sync_globals_in(inst)
-    np := m.types[tidx].params.len
+    $np := 0
+    for pi in 0:m.types[tidx].params.len { np += wasm_val_slots(m.types[tidx].params[pi]) }
     while inst.vm_stk.len < np + 8 { inst.vm_stk.push(i64(0)) }
-    for pi in 0:np {
-        if pi < args.len { inst.vm_stk[pi] = wasm_val_to_bits(&args[pi]) }
-        else { inst.vm_stk[pi] = i64(0) }
+    $sp_in := 0
+    for pi in 0:m.types[tidx].params.len {
+        pt := m.types[tidx].params[pi]
+        if pt == WASM_T_V128 {
+            if pi < args.len {
+                inst.vm_stk[sp_in] = args[pi].iv
+                inst.vm_stk[sp_in + 1] = args[pi].hi
+            } else {
+                inst.vm_stk[sp_in] = i64(0)
+                inst.vm_stk[sp_in + 1] = i64(0)
+            }
+            sp_in += 2
+        } else {
+            if pi < args.len { inst.vm_stk[sp_in] = wasm_val_to_bits(&args[pi]) }
+            else { inst.vm_stk[sp_in] = i64(0) }
+            sp_in += 1
+        }
     }
     ck.entry_sp = np
     ck.depth = 0
@@ -6979,11 +8129,20 @@ pub fn wasm_exec_start_func(
     wasm_sync_globals_out(inst)
     if ck.yielded { << ck }
     wasm_collect_xu_runtime_io(inst)
-    ret_arity := ck.res_types.len
+    $ret_slots := 0
+    for ri in 0:ck.res_types.len { ret_slots += wasm_val_slots(ck.res_types[ri]) }
     $out := []WasmVal{}
-    if !inst.halted && ret_arity > 0 && end_sp >= ret_arity {
-        for ri in 0:ret_arity {
-            out.push(wasm_bits_to_val(ck.res_types[ri], inst.vm_stk[end_sp - ret_arity + ri]))
+    if !inst.halted && ret_slots > 0 && end_sp >= ret_slots {
+        $roff := end_sp - ret_slots
+        for ri in 0:ck.res_types.len {
+            rt := ck.res_types[ri]
+            if rt == WASM_T_V128 {
+                out.push(wasm_bits_to_val_pair(rt, inst.vm_stk[roff], inst.vm_stk[roff + 1]))
+                roff += 2
+            } else {
+                out.push(wasm_bits_to_val(rt, inst.vm_stk[roff]))
+                roff += 1
+            }
         }
     }
     ck.results = out
@@ -7034,7 +8193,7 @@ pub fn wasm_exec_resume(
         $res := []WasmVal{}
         for ri in 0:ck.res_types.len {
             if ri < host_results.len { res.push(host_results[ri]) }
-            else { res.push(WasmVal{kind: ck.res_types[ri], iv: i64(0), fv: 0.0}) }
+            else { res.push(WasmVal{kind: ck.res_types[ri], iv: i64(0), fv: 0.0, hi: i64(0)}) }
         }
         ck.results = res
         ck.ok = true
@@ -7043,14 +8202,27 @@ pub fn wasm_exec_resume(
         <<
     }
     if !ck.yield_drop_ret {
-        n_push := ck.yield_res_types.len
+        $n_push := 0
+        for ri in 0:ck.yield_res_types.len { n_push += wasm_val_slots(ck.yield_res_types[ri]) }
         need_sp := ck.sp_idx + n_push + 8
         while ck.saved_stk.len < need_sp { ck.saved_stk.push(i64(0)) }
-        for ri in 0:n_push {
-            $bits := i64(0)
-            if ri < host_results.len { bits = wasm_val_to_bits(&host_results[ri]) }
-            ck.saved_stk[ck.sp_idx] = bits
-            ck.sp_idx += 1
+        for ri in 0:ck.yield_res_types.len {
+            if ck.yield_res_types[ri] == WASM_T_V128 {
+                $lo := i64(0)
+                $hi := i64(0)
+                if ri < host_results.len {
+                    lo = host_results[ri].iv
+                    hi = host_results[ri].hi
+                }
+                ck.saved_stk[ck.sp_idx] = lo
+                ck.saved_stk[ck.sp_idx + 1] = hi
+                ck.sp_idx += 2
+            } else {
+                $bits := i64(0)
+                if ri < host_results.len { bits = wasm_val_to_bits(&host_results[ri]) }
+                ck.saved_stk[ck.sp_idx] = bits
+                ck.sp_idx += 1
+            }
         }
     }
     inst.halted = false
@@ -7061,11 +8233,20 @@ pub fn wasm_exec_resume(
     wasm_sync_globals_out(inst)
     if ck.yielded { << }
     wasm_collect_xu_runtime_io(inst)
-    ret_arity := ck.res_types.len
+    $ret_slots := 0
+    for ri in 0:ck.res_types.len { ret_slots += wasm_val_slots(ck.res_types[ri]) }
     $out := []WasmVal{}
-    if !inst.halted && ret_arity > 0 && end_sp >= ret_arity {
-        for ri in 0:ret_arity {
-            out.push(wasm_bits_to_val(ck.res_types[ri], inst.vm_stk[end_sp - ret_arity + ri]))
+    if !inst.halted && ret_slots > 0 && end_sp >= ret_slots {
+        $roff := end_sp - ret_slots
+        for ri in 0:ck.res_types.len {
+            rt := ck.res_types[ri]
+            if rt == WASM_T_V128 {
+                out.push(wasm_bits_to_val_pair(rt, inst.vm_stk[roff], inst.vm_stk[roff + 1]))
+                roff += 2
+            } else {
+                out.push(wasm_bits_to_val(rt, inst.vm_stk[roff]))
+                roff += 1
+            }
         }
     }
     ck.results = out
@@ -7180,7 +8361,7 @@ pub fn wasm_playground_session_exec(
         s.inst.wasi_events_pos = 0
         s.inst.wasi_events_open = false
 
-        mir_args := [WasmVal{kind: WASM_T_I64, iv: s.mir_addr, fv: 0.0}]
+        mir_args := [WasmVal{kind: WASM_T_I64, iv: s.mir_addr, fv: 0.0, hi: i64(0)}]
         r1 := wasm_call_export(m, $&s.inst, "playground_prepare", &mir_args)
         total_steps += r1.steps
         $prep_rc := r1.exit_code
@@ -7242,9 +8423,9 @@ pub fn wasm_playground_session_exec(
     s.has_checkpoint = false
 
     drive_args := [
-        WasmVal{kind: WASM_T_I64, iv: s.mir_addr, fv: 0.0},
-        WasmVal{kind: WASM_T_I64, iv: s.state_addr, fv: 0.0},
-        WasmVal{kind: WASM_T_I64, iv: i64(hcore.aq_sel_i(resume, 1, 0)), fv: 0.0}
+        WasmVal{kind: WASM_T_I64, iv: s.mir_addr, fv: 0.0, hi: i64(0)},
+        WasmVal{kind: WASM_T_I64, iv: s.state_addr, fv: 0.0, hi: i64(0)},
+        WasmVal{kind: WASM_T_I64, iv: i64(hcore.aq_sel_i(resume, 1, 0)), fv: 0.0, hi: i64(0)}
     ]
     r2 := wasm_call_export(m, $&s.inst, "playground_drive", &drive_args)
     total_steps += r2.steps
@@ -7252,7 +8433,7 @@ pub fn wasm_playground_session_exec(
     if r2.ok && r2.results.len > 0 && !s.inst.halted { rc = int(r2.results[0].iv) }
 
     if r2.ok && rc == 0 && !s.inst.halted {
-        ckpt_args := [WasmVal{kind: WASM_T_I64, iv: s.state_addr, fv: 0.0}]
+        ckpt_args := [WasmVal{kind: WASM_T_I64, iv: s.state_addr, fv: 0.0, hi: i64(0)}]
         r_ck := wasm_call_export(m, $&s.inst, "playground_checkpoint", &ckpt_args)
         total_steps += r_ck.steps
         $ck_sz := 0
@@ -7271,8 +8452,8 @@ pub fn wasm_playground_session_exec(
             s.ckpt_draw_in_frame = s.inst.draw_in_frame
 
             prev_args := [
-                WasmVal{kind: WASM_T_I64, iv: s.mir_addr, fv: 0.0},
-                WasmVal{kind: WASM_T_I64, iv: s.state_addr, fv: 0.0}
+                WasmVal{kind: WASM_T_I64, iv: s.mir_addr, fv: 0.0, hi: i64(0)},
+                WasmVal{kind: WASM_T_I64, iv: s.state_addr, fv: 0.0, hi: i64(0)}
             ]
             r_pv := wasm_call_export(m, $&s.inst, "playground_preview", &prev_args)
             total_steps += r_pv.steps
@@ -7332,6 +8513,17 @@ pub fn wasm_run_xu_playground(m $&WasmModule, source &string) WasmExecReport {
 pub fn wasm_format_val(v &WasmVal) string {
     if v.kind == WASM_T_I32 { << str(int(wasm_sext32(v.iv))) + " (i32)" }
     if v.kind == WASM_T_I64 { << str(v.iv) + " (i64)" }
+    if v.kind == WASM_T_FUNCREF {
+        if v.iv <= i64(0) { << "null (funcref)" }
+        << "func(" + str(v.iv - i64(1)) + ") (funcref)"
+    }
+    if v.kind == WASM_T_EXTERNREF {
+        if v.iv <= i64(0) { << "null (externref)" }
+        << "extern(" + str(v.iv) + ") (externref)"
+    }
+    if v.kind == WASM_T_V128 {
+        << "v128(" + str(v.iv) + ", " + str(v.hi) + ")"
+    }
     if v.kind == WASM_T_F32 || v.kind == WASM_T_F64 {
         whole := int(v.fv)
         frac := int(math.abs((v.fv - f64(whole)) * 10000.0) + 0.5)
@@ -7594,7 +8786,7 @@ pub fn aq_default_wasm_html() string {
     fib_bin := wasm_build_demo_fib()
     $fib_mod := wasm_decode_module(&fib_bin)
     $fib_inst := wasm_instantiate($&fib_mod)
-    fib_rep := wasm_call_export($&fib_mod, $&fib_inst, "fib", &[WasmVal{kind: WASM_T_I32, iv: i64(20), fv: 0.0}])
+    fib_rep := wasm_call_export($&fib_mod, $&fib_inst, "fib", &[WasmVal{kind: WASM_T_I32, iv: i64(20), fv: 0.0, hi: i64(0)}])
     $fib_res := "ERR"
     if fib_rep.ok && fib_rep.results.len > 0 { fib_res = wasm_format_val(&fib_rep.results[0]) }
 
@@ -7608,8 +8800,8 @@ pub fn aq_default_wasm_html() string {
     $f64_mod := wasm_decode_module(&f64_bin)
     $f64_inst := wasm_instantiate($&f64_mod)
     f64_rep := wasm_call_export($&f64_mod, $&f64_inst, "hypot", &[
-        WasmVal{kind: WASM_T_I32, iv: i64(3), fv: 0.0},
-        WasmVal{kind: WASM_T_I32, iv: i64(4), fv: 0.0}
+        WasmVal{kind: WASM_T_I32, iv: i64(3), fv: 0.0, hi: i64(0)},
+        WasmVal{kind: WASM_T_I32, iv: i64(4), fv: 0.0, hi: i64(0)}
     ])
     $f64_res := "ERR"
     if f64_rep.ok && f64_rep.results.len > 0 { f64_res = wasm_format_val(&f64_rep.results[0]) }

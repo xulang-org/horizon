@@ -7793,7 +7793,7 @@ fn js_call_native_web_ctors(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
             }
         } else {
             for ai in 0:args.len {
-                wargs.push(hwasm.WasmVal{kind: hwasm.WASM_T_I32, iv: js_to_i32(&args[ai]), fv: 0.0})
+                wargs.push(hwasm.WasmVal{kind: hwasm.WASM_T_I32, iv: js_to_i32(&args[ai]), fv: 0.0, hi: i64(0)})
             }
         }
         << js_wasm_run_trampoline(vm, mid, iid, fidx, &wargs, *nm == "wasm.export", &ename)
@@ -7821,38 +7821,36 @@ fn js_call_native_web_ctors(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
     }
     if *nm == "wasm.tbl.set" {
         if aux < 0 || aux >= vm.wasm_tables.len { << jv_undef() }
-        if args.len < 1 { << js_throw_error(vm, "RangeError", "WebAssembly.Table.set: missing index") }
+        if args.len < 1 { << js_throw_error(vm, "TypeError", "WebAssembly.Table.set: missing index") }
         idx := int(js_to_num(&args[0]))
         if idx < 0 || idx >= vm.wasm_tables[aux].entries.len {
             << js_throw_error(vm, "RangeError", "WebAssembly.Table.set: index out of range")
         }
-        $sv := jv_null()
+        vt := js_wasm_valtype_from_str(&vm.wasm_tables[aux].elem)
+        $sv := jv_undef()
         if args.len >= 2 { sv = jv_clone(&args[1]) }
-        vm.wasm_tables[aux].entries[idx] = jv_clone(&sv)
-        $target_fidx := -1
+        else if vt == hwasm.WASM_T_FUNCREF { sv = jv_null() }
+        $ok_t := true
+        wv := js_wasm_val_from_js(vm, vt, &sv, $&ok_t)
+        if !ok_t { << jv_undef() }
+        $norm_sv := js_wasm_val_to_js(vm, &wv)
+        if vt == hwasm.WASM_T_FUNCREF && sv.kind == JS_NATIVE { norm_sv = jv_clone(&sv) }
+        vm.wasm_tables[aux].entries[idx] = jv_clone(&norm_sv)
         $fn_iid := -1
-        if sv.kind == JS_NATIVE && sv.s == "wasm.export" {
-            fn_iid = sv.aux
-            if fn_iid >= 0 && fn_iid < vm.wasm_inst_mods.len {
-                fmid := vm.wasm_inst_mods[fn_iid]
-                for ei in 0:vm.wasm_mods[fmid].exports.len {
-                    if vm.wasm_mods[fmid].exports[ei].kind == 0 && vm.wasm_mods[fmid].exports[ei].name == sv.extra {
-                        target_fidx = vm.wasm_mods[fmid].exports[ei].idx
-                        <-
-                    }
-                }
-            }
-        } else if sv.kind == JS_NATIVE && sv.s == "wasm.func" {
-            fn_iid = sv.aux
-            target_fidx = sv.id
-        }
+        if sv.kind == JS_NATIVE && (sv.s == "wasm.export" || sv.s == "wasm.func") { fn_iid = sv.aux }
         for li in 0:vm.wasm_tables[aux].inst_ids.len {
             tiid := vm.wasm_tables[aux].inst_ids[li]
-            if tiid >= 0 && tiid < vm.wasm_insts.len && idx < vm.wasm_insts[tiid].table.len {
-                if sv.kind == JS_NULL || sv.kind == JS_UNDEF {
-                    vm.wasm_insts[tiid].table[idx] = -1
-                } else if fn_iid == tiid && target_fidx >= 0 {
-                    vm.wasm_insts[tiid].table[idx] = target_fidx
+            tidx := vm.wasm_tables[aux].inst_tidxs[li]
+            if tiid >= 0 && tiid < vm.wasm_insts.len {
+                $raw_v := wv.iv
+                if vt == hwasm.WASM_T_FUNCREF && wv.iv > i64(0) && fn_iid != tiid {
+                    raw_v = i64(0)
+                }
+                if tidx >= 0 && tidx < vm.wasm_insts[tiid].tables.len && idx < vm.wasm_insts[tiid].tables[tidx].entries.len {
+                    vm.wasm_insts[tiid].tables[tidx].entries[idx] = raw_v
+                }
+                if tidx == 0 && vt == hwasm.WASM_T_FUNCREF && idx < vm.wasm_insts[tiid].table.len {
+                    vm.wasm_insts[tiid].table[idx] = hcore.aq_sel_i(raw_v > i64(0), int(raw_v - i64(1)), -1)
                 }
             }
         }
@@ -7868,15 +7866,33 @@ fn js_call_native_web_ctors(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
         if delta < 0 || new_len > eff_max {
             << js_throw_error(vm, "RangeError", "WebAssembly.Table.grow: failed to grow table")
         }
-        $fill_v := jv_null()
+        vt := js_wasm_valtype_from_str(&vm.wasm_tables[aux].elem)
+        $fill_v := jv_undef()
         if args.len >= 2 { fill_v = jv_clone(&args[1]) }
+        else if vt == hwasm.WASM_T_FUNCREF { fill_v = jv_null() }
+        $ok_g := true
+        fwv := js_wasm_val_from_js(vm, vt, &fill_v, $&ok_g)
+        if !ok_g { << jv_undef() }
+        $norm_fill := js_wasm_val_to_js(vm, &fwv)
+        if vt == hwasm.WASM_T_FUNCREF && fill_v.kind == JS_NATIVE { norm_fill = jv_clone(&fill_v) }
         for _ in 0:delta {
-            vm.wasm_tables[aux].entries.push(jv_clone(&fill_v))
+            vm.wasm_tables[aux].entries.push(jv_clone(&norm_fill))
         }
+        $fn_iid := -1
+        if fill_v.kind == JS_NATIVE && (fill_v.s == "wasm.export" || fill_v.s == "wasm.func") { fn_iid = fill_v.aux }
         for li in 0:vm.wasm_tables[aux].inst_ids.len {
             tiid := vm.wasm_tables[aux].inst_ids[li]
+            tidx := vm.wasm_tables[aux].inst_tidxs[li]
             if tiid >= 0 && tiid < vm.wasm_insts.len {
-                for _ in 0:delta { vm.wasm_insts[tiid].table.push(-1) }
+                $raw_v := fwv.iv
+                if vt == hwasm.WASM_T_FUNCREF && fwv.iv > i64(0) && fn_iid != tiid { raw_v = i64(0) }
+                if tidx >= 0 && tidx < vm.wasm_insts[tiid].tables.len {
+                    for _ in 0:delta { vm.wasm_insts[tiid].tables[tidx].entries.push(raw_v) }
+                }
+                if tidx == 0 && vt == hwasm.WASM_T_FUNCREF {
+                    legacy_v := hcore.aq_sel_i(raw_v > i64(0), int(raw_v - i64(1)), -1)
+                    for _ in 0:delta { vm.wasm_insts[tiid].table.push(legacy_v) }
+                }
             }
         }
         << jv_num(f64(old_len))
@@ -8240,7 +8256,16 @@ fn js_call_native_web_ctors(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
         if init_n < 0 || init_n > 65536 || (max_n >= 0 && init_n > max_n) {
             << js_throw_error(vm, "RangeError", "WebAssembly.Table: invalid initial/maximum")
         }
-        wtid := js_wasm_make_table_obj(vm, el_s, init_n, max_n)
+        vt := js_wasm_valtype_from_str(&el_s)
+        $init_v := jv_undef()
+        if args.len >= 2 { init_v = jv_clone(&args[1]) }
+        else if vt == hwasm.WASM_T_FUNCREF { init_v = jv_null() }
+        $ok_t := true
+        wv := js_wasm_val_from_js(vm, vt, &init_v, $&ok_t)
+        if !ok_t { << jv_undef() }
+        $norm_init := js_wasm_val_to_js(vm, &wv)
+        if vt == hwasm.WASM_T_FUNCREF && init_v.kind == JS_NATIVE { norm_init = jv_clone(&init_v) }
+        wtid := js_wasm_make_table_obj(vm, el_s, init_n, max_n, norm_init)
         << jv_obj(vm.wasm_tables[wtid].tbl_oid)
     }
     if *nm == "WebAssembly.Global" {
@@ -8249,13 +8274,17 @@ fn js_call_native_web_ctors(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
         }
         vs := js_to_str(vm, &js_obj_get(vm, args[0].id, &"value"))
         vt := js_wasm_valtype_from_str(&vs)
-        if vt < 0 {
+        if vt < 0 || vt == hwasm.WASM_T_V128 {
             << js_throw_error(vm, "TypeError", "WebAssembly.Global: invalid value type: " + vs)
         }
         mut_b := js_to_bool(&js_obj_get(vm, args[0].id, &"mutable"))
         $raw_init := jv_num(0.0)
         if vt == hwasm.WASM_T_I64 { raw_init = jv_bigint("0") }
-        if args.len >= 2 && args[1].kind != JS_UNDEF { raw_init = jv_clone(&args[1]) }
+        else if vt == hwasm.WASM_T_FUNCREF { raw_init = jv_null() }
+        else if vt == hwasm.WASM_T_EXTERNREF { raw_init = jv_undef() }
+        if args.len >= 2 && (args[1].kind != JS_UNDEF || vt == hwasm.WASM_T_EXTERNREF) {
+            raw_init = jv_clone(&args[1])
+        }
         $ok_g := true
         wv := js_wasm_val_from_js(vm, vt, &raw_init, $&ok_g)
         if !ok_g { << jv_undef() }

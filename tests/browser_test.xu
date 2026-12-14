@@ -328,13 +328,13 @@ fn suite_wasm_and_js_wasm_api(fails $&int) {
     fib_raw := hwasm.wasm_build_demo_fib()
     $m_fib := hwasm.wasm_decode_module(&fib_raw)
     $i_fib := hwasm.wasm_instantiate_limited($&m_fib, 100000)
-    rep_fib := hwasm.wasm_call_export($&m_fib, $&i_fib, "fib", &[hwasm.WasmVal{kind: hwasm.WASM_T_I32, iv: 10, fv: 0.0}])
+    rep_fib := hwasm.wasm_call_export($&m_fib, $&i_fib, "fib", &[hwasm.WasmVal{kind: hwasm.WASM_T_I32, iv: 10, fv: 0.0, hi: i64(0)}])
     t_check("wasm.fib_10", m_fib.ok && i_fib.ok && rep_fib.ok && rep_fib.results.len == 1 && rep_fib.results[0].iv == 55, fails)
 
     f64_raw := hwasm.wasm_build_demo_f64()
     $m_f64 := hwasm.wasm_decode_module(&f64_raw)
     $i_f64 := hwasm.wasm_instantiate_limited($&m_f64, 100000)
-    rep_f64 := hwasm.wasm_call_export($&m_f64, $&i_f64, "hypot", &[hwasm.WasmVal{kind: hwasm.WASM_T_I32, iv: 3, fv: 0.0}, hwasm.WasmVal{kind: hwasm.WASM_T_I32, iv: 4, fv: 0.0}])
+    rep_f64 := hwasm.wasm_call_export($&m_f64, $&i_f64, "hypot", &[hwasm.WasmVal{kind: hwasm.WASM_T_I32, iv: 3, fv: 0.0, hi: i64(0)}, hwasm.WasmVal{kind: hwasm.WASM_T_I32, iv: 4, fv: 0.0, hi: i64(0)}])
     t_check("wasm.ieee_f64_hypot", rep_f64.ok && rep_f64.results.len == 1 && math.abs(rep_f64.results[0].fv - 5.0) < 0.0001, fails)
 
     // 2. call_indirect type mismatch must trap cleanly
@@ -16263,7 +16263,561 @@ fn main() int {
     suite_m29_webgl_webaudio_and_audit($&fails)
     suite_m30_web2026_html_css_js_apis($&fails)
     suite_m31_js_bytecode_vm($&fails)
+    suite_m32_wasm2_and_simd128($&fails)
     println("Total failed assertions: " + str(fails))
     if fails > 0 { << 1 }
     << 0
+}
+
+fn t_wasm_push_fd(dst $&string, sub int) {
+    hwasm.wasm_push_bytes(dst, &[0xFD])
+    hwasm.wasm_push_uleb(dst, sub)
+}
+
+fn t_wasm_push_fc(dst $&string, sub int) {
+    hwasm.wasm_push_bytes(dst, &[0xFC])
+    hwasm.wasm_push_uleb(dst, sub)
+}
+
+fn t_wasm_push_v128_i32(dst $&string, a int, b int, c int, d int) {
+    t_wasm_push_fd(dst, 0x0C)
+    ws := [a, b, c, d]
+    for wi in 0:4 {
+        v := ws[wi]
+        hwasm.wasm_push_bytes(dst, &[v & 255, (v >> 8) & 255, (v >> 16) & 255, (v >> 24) & 255])
+    }
+}
+
+fn t_wasm_push_f32_le(dst $&string, fv f64) {
+    bits := math.float32_bits(fv)
+    hwasm.wasm_push_bytes(dst, &[bits & 255, (bits >> 8) & 255, (bits >> 16) & 255, (bits >> 24) & 255])
+}
+
+fn t_wasm_push_f64_le(dst $&string, fv f64) {
+    bits := math.float64_bits(fv)
+    for bi in 0:8 {
+        hwasm.wasm_push_bytes(dst, &[(bits >> (bi * 8)) & 255])
+    }
+}
+
+fn suite_m32_wasm2_and_simd128(fails $&int) {
+    // 1. m32.wasm2_multivalue_reftypes_and_multitable
+    $w1 := ""
+    hwasm.wasm_push_bytes($&w1, &[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00])
+    $s1 := ""
+    // Type 0: (i32)->(i32, i32); Type 1: ()->(i32); Type 2: ()->(i32, i32)
+    hwasm.wasm_push_bytes($&s1, &[
+        3,
+        0x60, 1, 0x7F, 2, 0x7F, 0x7F,
+        0x60, 0, 1, 0x7F,
+        0x60, 0, 2, 0x7F, 0x7F
+    ])
+    hwasm.wasm_push_sec($&w1, 1, &s1)
+    $s3 := ""
+    hwasm.wasm_push_bytes($&s3, &[2, 0, 1])
+    hwasm.wasm_push_sec($&w1, 3, &s3)
+    $s4 := ""
+    // 2 tables: table 0 funcref min=2 max=4; table 1 funcref min=2 max=4
+    hwasm.wasm_push_bytes($&s4, &[2, 0x70, 0x01, 2, 4, 0x70, 0x01, 2, 4])
+    hwasm.wasm_push_sec($&w1, 4, &s4)
+    $s5 := ""
+    hwasm.wasm_push_bytes($&s5, &[1, 0x00, 1])
+    hwasm.wasm_push_sec($&w1, 5, &s5)
+    $s6 := ""
+    // global 0: i32 const 1 (immut); global 1: funcref mut ref.null func
+    hwasm.wasm_push_bytes($&s6, &[2, 0x7F, 0x00, 0x41, 1, 0x0B, 0x70, 0x01, 0xD0, 0x70, 0x0B])
+    hwasm.wasm_push_sec($&w1, 6, &s6)
+    $s7 := ""
+    hwasm.wasm_push_bytes($&s7, &[2])
+    hwasm.wasm_push_str($&s7, "mv")
+    hwasm.wasm_push_bytes($&s7, &[0, 0])
+    hwasm.wasm_push_str($&s7, "run")
+    hwasm.wasm_push_bytes($&s7, &[0, 1])
+    hwasm.wasm_push_sec($&w1, 7, &s7)
+    $s9 := ""
+    // 3 elems:
+    // 0: mode 1 passive elemkind=0x00, [0, 1]
+    // 1: mode 3 declarative elemkind=0x00, [1]
+    // 2: mode 2 active table=1, offset=1, elemkind=0x00, [0]
+    hwasm.wasm_push_bytes($&s9, &[
+        3,
+        1, 0x00, 2, 0, 1,
+        3, 0x00, 1, 1,
+        2, 1, 0x41, 1, 0x0B, 0x00, 1, 0
+    ])
+    hwasm.wasm_push_sec($&w1, 9, &s9)
+    $s12 := ""
+    hwasm.wasm_push_bytes($&s12, &[1])
+    hwasm.wasm_push_sec($&w1, 12, &s12)
+
+    $b0 := ""
+    // block (type 2: ()->(i32, i32)): push p0+10, p0*2
+    hwasm.wasm_push_bytes($&b0, &[0, 0x02, 2, 0x20, 0, 0x41, 10, 0x6A, 0x20, 0, 0x41, 2, 0x6C, 0x0B, 0x0B])
+    $b1 := ""
+    hwasm.wasm_push_bytes($&b1, &[0])
+    // ref.func 1 -> ref.is_null == 0; global.set 1; ref.null extern -> ref.is_null == 1
+    hwasm.wasm_push_bytes($&b1, &[0xD2, 1, 0x24, 1, 0x23, 1, 0xD1]) // 0
+    hwasm.wasm_push_bytes($&b1, &[0xD0, 0x6F, 0xD1, 0x6A])         // +1 = 1
+    // typed select (i32): select(100, 200, 1) -> 100 -> *1 + 100
+    hwasm.wasm_push_bytes($&b1, &[0x41, 0xE4, 0x00, 0x41, 0xC8, 0x01, 0x41, 1, 0x1C, 1, 0x7F, 0x6A]) // 101
+    // table.init elem 0 -> tbl 0 (d=0,s=0,n=2); elem.drop 0; table.grow tbl 0 (ref.null func, 1 -> prev 2)
+    hwasm.wasm_push_bytes($&b1, &[0x41, 0, 0x41, 0, 0x41, 2])
+    t_wasm_push_fc($&b1, 12)
+    hwasm.wasm_push_bytes($&b1, &[0, 0])
+    t_wasm_push_fc($&b1, 13)
+    hwasm.wasm_push_bytes($&b1, &[0])
+    hwasm.wasm_push_bytes($&b1, &[0xD0, 0x70, 0x41, 1])
+    t_wasm_push_fc($&b1, 15)
+    hwasm.wasm_push_bytes($&b1, &[0, 0x6A]) // +2 = 103
+    // table.size 0 -> 3; table.fill 0 (idx=2, val=ref.func 1, n=1); table.get 0 (2) -> ref.is_null (0)
+    t_wasm_push_fc($&b1, 16)
+    hwasm.wasm_push_bytes($&b1, &[0, 0x6A]) // +3 = 106
+    hwasm.wasm_push_bytes($&b1, &[0x41, 2, 0xD2, 1, 0x41, 1])
+    t_wasm_push_fc($&b1, 17)
+    hwasm.wasm_push_bytes($&b1, &[0])
+    hwasm.wasm_push_bytes($&b1, &[0x41, 2, 0x25, 0, 0xD1, 0x6A]) // +0 = 106
+    // table.copy dst=0 src=1 (d=0, s=1, n=1); call_indirect (type 0, table 1) idx=1 arg=7 -> (17, 14) sum=31
+    hwasm.wasm_push_bytes($&b1, &[0x41, 0, 0x41, 1, 0x41, 1])
+    t_wasm_push_fc($&b1, 14)
+    hwasm.wasm_push_bytes($&b1, &[0, 1])
+    hwasm.wasm_push_bytes($&b1, &[0x41, 7, 0x41, 1, 0x11, 0, 1, 0x6A, 0x6A]) // +31 = 137
+    // memory.init seg=0 (d=0,s=0,n=3); data.drop 0; i32.load8_u 0 ('X'=88) -> 137+88 = 225
+    hwasm.wasm_push_bytes($&b1, &[0x41, 0, 0x41, 0, 0x41, 3])
+    t_wasm_push_fc($&b1, 8)
+    hwasm.wasm_push_bytes($&b1, &[0, 0])
+    t_wasm_push_fc($&b1, 9)
+    hwasm.wasm_push_bytes($&b1, &[0])
+    hwasm.wasm_push_bytes($&b1, &[0x41, 0, 0x2D, 0, 0, 0x6A, 0x0B])
+    $s10 := ""
+    hwasm.wasm_push_bytes($&s10, &[2])
+    hwasm.wasm_push_uleb($&s10, b0.len)
+    s10.push_str(b0)
+    hwasm.wasm_push_uleb($&s10, b1.len)
+    s10.push_str(b1)
+    hwasm.wasm_push_sec($&w1, 10, &s10)
+    $s11 := ""
+    hwasm.wasm_push_bytes($&s11, &[1, 1, 3, 88, 89, 90]) // passive data "XYZ"
+    hwasm.wasm_push_sec($&w1, 11, &s11)
+
+    $m1 := hwasm.wasm_decode_module(&w1)
+    $i1 := hwasm.wasm_instantiate_limited($&m1, 100000)
+    mv_rep := hwasm.wasm_call_export($&m1, $&i1, "mv", &[hwasm.WasmVal{kind: hwasm.WASM_T_I32, iv: i64(5), fv: 0.0, hi: i64(0)}])
+    run_rep := hwasm.wasm_call_export($&m1, $&i1, "run", &[]hwasm.WasmVal{})
+    // Imported immutable i32 global.get in active elem & active data offset
+    $wg := ""
+    hwasm.wasm_push_bytes($&wg, &[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00])
+    $sg1 := ""
+    hwasm.wasm_push_bytes($&sg1, &[1, 0x60, 0, 1, 0x7F])
+    hwasm.wasm_push_sec($&wg, 1, &sg1)
+    $sg2 := ""
+    hwasm.wasm_push_bytes($&sg2, &[1, 1, 109, 3, 111, 102, 102, 0x03, 0x7F, 0x00])
+    hwasm.wasm_push_sec($&wg, 2, &sg2)
+    $sg3 := ""
+    hwasm.wasm_push_bytes($&sg3, &[2, 0, 0])
+    hwasm.wasm_push_sec($&wg, 3, &sg3)
+    $sg4 := ""
+    hwasm.wasm_push_bytes($&sg4, &[1, 0x70, 0x00, 8])
+    hwasm.wasm_push_sec($&wg, 4, &sg4)
+    $sg5 := ""
+    hwasm.wasm_push_bytes($&sg5, &[1, 0x00, 1])
+    hwasm.wasm_push_sec($&wg, 5, &sg5)
+    $sg7 := ""
+    hwasm.wasm_push_bytes($&sg7, &[1, 2, 103, 111, 0, 1])
+    hwasm.wasm_push_sec($&wg, 7, &sg7)
+    $sg9 := ""
+    hwasm.wasm_push_bytes($&sg9, &[1, 0, 0x23, 0, 0x0B, 1, 0])
+    hwasm.wasm_push_sec($&wg, 9, &sg9)
+    $sg10 := ""
+    hwasm.wasm_push_bytes($&sg10, &[
+        2,
+        4, 0, 0x41, 42, 0x0B,
+        13, 0, 0x41, 4, 0x2D, 0, 0, 0x41, 4, 0x11, 0, 0, 0x6A, 0x0B
+    ])
+    hwasm.wasm_push_sec($&wg, 10, &sg10)
+    $sg11 := ""
+    hwasm.wasm_push_bytes($&sg11, &[1, 0, 0x23, 0, 0x0B, 1, 77])
+    hwasm.wasm_push_sec($&wg, 11, &sg11)
+    $mg := hwasm.wasm_decode_module(&wg)
+    bg := hwasm.WasmImportBindings{
+        func_host_ids: []int{}, has_mem: false, mem: []u8{}, mem_pages: 0, mem_max_pages: 0,
+        has_table: false, table: []int{}, table_max: 65536, tables: []hwasm.WasmTable{},
+        global_vals: [hwasm.WasmVal{kind: hwasm.WASM_T_I32, iv: i64(4), fv: 0.0, hi: i64(0)}]
+    }
+    $ig := hwasm.wasm_instantiate_with_imports($&mg, 10000, &bg, true)
+    go_rep := hwasm.wasm_call_export($&mg, $&ig, "go", &[]hwasm.WasmVal{})
+    // Negative: data.drop without DataCount must fail decode validation
+    $wnodc := ""
+    hwasm.wasm_push_bytes($&wnodc, &[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00])
+    $snd1 := ""
+    hwasm.wasm_push_bytes($&snd1, &[1, 0x60, 0, 0])
+    hwasm.wasm_push_sec($&wnodc, 1, &snd1)
+    $snd3 := ""
+    hwasm.wasm_push_bytes($&snd3, &[1, 0])
+    hwasm.wasm_push_sec($&wnodc, 3, &snd3)
+    $snd5 := ""
+    hwasm.wasm_push_bytes($&snd5, &[1, 0x00, 1])
+    hwasm.wasm_push_sec($&wnodc, 5, &snd5)
+    $cb_nd := ""
+    t_wasm_push_fc($&cb_nd, 9)
+    hwasm.wasm_push_bytes($&cb_nd, &[0, 0x0B])
+    $bnd := ""
+    hwasm.wasm_push_bytes($&bnd, &[0])
+    bnd.push_str(cb_nd)
+    $snd10 := ""
+    hwasm.wasm_push_bytes($&snd10, &[1])
+    hwasm.wasm_push_uleb($&snd10, bnd.len)
+    snd10.push_str(bnd)
+    hwasm.wasm_push_sec($&wnodc, 10, &snd10)
+    $snd11 := ""
+    hwasm.wasm_push_bytes($&snd11, &[1, 1, 1, 65])
+    hwasm.wasm_push_sec($&wnodc, 11, &snd11)
+    m_nodc := hwasm.wasm_decode_module(&wnodc)
+    // Negative: active elem out of bounds traps on instantiation
+    $woob := ""
+    hwasm.wasm_push_bytes($&woob, &[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00])
+    $so1 := ""
+    hwasm.wasm_push_bytes($&so1, &[1, 0x60, 0, 0])
+    hwasm.wasm_push_sec($&woob, 1, &so1)
+    $so3 := ""
+    hwasm.wasm_push_bytes($&so3, &[1, 0])
+    hwasm.wasm_push_sec($&woob, 3, &so3)
+    $so4 := ""
+    hwasm.wasm_push_bytes($&so4, &[1, 0x70, 0x00, 2])
+    hwasm.wasm_push_sec($&woob, 4, &so4)
+    $so9 := ""
+    hwasm.wasm_push_bytes($&so9, &[1, 0, 0x41, 5, 0x0B, 1, 0])
+    hwasm.wasm_push_sec($&woob, 9, &so9)
+    $so10 := ""
+    hwasm.wasm_push_bytes($&so10, &[1, 2, 0, 0x0B])
+    hwasm.wasm_push_sec($&woob, 10, &so10)
+    $moob := hwasm.wasm_decode_module(&woob)
+    ioob := hwasm.wasm_instantiate_limited($&moob, 10000)
+
+    t_check(
+        "m32.wasm2_multivalue_reftypes_and_multitable",
+        m1.ok && i1.ok && mv_rep.ok && mv_rep.results.len == 2 && mv_rep.results[0].iv == 15 && mv_rep.results[1].iv == 10 &&
+        run_rep.ok && run_rep.results.len == 1 && run_rep.results[0].iv == 225 &&
+        mg.ok && ig.ok && go_rep.ok && go_rep.results.len == 1 && go_rep.results[0].iv == 119 &&
+        !m_nodc.ok && moob.ok && !ioob.ok,
+        fails
+    )
+
+    // 2. m32.wasm_simd128_memory_lanes_shuffle
+    $w2 := ""
+    hwasm.wasm_push_bytes($&w2, &[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00])
+    $s2_1 := ""
+    hwasm.wasm_push_bytes($&s2_1, &[1, 0x60, 0, 1, 0x7F])
+    hwasm.wasm_push_sec($&w2, 1, &s2_1)
+    $s2_3 := ""
+    hwasm.wasm_push_bytes($&s2_3, &[1, 0])
+    hwasm.wasm_push_sec($&w2, 3, &s2_3)
+    $s2_5 := ""
+    hwasm.wasm_push_bytes($&s2_5, &[1, 0x00, 1])
+    hwasm.wasm_push_sec($&w2, 5, &s2_5)
+    $s2_6 := ""
+    // global 0: v128.const [10,20,30,40]
+    hwasm.wasm_push_bytes($&s2_6, &[1, 0x7B, 0x00])
+    t_wasm_push_v128_i32($&s2_6, 10, 20, 30, 40)
+    hwasm.wasm_push_bytes($&s2_6, &[0x0B])
+    hwasm.wasm_push_sec($&w2, 6, &s2_6)
+    $s2_7 := ""
+    hwasm.wasm_push_bytes($&s2_7, &[1])
+    hwasm.wasm_push_str($&s2_7, "test")
+    hwasm.wasm_push_bytes($&s2_7, &[0, 0])
+    hwasm.wasm_push_sec($&w2, 7, &s2_7)
+    $b2 := ""
+    // local 0: v128
+    hwasm.wasm_push_bytes($&b2, &[1, 1, 0x7B])
+    // global.get 0 -> local.set 0; local.get 0 -> drop; v128.load 0 -> store 64 -> load 64
+    hwasm.wasm_push_bytes($&b2, &[0x23, 0, 0x21, 0, 0x20, 0, 0x1A])
+    hwasm.wasm_push_bytes($&b2, &[0x41, 0])
+    t_wasm_push_fd($&b2, 0x00)
+    hwasm.wasm_push_bytes($&b2, &[0, 0, 0x21, 0, 0x41, 0xC0, 0x00, 0x20, 0])
+    t_wasm_push_fd($&b2, 0x0B)
+    hwasm.wasm_push_bytes($&b2, &[0, 0])
+    // v128.load8x8_s at 32 -> extract_lane_s 0 + extract_lane_s 7 -> (-128 + -1 = -129 -> wait load8x8_s puts 16-bit lanes, extract i16x8.extract_lane_s)
+    hwasm.wasm_push_bytes($&b2, &[0x41, 32])
+    t_wasm_push_fd($&b2, 0x01)
+    hwasm.wasm_push_bytes($&b2, &[0, 0])
+    t_wasm_push_fd($&b2, 0x18) // i16x8.extract_lane_s 0 -> -128
+    hwasm.wasm_push_bytes($&b2, &[0])
+    // select(global 0, v128.load32_zero(0), 1) -> i32x4.extract_lane 2 (30) -> + (-128) = -98
+    hwasm.wasm_push_bytes($&b2, &[0x23, 0, 0x41, 0])
+    t_wasm_push_fd($&b2, 0x5C)
+    hwasm.wasm_push_bytes($&b2, &[0, 0, 0x41, 1, 0x1B])
+    t_wasm_push_fd($&b2, 0x1B)
+    hwasm.wasm_push_bytes($&b2, &[2, 0x6A])
+    // i8x16.shuffle [0,16, 1,17, ...] of (load 64, load 64) -> extract_lane_u 1 (from lane 16 -> byte 0 = 1) -> -97
+    hwasm.wasm_push_bytes($&b2, &[0x41, 0xC0, 0x00])
+    t_wasm_push_fd($&b2, 0x00)
+    hwasm.wasm_push_bytes($&b2, &[0, 0, 0x20, 0])
+    t_wasm_push_fd($&b2, 0x0D)
+    hwasm.wasm_push_bytes($&b2, &[0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23])
+    // swizzle with indices [3, 2, 1, 0, ...] -> extract u8 0 == byte 3 == 4
+    t_wasm_push_v128_i32($&b2, 0x00010203, 0x04050607, 0, 0)
+    t_wasm_push_fd($&b2, 0x0E)
+    t_wasm_push_fd($&b2, 0x16)
+    hwasm.wasm_push_bytes($&b2, &[0, 0x6A]) // -98 + 4 = -94
+    // i64x2.splat(100) replace/extract + i16x8.splat/replace/extract + store32_lane -> +1077
+    hwasm.wasm_push_bytes($&b2, &[0x42, 0xE4, 0x00]) // i64.const 100
+    t_wasm_push_fd($&b2, 0x12)
+    t_wasm_push_fd($&b2, 0x1D)
+    hwasm.wasm_push_bytes($&b2, &[1, 0xA7, 0x6A]) // +100 -> 6
+    hwasm.wasm_push_bytes($&b2, &[0x41, 5])
+    t_wasm_push_fd($&b2, 0x10)
+    hwasm.wasm_push_bytes($&b2, &[0x41, 9])
+    t_wasm_push_fd($&b2, 0x1A)
+    hwasm.wasm_push_bytes($&b2, &[3])
+    t_wasm_push_fd($&b2, 0x19)
+    hwasm.wasm_push_bytes($&b2, &[3, 0x6A]) // 6 + 9 = 15
+    // v128.load8_lane & v128.store32_lane check memory roundtrip: load8_lane(addr=15, lane=0) -> store32_lane(addr=80, lane=0) -> i32.load8_u 80 == 16 -> 15+16 = 31
+    hwasm.wasm_push_bytes($&b2, &[0x41, 0xD0, 0x00, 0x41, 15, 0x20, 0])
+    t_wasm_push_fd($&b2, 0x54)
+    hwasm.wasm_push_bytes($&b2, &[0, 0, 0])
+    t_wasm_push_fd($&b2, 0x5A)
+    hwasm.wasm_push_bytes($&b2, &[0, 0, 0])
+    hwasm.wasm_push_bytes($&b2, &[0x41, 0xD0, 0x00, 0x2D, 0, 0, 0x6A, 0x0B])
+
+    $s2_10 := ""
+    hwasm.wasm_push_bytes($&s2_10, &[1])
+    hwasm.wasm_push_uleb($&s2_10, b2.len)
+    s2_10.push_str(b2)
+    hwasm.wasm_push_sec($&w2, 10, &s2_10)
+    $s2_11 := ""
+    hwasm.wasm_push_bytes($&s2_11, &[
+        2,
+        0, 0x41, 0, 0x0B, 16, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+        0, 0x41, 32, 0x0B, 8, 0x80, 0xFF, 1, 2, 3, 4, 5, 6
+    ])
+    hwasm.wasm_push_sec($&w2, 11, &s2_11)
+    $m2 := hwasm.wasm_decode_module(&w2)
+    $i2 := hwasm.wasm_instantiate_limited($&m2, 100000)
+    r2 := hwasm.wasm_call_export($&m2, $&i2, "test", &[]hwasm.WasmVal{})
+    t_check("m32.wasm_simd128_memory_lanes_shuffle", m2.ok && i2.ok && r2.ok && r2.results.len == 1 && r2.results[0].iv == 29, fails)
+
+    // 3. m32.wasm_simd128_int_ops
+    $w3 := ""
+    hwasm.wasm_push_bytes($&w3, &[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00])
+    $s3_1 := ""
+    hwasm.wasm_push_bytes($&s3_1, &[1, 0x60, 0, 1, 0x7F])
+    hwasm.wasm_push_sec($&w3, 1, &s3_1)
+    $s3_3 := ""
+    hwasm.wasm_push_bytes($&s3_3, &[1, 0])
+    hwasm.wasm_push_sec($&w3, 3, &s3_3)
+    $s3_7 := ""
+    hwasm.wasm_push_bytes($&s3_7, &[1])
+    hwasm.wasm_push_str($&s3_7, "calc")
+    hwasm.wasm_push_bytes($&s3_7, &[0, 0])
+    hwasm.wasm_push_sec($&w3, 7, &s3_7)
+    $b3 := ""
+    hwasm.wasm_push_bytes($&b3, &[0])
+    // (a) i8x16.add_sat_s(120, 20) == 127
+    hwasm.wasm_push_bytes($&b3, &[0x41, 0xF8, 0x00]) // 120
+    t_wasm_push_fd($&b3, 0x0F)
+    hwasm.wasm_push_bytes($&b3, &[0x41, 20])
+    t_wasm_push_fd($&b3, 0x0F)
+    t_wasm_push_fd($&b3, 0x6F)
+    t_wasm_push_fd($&b3, 0x15)
+    hwasm.wasm_push_bytes($&b3, &[0]) // 127
+    // (b) i8x16.avgr_u(200, 101) == 151
+    hwasm.wasm_push_bytes($&b3, &[0x41, 0xC8, 0x01]) // 200
+    t_wasm_push_fd($&b3, 0x0F)
+    hwasm.wasm_push_bytes($&b3, &[0x41, 0xE5, 0x00])
+    t_wasm_push_fd($&b3, 0x0F)
+    t_wasm_push_fd($&b3, 0x7B)
+    t_wasm_push_fd($&b3, 0x16)
+    hwasm.wasm_push_bytes($&b3, &[15, 0x6A]) // 127 + 151 = 278
+    // (c) i16x8.q15mulr_sat_s(-32768, -32768) == 32767
+    t_wasm_push_v128_i32($&b3, -2147450880, 0, 0, 0) // lane0 = -32768 (0x8000)
+    t_wasm_push_v128_i32($&b3, -2147450880, 0, 0, 0)
+    t_wasm_push_fd($&b3, 0x82)
+    t_wasm_push_fd($&b3, 0x18)
+    hwasm.wasm_push_bytes($&b3, &[0, 0x6A]) // 278 + 32767 = 33045
+    // (d) i32x4.dot_i16x8_s([1, 2, ...], [3, 4, ...]) == 11
+    t_wasm_push_v128_i32($&b3, 0x00020001, 0, 0, 0)
+    t_wasm_push_v128_i32($&b3, 0x00040003, 0, 0, 0)
+    t_wasm_push_fd($&b3, 0xBA)
+    t_wasm_push_fd($&b3, 0x1B)
+    hwasm.wasm_push_bytes($&b3, &[0, 0x6A]) // 33045 + 11 = 33056
+    // (e) i8x16.bitmask([-1, 0, -2, 0, ...]) -> bits 0 & 2 -> 5; i32x4.all_true([1,1,1,1]) -> 1; v128.bitselect
+    t_wasm_push_v128_i32($&b3, 0x00FE00FF, 0, 0, 0)
+    t_wasm_push_fd($&b3, 0x64)
+    hwasm.wasm_push_bytes($&b3, &[0x6A]) // 33061
+    hwasm.wasm_push_bytes($&b3, &[0x41, 1])
+    t_wasm_push_fd($&b3, 0x11)
+    t_wasm_push_fd($&b3, 0xA3)
+    hwasm.wasm_push_bytes($&b3, &[0x6A]) // 33062
+    // (f) i64x2.extmul_low_i32x4_u([3, 5, ...], [7, 11, ...]) -> 55
+    t_wasm_push_v128_i32($&b3, 3, 5, 0, 0)
+    t_wasm_push_v128_i32($&b3, 7, 11, 0, 0)
+    t_wasm_push_fd($&b3, 0xDE)
+    t_wasm_push_fd($&b3, 0x1D)
+    hwasm.wasm_push_bytes($&b3, &[1, 0xA7, 0x6A]) // 33062 + 55 = 33117
+    // (g) v128.bitselect(0xFF, 0x11, 0x0F) -> (0xFF & 0x0F) | (0x11 & ~0x0F) = 0x1F (31)
+    t_wasm_push_v128_i32($&b3, 0xFF, 0, 0, 0)
+    t_wasm_push_v128_i32($&b3, 0x11, 0, 0, 0)
+    t_wasm_push_v128_i32($&b3, 0x0F, 0, 0, 0)
+    t_wasm_push_fd($&b3, 0x52)
+    t_wasm_push_fd($&b3, 0x1B)
+    hwasm.wasm_push_bytes($&b3, &[0, 0x6A, 0x0B]) // 33117 + 31 = 33148
+
+    $s3_10 := ""
+    hwasm.wasm_push_bytes($&s3_10, &[1])
+    hwasm.wasm_push_uleb($&s3_10, b3.len)
+    s3_10.push_str(b3)
+    hwasm.wasm_push_sec($&w3, 10, &s3_10)
+    $m3 := hwasm.wasm_decode_module(&w3)
+    $i3 := hwasm.wasm_instantiate_limited($&m3, 100000)
+    r3 := hwasm.wasm_call_export($&m3, $&i3, "calc", &[]hwasm.WasmVal{})
+    t_check("m32.wasm_simd128_int_ops", m3.ok && i3.ok && r3.ok && r3.results.len == 1 && r3.results[0].iv == 33148, fails)
+
+    // 4. m32.wasm_simd128_float_and_conv
+    $w4 := ""
+    hwasm.wasm_push_bytes($&w4, &[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00])
+    $s4_1 := ""
+    hwasm.wasm_push_bytes($&s4_1, &[1, 0x60, 0, 1, 0x7F])
+    hwasm.wasm_push_sec($&w4, 1, &s4_1)
+    $s4_3 := ""
+    hwasm.wasm_push_bytes($&s4_3, &[1, 0])
+    hwasm.wasm_push_sec($&w4, 3, &s4_3)
+    $s4_7 := ""
+    hwasm.wasm_push_bytes($&s4_7, &[1])
+    hwasm.wasm_push_str($&s4_7, "fcalc")
+    hwasm.wasm_push_bytes($&s4_7, &[0, 0])
+    hwasm.wasm_push_sec($&w4, 7, &s4_7)
+    $b4 := ""
+    hwasm.wasm_push_bytes($&b4, &[0])
+    // f32x4.nearest(-0.5) preserves -0.0 sign bit (0x80000000 -> i32 < 0 -> extract bit == 1)
+    hwasm.wasm_push_bytes($&b4, &[0x43])
+    t_wasm_push_f32_le($&b4, -0.5)
+    t_wasm_push_fd($&b4, 0x13)
+    t_wasm_push_fd($&b4, 0x6A) // f32x4.nearest
+    t_wasm_push_fd($&b4, 0x1B) // reinterpret bit pattern as i32
+    hwasm.wasm_push_bytes($&b4, &[0, 0x41, 0x1F, 0x76]) // shr_u 31 == 1
+    // f32x4.sqrt(f32x4.splat(9.0)) + f32x4.splat(4.5) -> trunc_sat_s -> 7
+    hwasm.wasm_push_bytes($&b4, &[0x43])
+    t_wasm_push_f32_le($&b4, 9.0)
+    t_wasm_push_fd($&b4, 0x13)
+    t_wasm_push_fd($&b4, 0xE3)
+    hwasm.wasm_push_bytes($&b4, &[0x43])
+    t_wasm_push_f32_le($&b4, 4.5)
+    t_wasm_push_fd($&b4, 0x13)
+    t_wasm_push_fd($&b4, 0xE4)
+    t_wasm_push_fd($&b4, 0xF8) // trunc_sat_f32x4_s -> 7
+    t_wasm_push_fd($&b4, 0x1B)
+    hwasm.wasm_push_bytes($&b4, &[0, 0x6A]) // 1 + 7 = 8
+    // f64x2.pmin(12.0, 5.0) = 5.0; demote -> convert -> +5 = 13
+    hwasm.wasm_push_bytes($&b4, &[0x44])
+    t_wasm_push_f64_le($&b4, 12.0)
+    t_wasm_push_fd($&b4, 0x14)
+    hwasm.wasm_push_bytes($&b4, &[0x44])
+    t_wasm_push_f64_le($&b4, 5.0)
+    t_wasm_push_fd($&b4, 0x14)
+    t_wasm_push_fd($&b4, 0xF6) // f64x2.pmin
+    t_wasm_push_fd($&b4, 0xFC) // i32x4.trunc_sat_f64x2_s_zero
+    t_wasm_push_fd($&b4, 0x1B)
+    hwasm.wasm_push_bytes($&b4, &[0, 0x6A]) // 8 + 5 = 13
+    // f32x4.min(NaN, 1.0) -> extract lane 0 != lane 0 (NaN propagates -> 1)
+    hwasm.wasm_push_bytes($&b4, &[0x43])
+    t_wasm_push_f32_le($&b4, math.nan())
+    t_wasm_push_fd($&b4, 0x13)
+    hwasm.wasm_push_bytes($&b4, &[0x43])
+    t_wasm_push_f32_le($&b4, 1.0)
+    t_wasm_push_fd($&b4, 0x13)
+    t_wasm_push_fd($&b4, 0xE8)
+    hwasm.wasm_push_bytes($&b4, &[0x43])
+    t_wasm_push_f32_le($&b4, 0.0)
+    t_wasm_push_fd($&b4, 0x13)
+    t_wasm_push_fd($&b4, 0x41) // f32x4.eq(NaN, 0.0) -> 0
+    t_wasm_push_fd($&b4, 0x1B)
+    hwasm.wasm_push_bytes($&b4, &[0, 0x45, 0x6A, 0x0B]) // 13 + 1 = 14
+
+    $s4_10 := ""
+    hwasm.wasm_push_bytes($&s4_10, &[1])
+    hwasm.wasm_push_uleb($&s4_10, b4.len)
+    s4_10.push_str(b4)
+    hwasm.wasm_push_sec($&w4, 10, &s4_10)
+    $m4 := hwasm.wasm_decode_module(&w4)
+    $i4 := hwasm.wasm_instantiate_limited($&m4, 100000)
+    r4 := hwasm.wasm_call_export($&m4, $&i4, "fcalc", &[]hwasm.WasmVal{})
+    t_check("m32.wasm_simd128_float_and_conv", m4.ok && i4.ok && r4.ok && r4.results.len == 1 && r4.results[0].iv == 14, fails)
+
+    // 5. m32.js_wasm2_reftypes_multitable_and_v128_boundary
+    $vm5 := hjs.js_vm_new("https://m32.test/", &"", true)
+    js5_setup := "var tExt = new WebAssembly.Table({ element: 'externref', initial: 2 }, { tag: 'init' });\n" +
+        "var tExtDef = new WebAssembly.Table({ element: 'externref', initial: 1 });\n" +
+        "var tFn = new WebAssembly.Table({ element: 'anyfunc', initial: 2 });\n" +
+        "var gExt = new WebAssembly.Global({ value: 'externref', mutable: true });\n" +
+        "var okExt = (tExt.get(0).tag === 'init' && tExtDef.get(0) === undefined && gExt.value === undefined);\n" +
+        "var gOld = tExt.grow(2, 'hi');\n" +
+        "okExt = okExt && gOld === 2 && tExt.length === 4 && tExt.get(3) === 'hi';\n" +
+        "tExt.set(1, null); okExt = okExt && tExt.get(1) === null;\n" +
+        "var errFnGlob = false; try { new WebAssembly.Global({ value: 'funcref' }, 123); } catch (e) { errFnGlob = e.name === 'TypeError'; }\n" +
+        "var errV128Glob = false; try { new WebAssembly.Global({ value: 'v128' }); } catch (e) { errV128Glob = e.name === 'TypeError'; }\n" +
+        "var modBytes = new Uint8Array([" +
+        "0,97,115,109,1,0,0,0," +
+        "1,11,2,96,1,111,1,127,96,1,127,1,127," +
+        "2,27,3, 1,109, 2,116,101, 1,111,0,2, 1,109, 2,116,102, 1,112,0,2, 1,109, 2,103,101, 3,111,1," +
+        "3,3,2,0,1," +
+        "7,13,2, 3,112,117,116, 0,0, 3,109,117,108, 0,1," +
+        "9,5,1, 3,0,1,1," +
+        "10,31,2, " +
+        "21,0, 65,0, 32,0, 38,0, 32,0, 36,0, 65,1, 210,1, 38,1, 32,0, 209, 11," +
+        "7,0, 32,0, 65,2, 108, 11" +
+        "]);\n" +
+        "var inst = new WebAssembly.Instance(new WebAssembly.Module(modBytes), { m: { te: tExt, tf: tFn, ge: gExt } });\n" +
+        "var n1 = inst.exports.put({ alive: 77 });\n"
+    _ := hjs.js_eval_script($&vm5, &js5_setup)
+    _ := hjs.js_gc_collect($&vm5)
+    js5_check := "var gcLive77 = (tExt.get(0).alive === 77 && gExt.value.alive === 77);\n" +
+        "var n0 = inst.exports.put(undefined);\n" +
+        "var nNull = inst.exports.put(null);\n" +
+        "gExt.value = { alive: 88 };\n" +
+        "var v128Bytes = new Uint8Array([0,97,115,109,1,0,0,0, 1,5,1,96,0,1,123, 3,2,1,0, 7,5,1,1,118,0,0, 10,22,1,20,0, 253,12, 1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 11]);\n" +
+        "var vi = new WebAssembly.Instance(new WebAssembly.Module(v128Bytes));\n" +
+        "var errV128Call = false; try { vi.exports.v(); } catch (e) { errV128Call = e.name === 'TypeError'; }\n" +
+        "JSON.stringify({ okExt: okExt, errFnGlob: errFnGlob, errV128Glob: errV128Glob, errV128Call: errV128Call, " +
+        "n1: n1, n0: n0, nNull: nNull, tblNull: tExt.get(0) === null, gcLive77: gcLive77, globAlive: gExt.value.alive, tfRes: tFn.get(1)(21) });"
+    _ := hjs.js_gc_collect($&vm5)
+    r5 := hjs.js_eval_script($&vm5, &js5_check)
+    hjs.js_vm_release($&vm5)
+    t_check(
+        "m32.js_wasm2_reftypes_multitable_and_v128_boundary",
+        r5.kind == hjs.JS_STR &&
+        strings.contains(&r5.s, "\"okExt\":true") &&
+        strings.contains(&r5.s, "\"errFnGlob\":true") &&
+        strings.contains(&r5.s, "\"errV128Glob\":true") &&
+        strings.contains(&r5.s, "\"errV128Call\":true") &&
+        strings.contains(&r5.s, "\"n1\":0") &&
+        strings.contains(&r5.s, "\"n0\":0") &&
+        strings.contains(&r5.s, "\"nNull\":1") &&
+        strings.contains(&r5.s, "\"tblNull\":true") &&
+        strings.contains(&r5.s, "\"gcLive77\":true") &&
+        strings.contains(&r5.s, "\"globAlive\":88") &&
+        strings.contains(&r5.s, "\"tfRes\":42"),
+        fails
+    )
+
+    // 6. m32.html5test_wasm2_simd128_verified
+    h6 := hbrowser.aq_default_html5test_html()
+    $vm6 := hjs.js_vm_new("horizon://html5test", &h6, true)
+    sc6_s := hcore.br_index_of(&h6, "<scr" + "ipt>", 0)
+    sc6_e := hcore.br_index_of(&h6, "</scr" + "ipt>", 0)
+    $rep6 := ""
+    $sc6 := ""
+    if sc6_s >= 0 && sc6_e > sc6_s {
+        body6 := h6[sc6_s + 8 : sc6_e]
+        _ := hjs.js_eval_script($&vm6, &body6)
+        hjs.js_fire_dom_ready($&vm6)
+        hjs.js_drain_microtasks($&vm6)
+        rep6 = hdom.js_dom_get_text(&vm6.dom, hdom.js_dom_get_by_id(&vm6.dom, &"h5-report"))
+        sc6 = hdom.js_dom_get_text(&vm6.dom, hdom.js_dom_get_by_id(&vm6.dom, &"h5-score"))
+    }
+    hjs.js_vm_release($&vm6)
+    t_check(
+        "m32.html5test_wasm2_simd128_verified",
+        strings.contains(&rep6, "[PASS] [WebAssembly 2.0 + SIMD128]") &&
+        strings.contains(&sc6, "Real Engine: 24 / 24 verified"),
+        fails
+    )
 }
