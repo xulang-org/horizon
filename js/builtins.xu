@@ -1058,9 +1058,10 @@ fn js_sync_adopted_sheets_css(vm $&JsVm, target_nid int) {
                         if cr_v.kind == JS_ARR && cr_v.id >= 0 && cr_v.id < vm.arrs.len {
                             cid := cr_v.id
                             for ri in 0:vm.arrs[cid].items.len {
-                                rv := &vm.arrs[cid].items[ri]
-                                if rv.kind == JS_OBJ && rv.id >= 0 && rv.id < vm.objs.len {
-                                    css_out.push_str(js_obj_get(vm, rv.id, &"cssText").s)
+                                r_kind := vm.arrs[cid].items[ri].kind
+                                r_oid := vm.arrs[cid].items[ri].id
+                                if r_kind == JS_OBJ && r_oid >= 0 && r_oid < vm.objs.len {
+                                    css_out.push_str(js_obj_get(vm, r_oid, &"cssText").s)
                                     css_out.push_byte(10)
                                 }
                             }
@@ -2164,7 +2165,10 @@ fn js_wasm_wrap_instance_ex(
         vm.wasm_mems[use_wmid].pages = vm.wasm_insts[iid].mem_pages
         js_obj_set(vm, vm.wasm_mems[use_wmid].mem_oid, "buffer", abv)
     } else if vm.wasm_mods[mid].has_mem {
-        use_wmid = js_wasm_make_mem_obj(vm, vm.wasm_insts[iid].mem_pages, vm.wasm_insts[iid].mem_max_pages, &vm.wasm_insts[iid].mem)
+        $mem_cp2 := []u8{}
+        mem_cp2.reserve(vm.wasm_insts[iid].mem.len)
+        for bi2 in 0:vm.wasm_insts[iid].mem.len { mem_cp2.push(vm.wasm_insts[iid].mem[bi2]) }
+        use_wmid = js_wasm_make_mem_obj(vm, vm.wasm_insts[iid].mem_pages, vm.wasm_insts[iid].mem_max_pages, &mem_cp2)
         vm.wasm_mems[use_wmid].inst_ids.push(iid)
     }
     while vm.wasm_inst_mem_ids.len < iid { vm.wasm_inst_mem_ids.push(-1) }
@@ -2271,6 +2275,7 @@ fn js_wasm_wrap_instance_ex(
     }
     js_obj_ensure_pflags(vm, ex_o)
     vm.objs[ex_o].seal_level = 3
+    js_obj_deopt_shape(vm, ex_o)
     for ki in 0:vm.objs[ex_o].pflags.len {
         if !js_is_internal_key(&vm.objs[ex_o].keys[ki]) {
             vm.objs[ex_o].pflags[ki] = vm.objs[ex_o].pflags[ki] & ((-1) ^ (JS_PF_WRITABLE | JS_PF_CONFIG))
@@ -2848,7 +2853,8 @@ fn js_structured_clone_ex(vm $&JsVm, v &JsVal, depth int, so $&[]int, do $&[]int
         n := vm.arrs[aid].items.len
         for i in 0:n {
             sub := jv_clone(&vm.arrs[aid].items[i])
-            vm.arrs[naid].items.push(js_structured_clone_ex(vm, &sub, depth + 1, so, do, sa, da))
+            cloned_i := js_structured_clone_ex(vm, &sub, depth + 1, so, do, sa, da)
+            vm.arrs[naid].items.push(cloned_i)
         }
         << jv_arr(naid)
     }
@@ -2928,6 +2934,7 @@ fn js_structured_clone_ex(vm $&JsVm, v &JsVal, depth int, so $&[]int, do $&[]int
                     vm.objs[eo.id].keys.push("cause")
                     vm.objs[eo.id].vals.push(cc)
                     vm.objs[eo.id].pflags.push(JS_PF_WRITABLE | JS_PF_CONFIG)
+                    js_obj_deopt_shape(vm, eo.id)
                 }
             }
             << eo
@@ -4391,8 +4398,10 @@ fn js_call_native_core(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal, hand
             << jv_bool(false)
         }
         if meth == "append" && args.len >= 2 {
-            vm.arrs[ka].items.push(jv_str(js_to_str(vm, &args[0])))
-            vm.arrs[va].items.push(jv_str(js_to_str(vm, &args[1])))
+            ks := js_to_str(vm, &args[0])
+            vs := js_to_str(vm, &args[1])
+            vm.arrs[ka].items.push(jv_str(ks))
+            vm.arrs[va].items.push(jv_str(vs))
             js_url_sync_from_sp(vm, aux)
             << jv_undef()
         }
@@ -4884,6 +4893,7 @@ fn js_call_native_core(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal, hand
         else if args[0].kind == JS_FUNC { oid = js_func_ensure_static_obj(vm, args[0].id) }
         if oid >= 0 && oid < vm.objs.len {
             if vm.objs[oid].seal_level < 1 { vm.objs[oid].seal_level = 1 }
+            js_obj_deopt_shape(vm, oid)
         }
         << jv_clone(&args[0])
     }
@@ -4900,6 +4910,7 @@ fn js_call_native_core(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal, hand
                     vm.objs[oid].pflags[ki] = vm.objs[oid].pflags[ki] & ((-1) ^ JS_PF_CONFIG)
                 }
             }
+            js_obj_deopt_shape(vm, oid)
         }
         << jv_clone(&args[0])
     }
@@ -4916,6 +4927,7 @@ fn js_call_native_core(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal, hand
                     vm.objs[oid].pflags[ki] = vm.objs[oid].pflags[ki] & ((-1) ^ (JS_PF_WRITABLE | JS_PF_CONFIG))
                 }
             }
+            js_obj_deopt_shape(vm, oid)
         }
         << jv_clone(&args[0])
     }
@@ -5434,9 +5446,10 @@ fn js_call_native_core(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal, hand
         $ports_m := []JsVal{}
         if xfer_aid >= 0 && xfer_aid < vm.arrs.len {
             for xi in 0:vm.arrs[xfer_aid].items.len {
-                xv := &vm.arrs[xfer_aid].items[xi]
-                if xv.kind == JS_OBJ && xv.id >= 0 && xv.id < vm.objs.len && js_obj_get(vm, xv.id, &"__ctor").s == "MessagePort" {
-                    ports_m.push(jv_obj(xv.id))
+                xk := vm.arrs[xfer_aid].items[xi].kind
+                xid := vm.arrs[xfer_aid].items[xi].id
+                if xk == JS_OBJ && xid >= 0 && xid < vm.objs.len && js_obj_get(vm, xid, &"__ctor").s == "MessagePort" {
+                    ports_m.push(jv_obj(xid))
                 }
             }
         }
@@ -5679,7 +5692,11 @@ fn js_call_native_core(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal, hand
                 << js_throw_error(vm, "TypeError", "Cannot set prototype of non-extensible object")
             }
             if args[1].kind == JS_NULL { vm.objs[args[0].id].proto = -2 }
-            else if args[1].kind == JS_OBJ { vm.objs[args[0].id].proto = args[1].id }
+            else if args[1].kind == JS_OBJ {
+                vm.objs[args[1].id].is_proto = true
+                vm.objs[args[0].id].proto = args[1].id
+            }
+            js_obj_deopt_shape(vm, args[0].id)
         } else if args[0].kind == JS_FUNC && args[0].id >= 0 && args[0].id < vm.funcs.len {
             fid := args[0].id
             sub_soid := js_func_ensure_static_obj(vm, fid)
@@ -5687,14 +5704,19 @@ fn js_call_native_core(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal, hand
                 vm.funcs[fid].super_ctor = args[1].id
                 sup_soid := js_func_ensure_static_obj(vm, args[1].id)
                 if sub_soid >= 0 && sup_soid >= 0 {
+                    vm.objs[sup_soid].is_proto = true
                     vm.objs[sub_soid].proto = sup_soid
+                    js_obj_deopt_shape(vm, sub_soid)
                 }
             } else if args[1].kind == JS_OBJ && sub_soid >= 0 {
                 vm.funcs[fid].super_ctor = -1
+                vm.objs[args[1].id].is_proto = true
                 vm.objs[sub_soid].proto = args[1].id
+                js_obj_deopt_shape(vm, sub_soid)
             } else if args[1].kind == JS_NULL && sub_soid >= 0 {
                 vm.funcs[fid].super_ctor = -1
                 vm.objs[sub_soid].proto = -2
+                js_obj_deopt_shape(vm, sub_soid)
             }
         }
         << jv_clone(&args[0])

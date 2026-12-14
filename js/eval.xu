@@ -467,7 +467,8 @@ fn js_eval_class(vm $&JsVm, ast_idx int, nid int, env_id int) JsVal {
         super_proto: super_proto, super_ctor: super_ctor, static_obj: sobj,
         field_specs: []string{}, field_inits: []int{}, class_id: cid,
         meta_ready: false, is_strict: true, uses_args: false,
-        uses_new_target: false, uses_this: false, is_class_ctor: true, var_hoists: []string{}
+        uses_new_target: false, uses_this: false, is_class_ctor: true, var_hoists: []string{},
+        bc_id: -1, bc_state: 0
     })
     js_obj_set(vm, pobj, "constructor", jv_func(fid))
 
@@ -561,7 +562,8 @@ fn js_eval_class(vm $&JsVm, ast_idx int, nid int, env_id int) JsVal {
             super_ctor: super_ctor, static_obj: -1,
             field_specs: []string{}, field_inits: []int{}, class_id: cid,
             meta_ready: false, is_strict: true, uses_args: false,
-            uses_new_target: false, uses_this: false, is_class_ctor: false, var_hoists: []string{}
+            uses_new_target: false, uses_this: false, is_class_ctor: false, var_hoists: []string{},
+            bc_id: -1, bc_state: 0
         })
         dst_obj := hcore.aq_sel_i(is_st, sobj, pobj)
         norm_mname := js_class_key_norm(cid, &mname)
@@ -2899,7 +2901,9 @@ fn js_frame_step(vm $&JsVm, fid int, resume_mode int, resume_val JsVal) JsVal {
                         js_obj_set_accessor(vm, oid, pk, false, jv_clone(&vv), true)
                     } else if pk == "__proto__" && op_a == 0 && (vv.kind == JS_OBJ || vv.kind == JS_NULL) {
                         if oid >= 0 && oid < vm.objs.len {
+                            if vv.kind == JS_OBJ && vv.id >= 0 && vv.id < vm.objs.len { vm.objs[vv.id].is_proto = true }
                             vm.objs[oid].proto = hcore.aq_sel_i(vv.kind == JS_NULL, -2, vv.id)
+                            js_obj_deopt_shape(vm, oid)
                         }
                     } else {
                         js_obj_set(vm, oid, pk, jv_clone(&vv))
@@ -3146,7 +3150,8 @@ fn js_frame_step(vm $&JsVm, fid int, resume_mode int, resume_val JsVal) JsVal {
                         cur = vm.objs[cur].proto
                     }
                 }
-                vm.frames[fi].iter_stk.push(js_make_arr_iter(vm, kitems))
+                arr_iter := js_make_arr_iter(vm, kitems)
+                vm.frames[fi].iter_stk.push(arr_iter)
             }
             vm.frames[fi].pc = pc + 1
             ->
@@ -3349,7 +3354,8 @@ fn js_push_unique_var_name(out $&[]string, ht $&[]int, name string) {
 }
 
 fn js_analyze_fn_ast(ast &JsAst, nid int, collect_vars bool, uses_args $&bool, uses_nt $&bool, uses_this $&bool, var_names $&[]string, var_ht $&[]int, depth int) {
-    if depth > 256 || nid < 0 || nid >= ast.nodes.len {
+    if nid < 0 || nid >= ast.nodes.len { << }
+    if depth > 256 {
         *uses_args = true
         *uses_nt = true
         *uses_this = true
@@ -3513,6 +3519,9 @@ fn js_call_val(vm $&JsVm, fn_v JsVal, this_v JsVal, args &[]JsVal) JsVal {
     if fn_v.kind != JS_FUNC || fn_v.id < 0 || fn_v.id >= vm.funcs.len {
         << js_throw_error(vm, "TypeError", "Value is not a function")
     }
+    if vm.bc_enabled && vm.funcs[fn_v.id].bc_state == 1 {
+        << js_bc_exec_func(vm, fn_v.id, &this_v, args)
+    }
     f_ast := vm.funcs[fn_v.id].ast_idx
     f_body := vm.funcs[fn_v.id].body_node
     f_env := vm.funcs[fn_v.id].env_id
@@ -3554,6 +3563,14 @@ fn js_call_val(vm $&JsVm, fn_v JsVal, this_v JsVal, args &[]JsVal) JsVal {
     f_uses_args := vm.funcs[fn_v.id].uses_args
     f_uses_nt := vm.funcs[fn_v.id].uses_new_target
     f_uses_this := vm.funcs[fn_v.id].uses_this
+    if vm.bc_enabled && !f_gen && !f_async && f_body >= 0 && f_sp < 0 && f_sc < 0 && !has_fields && f_sn.len == 0 && !f_uses_args && !f_uses_nt {
+        if vm.funcs[fn_v.id].bc_state == 0 {
+            js_bc_compile_func(vm, fn_v.id)
+        }
+        if vm.funcs[fn_v.id].bc_state == 1 {
+            << js_bc_exec_func(vm, fn_v.id, &this_v, args)
+        }
+    }
     $outer_env := f_env
     $name_env_id := -1
     if !f_arrow && f_name.len > 0 {
@@ -3815,7 +3832,8 @@ fn js_hoist_block(vm $&JsVm, ast_idx int, blk_node int, env_id int) {
                     super_proto: -1, super_ctor: -1, static_obj: -1,
                     field_specs: []string{}, field_inits: []int{}, class_id: vm.cur_class_id,
                     meta_ready: false, is_strict: blk_strict, uses_args: false,
-                    uses_new_target: false, uses_this: false, is_class_ctor: false, var_hoists: []string{}
+                    uses_new_target: false, uses_this: false, is_class_ctor: false, var_hoists: []string{},
+                    bc_id: -1, bc_state: 0
                 })
                 js_env_define(vm, env_id, fname + "", jv_func(fid))
                 if env_id == vm.global_env && vm.window_obj >= 0 {
@@ -3849,7 +3867,8 @@ fn js_hoist_block(vm $&JsVm, ast_idx int, blk_node int, env_id int) {
                         super_proto: -1, super_ctor: -1, static_obj: -1,
                         field_specs: []string{}, field_inits: []int{}, class_id: vm.cur_class_id,
                         meta_ready: false, is_strict: true, uses_args: false,
-                        uses_new_target: false, uses_this: false, is_class_ctor: false, var_hoists: []string{}
+                        uses_new_target: false, uses_this: false, is_class_ctor: false, var_hoists: []string{},
+                        bc_id: -1, bc_state: 0
                     })
                     js_env_define(vm, env_id, fname + "", jv_func(fid))
                     if vm.cur_mod_export_oid >= 0 {
@@ -5009,7 +5028,9 @@ fn js_eval_literal_expr(vm $&JsVm, ast_idx int, nid int, env_id int, kind int) J
                 v := js_eval_node(vm, ast_idx, kid_id, env_id)
                 if vm.sig != JS_SIG_NONE { << jv_undef() }
                 if k == "__proto__" && (v.kind == JS_OBJ || v.kind == JS_NULL) {
+                    if v.kind == JS_OBJ && v.id >= 0 && v.id < vm.objs.len { vm.objs[v.id].is_proto = true }
                     vm.objs[oid].proto = hcore.aq_sel_i(v.kind == JS_NULL, -2, v.id)
+                    js_obj_deopt_shape(vm, oid)
                 } else {
                     js_obj_set(vm, oid, k, jv_clone(&v))
                 }
@@ -5068,6 +5089,42 @@ fn js_eval_literal_expr(vm $&JsVm, ast_idx int, nid int, env_id int, kind int) J
     }
 
     << jv_undef()
+}
+
+fn js_construct_val(vm $&JsVm, callee JsVal, args &[]JsVal) JsVal {
+    if js_proxy_id(vm, &callee) >= 0 {
+        $cargs := []JsVal{}
+        for i in 0:args.len { cargs.push(jv_clone(&args[i])) }
+        rc_fn := jv_native("Reflect.construct", 0)
+        rc_args := [jv_clone(&callee), jv_arr(js_new_arr(vm, cargs)), jv_clone(&callee)]
+        << js_call_native(vm, &rc_fn, jv_undef(), &rc_args)
+    }
+    if callee.kind == JS_FUNC {
+        if callee.id >= 0 && callee.id < vm.funcs.len && (vm.funcs[callee.id].is_arrow || vm.funcs[callee.id].is_async || vm.funcs[callee.id].is_gen) {
+            << js_throw_error(vm, "TypeError", "Function is not a constructor")
+        }
+        $p_id := -1
+        if callee.id >= 0 && callee.id < vm.funcs.len { p_id = vm.funcs[callee.id].proto_obj }
+        inst := js_new_obj(vm, p_id)
+        prev_nt := jv_clone(&vm.new_target)
+        vm.new_target = jv_clone(&callee)
+        rv := js_call_val(vm, callee, jv_obj(inst), args)
+        vm.new_target = prev_nt
+        if vm.sig != JS_SIG_NONE { << jv_undef() }
+        if rv.kind == JS_OBJ || rv.kind == JS_ARR || rv.kind == JS_FUNC { << rv }
+        << jv_obj(inst)
+    }
+    if callee.kind == JS_NATIVE && (callee.s == "Symbol" || callee.s == "BigInt") {
+        << js_throw_error(vm, "TypeError", callee.s + " is not a constructor")
+    }
+    if callee.kind != JS_NATIVE {
+        << js_throw_error(vm, "TypeError", js_to_str(vm, &callee) + " is not a constructor")
+    }
+    prev_nt := jv_clone(&vm.new_target)
+    vm.new_target = jv_clone(&callee)
+    rv := js_call_val(vm, callee, jv_obj(vm.window_obj), args)
+    vm.new_target = prev_nt
+    << rv
 }
 
 fn js_eval_call_expr(vm $&JsVm, ast_idx int, nid int, env_id int) JsVal {
@@ -5152,36 +5209,8 @@ fn js_eval_call_expr(vm $&JsVm, ast_idx int, nid int, env_id int) JsVal {
             if args[0].kind != JS_STR { << jv_clone(&args[0]) }
             << js_eval_nested_in_env(vm, &args[0].s, env_id)
         }
-        if (fl & 1) != 0 && js_proxy_id(vm, &callee) >= 0 {
-            << js_call_native(vm, &jv_native("Reflect.construct", 0), jv_undef(), &[jv_clone(&callee), jv_arr(js_new_arr(vm, args)), jv_clone(&callee)])
-        }
-        if (fl & 1) != 0 && callee.kind == JS_FUNC {
-            if callee.id >= 0 && callee.id < vm.funcs.len && (vm.funcs[callee.id].is_arrow || vm.funcs[callee.id].is_async || vm.funcs[callee.id].is_gen) {
-                << js_throw_error(vm, "TypeError", "Function is not a constructor")
-            }
-            $p_id := -1
-            if callee.id >= 0 && callee.id < vm.funcs.len { p_id = vm.funcs[callee.id].proto_obj }
-            inst := js_new_obj(vm, p_id)
-            prev_nt := jv_clone(&vm.new_target)
-            vm.new_target = jv_clone(&callee)
-            rv := js_call_val(vm, callee, jv_obj(inst), &args)
-            vm.new_target = prev_nt
-            if vm.sig != JS_SIG_NONE { << jv_undef() }
-            if rv.kind == JS_OBJ || rv.kind == JS_ARR || rv.kind == JS_FUNC { << rv }
-            << jv_obj(inst)
-        }
         if (fl & 1) != 0 {
-            if callee.kind == JS_NATIVE && (callee.s == "Symbol" || callee.s == "BigInt") {
-                << js_throw_error(vm, "TypeError", callee.s + " is not a constructor")
-            }
-            if callee.kind != JS_NATIVE {
-                << js_throw_error(vm, "TypeError", js_to_str(vm, &callee) + " is not a constructor")
-            }
-            prev_nt := jv_clone(&vm.new_target)
-            vm.new_target = jv_clone(&callee)
-            rv := js_call_val(vm, callee, this_v, &args)
-            vm.new_target = prev_nt
-            << rv
+            << js_construct_val(vm, callee, &args)
         }
         if callee.kind == JS_FUNC && callee.id >= 0 && callee.id < vm.funcs.len && vm.funcs[callee.id].is_class_ctor {
             << js_throw_error(vm, "TypeError", "Class constructor " + vm.funcs[callee.id].name + " cannot be invoked without 'new'")
@@ -5703,7 +5732,8 @@ fn js_eval_func_expr(vm $&JsVm, ast_idx int, nid int, env_id int) JsVal {
         super_proto: -1, super_ctor: -1, static_obj: -1,
         field_specs: []string{}, field_inits: []int{}, class_id: vm.cur_class_id,
         meta_ready: false, is_strict: js_env_is_strict(vm, env_id), uses_args: false,
-        uses_new_target: false, uses_this: false, is_class_ctor: false, var_hoists: []string{}
+        uses_new_target: false, uses_this: false, is_class_ctor: false, var_hoists: []string{},
+        bc_id: -1, bc_state: 0
     })
     << jv_func(fid)
 }

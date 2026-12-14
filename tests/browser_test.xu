@@ -15967,6 +15967,202 @@ fn suite_m30_web2026_html_css_js_apis(fails $&int) {
     hjs.js_vm_release($&vm8)
 }
 
+fn suite_m31_js_bytecode_vm(fails $&int) {
+    // 1. Arithmetic, bitwise, short-circuit, ??, labeled break/continue, switch & recursion parity
+    js1 := "function compute(n) {\n" +
+        "  let acc = 0;\n" +
+        "  outer: for (let i = 0; i < n; i++) {\n" +
+        "    for (let j = 0; j < 6; j++) {\n" +
+        "      if (j === 2) continue;\n" +
+        "      if (i === 5 && j === 4) break outer;\n" +
+        "      switch (j) {\n" +
+        "        case 0: acc += (i ^ 3) - (j << 1); break;\n" +
+        "        case 1: acc += ((i & 7) + (null ?? 4)); break;\n" +
+        "        default: acc += ((i > 2 && j > 1) || false) ? 2 : 1;\n" +
+        "      }\n" +
+        "    }\n" +
+        "  }\n" +
+        "  return acc + (true && (0 || 11));\n" +
+        "}\n" +
+        "const fib = function f(k) { return k <= 1 ? k : f(k - 1) + f(k - 2); };\n" +
+        "const r = compute(10) + ':' + fib(15) + ':' + ((~5) >>> 0);\n" +
+        "r;"
+    $vm1_bc := hjs.js_vm_new("https://m31.test/t1", &"", false)
+    r1_bc := hjs.js_to_str(&vm1_bc, &hjs.js_eval_script($&vm1_bc, &js1))
+    bc_cnt1 := vm1_bc.bc_exec_cnt
+    $vm1_ast := hjs.js_vm_new("https://m31.test/t1", &"", false)
+    vm1_ast.bc_enabled = false
+    r1_ast := hjs.js_to_str(&vm1_ast, &hjs.js_eval_script($&vm1_ast, &js1))
+    ok1 := r1_bc == r1_ast && vm1_ast.bc_exec_cnt == 0 && bc_cnt1 > 0 && r1_bc.len > 0 && vm1_bc.last_err.len == 0
+    if !ok1 { println("[DIAG m31.1] bc=" + r1_bc + " ast=" + r1_ast + " cnt=" + str(bc_cnt1) + " err=" + vm1_bc.last_err) }
+    t_check("m31.bc_arith_loops_recursion_parity", ok1, fails)
+    hjs.js_vm_release($&vm1_bc)
+    hjs.js_vm_release($&vm1_ast)
+
+    // 2. Lexical block shadowing, TDZ, const, nested try/catch across AST<->BC, regex fresh lastIndex, AST fallback
+    js2 := "function helperThrows(k) {\n" +
+        "  if (k === 1) throw new Error('boom-' + k);\n" +
+        "  return k * 2;\n" +
+        "}\n" +
+        "function astWrapper(cb, out) {\n" +
+        "  try { return cb(1); } finally { out.push('fin'); }\n" +
+        "}\n" +
+        "function reTest(s) { const re = /a./g; return re.exec(s)[0] + ':' + re.lastIndex; }\n" +
+        "function evalTryBlocks() {\n" +
+        "  let out = [];\n" +
+        "  let x = 'outer';\n" +
+        "  {\n" +
+        "    try { let tmp = x; out.push('no-tdz:' + tmp); } catch (e) { out.push('tdz:' + e.name); }\n" +
+        "    let x = 'inner';\n" +
+        "    out.push(x);\n" +
+        "  }\n" +
+        "  out.push(x);\n" +
+        "  for (let i = 0; i < 2; i++) {\n" +
+        "    try { let r = tdzLoop; out.push(r); } catch (e) { out.push('loop-tdz:' + i); }\n" +
+        "    let tdzLoop = i + 10;\n" +
+        "  }\n" +
+        "  const c = 42;\n" +
+        "  try { c = 99; out.push('bad'); } catch (e) { out.push('const:' + e.name); }\n" +
+        "  try { astWrapper(helperThrows, out); } catch (e) { out.push('caught:' + e.message); }\n" +
+        "  out.push(reTest('xaby')); out.push(reTest('xazy'));\n" +
+        "  out.push(typeof undeclaredM31Var);\n" +
+        "  return out.join('|');\n" +
+        "}\n" +
+        "function* genFn(a = 5, { v = 7 } = { v: 7 }) { const fn = () => a + v; yield fn(); }\n" +
+        "evalTryBlocks() + '|' + genFn().next().value;"
+    $vm2_bc := hjs.js_vm_new("https://m31.test/t2", &"", false)
+    r2_bc := hjs.js_to_str(&vm2_bc, &hjs.js_eval_script($&vm2_bc, &js2))
+    $vm2_ast := hjs.js_vm_new("https://m31.test/t2", &"", false)
+    vm2_ast.bc_enabled = false
+    r2_ast := hjs.js_to_str(&vm2_ast, &hjs.js_eval_script($&vm2_ast, &js2))
+    ok2 := r2_bc == r2_ast && vm2_bc.bc_exec_cnt > 0 && hcore.br_index_of(&r2_bc, "tdz:ReferenceError", 0) >= 0 &&
+        hcore.br_index_of(&r2_bc, "const:TypeError", 0) >= 0 && hcore.br_index_of(&r2_bc, "caught:boom-1|ab:3|az:3|undefined|12", 0) >= 0
+    if !ok2 { println("[DIAG m31.2] bc=" + r2_bc + " ast=" + r2_ast + " err=" + vm2_bc.last_err) }
+    t_check("m31.bc_scoping_tdz_const_try_catch", ok2, fails)
+    hjs.js_vm_release($&vm2_bc)
+    hjs.js_vm_release($&vm2_ast)
+
+    // 3. Monomorphic Shape IC hits, polymorphic switching, delete/defineProperty/freeze/proto invalidation
+    js3 := "function Point(x, y) { this.x = x; this.y = y; }\n" +
+        "Point.prototype.sum = function() { return this.x + this.y; };\n" +
+        "function stepPoint(p, dx) {\n" +
+        "  p.x = p.x + dx;\n" +
+        "  return p.x + p.y + p.sum();\n" +
+        "}\n" +
+        "function polyRead(o) { return o.a + o.b; }\n" +
+        "function writeFrz(o) { 'use strict'; o.k = 9; }\n" +
+        "function readM(o) { return o.m; }\n" +
+        "function runShapeChecks() {\n" +
+        "  const pts = [];\n" +
+        "  for (let i = 0; i < 300; i++) pts.push(new Point(i, i + 1));\n" +
+        "  let tot = 0;\n" +
+        "  for (let i = 0; i < 300; i++) tot += stepPoint(pts[i], 2);\n" +
+        "  const p1 = { a: 10, b: 20 };\n" +
+        "  const p2 = { b: 5, a: 7, c: 9 };\n" +
+        "  tot += polyRead(p1) + polyRead(p2);\n" +
+        "  delete p1.b;\n" +
+        "  tot += ('b' in p1) ? 1000 : 1;\n" +
+        "  Object.defineProperty(p2, 'a', { get() { return 100; } });\n" +
+        "  tot += polyRead(p2);\n" +
+        "  const frz = { k: 3 }; Object.freeze(frz);\n" +
+        "  let frzErr = 'none';\n" +
+        "  try { writeFrz(frz); } catch (e) { frzErr = e.name; }\n" +
+        "  Point.prototype.sum = function() { return (this.x - this.y) + 1; };\n" +
+        "  const afterProtoMut = stepPoint(pts[0], 1);\n" +
+        "  const prChild = Object.create({ m: 11 });\n" +
+        "  const mBefore = readM(prChild);\n" +
+        "  Object.setPrototypeOf(prChild, { m: 88 });\n" +
+        "  const mAfter = readM(prChild);\n" +
+        "  return tot + ':' + frzErr + ':' + afterProtoMut + ':' + mBefore + ':' + mAfter;\n" +
+        "}\n" +
+        "runShapeChecks();"
+    $vm3_bc := hjs.js_vm_new("https://m31.test/t3", &"", false)
+    r3_bc := hjs.js_to_str(&vm3_bc, &hjs.js_eval_script($&vm3_bc, &js3))
+    ic_hits3 := vm3_bc.bc_ic_hits
+    $vm3_ast := hjs.js_vm_new("https://m31.test/t3", &"", false)
+    vm3_ast.bc_enabled = false
+    r3_ast := hjs.js_to_str(&vm3_ast, &hjs.js_eval_script($&vm3_ast, &js3))
+    ok3 := r3_bc == r3_ast && ic_hits3 > 500 && vm3_bc.last_err.len == 0
+    if !ok3 { println("[DIAG m31.3] bc=" + r3_bc + " ast=" + r3_ast + " ic_hits=" + str(ic_hits3) + " err=" + vm3_bc.last_err) }
+    t_check("m31.bc_shape_ic_and_invalidation", ok3, fails)
+    hjs.js_vm_release($&vm3_bc)
+    hjs.js_vm_release($&vm3_ast)
+
+    // 4. Dense arrays, TypedArrays, GC rooting inside bytecode frames, recursion RangeError & budget
+    js4 := "function arrLoop() {\n" +
+        "  const a = [1, 2, 3, 4];\n" +
+        "  const fa = new Float64Array(8);\n" +
+        "  const ia = new Int32Array(8);\n" +
+        "  let s = 0;\n" +
+        "  for (let i = 0; i < 8; i++) {\n" +
+        "    fa[i] = i * 1.5;\n" +
+        "    ia[i] = i * 3;\n" +
+        "    a[i % 4] = a[i % 4] + 1;\n" +
+        "    s += fa[i] + ia[i] + a[i % 4];\n" +
+        "  }\n" +
+        "  const liveObj = { tag: 'alive-42' };\n" +
+        "  for (let i = 0; i < 60; i++) { const g = { n: i, arr: [i, i + 1] }; }\n" +
+        "  return s + ':' + liveObj.tag;\n" +
+        "}\n" +
+        "function infRec(n) { return infRec(n + 1); }\n" +
+        "let ovf = 'none';\n" +
+        "try { infRec(0); } catch (e) { ovf = e.name; }\n" +
+        "arrLoop() + ':' + ovf;"
+    $vm4_bc := hjs.js_vm_new("https://m31.test/t4", &"", false)
+    r4_bc := hjs.js_to_str(&vm4_bc, &hjs.js_eval_script($&vm4_bc, &js4))
+    // Explicitly invoke GC from another bytecode helper via deep allocation + direct collection
+    _ := hjs.js_gc_collect($&vm4_bc)
+    r4_after_gc := hjs.js_to_str(&vm4_bc, &hjs.js_eval_script($&vm4_bc, &"arrLoop();"))
+    $vm4_ast := hjs.js_vm_new("https://m31.test/t4", &"", false)
+    vm4_ast.bc_enabled = false
+    r4_ast := hjs.js_to_str(&vm4_ast, &hjs.js_eval_script($&vm4_ast, &js4))
+    // Budget termination test on bytecode infinite loop
+    $vm4_bgt := hjs.js_vm_new("https://m31.test/t4b", &"", false)
+    _ := hjs.js_eval_script($&vm4_bgt, &"function spin() { let k = 0; while (true) { k++; } return k; } spin();")
+    bgt_ok := vm4_bgt.steps >= 10000000
+    ok4 := r4_bc == r4_ast && hcore.br_index_of(&r4_bc, ":alive-42:RangeError", 0) >= 0 &&
+        hcore.br_index_of(&r4_after_gc, ":alive-42", 0) >= 0 && bgt_ok
+    if !ok4 { println("[DIAG m31.4] bc=" + r4_bc + " ast=" + r4_ast + " steps=" + str(vm4_bgt.steps)) }
+    t_check("m31.bc_arrays_typedarrays_gc_and_budget", ok4, fails)
+    hjs.js_vm_release($&vm4_bc)
+    hjs.js_vm_release($&vm4_ast)
+    hjs.js_vm_release($&vm4_bgt)
+
+    // 5. Speedup benchmark: bytecode VM vs AST interpreter
+    bench_js := "function stepPt(o, d) { o.x = o.x + d; o.y = o.y + 1; return o.x + o.y + o.z; }\n" +
+        "function fib(n) { if (n <= 1) return n; return fib(n - 1) + fib(n - 2); }\n" +
+        "function benchWork() {\n" +
+        "  let sum = 0;\n" +
+        "  for (let i = 0; i < 40000; i++) { sum += (i * 3) - (i >> 1); }\n" +
+        "  const pt = { x: 1, y: 2, z: 3 };\n" +
+        "  for (let i = 0; i < 8000; i++) { sum += stepPt(pt, 1); }\n" +
+        "  return sum + fib(20);\n" +
+        "}\n" +
+        "benchWork();"
+    $vm_b_ast := hjs.js_vm_new("https://m31.test/bench_ast", &"", false)
+    vm_b_ast.bc_enabled = false
+    t0_ast := time.now()
+    res_ast := hjs.js_to_str(&vm_b_ast, &hjs.js_eval_script($&vm_b_ast, &bench_js))
+    t1_ast := time.now()
+    $ast_us := (t1_ast - t0_ast) / 1000
+    if ast_us < 1 { ast_us = 1 }
+
+    $vm_b_bc := hjs.js_vm_new("https://m31.test/bench_bc", &"", false)
+    t0_bc := time.now()
+    res_bc := hjs.js_to_str(&vm_b_bc, &hjs.js_eval_script($&vm_b_bc, &bench_js))
+    t1_bc := time.now()
+    $bc_us := (t1_bc - t0_bc) / 1000
+    if bc_us < 1 { bc_us = 1 }
+
+    speedup_x10 := (ast_us * 10) / bc_us
+    println("[BENCH] m31.bc_vs_ast: ast=" + str(ast_us / 1000) + "." + str((ast_us % 1000) / 100) + "ms bc=" + str(bc_us / 1000) + "." + str((bc_us % 1000) / 100) + "ms speedup=" + str(speedup_x10 / 10) + "." + str(speedup_x10 % 10) + "x (bc_exec=" + str(vm_b_bc.bc_exec_cnt) + " ic_hits=" + str(vm_b_bc.bc_ic_hits) + ")")
+    ok5 := res_bc == res_ast && res_bc.len > 0 && bc_us < ast_us && vm_b_bc.bc_ic_hits > 10000
+    if !ok5 { println("[DIAG m31.5] bc=" + res_bc + " ast=" + res_ast + " ast_us=" + str(ast_us) + " bc_us=" + str(bc_us)) }
+    t_check("m31.bc_perf_speedup_vs_ast", ok5, fails)
+    hjs.js_vm_release($&vm_b_ast)
+    hjs.js_vm_release($&vm_b_bc)
+}
+
 fn main() int {
     $fails := 0
     suite_security_and_cookies($&fails)
@@ -16066,6 +16262,7 @@ fn main() int {
     suite_m28_modern_js_streams_and_sw($&fails)
     suite_m29_webgl_webaudio_and_audit($&fails)
     suite_m30_web2026_html_css_js_apis($&fails)
+    suite_m31_js_bytecode_vm($&fails)
     println("Total failed assertions: " + str(fails))
     if fails > 0 { << 1 }
     << 0

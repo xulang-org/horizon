@@ -233,35 +233,37 @@ fn wa_insert_param_event(p $&JsAudioParam, ev JsAudioParamEvent) {
     p.events = out
 }
 
-fn wa_sync_from_js(vm &JsVm, ctx $&JsAudioCtx) {
-    for ni in 0:ctx.nodes.len {
-        oid := ctx.nodes[ni].oid
+fn wa_sync_from_js(vm $&JsVm, ctx_id int) {
+    if ctx_id < 0 || ctx_id >= vm.audio_ctxs.len { << }
+    for ni in 0:vm.audio_ctxs[ctx_id].nodes.len {
+        oid := vm.audio_ctxs[ctx_id].nodes[ni].oid
         if oid < 0 || oid >= vm.objs.len { -> }
-        for pi in 0:ctx.nodes[ni].params.len {
-            poid := ctx.nodes[ni].params[pi].oid
+        for pi in 0:vm.audio_ctxs[ctx_id].nodes[ni].params.len {
+            poid := vm.audio_ctxs[ctx_id].nodes[ni].params[pi].oid
             if poid >= 0 && poid < vm.objs.len {
                 pv := js_obj_get(vm, poid, &"value")
                 if pv.kind == JS_NUM && !math.is_nan(pv.n) {
-                    ctx.nodes[ni].params[pi].val = pv.n
+                    vm.audio_ctxs[ctx_id].nodes[ni].params[pi].val = pv.n
                 }
             }
         }
-        kd := ctx.nodes[ni].kind
+        kd := vm.audio_ctxs[ctx_id].nodes[ni].kind
         if kd == WA_OSC || kd == WA_BIQUAD {
             tv := js_obj_get(vm, oid, &"type")
-            if tv.kind == JS_STR && tv.s.len > 0 { ctx.nodes[ni].str_type = tv.s + "" }
+            if tv.kind == JS_STR && tv.s.len > 0 { vm.audio_ctxs[ctx_id].nodes[ni].str_type = tv.s + "" }
         }
         if kd == WA_BUFSRC {
             bv := js_obj_get(vm, oid, &"buffer")
             if bv.kind == JS_OBJ && bv.id >= 0 && bv.id < vm.objs.len {
                 bid_v := js_obj_get(vm, bv.id, &"__wa_bid")
-                if bid_v.kind == JS_NUM { ctx.nodes[ni].buf_id = int(bid_v.n) }
+                if bid_v.kind == JS_NUM { vm.audio_ctxs[ctx_id].nodes[ni].buf_id = int(bid_v.n) }
             } else if bv.kind == JS_NULL {
-                ctx.nodes[ni].buf_id = -1
+                vm.audio_ctxs[ctx_id].nodes[ni].buf_id = -1
             }
-            ctx.nodes[ni].loop = js_to_bool(&js_obj_get(vm, oid, &"loop"))
-            ctx.nodes[ni].loop_start = js_obj_get(vm, oid, &"loopStart").n
-            ctx.nodes[ni].loop_end = js_obj_get(vm, oid, &"loopEnd").n
+            lv := js_obj_get(vm, oid, &"loop")
+            vm.audio_ctxs[ctx_id].nodes[ni].loop = js_to_bool(&lv)
+            vm.audio_ctxs[ctx_id].nodes[ni].loop_start = js_obj_get(vm, oid, &"loopStart").n
+            vm.audio_ctxs[ctx_id].nodes[ni].loop_end = js_obj_get(vm, oid, &"loopEnd").n
         }
         if kd == WA_ANALYSER {
             fv := js_obj_get(vm, oid, &"fftSize")
@@ -269,14 +271,14 @@ fn wa_sync_from_js(vm &JsVm, ctx $&JsAudioCtx) {
                 $fsz := int(fv.n)
                 $p2 := 32
                 while p2 < fsz && p2 < 32768 { p2 = p2 * 2 }
-                ctx.nodes[ni].fft_size = p2
+                vm.audio_ctxs[ctx_id].nodes[ni].fft_size = p2
             }
             smv := js_obj_get(vm, oid, &"smoothingTimeConstant")
-            if smv.kind == JS_NUM { ctx.nodes[ni].smoothing = wa_clamp_f64(smv.n, 0.0, 1.0) }
+            if smv.kind == JS_NUM { vm.audio_ctxs[ctx_id].nodes[ni].smoothing = wa_clamp_f64(smv.n, 0.0, 1.0) }
             mnd := js_obj_get(vm, oid, &"minDecibels")
-            if mnd.kind == JS_NUM { ctx.nodes[ni].min_db = mnd.n }
+            if mnd.kind == JS_NUM { vm.audio_ctxs[ctx_id].nodes[ni].min_db = mnd.n }
             mxd := js_obj_get(vm, oid, &"maxDecibels")
-            if mxd.kind == JS_NUM { ctx.nodes[ni].max_db = mxd.n }
+            if mxd.kind == JS_NUM { vm.audio_ctxs[ctx_id].nodes[ni].max_db = mxd.n }
         }
         if kd == WA_SHAPER {
             cv := js_obj_get(vm, oid, &"curve")
@@ -286,27 +288,28 @@ fn wa_sync_from_js(vm &JsVm, ctx $&JsAudioCtx) {
                 tlen := vm.typed_arrs[tid].length
                 nc.reserve(tlen)
                 for ci in 0:tlen { nc.push(js_ta_read(vm, tid, ci).n) }
-                ctx.nodes[ni].curve = nc
+                vm.audio_ctxs[ctx_id].nodes[ni].curve = nc
             }
         }
     }
     // Also sync JS Float32Array AudioBuffer channel writes back into native bufs
-    for bi in 0:ctx.bufs.len {
-        blen := ctx.bufs[bi].length
-        c0_v := js_new_obj_val_lookup(ctx.bufs[bi].ch0_oid)
-        if ctx.bufs[bi].ch0_oid >= 0 {
-            // ch0_oid stores typed_array id directly
-            tid0 := ctx.bufs[bi].ch0_oid
+    for bi in 0:vm.audio_ctxs[ctx_id].bufs.len {
+        blen := vm.audio_ctxs[ctx_id].bufs[bi].length
+        c0_id := vm.audio_ctxs[ctx_id].bufs[bi].ch0_oid
+        c0_v := js_new_obj_val_lookup(c0_id)
+        if c0_id >= 0 {
+            tid0 := c0_id
             if tid0 >= 0 && tid0 < vm.typed_arrs.len {
                 n0 := hcore.aq_min_i(blen, vm.typed_arrs[tid0].length)
-                for i in 0:n0 { ctx.bufs[bi].ch0[i] = js_ta_read(vm, tid0, i).n }
+                for i in 0:n0 { vm.audio_ctxs[ctx_id].bufs[bi].ch0[i] = js_ta_read(vm, tid0, i).n }
             }
         }
-        if ctx.bufs[bi].ch1_oid >= 0 {
-            tid1 := ctx.bufs[bi].ch1_oid
+        c1_id := vm.audio_ctxs[ctx_id].bufs[bi].ch1_oid
+        if c1_id >= 0 {
+            tid1 := c1_id
             if tid1 >= 0 && tid1 < vm.typed_arrs.len {
                 n1 := hcore.aq_min_i(blen, vm.typed_arrs[tid1].length)
-                for i in 0:n1 { ctx.bufs[bi].ch1[i] = js_ta_read(vm, tid1, i).n }
+                for i in 0:n1 { vm.audio_ctxs[ctx_id].bufs[bi].ch1[i] = js_ta_read(vm, tid1, i).n }
             }
         }
         _ := c0_v
@@ -1094,7 +1097,7 @@ fn js_webaudio_handle_native(vm $&JsVm, nm &string, aux int, this_v &JsVal, args
                 vm.audio_ctxs[ctx_id].nodes[nid].phase = off_sec * f64(vm.audio_ctxs[ctx_id].sample_rate)
             }
             if !vm.audio_ctxs[ctx_id].is_offline {
-                wa_sync_from_js(vm, $&vm.audio_ctxs[ctx_id])
+                wa_sync_from_js(vm, ctx_id)
                 sink := wa_find_sink_for_realtime(&vm.audio_ctxs[ctx_id], nid)
                 $frames := 4800
                 if vm.audio_ctxs[ctx_id].nodes[nid].kind == WA_BUFSRC {
@@ -1355,7 +1358,7 @@ fn js_webaudio_handle_native(vm $&JsVm, nm &string, aux int, this_v &JsVal, args
 
     if *nm == "wa.ctx.startRendering" {
         p := js_make_promise(vm)
-        wa_sync_from_js(vm, $&vm.audio_ctxs[ctx_id])
+        wa_sync_from_js(vm, ctx_id)
         for ni in 0:vm.audio_ctxs[ctx_id].nodes.len {
             if vm.audio_ctxs[ctx_id].nodes[ni].kind == WA_ANALYSER {
                 aoid := vm.audio_ctxs[ctx_id].nodes[ni].oid

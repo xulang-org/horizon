@@ -1,0 +1,2518 @@
+@"github.com/xulang-org/horizon/js"
+
+hcore #"github.com/xulang-org/horizon/core"
+math #math
+
+// === M31 Bytecode Opcodes & Constant Pool ===
+
+const BC_NOP = 0
+const BC_PUSH_CONST = 1
+const BC_PUSH_UNDEF = 2
+const BC_PUSH_NULL = 3
+const BC_PUSH_TRUE = 4
+const BC_PUSH_FALSE = 5
+const BC_PUSH_INT = 6
+const BC_POP = 7
+const BC_DUP = 8
+const BC_SWAP = 9
+
+const BC_GET_LOCAL = 10
+const BC_GET_LOCAL_SAFE = 11
+const BC_SET_LOCAL = 12
+const BC_INIT_LOCAL_POP = 13
+const BC_SET_TDZ = 14
+const BC_GET_THIS = 15
+const BC_GET_GLOBAL = 16
+const BC_SET_GLOBAL = 17
+const BC_TYPEOF_GLOBAL = 18
+const BC_THROW_CONST = 19
+const BC_SLOPPY_RO_KEEP = 20
+
+const BC_ADD = 21
+const BC_SUB = 22
+const BC_MUL = 23
+const BC_DIV = 24
+const BC_MOD = 25
+const BC_POW = 26
+const BC_BIT_OR = 27
+const BC_BIT_XOR = 28
+const BC_BIT_AND = 29
+const BC_SHL = 30
+const BC_SHR = 31
+const BC_USHR = 32
+const BC_LT = 33
+const BC_LE = 34
+const BC_GT = 35
+const BC_GE = 36
+const BC_EQ = 37
+const BC_NE = 38
+const BC_SEQ = 39
+const BC_SNE = 40
+const BC_IN = 41
+const BC_INSTANCEOF = 42
+
+const BC_NOT = 43
+const BC_NEG = 44
+const BC_POS = 45
+const BC_BIT_NOT = 46
+const BC_TYPEOF = 47
+const BC_VOID = 48
+const BC_INC_LOCAL = 49
+
+const BC_ADD_LL = 50
+const BC_SUB_LN = 51
+const BC_ADD_LOCAL_LOCAL = 52
+const BC_ADD_LOCAL_INT = 53
+const BC_LT_LL_JMP_F = 54
+const BC_LE_LN_JMP_F = 55
+const BC_LT_LN_JMP_F = 56
+
+const BC_JMP = 57
+const BC_JMP_F = 58
+const BC_JMP_T = 59
+const BC_JMP_F_KEEP = 60
+const BC_JMP_T_KEEP = 61
+const BC_JMP_NULLISH_KEEP = 62
+const BC_CASE_EQ = 63
+
+const BC_GET_PROP = 64
+const BC_SET_PROP = 65
+const BC_GET_ELEM = 66
+const BC_SET_ELEM = 67
+const BC_NEW_ARR = 68
+const BC_NEW_OBJ = 69
+const BC_CALL = 70
+const BC_CALL_METHOD = 71
+const BC_CALL_ELEM_METHOD = 72
+const BC_NEW = 73
+const BC_RET = 74
+const BC_RET_UNDEF = 75
+const BC_THROW = 76
+const BC_DELETE_PROP = 77
+const BC_NEW_REGEX = 78
+
+// Local variable kinds for compile-time resolution
+const BC_VAR_HOIST = 0
+const BC_VAR_LET = 1
+const BC_VAR_CONST = 2
+const BC_VAR_SELF_RO = 3
+
+struct BcScope {
+    names []string
+    slots []int
+    kinds []int
+    needs_tdz []bool
+}
+
+struct BcLoop {
+    label string
+    is_switch bool
+    break_patches []int
+    cont_patches []int
+}
+
+struct BcCompiler {
+    ast_idx int
+    is_strict bool
+    is_arrow bool
+    has_ok bool
+    num_locals int
+    max_stk int
+    cur_stk int
+    scopes []BcScope
+    scope_stk []int
+    scope_depth int
+    loops []BcLoop
+    loop_stk []int
+    loop_depth int
+    ic_base int
+    ic_keys []string
+    this_slot int
+    self_slot int
+    var_end int
+}
+
+fn js_bc_ast_node_ok(ast &JsAst, nid int, depth int) bool {
+    if nid < 0 || nid >= ast.nodes.len { << true }
+    if depth > 96 { << false }
+    nd := &ast.nodes[nid]
+    k := nd.kind
+    if k == JSN_FUNC || k == JSN_CLASS || k == JSN_WITH || k == JSN_FOR_IN ||
+       k == JSN_AWAIT || k == JSN_YIELD || k == JSN_SUPER || k == JSN_NEW_TARGET ||
+       k == JSN_IMPORT_CALL || k == JSN_IMPORT_META || k == JSN_EXPORT_DEFAULT ||
+       k == JSN_EXPORT_NAMED || k == JSN_EXPORT_LIST || k == JSN_EXPORT_ALL ||
+       k == JSN_IMPORT || k == JSN_TAGGED_TMPL || k == JSN_OPT_CHAIN ||
+       k == JSN_PAT_OBJ || k == JSN_PAT_ARR || k == JSN_SPREAD || k == JSN_PROP {
+        << false
+    }
+    if k == JSN_IDENT {
+        if nd.text == "eval" || nd.text == "arguments" || js_is_priv_key(&nd.text) { << false }
+        << true
+    }
+    if k == JSN_MEMBER {
+        if (nd.flag & 6) != 0 || nd.text == "__proto__" || js_is_priv_key(&nd.text) { << false }
+    }
+    if k == JSN_CALL {
+        if (nd.flag & 6) != 0 { << false }
+    }
+    if k == JSN_VAR {
+        for i in 0:nd.names.len {
+            if nd.names[i] == "__pat__" { << false }
+        }
+    }
+    if k == JSN_ASSIGN {
+        if nd.text == "&&=" || nd.text == "||=" || nd.text == "??=" { << false }
+        if nd.kids.len < 2 { << false }
+        k0 := nd.kids[0]
+        lk := ast.nodes[k0].kind
+        if lk != JSN_IDENT && lk != JSN_MEMBER { << false }
+    }
+    if k == JSN_TRY {
+        if nd.kids.len < 3 || nd.kids[2] >= 0 { << false }
+        if nd.kids.len >= 4 && nd.kids[3] >= 0 { << false }
+    }
+    if k == JSN_UNARY {
+        if nd.text == "delete" && nd.kids.len > 0 {
+            k0 := nd.kids[0]
+            if k0 >= 0 && k0 < ast.nodes.len && ast.nodes[k0].kind != JSN_MEMBER { << false }
+        }
+        if (nd.text == "++" || nd.text == "--") && nd.kids.len > 0 {
+            k0 := nd.kids[0]
+            if k0 >= 0 && k0 < ast.nodes.len {
+                ak := ast.nodes[k0].kind
+                if ak != JSN_IDENT && ak != JSN_MEMBER { << false }
+            }
+        }
+    }
+    if k == JSN_ARR {
+        for i in 0:nd.kids.len {
+            kid := nd.kids[i]
+            if kid >= 0 && kid < ast.nodes.len && ast.nodes[kid].kind == JSN_UNDEF && ast.nodes[kid].extra == "__hole" {
+                << false
+            }
+        }
+    }
+    if k == JSN_OBJ {
+        for i in 0:nd.names.len {
+            nm := &nd.names[i]
+            if *nm == "__spread__" || *nm == "__prop__" || *nm == "__proto__" { << false }
+        }
+    }
+    for i in 0:nd.kids.len {
+        if !js_bc_ast_node_ok(ast, nd.kids[i], depth + 1) { << false }
+    }
+    << true
+}
+
+fn js_bc_emit(comp $&BcCompiler, chunk $&JsBcChunk, op int, a int, b int, c int, delta int) int {
+    pc := chunk.op.len
+    chunk.op.push(op)
+    chunk.a.push(a)
+    chunk.b.push(b)
+    chunk.c.push(c)
+    comp.cur_stk += delta
+    if comp.cur_stk > comp.max_stk { comp.max_stk = comp.cur_stk }
+    << pc
+}
+
+fn js_bc_patch_jmp(chunk $&JsBcChunk, pc int, target int) {
+    if pc < 0 || pc >= chunk.op.len { << }
+    op := chunk.op[pc]
+    if op == BC_LT_LL_JMP_F || op == BC_LT_LN_JMP_F || op == BC_LE_LN_JMP_F {
+        chunk.c[pc] = target
+    } else {
+        chunk.a[pc] = target
+    }
+}
+
+fn js_bc_add_name(chunk $&JsBcChunk, s &string) int {
+    for i in 0:chunk.names.len {
+        if chunk.names[i] == *s { << i }
+    }
+    idx := chunk.names.len
+    chunk.names.push(*s + "")
+    << idx
+}
+
+fn js_bc_add_const(chunk $&JsBcChunk, v JsVal) int {
+    if v.kind == JS_NUM {
+        for i in 0:chunk.consts.len {
+            if chunk.consts[i].kind == JS_NUM && chunk.consts[i].n == v.n {
+                if v.n != 0.0 || math.signbit(chunk.consts[i].n) == math.signbit(v.n) {
+                    << i
+                }
+            }
+        }
+    } else if v.kind == JS_STR {
+        for i in 0:chunk.consts.len {
+            if chunk.consts[i].kind == JS_STR && chunk.consts[i].s == v.s { << i }
+        }
+    }
+    idx := chunk.consts.len
+    chunk.consts.push(v)
+    << idx
+}
+
+fn js_bc_new_ic(comp $&BcCompiler, key string) int {
+    id := comp.ic_base + comp.ic_keys.len
+    comp.ic_keys.push(key)
+    << id
+}
+
+fn js_bc_scope_find(sc &BcScope, name &string) int {
+    for i in 0:sc.names.len {
+        if sc.names[i] == *name { << i }
+    }
+    << -1
+}
+
+fn js_bc_resolve_local(comp &BcCompiler, name &string, out_slot $&int, out_kind $&int, out_tdz $&bool) bool {
+    $si := comp.scope_depth - 1
+    while si >= 0 {
+        sc_idx := comp.scope_stk[si]
+        idx := js_bc_scope_find(&comp.scopes[sc_idx], name)
+        if idx >= 0 {
+            *out_slot = comp.scopes[sc_idx].slots[idx]
+            *out_kind = comp.scopes[sc_idx].kinds[idx]
+            *out_tdz = comp.scopes[sc_idx].needs_tdz[idx]
+            << true
+        }
+        si -= 1
+    }
+    << false
+}
+
+fn js_bc_push_scope(comp $&BcCompiler) {
+    id := comp.scopes.len
+    comp.scopes.push(BcScope{names: []string{}, slots: []int{}, kinds: []int{}, needs_tdz: []bool{}})
+    if comp.scope_depth < comp.scope_stk.len {
+        comp.scope_stk[comp.scope_depth] = id
+    } else {
+        comp.scope_stk.push(id)
+    }
+    comp.scope_depth += 1
+}
+
+fn js_bc_pop_scope(comp $&BcCompiler) {
+    if comp.scope_depth > 1 {
+        comp.scope_depth -= 1
+    }
+}
+
+fn js_bc_push_loop(comp $&BcCompiler, lbl string, is_sw bool) int {
+    id := comp.loops.len
+    comp.loops.push(BcLoop{label: lbl, is_switch: is_sw, break_patches: []int{}, cont_patches: []int{}})
+    if comp.loop_depth < comp.loop_stk.len {
+        comp.loop_stk[comp.loop_depth] = id
+    } else {
+        comp.loop_stk.push(id)
+    }
+    comp.loop_depth += 1
+    << id
+}
+
+fn js_bc_pop_loop(comp $&BcCompiler) {
+    if comp.loop_depth > 0 {
+        comp.loop_depth -= 1
+    }
+}
+
+fn js_bc_alloc_lex_in_top(comp $&BcCompiler, name string, is_const bool) bool {
+    top_sc := comp.scope_stk[comp.scope_depth - 1]
+    if js_bc_scope_find(&comp.scopes[top_sc], &name) >= 0 {
+        << false
+    }
+    if comp.scope_depth == 2 {
+        fn_sc := comp.scope_stk[0]
+        if js_bc_scope_find(&comp.scopes[fn_sc], &name) >= 0 {
+            << false
+        }
+    }
+    sl := comp.num_locals
+    comp.num_locals += 1
+    comp.scopes[top_sc].names.push(name)
+    comp.scopes[top_sc].slots.push(sl)
+    comp.scopes[top_sc].kinds.push(hcore.aq_sel_i(is_const, BC_VAR_CONST, BC_VAR_LET))
+    comp.scopes[top_sc].needs_tdz.push(true)
+    << true
+}
+
+fn js_bc_prebind_block_lex(comp $&BcCompiler, chunk $&JsBcChunk, ast &JsAst, nid int) bool {
+    if nid < 0 || nid >= ast.nodes.len { << true }
+    nd := &ast.nodes[nid]
+    k := nd.kind
+    first_slot := comp.num_locals
+    $tdz_cnt := 0
+    if k == JSN_BLOCK || k == JSN_PROG {
+        for i in 0:nd.kids.len {
+            cid := nd.kids[i]
+            if cid >= 0 && cid < ast.nodes.len && ast.nodes[cid].kind == JSN_VAR && ast.nodes[cid].flag != 2 {
+                cnd := &ast.nodes[cid]
+                is_c := cnd.flag == 1
+                for ni in 0:cnd.names.len {
+                    if !js_bc_alloc_lex_in_top(comp, cnd.names[ni] + "", is_c) { << false }
+                    tdz_cnt += 1
+                }
+            }
+        }
+    } else if k == JSN_VAR && nd.flag != 2 {
+        is_c := nd.flag == 1
+        for ni in 0:nd.names.len {
+            if !js_bc_alloc_lex_in_top(comp, nd.names[ni] + "", is_c) { << false }
+            tdz_cnt += 1
+        }
+    }
+    if tdz_cnt > 0 {
+        _ := js_bc_emit(comp, chunk, BC_SET_TDZ, first_slot, tdz_cnt, 0, 0)
+    }
+    << true
+}
+
+fn js_bc_small_int(ast &JsAst, nid int, out_v $&int) bool {
+    if nid < 0 || nid >= ast.nodes.len { << false }
+    nd := &ast.nodes[nid]
+    if nd.kind == JSN_NUM {
+        iv := int(nd.num)
+        if f64(iv) == nd.num && iv >= -32768 && iv <= 32767 && (nd.num != 0.0 || !math.signbit(nd.num)) {
+            *out_v = iv
+            << true
+        }
+    } else if nd.kind == JSN_UNARY && nd.text == "-" && nd.kids.len > 0 {
+        k0 := nd.kids[0]
+        if k0 >= 0 && k0 < ast.nodes.len && ast.nodes[k0].kind == JSN_NUM {
+            nv := -ast.nodes[k0].num
+            iv := int(nv)
+            if f64(iv) == nv && iv >= -32768 && iv <= 32767 && nv != 0.0 {
+                *out_v = iv
+                << true
+            }
+        }
+    }
+    << false
+}
+
+fn js_bc_safe_local_ident(comp &BcCompiler, ast &JsAst, nid int, out_slot $&int) bool {
+    if nid < 0 || nid >= ast.nodes.len { << false }
+    if ast.nodes[nid].kind != JSN_IDENT { << false }
+    $sl := -1
+    $kd := 0
+    $tdz := false
+    if js_bc_resolve_local(comp, &ast.nodes[nid].text, $&sl, $&kd, $&tdz) && !tdz {
+        *out_slot = sl
+        << true
+    }
+    << false
+}
+
+fn js_bc_bin_opcode(op &string) int {
+    if *op == "+" { << BC_ADD }
+    if *op == "-" { << BC_SUB }
+    if *op == "*" { << BC_MUL }
+    if *op == "/" { << BC_DIV }
+    if *op == "%" { << BC_MOD }
+    if *op == "**" { << BC_POW }
+    if *op == "|" { << BC_BIT_OR }
+    if *op == "^" { << BC_BIT_XOR }
+    if *op == "&" { << BC_BIT_AND }
+    if *op == "<<" { << BC_SHL }
+    if *op == ">>" { << BC_SHR }
+    if *op == ">>>" { << BC_USHR }
+    if *op == "<" { << BC_LT }
+    if *op == "<=" { << BC_LE }
+    if *op == ">" { << BC_GT }
+    if *op == ">=" { << BC_GE }
+    if *op == "==" { << BC_EQ }
+    if *op == "!=" { << BC_NE }
+    if *op == "===" { << BC_SEQ }
+    if *op == "!==" { << BC_SNE }
+    if *op == "in" { << BC_IN }
+    if *op == "instanceof" { << BC_INSTANCEOF }
+    << -1
+}
+
+fn js_bc_compound_bin_opcode(op &string) int {
+    if *op == "+=" { << BC_ADD }
+    if *op == "-=" { << BC_SUB }
+    if *op == "*=" { << BC_MUL }
+    if *op == "/=" { << BC_DIV }
+    if *op == "%=" { << BC_MOD }
+    if *op == "**=" { << BC_POW }
+    if *op == "|=" { << BC_BIT_OR }
+    if *op == "^=" { << BC_BIT_XOR }
+    if *op == "&=" { << BC_BIT_AND }
+    if *op == "<<=" { << BC_SHL }
+    if *op == ">>=" { << BC_SHR }
+    if *op == ">>>=" { << BC_USHR }
+    << -1
+}
+
+fn js_bc_emit_get_ident(comp $&BcCompiler, chunk $&JsBcChunk, name &string) {
+    $sl := -1
+    $kd := 0
+    $tdz := false
+    if js_bc_resolve_local(comp, name, $&sl, $&kd, $&tdz) {
+        if tdz {
+            nidx := js_bc_add_name(chunk, name)
+            _ := js_bc_emit(comp, chunk, BC_GET_LOCAL, sl, nidx, 0, 1)
+        } else {
+            _ := js_bc_emit(comp, chunk, BC_GET_LOCAL_SAFE, sl, 0, 0, 1)
+        }
+        <<
+    }
+    nidx := js_bc_add_name(chunk, name)
+    ic_id := js_bc_new_ic(comp, *name + "")
+    _ := js_bc_emit(comp, chunk, BC_GET_GLOBAL, nidx, ic_id, 0, 1)
+}
+
+fn js_bc_emit_set_ident_keep(comp $&BcCompiler, chunk $&JsBcChunk, name &string) {
+    $sl := -1
+    $kd := 0
+    $tdz := false
+    if js_bc_resolve_local(comp, name, $&sl, $&kd, $&tdz) {
+        if kd == BC_VAR_CONST {
+            nidx := js_bc_add_name(chunk, name)
+            _ := js_bc_emit(comp, chunk, BC_THROW_CONST, nidx, 0, 0, 0)
+            <<
+        }
+        if kd == BC_VAR_SELF_RO {
+            if comp.is_strict {
+                nidx := js_bc_add_name(chunk, name)
+                _ := js_bc_emit(comp, chunk, BC_THROW_CONST, nidx, 0, 0, 0)
+            } else {
+                _ := js_bc_emit(comp, chunk, BC_SLOPPY_RO_KEEP, 0, 0, 0, 0)
+            }
+            <<
+        }
+        if tdz {
+            nidx := js_bc_add_name(chunk, name)
+            _ := js_bc_emit(comp, chunk, BC_SET_LOCAL, sl, nidx, 1, 0)
+        } else {
+            _ := js_bc_emit(comp, chunk, BC_SET_LOCAL, sl, 0, 0, 0)
+        }
+        <<
+    }
+    nidx := js_bc_add_name(chunk, name)
+    ic_id := js_bc_new_ic(comp, *name + "")
+    _ := js_bc_emit(comp, chunk, BC_SET_GLOBAL, nidx, ic_id, hcore.aq_sel_i(comp.is_strict, 1, 0), 0)
+}
+
+fn js_bc_emit_cond_jmp_false(comp $&BcCompiler, chunk $&JsBcChunk, ast &JsAst, nid int) int {
+    if nid >= 0 && nid < ast.nodes.len && ast.nodes[nid].kind == JSN_BIN {
+        op := &ast.nodes[nid].text
+        l_id := ast.nodes[nid].kids[0]
+        r_id := ast.nodes[nid].kids[1]
+        $sl1 := -1
+        $sl2 := -1
+        $imm := 0
+        if *op == "<" {
+            if js_bc_safe_local_ident(comp, ast, l_id, $&sl1) {
+                if js_bc_safe_local_ident(comp, ast, r_id, $&sl2) {
+                    << js_bc_emit(comp, chunk, BC_LT_LL_JMP_F, sl1, sl2, -1, 0)
+                }
+                if js_bc_small_int(ast, r_id, $&imm) {
+                    << js_bc_emit(comp, chunk, BC_LT_LN_JMP_F, sl1, imm, -1, 0)
+                }
+            }
+        } else if *op == "<=" {
+            if js_bc_safe_local_ident(comp, ast, l_id, $&sl1) && js_bc_small_int(ast, r_id, $&imm) {
+                << js_bc_emit(comp, chunk, BC_LE_LN_JMP_F, sl1, imm, -1, 0)
+            }
+        }
+    }
+    js_bc_compile_expr(comp, chunk, ast, nid)
+    << js_bc_emit(comp, chunk, BC_JMP_F, -1, 0, 0, -1)
+}
+
+fn js_bc_compile_expr(comp $&BcCompiler, chunk $&JsBcChunk, ast &JsAst, nid int) {
+    if !comp.has_ok { << }
+    if nid < 0 || nid >= ast.nodes.len {
+        _ := js_bc_emit(comp, chunk, BC_PUSH_UNDEF, 0, 0, 0, 1)
+        <<
+    }
+    nd := &ast.nodes[nid]
+    k := nd.kind
+    if k == JSN_EMPTY || k == JSN_UNDEF {
+        _ := js_bc_emit(comp, chunk, BC_PUSH_UNDEF, 0, 0, 0, 1)
+        <<
+    }
+    if k == JSN_NULL {
+        _ := js_bc_emit(comp, chunk, BC_PUSH_NULL, 0, 0, 0, 1)
+        <<
+    }
+    if k == JSN_BOOL {
+        _ := js_bc_emit(comp, chunk, hcore.aq_sel_i(nd.flag != 0, BC_PUSH_TRUE, BC_PUSH_FALSE), 0, 0, 0, 1)
+        <<
+    }
+    if k == JSN_NUM {
+        $iv := 0
+        if js_bc_small_int(ast, nid, $&iv) {
+            _ := js_bc_emit(comp, chunk, BC_PUSH_INT, iv, 0, 0, 1)
+        } else {
+            ci := js_bc_add_const(chunk, jv_num(nd.num))
+            _ := js_bc_emit(comp, chunk, BC_PUSH_CONST, ci, 0, 0, 1)
+        }
+        <<
+    }
+    if k == JSN_STR {
+        ci := js_bc_add_const(chunk, jv_str(nd.text + ""))
+        _ := js_bc_emit(comp, chunk, BC_PUSH_CONST, ci, 0, 0, 1)
+        <<
+    }
+    if k == JSN_BIGINT {
+        ci := js_bc_add_const(chunk, jv_bigint(js_bi_from_literal(&nd.text)))
+        _ := js_bc_emit(comp, chunk, BC_PUSH_CONST, ci, 0, 0, 1)
+        <<
+    }
+    if k == JSN_REGEX {
+        pci := js_bc_add_const(chunk, jv_str(nd.text + ""))
+        fci := js_bc_add_const(chunk, jv_str(nd.extra + ""))
+        _ := js_bc_emit(comp, chunk, BC_NEW_REGEX, pci, fci, 0, 1)
+        <<
+    }
+    if k == JSN_THIS {
+        _ := js_bc_emit(comp, chunk, BC_GET_THIS, comp.this_slot, 0, 0, 1)
+        <<
+    }
+    if k == JSN_IDENT {
+        js_bc_emit_get_ident(comp, chunk, &nd.text)
+        <<
+    }
+    if k == JSN_SEQ {
+        nk := nd.kids.len
+        if nk == 0 {
+            _ := js_bc_emit(comp, chunk, BC_PUSH_UNDEF, 0, 0, 0, 1)
+            <<
+        }
+        for i in 0:nk {
+            js_bc_compile_expr(comp, chunk, ast, nd.kids[i])
+            if i + 1 < nk { _ := js_bc_emit(comp, chunk, BC_POP, 0, 0, 0, -1) }
+        }
+        <<
+    }
+    if k == JSN_TERN {
+        jf := js_bc_emit_cond_jmp_false(comp, chunk, ast, nd.kids[0])
+        stk_before := comp.cur_stk
+        js_bc_compile_expr(comp, chunk, ast, nd.kids[1])
+        je := js_bc_emit(comp, chunk, BC_JMP, -1, 0, 0, 0)
+        js_bc_patch_jmp(chunk, jf, chunk.op.len)
+        comp.cur_stk = stk_before
+        js_bc_compile_expr(comp, chunk, ast, nd.kids[2])
+        chunk.a[je] = chunk.op.len
+        <<
+    }
+    if k == JSN_BIN {
+        op := &nd.text
+        l_id := nd.kids[0]
+        r_id := nd.kids[1]
+        if *op == "&&" || *op == "||" || *op == "??" {
+            js_bc_compile_expr(comp, chunk, ast, l_id)
+            j_op := hcore.aq_sel_i(*op == "&&", BC_JMP_F_KEEP, hcore.aq_sel_i(*op == "||", BC_JMP_T_KEEP, BC_JMP_NULLISH_KEEP))
+            jp := js_bc_emit(comp, chunk, j_op, -1, 0, 0, 0)
+            _ := js_bc_emit(comp, chunk, BC_POP, 0, 0, 0, -1)
+            js_bc_compile_expr(comp, chunk, ast, r_id)
+            chunk.a[jp] = chunk.op.len
+            <<
+        }
+        $sl1 := -1
+        $sl2 := -1
+        $imm := 0
+        if *op == "+" && js_bc_safe_local_ident(comp, ast, l_id, $&sl1) && js_bc_safe_local_ident(comp, ast, r_id, $&sl2) {
+            _ := js_bc_emit(comp, chunk, BC_ADD_LL, sl1, sl2, 0, 1)
+            <<
+        }
+        if *op == "-" && js_bc_safe_local_ident(comp, ast, l_id, $&sl1) && js_bc_small_int(ast, r_id, $&imm) {
+            _ := js_bc_emit(comp, chunk, BC_SUB_LN, sl1, imm, 0, 1)
+            <<
+        }
+        bop := js_bc_bin_opcode(op)
+        if bop < 0 {
+            comp.has_ok = false
+            <<
+        }
+        js_bc_compile_expr(comp, chunk, ast, l_id)
+        js_bc_compile_expr(comp, chunk, ast, r_id)
+        _ := js_bc_emit(comp, chunk, bop, 0, 0, 0, -1)
+        <<
+    }
+    if k == JSN_UNARY {
+        op := &nd.text
+        arg_id := nd.kids[0]
+        is_post := nd.flag != 0
+        if *op == "++" || *op == "--" {
+            delta := hcore.aq_sel_i(*op == "++", 1, -1)
+            if arg_id >= 0 && arg_id < ast.nodes.len && ast.nodes[arg_id].kind == JSN_IDENT {
+                vname := &ast.nodes[arg_id].text
+                $sl := -1
+                $kd := 0
+                $tdz := false
+                if js_bc_resolve_local(comp, vname, $&sl, $&kd, $&tdz) {
+                    if kd == BC_VAR_CONST || (kd == BC_VAR_SELF_RO && comp.is_strict) {
+                        nidx := js_bc_add_name(chunk, vname)
+                        _ := js_bc_emit(comp, chunk, BC_THROW_CONST, nidx, 0, 0, 1)
+                        <<
+                    }
+                    if kd == BC_VAR_SELF_RO {
+                        _ := js_bc_emit(comp, chunk, BC_GET_LOCAL_SAFE, sl, 0, 0, 1)
+                        _ := js_bc_emit(comp, chunk, BC_POS, 0, 0, 0, 0)
+                        <<
+                    }
+                    if !tdz {
+                        _ := js_bc_emit(comp, chunk, BC_INC_LOCAL, sl, delta, hcore.aq_sel_i(is_post, 2, 1), 1)
+                        <<
+                    }
+                }
+                js_bc_emit_get_ident(comp, chunk, vname)
+                if is_post {
+                    _ := js_bc_emit(comp, chunk, BC_POS, 0, 0, 0, 0)
+                    _ := js_bc_emit(comp, chunk, BC_DUP, 0, 0, 0, 1)
+                    _ := js_bc_emit(comp, chunk, BC_PUSH_INT, delta, 0, 0, 1)
+                    _ := js_bc_emit(comp, chunk, BC_ADD, 0, 0, 0, -1)
+                    js_bc_emit_set_ident_keep(comp, chunk, vname)
+                    _ := js_bc_emit(comp, chunk, BC_POP, 0, 0, 0, -1)
+                } else {
+                    _ := js_bc_emit(comp, chunk, BC_PUSH_INT, delta, 0, 0, 1)
+                    _ := js_bc_emit(comp, chunk, BC_ADD, 0, 0, 0, -1)
+                    js_bc_emit_set_ident_keep(comp, chunk, vname)
+                }
+                <<
+            }
+            if arg_id >= 0 && arg_id < ast.nodes.len && ast.nodes[arg_id].kind == JSN_MEMBER {
+                if is_post {
+                    comp.has_ok = false
+                    <<
+                }
+                mnd := &ast.nodes[arg_id]
+                js_bc_compile_expr(comp, chunk, ast, mnd.kids[0])
+                is_comp := (mnd.flag & 1) != 0
+                strict_f := hcore.aq_sel_i(comp.is_strict, 1, 0)
+                if is_comp {
+                    js_bc_compile_expr(comp, chunk, ast, mnd.kids[1])
+                    _ := js_bc_emit(comp, chunk, BC_DUP, 1, 0, 0, 1)
+                    _ := js_bc_emit(comp, chunk, BC_DUP, 1, 0, 0, 1)
+                    _ := js_bc_emit(comp, chunk, BC_GET_ELEM, 0, 0, 0, -1)
+                    _ := js_bc_emit(comp, chunk, BC_POS, 0, 0, 0, 0)
+                    _ := js_bc_emit(comp, chunk, BC_PUSH_INT, delta, 0, 0, 1)
+                    _ := js_bc_emit(comp, chunk, BC_ADD, 0, 0, 0, -1)
+                    _ := js_bc_emit(comp, chunk, BC_SET_ELEM, strict_f, 0, 0, -2)
+                } else {
+                    nidx := js_bc_add_name(chunk, &mnd.text)
+                    ic_g := js_bc_new_ic(comp, mnd.text + "")
+                    ic_s := js_bc_new_ic(comp, mnd.text + "")
+                    _ := js_bc_emit(comp, chunk, BC_DUP, 0, 0, 0, 1)
+                    _ := js_bc_emit(comp, chunk, BC_GET_PROP, nidx, ic_g, 0, 0)
+                    _ := js_bc_emit(comp, chunk, BC_POS, 0, 0, 0, 0)
+                    _ := js_bc_emit(comp, chunk, BC_PUSH_INT, delta, 0, 0, 1)
+                    _ := js_bc_emit(comp, chunk, BC_ADD, 0, 0, 0, -1)
+                    _ := js_bc_emit(comp, chunk, BC_SET_PROP, nidx, ic_s, strict_f, -1)
+                }
+                <<
+            }
+            comp.has_ok = false
+            <<
+        }
+        if *op == "delete" {
+            if arg_id >= 0 && arg_id < ast.nodes.len && ast.nodes[arg_id].kind == JSN_MEMBER {
+                mnd := &ast.nodes[arg_id]
+                js_bc_compile_expr(comp, chunk, ast, mnd.kids[0])
+                if (mnd.flag & 1) != 0 {
+                    js_bc_compile_expr(comp, chunk, ast, mnd.kids[1])
+                } else {
+                    ci := js_bc_add_const(chunk, jv_str(mnd.text + ""))
+                    _ := js_bc_emit(comp, chunk, BC_PUSH_CONST, ci, 0, 0, 1)
+                }
+                _ := js_bc_emit(comp, chunk, BC_DELETE_PROP, hcore.aq_sel_i(comp.is_strict, 1, 0), 0, 0, -1)
+                <<
+            }
+            comp.has_ok = false
+            <<
+        }
+        if *op == "typeof" && arg_id >= 0 && arg_id < ast.nodes.len && ast.nodes[arg_id].kind == JSN_IDENT {
+            $sl := -1
+            $kd := 0
+            $tdz := false
+            if !js_bc_resolve_local(comp, &ast.nodes[arg_id].text, $&sl, $&kd, $&tdz) {
+                nidx := js_bc_add_name(chunk, &ast.nodes[arg_id].text)
+                _ := js_bc_emit(comp, chunk, BC_TYPEOF_GLOBAL, nidx, 0, 0, 1)
+                <<
+            }
+        }
+        js_bc_compile_expr(comp, chunk, ast, arg_id)
+        if *op == "!" { _ := js_bc_emit(comp, chunk, BC_NOT, 0, 0, 0, 0) }
+        else if *op == "-" { _ := js_bc_emit(comp, chunk, BC_NEG, 0, 0, 0, 0) }
+        else if *op == "+" { _ := js_bc_emit(comp, chunk, BC_POS, 0, 0, 0, 0) }
+        else if *op == "~" { _ := js_bc_emit(comp, chunk, BC_BIT_NOT, 0, 0, 0, 0) }
+        else if *op == "typeof" { _ := js_bc_emit(comp, chunk, BC_TYPEOF, 0, 0, 0, 0) }
+        else if *op == "void" { _ := js_bc_emit(comp, chunk, BC_VOID, 0, 0, 0, 0) }
+        else { comp.has_ok = false }
+        <<
+    }
+    if k == JSN_ASSIGN {
+        op := &nd.text
+        lhs_id := nd.kids[0]
+        rhs_id := nd.kids[1]
+        if lhs_id >= 0 && lhs_id < ast.nodes.len && ast.nodes[lhs_id].kind == JSN_IDENT {
+            vname := &ast.nodes[lhs_id].text
+            if *op == "=" {
+                js_bc_compile_expr(comp, chunk, ast, rhs_id)
+                js_bc_emit_set_ident_keep(comp, chunk, vname)
+            } else {
+                cb := js_bc_compound_bin_opcode(op)
+                if cb < 0 {
+                    comp.has_ok = false
+                    <<
+                }
+                js_bc_emit_get_ident(comp, chunk, vname)
+                js_bc_compile_expr(comp, chunk, ast, rhs_id)
+                _ := js_bc_emit(comp, chunk, cb, 0, 0, 0, -1)
+                js_bc_emit_set_ident_keep(comp, chunk, vname)
+            }
+            <<
+        }
+        if lhs_id >= 0 && lhs_id < ast.nodes.len && ast.nodes[lhs_id].kind == JSN_MEMBER {
+            mnd := &ast.nodes[lhs_id]
+            is_comp := (mnd.flag & 1) != 0
+            strict_f := hcore.aq_sel_i(comp.is_strict, 1, 0)
+            js_bc_compile_expr(comp, chunk, ast, mnd.kids[0])
+            if is_comp {
+                js_bc_compile_expr(comp, chunk, ast, mnd.kids[1])
+                if *op != "=" {
+                    cb := js_bc_compound_bin_opcode(op)
+                    if cb < 0 {
+                        comp.has_ok = false
+                        <<
+                    }
+                    _ := js_bc_emit(comp, chunk, BC_DUP, 1, 0, 0, 1)
+                    _ := js_bc_emit(comp, chunk, BC_DUP, 1, 0, 0, 1)
+                    _ := js_bc_emit(comp, chunk, BC_GET_ELEM, 0, 0, 0, -1)
+                    js_bc_compile_expr(comp, chunk, ast, rhs_id)
+                    _ := js_bc_emit(comp, chunk, cb, 0, 0, 0, -1)
+                } else {
+                    js_bc_compile_expr(comp, chunk, ast, rhs_id)
+                }
+                _ := js_bc_emit(comp, chunk, BC_SET_ELEM, strict_f, 0, 0, -2)
+            } else {
+                nidx := js_bc_add_name(chunk, &mnd.text)
+                ic_s := js_bc_new_ic(comp, mnd.text + "")
+                if *op != "=" {
+                    cb := js_bc_compound_bin_opcode(op)
+                    if cb < 0 {
+                        comp.has_ok = false
+                        <<
+                    }
+                    ic_g := js_bc_new_ic(comp, mnd.text + "")
+                    _ := js_bc_emit(comp, chunk, BC_DUP, 0, 0, 0, 1)
+                    _ := js_bc_emit(comp, chunk, BC_GET_PROP, nidx, ic_g, 0, 0)
+                    js_bc_compile_expr(comp, chunk, ast, rhs_id)
+                    _ := js_bc_emit(comp, chunk, cb, 0, 0, 0, -1)
+                } else {
+                    js_bc_compile_expr(comp, chunk, ast, rhs_id)
+                }
+                _ := js_bc_emit(comp, chunk, BC_SET_PROP, nidx, ic_s, strict_f, -1)
+            }
+            <<
+        }
+        comp.has_ok = false
+        <<
+    }
+    if k == JSN_MEMBER {
+        js_bc_compile_expr(comp, chunk, ast, nd.kids[0])
+        if (nd.flag & 1) != 0 {
+            js_bc_compile_expr(comp, chunk, ast, nd.kids[1])
+            _ := js_bc_emit(comp, chunk, BC_GET_ELEM, 0, 0, 0, -1)
+        } else {
+            nidx := js_bc_add_name(chunk, &nd.text)
+            ic_id := js_bc_new_ic(comp, nd.text + "")
+            _ := js_bc_emit(comp, chunk, BC_GET_PROP, nidx, ic_id, 0, 0)
+        }
+        <<
+    }
+    if k == JSN_ARR {
+        nk := nd.kids.len
+        for i in 0:nk {
+            js_bc_compile_expr(comp, chunk, ast, nd.kids[i])
+        }
+        _ := js_bc_emit(comp, chunk, BC_NEW_ARR, nk, 0, 0, 1 - nk)
+        <<
+    }
+    if k == JSN_OBJ {
+        nk := nd.kids.len
+        for i in 0:nk {
+            ci := js_bc_add_const(chunk, jv_str(nd.names[i] + ""))
+            _ := js_bc_emit(comp, chunk, BC_PUSH_CONST, ci, 0, 0, 1)
+            js_bc_compile_expr(comp, chunk, ast, nd.kids[i])
+        }
+        _ := js_bc_emit(comp, chunk, BC_NEW_OBJ, nk, 0, 0, 1 - 2 * nk)
+        <<
+    }
+    if k == JSN_CALL {
+        callee_id := nd.kids[0]
+        is_new := (nd.flag & 1) != 0
+        argc := nd.kids.len - 1
+        if !is_new && callee_id >= 0 && callee_id < ast.nodes.len && ast.nodes[callee_id].kind == JSN_MEMBER {
+            mnd := &ast.nodes[callee_id]
+            js_bc_compile_expr(comp, chunk, ast, mnd.kids[0])
+            if (mnd.flag & 1) != 0 {
+                js_bc_compile_expr(comp, chunk, ast, mnd.kids[1])
+                for i in 1:nd.kids.len {
+                    js_bc_compile_expr(comp, chunk, ast, nd.kids[i])
+                }
+                _ := js_bc_emit(comp, chunk, BC_CALL_ELEM_METHOD, argc, 0, 0, -(1 + argc))
+            } else {
+                for i in 1:nd.kids.len {
+                    js_bc_compile_expr(comp, chunk, ast, nd.kids[i])
+                }
+                nidx := js_bc_add_name(chunk, &mnd.text)
+                ic_id := js_bc_new_ic(comp, mnd.text + "")
+                _ := js_bc_emit(comp, chunk, BC_CALL_METHOD, argc, nidx, ic_id, -argc)
+            }
+            <<
+        }
+        js_bc_compile_expr(comp, chunk, ast, callee_id)
+        for i in 1:nd.kids.len {
+            js_bc_compile_expr(comp, chunk, ast, nd.kids[i])
+        }
+        _ := js_bc_emit(comp, chunk, hcore.aq_sel_i(is_new, BC_NEW, BC_CALL), argc, 0, 0, -argc)
+        <<
+    }
+    comp.has_ok = false
+}
+
+fn js_bc_compile_stmt_expr(comp $&BcCompiler, chunk $&JsBcChunk, ast &JsAst, expr_id int) {
+    if expr_id >= 0 && expr_id < ast.nodes.len {
+        nd := &ast.nodes[expr_id]
+        if nd.kind == JSN_UNARY && (nd.text == "++" || nd.text == "--") {
+            arg_id := nd.kids[0]
+            if arg_id >= 0 && arg_id < ast.nodes.len && ast.nodes[arg_id].kind == JSN_IDENT {
+                $sl := -1
+                $kd := 0
+                $tdz := false
+                if js_bc_resolve_local(comp, &ast.nodes[arg_id].text, $&sl, $&kd, $&tdz) && !tdz && kd != BC_VAR_CONST && kd != BC_VAR_SELF_RO {
+                    delta := hcore.aq_sel_i(nd.text == "++", 1, -1)
+                    _ := js_bc_emit(comp, chunk, BC_INC_LOCAL, sl, delta, 0, 0)
+                    <<
+                }
+            }
+        }
+        if nd.kind == JSN_ASSIGN && (nd.text == "+=" || nd.text == "=") && nd.kids.len >= 2 {
+            lhs_id := nd.kids[0]
+            rhs_id := nd.kids[1]
+            $dst_sl := -1
+            if js_bc_safe_local_ident(comp, ast, lhs_id, $&dst_sl) {
+                $d_sl := -1
+                $d_kd := 0
+                $d_tdz := false
+                if js_bc_resolve_local(comp, &ast.nodes[lhs_id].text, $&d_sl, $&d_kd, $&d_tdz) && d_kd != BC_VAR_CONST && d_kd != BC_VAR_SELF_RO {
+                    if nd.text == "+=" {
+                        $src_sl := -1
+                        $imm := 0
+                        if js_bc_safe_local_ident(comp, ast, rhs_id, $&src_sl) {
+                            _ := js_bc_emit(comp, chunk, BC_ADD_LOCAL_LOCAL, dst_sl, src_sl, 0, 0)
+                            <<
+                        }
+                        if js_bc_small_int(ast, rhs_id, $&imm) {
+                            _ := js_bc_emit(comp, chunk, BC_ADD_LOCAL_INT, dst_sl, imm, 0, 0)
+                            <<
+                        }
+                    } else if nd.text == "=" {
+                        if rhs_id >= 0 && rhs_id < ast.nodes.len && ast.nodes[rhs_id].kind == JSN_BIN && ast.nodes[rhs_id].text == "+" {
+                            b0 := ast.nodes[rhs_id].kids[0]
+                            b1 := ast.nodes[rhs_id].kids[1]
+                            $b0_sl := -1
+                            $src_sl := -1
+                            $imm := 0
+                            if js_bc_safe_local_ident(comp, ast, b0, $&b0_sl) && b0_sl == dst_sl {
+                                if js_bc_safe_local_ident(comp, ast, b1, $&src_sl) {
+                                    _ := js_bc_emit(comp, chunk, BC_ADD_LOCAL_LOCAL, dst_sl, src_sl, 0, 0)
+                                    <<
+                                }
+                                if js_bc_small_int(ast, b1, $&imm) {
+                                    _ := js_bc_emit(comp, chunk, BC_ADD_LOCAL_INT, dst_sl, imm, 0, 0)
+                                    <<
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if nd.kind == JSN_ASSIGN && nd.text == "=" && nd.kids.len >= 2 {
+            lhs_id := nd.kids[0]
+            if lhs_id >= 0 && lhs_id < ast.nodes.len && ast.nodes[lhs_id].kind == JSN_MEMBER {
+                mnd := &ast.nodes[lhs_id]
+                strict_f := hcore.aq_sel_i(comp.is_strict, 1, 0)
+                js_bc_compile_expr(comp, chunk, ast, mnd.kids[0])
+                if (mnd.flag & 1) != 0 {
+                    js_bc_compile_expr(comp, chunk, ast, mnd.kids[1])
+                    js_bc_compile_expr(comp, chunk, ast, nd.kids[1])
+                    _ := js_bc_emit(comp, chunk, BC_SET_ELEM, strict_f, 1, 0, -3)
+                } else {
+                    nidx := js_bc_add_name(chunk, &mnd.text)
+                    ic_s := js_bc_new_ic(comp, mnd.text + "")
+                    js_bc_compile_expr(comp, chunk, ast, nd.kids[1])
+                    _ := js_bc_emit(comp, chunk, BC_SET_PROP, nidx, ic_s, strict_f | 2, -2)
+                }
+                <<
+            }
+        }
+    }
+    js_bc_compile_expr(comp, chunk, ast, expr_id)
+    _ := js_bc_emit(comp, chunk, BC_POP, 0, 0, 0, -1)
+}
+
+fn js_bc_compile_stmt(comp $&BcCompiler, chunk $&JsBcChunk, ast &JsAst, nid int, is_fn_body bool, pending_lbl string) {
+    if !comp.has_ok { << }
+    if nid < 0 || nid >= ast.nodes.len { << }
+    nd := &ast.nodes[nid]
+    k := nd.kind
+    if k == JSN_EMPTY { << }
+    if k == JSN_PROG || k == JSN_BLOCK {
+        entered := !is_fn_body && k == JSN_BLOCK
+        if entered { js_bc_push_scope(comp) }
+        if !js_bc_prebind_block_lex(comp, chunk, ast, nid) {
+            comp.has_ok = false
+            if entered { js_bc_pop_scope(comp) }
+            <<
+        }
+        for i in 0:nd.kids.len {
+            js_bc_compile_stmt(comp, chunk, ast, nd.kids[i], false, "")
+            if !comp.has_ok { <- }
+        }
+        if entered { js_bc_pop_scope(comp) }
+        <<
+    }
+    if k == JSN_EXPR_STMT {
+        if nd.kids.len >= 1 {
+            js_bc_compile_stmt_expr(comp, chunk, ast, nd.kids[0])
+        }
+        <<
+    }
+    if k == JSN_VAR {
+        is_var := nd.flag == 2
+        for i in 0:nd.names.len {
+            vname := nd.names[i] + ""
+            init_id := nd.kids[i]
+            if is_var {
+                if init_id >= 0 {
+                    js_bc_compile_expr(comp, chunk, ast, init_id)
+                    js_bc_emit_set_ident_keep(comp, chunk, &vname)
+                    _ := js_bc_emit(comp, chunk, BC_POP, 0, 0, 0, -1)
+                }
+            } else {
+                top_sc := comp.scope_stk[comp.scope_depth - 1]
+                idx := js_bc_scope_find(&comp.scopes[top_sc], &vname)
+                if idx < 0 {
+                    comp.has_ok = false
+                    <<
+                }
+                sl := comp.scopes[top_sc].slots[idx]
+                if init_id >= 0 {
+                    js_bc_compile_expr(comp, chunk, ast, init_id)
+                } else {
+                    _ := js_bc_emit(comp, chunk, BC_PUSH_UNDEF, 0, 0, 0, 1)
+                }
+                _ := js_bc_emit(comp, chunk, BC_INIT_LOCAL_POP, sl, 0, 0, -1)
+                comp.scopes[top_sc].needs_tdz[idx] = false
+            }
+        }
+        <<
+    }
+    if k == JSN_IF {
+        jf := js_bc_emit_cond_jmp_false(comp, chunk, ast, nd.kids[0])
+        js_bc_compile_stmt(comp, chunk, ast, nd.kids[1], false, "")
+        if nd.kids.len >= 3 && nd.kids[2] >= 0 {
+            je := js_bc_emit(comp, chunk, BC_JMP, -1, 0, 0, 0)
+            js_bc_patch_jmp(chunk, jf, chunk.op.len)
+            js_bc_compile_stmt(comp, chunk, ast, nd.kids[2], false, "")
+            chunk.a[je] = chunk.op.len
+        } else {
+            js_bc_patch_jmp(chunk, jf, chunk.op.len)
+        }
+        <<
+    }
+    if k == JSN_RETURN {
+        if nd.kids.len >= 1 && nd.kids[0] >= 0 {
+            js_bc_compile_expr(comp, chunk, ast, nd.kids[0])
+            _ := js_bc_emit(comp, chunk, BC_RET, 0, 0, 0, -1)
+        } else {
+            _ := js_bc_emit(comp, chunk, BC_RET_UNDEF, 0, 0, 0, 0)
+        }
+        <<
+    }
+    if k == JSN_THROW {
+        js_bc_compile_expr(comp, chunk, ast, nd.kids[0])
+        _ := js_bc_emit(comp, chunk, BC_THROW, 0, 0, 0, -1)
+        <<
+    }
+    if k == JSN_BREAK || k == JSN_CONT {
+        is_brk := k == JSN_BREAK
+        lbl := nd.text + ""
+        $lsi := comp.loop_depth - 1
+        while lsi >= 0 {
+            lid := comp.loop_stk[lsi]
+            if !is_brk && comp.loops[lid].is_switch {
+                lsi -= 1
+                ->
+            }
+            if lbl.len == 0 || comp.loops[lid].label == lbl {
+                ji := js_bc_emit(comp, chunk, BC_JMP, -1, 0, 0, 0)
+                if is_brk { comp.loops[lid].break_patches.push(ji) }
+                else { comp.loops[lid].cont_patches.push(ji) }
+                <<
+            }
+            lsi -= 1
+        }
+        comp.has_ok = false
+        <<
+    }
+    if k == JSN_LABEL {
+        lbl := nd.text + ""
+        cid := nd.kids[0]
+        if cid >= 0 && cid < ast.nodes.len {
+            ck := ast.nodes[cid].kind
+            if ck == JSN_WHILE || ck == JSN_DO_WHILE || ck == JSN_FOR || ck == JSN_SWITCH {
+                js_bc_compile_stmt(comp, chunk, ast, cid, false, lbl)
+                <<
+            }
+        }
+        lid := js_bc_push_loop(comp, lbl, true)
+        js_bc_compile_stmt(comp, chunk, ast, cid, false, "")
+        end_pc := chunk.op.len
+        for bi in 0:comp.loops[lid].break_patches.len {
+            chunk.a[comp.loops[lid].break_patches[bi]] = end_pc
+        }
+        js_bc_pop_loop(comp)
+        <<
+    }
+    if k == JSN_WHILE {
+        cond_pc := chunk.op.len
+        lid := js_bc_push_loop(comp, pending_lbl, false)
+        jf := js_bc_emit_cond_jmp_false(comp, chunk, ast, nd.kids[0])
+        js_bc_compile_stmt(comp, chunk, ast, nd.kids[1], false, "")
+        _ := js_bc_emit(comp, chunk, BC_JMP, cond_pc, 0, 0, 0)
+        end_pc := chunk.op.len
+        js_bc_patch_jmp(chunk, jf, end_pc)
+        for bi in 0:comp.loops[lid].break_patches.len {
+            chunk.a[comp.loops[lid].break_patches[bi]] = end_pc
+        }
+        for ci in 0:comp.loops[lid].cont_patches.len {
+            chunk.a[comp.loops[lid].cont_patches[ci]] = cond_pc
+        }
+        js_bc_pop_loop(comp)
+        <<
+    }
+    if k == JSN_DO_WHILE {
+        body_pc := chunk.op.len
+        lid := js_bc_push_loop(comp, pending_lbl, false)
+        js_bc_compile_stmt(comp, chunk, ast, nd.kids[0], false, "")
+        cond_pc := chunk.op.len
+        js_bc_compile_expr(comp, chunk, ast, nd.kids[1])
+        _ := js_bc_emit(comp, chunk, BC_JMP_T, body_pc, 0, 0, -1)
+        end_pc := chunk.op.len
+        for bi in 0:comp.loops[lid].break_patches.len {
+            chunk.a[comp.loops[lid].break_patches[bi]] = end_pc
+        }
+        for ci in 0:comp.loops[lid].cont_patches.len {
+            chunk.a[comp.loops[lid].cont_patches[ci]] = cond_pc
+        }
+        js_bc_pop_loop(comp)
+        <<
+    }
+    if k == JSN_FOR {
+        init_id := nd.kids[0]
+        cond_id := nd.kids[1]
+        step_id := nd.kids[2]
+        body_id := nd.kids[3]
+        js_bc_push_scope(comp)
+        if init_id >= 0 {
+            if !js_bc_prebind_block_lex(comp, chunk, ast, init_id) {
+                comp.has_ok = false
+                js_bc_pop_scope(comp)
+                <<
+            }
+            if init_id < ast.nodes.len && ast.nodes[init_id].kind == JSN_VAR {
+                js_bc_compile_stmt(comp, chunk, ast, init_id, false, "")
+            } else {
+                js_bc_compile_stmt_expr(comp, chunk, ast, init_id)
+            }
+        }
+        cond_pc := chunk.op.len
+        $jf := -1
+        if cond_id >= 0 {
+            jf = js_bc_emit_cond_jmp_false(comp, chunk, ast, cond_id)
+        }
+        lid := js_bc_push_loop(comp, pending_lbl, false)
+        js_bc_compile_stmt(comp, chunk, ast, body_id, false, "")
+        step_pc := chunk.op.len
+        if step_id >= 0 {
+            js_bc_compile_stmt_expr(comp, chunk, ast, step_id)
+        }
+        _ := js_bc_emit(comp, chunk, BC_JMP, cond_pc, 0, 0, 0)
+        end_pc := chunk.op.len
+        if jf >= 0 { js_bc_patch_jmp(chunk, jf, end_pc) }
+        for bi in 0:comp.loops[lid].break_patches.len {
+            chunk.a[comp.loops[lid].break_patches[bi]] = end_pc
+        }
+        for ci in 0:comp.loops[lid].cont_patches.len {
+            chunk.a[comp.loops[lid].cont_patches[ci]] = step_pc
+        }
+        js_bc_pop_loop(comp)
+        js_bc_pop_scope(comp)
+        <<
+    }
+    if k == JSN_TRY {
+        tb := nd.kids[0]
+        cb := nd.kids[1]
+        cvar := nd.text + ""
+        try_start := chunk.op.len
+        stk_d := comp.cur_stk
+        js_bc_compile_stmt(comp, chunk, ast, tb, false, "")
+        try_end := chunk.op.len
+        exit_jmp := js_bc_emit(comp, chunk, BC_JMP, -1, 0, 0, 0)
+        catch_pc := chunk.op.len
+        $catch_sl := -1
+        if cb >= 0 {
+            js_bc_push_scope(comp)
+            if cvar.len > 0 {
+                if !js_bc_alloc_lex_in_top(comp, cvar, false) {
+                    comp.has_ok = false
+                    js_bc_pop_scope(comp)
+                    <<
+                }
+                top_sc := comp.scope_stk[comp.scope_depth - 1]
+                catch_sl = comp.scopes[top_sc].slots[comp.scopes[top_sc].slots.len - 1]
+                comp.scopes[top_sc].needs_tdz[comp.scopes[top_sc].needs_tdz.len - 1] = false
+            }
+            js_bc_compile_stmt(comp, chunk, ast, cb, false, "")
+            js_bc_pop_scope(comp)
+        }
+        chunk.a[exit_jmp] = chunk.op.len
+        if cb >= 0 {
+            chunk.handlers.push(JsBcHandler{
+                try_start: try_start, try_end: try_end,
+                catch_pc: catch_pc, catch_slot: catch_sl, stack_depth: stk_d
+            })
+        }
+        <<
+    }
+    if k == JSN_SWITCH {
+        nk := nd.kids.len
+        if nk == 0 { << }
+        js_bc_compile_expr(comp, chunk, ast, nd.kids[0])
+        n_cases := (nk - 1) / 2
+        $case_jmps := []int{}
+        $def_case := -1
+        for ci in 0:n_cases {
+            ce := nd.kids[1 + ci * 2]
+            if ce < 0 {
+                if def_case < 0 { def_case = ci }
+                case_jmps.push(-1)
+            } else {
+                js_bc_compile_expr(comp, chunk, ast, ce)
+                jp := js_bc_emit(comp, chunk, BC_CASE_EQ, -1, 0, 0, -1)
+                case_jmps.push(jp)
+            }
+        }
+        _ := js_bc_emit(comp, chunk, BC_POP, 0, 0, 0, -1)
+        def_jmp := js_bc_emit(comp, chunk, BC_JMP, -1, 0, 0, 0)
+        lid := js_bc_push_loop(comp, pending_lbl, true)
+        for ci in 0:n_cases {
+            body_start := chunk.op.len
+            if case_jmps[ci] >= 0 { chunk.a[case_jmps[ci]] = body_start }
+            if def_case == ci { chunk.a[def_jmp] = body_start }
+            js_bc_compile_stmt(comp, chunk, ast, nd.kids[2 + ci * 2], false, "")
+        }
+        end_pc := chunk.op.len
+        if def_case < 0 { chunk.a[def_jmp] = end_pc }
+        for bi in 0:comp.loops[lid].break_patches.len {
+            chunk.a[comp.loops[lid].break_patches[bi]] = end_pc
+        }
+        js_bc_pop_loop(comp)
+        <<
+    }
+    comp.has_ok = false
+}
+
+fn js_bc_compile_func(vm $&JsVm, fid int) {
+    if fid < 0 || fid >= vm.funcs.len { << }
+    if vm.funcs[fid].bc_state != 0 { << }
+    if vm.funcs[fid].is_gen || vm.funcs[fid].is_async || vm.funcs[fid].body_node < 0 ||
+       vm.funcs[fid].super_proto >= 0 || vm.funcs[fid].super_ctor >= 0 ||
+       vm.funcs[fid].field_specs.len > 0 || vm.funcs[fid].uses_args ||
+       vm.funcs[fid].uses_new_target || vm.funcs[fid].static_obj >= 0 {
+        vm.funcs[fid].bc_state = 2
+        <<
+    }
+    f_ast := vm.funcs[fid].ast_idx
+    f_body := vm.funcs[fid].body_node
+    if f_ast < 0 || f_ast >= vm.asts.len || f_body < 0 || f_body >= vm.asts[f_ast].nodes.len {
+        vm.funcs[fid].bc_state = 2
+        <<
+    }
+    n_params := vm.funcs[fid].params.len
+    for pi in 0:n_params {
+        pn := &vm.funcs[fid].params[pi]
+        if *pn == "__pat__" || hcore.aq_starts_with(pn, "...") {
+            vm.funcs[fid].bc_state = 2
+            <<
+        }
+        if pi < vm.funcs[fid].param_defaults.len && vm.funcs[fid].param_defaults[pi] >= 0 {
+            vm.funcs[fid].bc_state = 2
+            <<
+        }
+    }
+    if !js_bc_ast_node_ok(&vm.asts[f_ast], f_body, 0) {
+        vm.funcs[fid].bc_state = 2
+        <<
+    }
+
+    is_st := vm.funcs[fid].is_strict
+    is_arw := vm.funcs[fid].is_arrow
+    u_this := vm.funcs[fid].uses_this
+    f_name := vm.funcs[fid].name + ""
+
+    $comp := BcCompiler{
+        ast_idx: f_ast, is_strict: is_st, is_arrow: is_arw, has_ok: true,
+        num_locals: 0, max_stk: 4, cur_stk: 0,
+        scopes: [BcScope{names: []string{}, slots: []int{}, kinds: []int{}, needs_tdz: []bool{}}],
+        scope_stk: [0], scope_depth: 1, loops: []BcLoop{}, loop_stk: []int{}, loop_depth: 0,
+        ic_base: vm.bc_ics.len, ic_keys: []string{},
+        this_slot: -1, self_slot: -1, var_end: 0
+    }
+    $chunk := JsBcChunk{
+        op: []int{}, a: []int{}, b: []int{}, c: []int{},
+        consts: []JsVal{}, names: []string{},
+        num_locals: 0, num_params: n_params,
+        this_slot: -1, self_slot: -1,
+        is_strict: is_st, is_arrow: is_arw,
+        handlers: []JsBcHandler{}, ast_idx: f_ast
+    }
+
+    for pi in 0:n_params {
+        pn := vm.funcs[fid].params[pi] + ""
+        ex := js_bc_scope_find(&comp.scopes[0], &pn)
+        if ex >= 0 {
+            comp.scopes[0].slots[ex] = pi
+        } else {
+            comp.scopes[0].names.push(pn)
+            comp.scopes[0].slots.push(pi)
+            comp.scopes[0].kinds.push(BC_VAR_HOIST)
+            comp.scopes[0].needs_tdz.push(false)
+        }
+        comp.num_locals += 1
+    }
+    if !is_arw && u_this {
+        comp.this_slot = comp.num_locals
+        comp.num_locals += 1
+    }
+    for vhi in 0:vm.funcs[fid].var_hoists.len {
+        vn := vm.funcs[fid].var_hoists[vhi] + ""
+        if js_bc_scope_find(&comp.scopes[0], &vn) < 0 {
+            sl := comp.num_locals
+            comp.num_locals += 1
+            comp.scopes[0].names.push(vn)
+            comp.scopes[0].slots.push(sl)
+            comp.scopes[0].kinds.push(BC_VAR_HOIST)
+            comp.scopes[0].needs_tdz.push(false)
+        }
+    }
+    if !is_arw && f_name.len > 0 && js_bc_scope_find(&comp.scopes[0], &f_name) < 0 {
+        comp.self_slot = comp.num_locals
+        comp.num_locals += 1
+        comp.scopes[0].names.push(f_name)
+        comp.scopes[0].slots.push(comp.self_slot)
+        comp.scopes[0].kinds.push(BC_VAR_SELF_RO)
+        comp.scopes[0].needs_tdz.push(false)
+    }
+    comp.var_end = comp.num_locals
+
+    b_kind := vm.asts[f_ast].nodes[f_body].kind
+    if b_kind == JSN_BLOCK || b_kind == JSN_PROG {
+        js_bc_push_scope($&comp)
+        if !js_bc_prebind_block_lex($&comp, $&chunk, &vm.asts[f_ast], f_body) {
+            vm.funcs[fid].bc_state = 2
+            <<
+        }
+        n_kids := vm.asts[f_ast].nodes[f_body].kids.len
+        for i in 0:n_kids {
+            kid := vm.asts[f_ast].nodes[f_body].kids[i]
+            js_bc_compile_stmt($&comp, $&chunk, &vm.asts[f_ast], kid, false, "")
+            if !comp.has_ok { <- }
+        }
+        js_bc_pop_scope($&comp)
+        _ := js_bc_emit($&comp, $&chunk, BC_RET_UNDEF, 0, 0, 0, 0)
+    } else {
+        js_bc_compile_expr($&comp, $&chunk, &vm.asts[f_ast], f_body)
+        _ := js_bc_emit($&comp, $&chunk, BC_RET, 0, 0, 0, -1)
+    }
+
+    if !comp.has_ok {
+        vm.funcs[fid].bc_state = 2
+        <<
+    }
+    for ici in 0:comp.ic_keys.len {
+        vm.bc_ics.push(JsBcIc{
+            key: comp.ic_keys[ici] + "", shape_id: -1, slot: -1, proto_oid: -1,
+            proto_epoch: -1, env_id: -1, env_ver: -1
+        })
+    }
+    chunk.num_locals = comp.num_locals
+    chunk.this_slot = comp.this_slot
+    chunk.self_slot = comp.self_slot
+    cid := vm.bc_chunks.len
+    vm.bc_chunks.push(chunk)
+    vm.funcs[fid].bc_id = cid
+    vm.funcs[fid].bc_state = 1
+}
+
+// === Bytecode VM Helpers ===
+
+fn js_bc_prop_key_ic_unsafe(key &string) bool {
+    if key.len == 0 { << true }
+    if *key == "constructor" || *key == "toString" || *key == "__proto__" ||
+       *key == "size" || *key == "shadowRoot" || *key == "form" ||
+       *key == "length" || *key == "value" || *key == "buffer" {
+        << true
+    }
+    << js_is_internal_non_sym_key(key)
+}
+
+fn js_bc_get_prop_ic(vm $&JsVm, obj JsVal, name &string, ic_id int) JsVal {
+    if obj.kind == JS_OBJ && obj.id >= 0 && obj.id < vm.objs.len {
+        oid := obj.id
+        o := &vm.objs[oid]
+        if o.shape_id >= 0 && ic_id >= 0 && ic_id < vm.bc_ics.len {
+            if o.shape_id == vm.bc_ics[ic_id].shape_id {
+                poid := vm.bc_ics[ic_id].proto_oid
+                slot := vm.bc_ics[ic_id].slot
+                if poid < 0 {
+                    if slot >= 0 && slot < o.vals.len {
+                        vm.bc_ic_hits += 1
+                        << jv_clone(&o.vals[slot])
+                    }
+                } else if vm.bc_ics[ic_id].proto_epoch == vm.proto_epoch && poid < vm.objs.len {
+                    po := &vm.objs[poid]
+                    if slot >= 0 && slot < po.vals.len {
+                        vm.bc_ic_hits += 1
+                        << jv_clone(&po.vals[slot])
+                    }
+                }
+            }
+        }
+    }
+    vm.bc_ic_misses += 1
+    res := js_get_prop(vm, jv_clone(&obj), name)
+    if vm.sig != JS_SIG_NONE { << res }
+    if obj.kind == JS_OBJ && obj.id >= 0 && obj.id < vm.objs.len && ic_id >= 0 && ic_id < vm.bc_ics.len {
+        oid := obj.id
+        sid := vm.objs[oid].shape_id
+        if sid >= 0 && !vm.objs[oid].has_accessors && vm.objs[oid].seal_level == 0 &&
+           vm.objs[oid].proxy_id < 0 && vm.objs[oid].cs_nid < 0 && !js_bc_prop_key_ic_unsafe(name) {
+            kh := hcore.br_fnv1a_hash(name)
+            $cur := oid
+            $found_poid := -2
+            $found_slot := -1
+            $chain_ok := true
+            $protos_walked := []int{}
+            for _ in 0:32 {
+                if cur == -2 || cur >= vm.objs.len { <- }
+                if cur == -1 {
+                    cur = vm.obj_proto_obj
+                    if cur < 0 || cur >= vm.objs.len { <- }
+                }
+                if cur != oid { protos_walked.push(cur) }
+                co := &vm.objs[cur]
+                if co.proxy_id >= 0 || co.cs_nid >= 0 {
+                    chain_ok = false
+                    <-
+                }
+                ki := js_ht_find_h(&co.keys, &co.ht, name, kh)
+                if ki >= 0 {
+                    if (js_obj_pflag(co, ki) & JS_PF_ACCESSOR) != 0 {
+                        chain_ok = false
+                        <-
+                    }
+                    found_poid = hcore.aq_sel_i(cur == oid, -1, cur)
+                    found_slot = ki
+                    <-
+                }
+                if co.has_accessors {
+                    chain_ok = false
+                    <-
+                }
+                if cur == vm.obj_proto_obj { <- }
+                cur = co.proto
+            }
+            if chain_ok && found_slot >= 0 {
+                if found_poid >= 0 {
+                    for pwi in 0:protos_walked.len {
+                        pw := protos_walked[pwi]
+                        if pw >= 0 && pw < vm.objs.len {
+                            vm.objs[pw].is_proto = true
+                        }
+                    }
+                }
+                vm.bc_ics[ic_id].shape_id = sid
+                vm.bc_ics[ic_id].slot = found_slot
+                vm.bc_ics[ic_id].proto_oid = found_poid
+                vm.bc_ics[ic_id].proto_epoch = vm.proto_epoch
+            }
+        }
+    }
+    << res
+}
+
+fn js_bc_set_prop_ic(vm $&JsVm, obj JsVal, name &string, val JsVal, ic_id int, is_strict bool) {
+    if obj.kind == JS_NULL || obj.kind == JS_UNDEF {
+        _ := js_throw_error(vm, "TypeError", "Cannot set properties of " + hcore.aq_sel_s(obj.kind == JS_NULL, "null", "undefined") + " (setting '" + *name + "')")
+        <<
+    }
+    if obj.kind == JS_OBJ && obj.id >= 0 && obj.id < vm.objs.len {
+        oid := obj.id
+        if vm.objs[oid].shape_id >= 0 && ic_id >= 0 && ic_id < vm.bc_ics.len {
+            if vm.objs[oid].shape_id == vm.bc_ics[ic_id].shape_id && vm.bc_ics[ic_id].proto_oid == -1 &&
+               vm.objs[oid].seal_level == 0 && !vm.objs[oid].has_accessors && vm.objs[oid].proxy_id < 0 && vm.objs[oid].cs_nid < 0 {
+                slot := vm.bc_ics[ic_id].slot
+                if slot >= 0 && slot < vm.objs[oid].vals.len {
+                    vm.bc_ic_hits += 1
+                    vm.objs[oid].vals[slot] = val
+                    if vm.objs[oid].is_proto { vm.proto_epoch += 1 }
+                    <<
+                }
+            }
+        }
+    }
+    vm.bc_ic_misses += 1
+    ok_sp := js_set_prop_checked(vm, jv_clone(&obj), *name + "", jv_clone(&val))
+    if !ok_sp && vm.sig == JS_SIG_NONE && is_strict {
+        _ := js_throw_error(vm, "TypeError", "Cannot assign to read only property '" + *name + "' of object")
+        <<
+    }
+    if vm.sig == JS_SIG_NONE && ok_sp && obj.kind == JS_OBJ && obj.id >= 0 && obj.id < vm.objs.len && ic_id >= 0 && ic_id < vm.bc_ics.len {
+        oid := obj.id
+        sid := vm.objs[oid].shape_id
+        if sid >= 0 && vm.objs[oid].seal_level == 0 && !vm.objs[oid].has_accessors &&
+           vm.objs[oid].proxy_id < 0 && vm.objs[oid].cs_nid < 0 && !js_bc_prop_key_ic_unsafe(name) {
+            ki := js_obj_find_idx(&vm.objs[oid], name)
+            if ki >= 0 {
+                pf := js_obj_pflag(&vm.objs[oid], ki)
+                if (pf & JS_PF_ACCESSOR) == 0 && (pf & JS_PF_WRITABLE) != 0 {
+                    vm.bc_ics[ic_id].shape_id = sid
+                    vm.bc_ics[ic_id].slot = ki
+                    vm.bc_ics[ic_id].proto_oid = -1
+                }
+            }
+        }
+    }
+}
+
+fn js_bc_get_global_ic(vm $&JsVm, f_env int, name &string, ic_id int) JsVal {
+    if ic_id >= 0 && ic_id < vm.bc_ics.len && vm.bc_ics[ic_id].env_ver == vm.env_epoch {
+        eid := vm.bc_ics[ic_id].env_id
+        slot := vm.bc_ics[ic_id].slot
+        if eid >= 0 && eid < vm.envs.len && slot >= 0 && slot < vm.envs[eid].vals.len {
+            e := &vm.envs[eid]
+            if (slot >= e.uninit.len || !e.uninit[slot]) && (slot >= e.live_env.len || e.live_env[slot] < 0) {
+                vm.bc_ic_hits += 1
+                << jv_clone(&e.vals[slot])
+            }
+        } else if eid == -2 && vm.window_obj >= 0 && vm.window_obj < vm.objs.len {
+            woid := vm.window_obj
+            wo := &vm.objs[woid]
+            if wo.shape_id >= 0 && wo.shape_id == vm.bc_ics[ic_id].shape_id && slot >= 0 && slot < wo.vals.len {
+                vm.bc_ic_hits += 1
+                << jv_clone(&wo.vals[slot])
+            }
+        }
+    }
+    vm.bc_ic_misses += 1
+    kh := hcore.br_fnv1a_hash(name)
+    $cur := f_env
+    $iso_env := -1
+    $saw_with := false
+    for _ in 0:512 {
+        if cur < 0 || cur >= vm.envs.len { <- }
+        if vm.envs[cur].is_isolated { iso_env = cur }
+        woid := vm.envs[cur].with_obj
+        if woid >= 0 && woid < vm.objs.len {
+            saw_with = true
+            if js_obj_has(vm, woid, name) {
+                << js_get_prop(vm, jv_obj(woid), name)
+            }
+        }
+        i := js_ht_find_h(&vm.envs[cur].keys, &vm.envs[cur].ht, name, kh)
+        if i >= 0 {
+            rv := js_env_read_slot(vm, cur, i, name)
+            if vm.sig == JS_SIG_NONE && !saw_with && ic_id >= 0 && ic_id < vm.bc_ics.len {
+                if (i >= vm.envs[cur].uninit.len || !vm.envs[cur].uninit[i]) && (i >= vm.envs[cur].live_env.len || vm.envs[cur].live_env[i] < 0) {
+                    vm.bc_ics[ic_id].env_id = cur
+                    vm.bc_ics[ic_id].slot = i
+                    vm.bc_ics[ic_id].env_ver = vm.env_epoch
+                }
+            }
+            << rv
+        }
+        cur = vm.envs[cur].parent
+    }
+    woid := vm.window_obj
+    if iso_env < 0 && woid >= 0 && js_obj_has(vm, woid, name) {
+        if !saw_with && ic_id >= 0 && ic_id < vm.bc_ics.len && vm.objs[woid].shape_id >= 0 && !vm.objs[woid].has_accessors {
+            wki := js_obj_find_idx(&vm.objs[woid], name)
+            if wki >= 0 && (js_obj_pflag(&vm.objs[woid], wki) & JS_PF_ACCESSOR) == 0 {
+                vm.bc_ics[ic_id].env_id = -2
+                vm.bc_ics[ic_id].slot = wki
+                vm.bc_ics[ic_id].shape_id = vm.objs[woid].shape_id
+                vm.bc_ics[ic_id].env_ver = vm.env_epoch
+            }
+        }
+        << js_get_prop(vm, jv_obj(woid), name)
+    }
+    _ := js_throw_error(vm, "ReferenceError", *name + " is not defined")
+    << jv_undef()
+}
+
+fn js_bc_set_global_ic(vm $&JsVm, f_env int, name &string, val JsVal, ic_id int, is_strict bool) {
+    if ic_id >= 0 && ic_id < vm.bc_ics.len && vm.bc_ics[ic_id].env_ver == vm.env_epoch {
+        eid := vm.bc_ics[ic_id].env_id
+        slot := vm.bc_ics[ic_id].slot
+        if eid >= 0 && eid < vm.envs.len && eid != vm.global_env && slot >= 0 && slot < vm.envs[eid].vals.len {
+            e := &vm.envs[eid]
+            if (slot >= e.consts.len || !e.consts[slot]) && (slot >= e.silent_ro.len || !e.silent_ro[slot]) &&
+               (slot >= e.uninit.len || !e.uninit[slot]) && (slot >= e.live_env.len || e.live_env[slot] < 0) {
+                vm.bc_ic_hits += 1
+                vm.envs[eid].vals[slot] = val
+                <<
+            }
+        }
+    }
+    vm.bc_ic_misses += 1
+    $prev_st := false
+    has_fe := f_env >= 0 && f_env < vm.envs.len
+    if has_fe {
+        prev_st = vm.envs[f_env].is_strict
+        if is_strict { vm.envs[f_env].is_strict = true }
+    }
+    js_env_set(vm, f_env, *name + "", val)
+    if has_fe { vm.envs[f_env].is_strict = prev_st }
+    if vm.sig == JS_SIG_NONE && ic_id >= 0 && ic_id < vm.bc_ics.len {
+        kh := hcore.br_fnv1a_hash(name)
+        $cur := f_env
+        for _ in 0:512 {
+            if cur < 0 || cur >= vm.envs.len { <- }
+            if vm.envs[cur].with_obj >= 0 { <- }
+            i := js_ht_find_h(&vm.envs[cur].keys, &vm.envs[cur].ht, name, kh)
+            if i >= 0 {
+                if cur != vm.global_env && (i >= vm.envs[cur].consts.len || !vm.envs[cur].consts[i]) &&
+                   (i >= vm.envs[cur].silent_ro.len || !vm.envs[cur].silent_ro[i]) &&
+                   (i >= vm.envs[cur].uninit.len || !vm.envs[cur].uninit[i]) &&
+                   (i >= vm.envs[cur].live_env.len || vm.envs[cur].live_env[i] < 0) {
+                    vm.bc_ics[ic_id].env_id = cur
+                    vm.bc_ics[ic_id].slot = i
+                    vm.bc_ics[ic_id].env_ver = vm.env_epoch
+                }
+                <-
+            }
+            cur = vm.envs[cur].parent
+        }
+    }
+}
+
+fn js_bc_find_handler(vm &JsVm, cid int, pc int) int {
+    handlers := &vm.bc_chunks[cid].handlers
+    $best := -1
+    $best_start := -1
+    for hi in 0:handlers.len {
+        ts := handlers[hi].try_start
+        te := handlers[hi].try_end
+        if pc >= ts && pc < te && ts >= best_start {
+            best = hi
+            best_start = ts
+        }
+    }
+    << best
+}
+
+fn js_bc_ensure_stk(vm $&JsVm, need int) {
+    while vm.bc_stk.len < need {
+        vm.bc_stk.push(jv_undef())
+    }
+}
+
+fn js_bc_call_helper(vm $&JsVm, callee JsVal, eff_this_in JsVal, args &[]JsVal, had_explicit_this bool) JsVal {
+    if callee.kind == JS_FUNC && callee.id >= 0 && callee.id < vm.funcs.len && vm.funcs[callee.id].is_class_ctor {
+        << js_throw_error(vm, "TypeError", "Class constructor " + vm.funcs[callee.id].name + " cannot be invoked without 'new'")
+    }
+    prev_nt := jv_clone(&vm.new_target)
+    vm.new_target = jv_undef()
+    $eff_this := eff_this_in
+    if !had_explicit_this && callee.kind == JS_FUNC && callee.id >= 0 && callee.id < vm.funcs.len && !vm.funcs[callee.id].is_arrow {
+        $is_st := vm.funcs[callee.id].is_strict
+        if !vm.funcs[callee.id].meta_ready {
+            is_st = is_st || js_body_is_strict(vm, vm.funcs[callee.id].ast_idx, vm.funcs[callee.id].body_node)
+        }
+        if is_st { eff_this = jv_undef() }
+    }
+    rv := js_call_val(vm, callee, eff_this, args)
+    vm.new_target = prev_nt
+    << rv
+}
+
+// === Bytecode Virtual Machine Execution Loop ===
+
+fn js_bc_exec_func(vm $&JsVm, fid int, this_v &JsVal, args &[]JsVal) JsVal {
+    cid := vm.funcs[fid].bc_id
+    if cid < 0 || cid >= vm.bc_chunks.len { << jv_undef() }
+
+    vm.depth += 1
+    vm.bc_exec_cnt += 1
+    prev_cid := vm.cur_class_id
+    f_cid := vm.funcs[fid].class_id
+    if f_cid > 0 { vm.cur_class_id = f_cid }
+    f_env := vm.funcs[fid].env_id
+
+    num_locals := vm.bc_chunks[cid].num_locals
+    num_params := vm.bc_chunks[cid].num_params
+    this_slot := vm.bc_chunks[cid].this_slot
+    self_slot := vm.bc_chunks[cid].self_slot
+    is_strict := vm.bc_chunks[cid].is_strict
+    op_len := vm.bc_chunks[cid].op.len
+
+    bp := vm.bc_sp
+    $sp := bp + num_locals
+    js_bc_ensure_stk(vm, sp + op_len * 2 + 32)
+
+    for pi in 0:num_params {
+        if pi < args.len {
+            vm.bc_stk[bp + pi] = jv_clone(&args[pi])
+        } else {
+            vm.bc_stk[bp + pi] = jv_undef()
+        }
+    }
+    for li in num_params:num_locals {
+        vm.bc_stk[bp + li] = jv_undef()
+    }
+    if this_slot >= 0 {
+        if !is_strict && (this_v.kind == JS_UNDEF || this_v.kind == JS_NULL) {
+            vm.bc_stk[bp + this_slot] = jv_obj(vm.window_obj)
+        } else {
+            vm.bc_stk[bp + this_slot] = jv_clone(this_v)
+        }
+    }
+    if self_slot >= 0 {
+        vm.bc_stk[bp + self_slot] = jv_func(fid)
+    }
+    vm.bc_sp = sp
+
+    $pc := 0
+    $ret_val := jv_undef()
+    for _ in 0:JS_MAX_STEPS {
+        if pc < 0 || pc >= op_len { <- }
+        cur_pc := pc
+        if vm.steps >= JS_MAX_STEPS {
+            _ := js_throw_error(vm, "RangeError", "Script execution budget exceeded")
+        } else {
+            vm.steps += 1
+            op := vm.bc_chunks[cid].op[pc]
+            oa := vm.bc_chunks[cid].a[pc]
+            ob := vm.bc_chunks[cid].b[pc]
+            oc := vm.bc_chunks[cid].c[pc]
+            pc += 1
+
+            if op == BC_GET_LOCAL_SAFE {
+            si := bp + oa
+            vm.bc_stk[sp] = jv_clone(&vm.bc_stk[si])
+            sp += 1
+        } else if op == BC_PUSH_INT {
+            vm.bc_stk[sp] = JsVal{kind: JS_NUM, b: false, n: f64(oa), s: "", extra: "", id: -1, aux: 0}
+            sp += 1
+        } else if op == BC_ADD {
+            s1 := sp - 1
+            s2 := sp - 2
+            lk := vm.bc_stk[s2].kind
+            rk := vm.bc_stk[s1].kind
+            if lk == JS_NUM && rk == JS_NUM {
+                ns := vm.bc_stk[s2].n + vm.bc_stk[s1].n
+                vm.bc_stk[s2].n = ns
+                sp -= 1
+            } else if lk == JS_STR && rk == JS_STR {
+                ss := vm.bc_stk[s2].s + vm.bc_stk[s1].s
+                vm.bc_stk[s2].s = ss
+                sp -= 1
+            } else {
+                lc := jv_clone(&vm.bc_stk[s2])
+                rc := jv_clone(&vm.bc_stk[s1])
+                sp -= 2
+                vm.bc_sp = sp
+                plus_s := "+"
+                vm.bc_stk[sp] = js_eval_bin_vals(vm, &plus_s, lc, rc)
+                if vm.sig == JS_SIG_NONE { sp += 1 }
+            }
+        } else if op == BC_ADD_LL {
+            sa := bp + oa
+            sb := bp + ob
+            ak := vm.bc_stk[sa].kind
+            bk := vm.bc_stk[sb].kind
+            if ak == JS_NUM && bk == JS_NUM {
+                nv := vm.bc_stk[sa].n + vm.bc_stk[sb].n
+                vm.bc_stk[sp] = JsVal{kind: JS_NUM, b: false, n: nv, s: "", extra: "", id: -1, aux: 0}
+                sp += 1
+            } else if ak == JS_STR && bk == JS_STR {
+                sv := vm.bc_stk[sa].s + vm.bc_stk[sb].s
+                vm.bc_stk[sp] = jv_str(sv)
+                sp += 1
+            } else {
+                la := jv_clone(&vm.bc_stk[sa])
+                lb := jv_clone(&vm.bc_stk[sb])
+                vm.bc_sp = sp
+                plus_s := "+"
+                vm.bc_stk[sp] = js_eval_bin_vals(vm, &plus_s, la, lb)
+                if vm.sig == JS_SIG_NONE { sp += 1 }
+            }
+        } else if op == BC_SUB_LN {
+            sa := bp + oa
+            if vm.bc_stk[sa].kind == JS_NUM {
+                nv := vm.bc_stk[sa].n - f64(ob)
+                vm.bc_stk[sp] = JsVal{kind: JS_NUM, b: false, n: nv, s: "", extra: "", id: -1, aux: 0}
+                sp += 1
+            } else {
+                la := jv_clone(&vm.bc_stk[sa])
+                vm.bc_sp = sp
+                sub_s := "-"
+                vm.bc_stk[sp] = js_eval_bin_vals(vm, &sub_s, la, jv_num(f64(ob)))
+                if vm.sig == JS_SIG_NONE { sp += 1 }
+            }
+        } else if op == BC_ADD_LOCAL_LOCAL {
+            sa := bp + oa
+            sb := bp + ob
+            if vm.bc_stk[sa].kind == JS_NUM && vm.bc_stk[sb].kind == JS_NUM {
+                vm.bc_stk[sa].n += vm.bc_stk[sb].n
+            } else {
+                la := jv_clone(&vm.bc_stk[sa])
+                lb := jv_clone(&vm.bc_stk[sb])
+                vm.bc_sp = sp
+                plus_s := "+"
+                av := js_eval_bin_vals(vm, &plus_s, la, lb)
+                if vm.sig == JS_SIG_NONE { vm.bc_stk[sa] = jv_clone(&av) }
+            }
+        } else if op == BC_ADD_LOCAL_INT {
+            sa := bp + oa
+            if vm.bc_stk[sa].kind == JS_NUM {
+                vm.bc_stk[sa].n += f64(ob)
+            } else {
+                la := jv_clone(&vm.bc_stk[sa])
+                vm.bc_sp = sp
+                plus_s := "+"
+                av := js_eval_bin_vals(vm, &plus_s, la, jv_num(f64(ob)))
+                if vm.sig == JS_SIG_NONE { vm.bc_stk[sa] = jv_clone(&av) }
+            }
+        } else if op == BC_INC_LOCAL {
+            sa := bp + oa
+            if vm.bc_stk[sa].kind == JS_NUM {
+                old_n := vm.bc_stk[sa].n
+                new_n := old_n + f64(ob)
+                vm.bc_stk[sa].n = new_n
+                if oc == 1 {
+                    vm.bc_stk[sp] = JsVal{kind: JS_NUM, b: false, n: new_n, s: "", extra: "", id: -1, aux: 0}
+                    sp += 1
+                } else if oc == 2 {
+                    vm.bc_stk[sp] = JsVal{kind: JS_NUM, b: false, n: old_n, s: "", extra: "", id: -1, aux: 0}
+                    sp += 1
+                }
+            } else {
+                old_v := jv_clone(&vm.bc_stk[sa])
+                if old_v.kind == JS_SYMBOL {
+                    _ := js_throw_error(vm, "TypeError", "Cannot convert a Symbol value to a number")
+                } else if old_v.kind == JS_BIGINT {
+                    one := "1"
+                    nb := hcore.aq_sel_s(ob > 0, js_bi_add(&old_v.s, &one), js_bi_sub(&old_v.s, &one))
+                    vm.bc_stk[sa] = jv_bigint(nb)
+                    if oc == 1 {
+                        vm.bc_stk[sp] = jv_clone(&vm.bc_stk[sa])
+                        sp += 1
+                    } else if oc == 2 {
+                        vm.bc_stk[sp] = jv_clone(&old_v)
+                        sp += 1
+                    }
+                } else {
+                    old_n := js_to_num(&old_v)
+                    new_n := old_n + f64(ob)
+                    vm.bc_stk[sa] = jv_num(new_n)
+                    if oc == 1 {
+                        vm.bc_stk[sp] = jv_num(new_n)
+                        sp += 1
+                    } else if oc == 2 {
+                        vm.bc_stk[sp] = jv_num(old_n)
+                        sp += 1
+                    }
+                }
+            }
+        } else if op == BC_LT_LL_JMP_F {
+            sa := bp + oa
+            sb := bp + ob
+            if vm.bc_stk[sa].kind == JS_NUM && vm.bc_stk[sb].kind == JS_NUM {
+                if !(vm.bc_stk[sa].n < vm.bc_stk[sb].n) { pc = oc }
+            } else {
+                la := jv_clone(&vm.bc_stk[sa])
+                lb := jv_clone(&vm.bc_stk[sb])
+                vm.bc_sp = sp
+                lt_s := "<"
+                cv := js_eval_bin_vals(vm, &lt_s, la, lb)
+                if vm.sig == JS_SIG_NONE && !js_to_bool(&cv) { pc = oc }
+            }
+        } else if op == BC_LT_LN_JMP_F {
+            sa := bp + oa
+            if vm.bc_stk[sa].kind == JS_NUM {
+                if !(vm.bc_stk[sa].n < f64(ob)) { pc = oc }
+            } else {
+                la := jv_clone(&vm.bc_stk[sa])
+                vm.bc_sp = sp
+                lt_s := "<"
+                cv := js_eval_bin_vals(vm, &lt_s, la, jv_num(f64(ob)))
+                if vm.sig == JS_SIG_NONE && !js_to_bool(&cv) { pc = oc }
+            }
+        } else if op == BC_LE_LN_JMP_F {
+            sa := bp + oa
+            if vm.bc_stk[sa].kind == JS_NUM {
+                if !(vm.bc_stk[sa].n <= f64(ob)) { pc = oc }
+            } else {
+                la := jv_clone(&vm.bc_stk[sa])
+                vm.bc_sp = sp
+                le_s := "<="
+                cv := js_eval_bin_vals(vm, &le_s, la, jv_num(f64(ob)))
+                if vm.sig == JS_SIG_NONE && !js_to_bool(&cv) { pc = oc }
+            }
+        } else if op == BC_SET_LOCAL {
+            sa := bp + oa
+            s1 := sp - 1
+            if oc != 0 && vm.bc_stk[sa].kind == JS_TDZ {
+                nm := vm.bc_chunks[cid].names[ob] + ""
+                _ := js_throw_error(vm, "ReferenceError", "Cannot access '" + nm + "' before initialization")
+            } else {
+                vm.bc_stk[sa] = jv_clone(&vm.bc_stk[s1])
+            }
+        } else if op == BC_GET_LOCAL {
+            sa := bp + oa
+            if vm.bc_stk[sa].kind == JS_TDZ {
+                nm := vm.bc_chunks[cid].names[ob] + ""
+                _ := js_throw_error(vm, "ReferenceError", "Cannot access '" + nm + "' before initialization")
+            } else {
+                vm.bc_stk[sp] = jv_clone(&vm.bc_stk[sa])
+                sp += 1
+            }
+        } else if op == BC_INIT_LOCAL_POP {
+            s1 := sp - 1
+            vm.bc_stk[bp + oa] = jv_clone(&vm.bc_stk[s1])
+            sp -= 1
+        } else if op == BC_SET_TDZ {
+            for ti in 0:ob {
+                vm.bc_stk[bp + oa + ti] = JsVal{kind: JS_TDZ, b: false, n: 0.0, s: "", extra: "", id: -1, aux: 0}
+            }
+        } else if op == BC_GET_THIS {
+            if oa >= 0 {
+                sa := bp + oa
+                vm.bc_stk[sp] = jv_clone(&vm.bc_stk[sa])
+                sp += 1
+            } else {
+                vm.bc_sp = sp
+                th := js_env_get(vm, f_env, &"this")
+                st := js_env_get(vm, f_env, &"__strict_this")
+                if st.kind == JS_BOOL && st.b {
+                    vm.bc_stk[sp] = jv_clone(&th)
+                } else if th.kind == JS_UNDEF || th.kind == JS_NULL {
+                    vm.bc_stk[sp] = jv_obj(vm.window_obj)
+                } else {
+                    vm.bc_stk[sp] = jv_clone(&th)
+                }
+                sp += 1
+            }
+        } else if op == BC_GET_GLOBAL {
+            nm := vm.bc_chunks[cid].names[oa] + ""
+            vm.bc_sp = sp
+            vm.bc_stk[sp] = js_bc_get_global_ic(vm, f_env, &nm, ob)
+            if vm.sig == JS_SIG_NONE { sp += 1 }
+        } else if op == BC_SET_GLOBAL {
+            nm := vm.bc_chunks[cid].names[oa] + ""
+            s1 := sp - 1
+            vv := jv_clone(&vm.bc_stk[s1])
+            vm.bc_sp = sp
+            js_bc_set_global_ic(vm, f_env, &nm, vv, ob, oc != 0)
+        } else if op == BC_TYPEOF_GLOBAL {
+            nm := vm.bc_chunks[cid].names[oa] + ""
+            vm.bc_sp = sp
+            $wo := -1
+            $tv := js_env_get_checked(vm, f_env, &nm, false, $&wo)
+            if vm.sig == JS_SIG_NONE && wo >= 0 {
+                tv = js_get_prop(vm, jv_obj(wo), &nm)
+            }
+            if vm.sig == JS_SIG_NONE {
+                vm.bc_stk[sp] = jv_str(js_typeof_vm(vm, &tv))
+                sp += 1
+            }
+        } else if op == BC_THROW_CONST {
+            _ := js_throw_error(vm, "TypeError", "Assignment to constant variable.")
+        } else if op == BC_SLOPPY_RO_KEEP {
+            // Leave top value on stack
+        } else if op == BC_PUSH_CONST {
+            vm.bc_stk[sp] = jv_clone(&vm.bc_chunks[cid].consts[oa])
+            sp += 1
+        } else if op == BC_PUSH_UNDEF {
+            vm.bc_stk[sp] = jv_undef()
+            sp += 1
+        } else if op == BC_PUSH_NULL {
+            vm.bc_stk[sp] = jv_null()
+            sp += 1
+        } else if op == BC_PUSH_TRUE {
+            vm.bc_stk[sp] = jv_bool(true)
+            sp += 1
+        } else if op == BC_PUSH_FALSE {
+            vm.bc_stk[sp] = jv_bool(false)
+            sp += 1
+        } else if op == BC_NEW_REGEX {
+            pat := vm.bc_chunks[cid].consts[oa].s + ""
+            fl := vm.bc_chunks[cid].consts[ob].s + ""
+            vm.bc_sp = sp
+            vm.bc_stk[sp] = js_new_regex(vm, pat, fl)
+            sp += 1
+        } else if op == BC_POP {
+            sp -= 1
+        } else if op == BC_DUP {
+            si := sp - 1 - oa
+            vm.bc_stk[sp] = jv_clone(&vm.bc_stk[si])
+            sp += 1
+        } else if op == BC_SWAP {
+            s1 := sp - 1
+            s2 := sp - 2
+            tmp := jv_clone(&vm.bc_stk[s1])
+            vm.bc_stk[s1] = jv_clone(&vm.bc_stk[s2])
+            vm.bc_stk[s2] = tmp
+        } else if op == BC_SUB {
+            s1 := sp - 1
+            s2 := sp - 2
+            if vm.bc_stk[s2].kind == JS_NUM && vm.bc_stk[s1].kind == JS_NUM {
+                nv := vm.bc_stk[s2].n - vm.bc_stk[s1].n
+                vm.bc_stk[s2].n = nv
+                sp -= 1
+            } else {
+                lc := jv_clone(&vm.bc_stk[s2])
+                rc := jv_clone(&vm.bc_stk[s1])
+                sp -= 2
+                vm.bc_sp = sp
+                op_s := "-"
+                vm.bc_stk[sp] = js_eval_bin_vals(vm, &op_s, lc, rc)
+                if vm.sig == JS_SIG_NONE { sp += 1 }
+            }
+        } else if op == BC_MUL {
+            s1 := sp - 1
+            s2 := sp - 2
+            if vm.bc_stk[s2].kind == JS_NUM && vm.bc_stk[s1].kind == JS_NUM {
+                nv := vm.bc_stk[s2].n * vm.bc_stk[s1].n
+                vm.bc_stk[s2].n = nv
+                sp -= 1
+            } else {
+                lc := jv_clone(&vm.bc_stk[s2])
+                rc := jv_clone(&vm.bc_stk[s1])
+                sp -= 2
+                vm.bc_sp = sp
+                op_s := "*"
+                vm.bc_stk[sp] = js_eval_bin_vals(vm, &op_s, lc, rc)
+                if vm.sig == JS_SIG_NONE { sp += 1 }
+            }
+        } else if op == BC_DIV {
+            s1 := sp - 1
+            s2 := sp - 2
+            if vm.bc_stk[s2].kind == JS_NUM && vm.bc_stk[s1].kind == JS_NUM && vm.bc_stk[s1].n != 0.0 {
+                nv := vm.bc_stk[s2].n / vm.bc_stk[s1].n
+                vm.bc_stk[s2].n = nv
+                sp -= 1
+            } else {
+                lc := jv_clone(&vm.bc_stk[s2])
+                rc := jv_clone(&vm.bc_stk[s1])
+                sp -= 2
+                vm.bc_sp = sp
+                op_s := "/"
+                vm.bc_stk[sp] = js_eval_bin_vals(vm, &op_s, lc, rc)
+                if vm.sig == JS_SIG_NONE { sp += 1 }
+            }
+        } else if op == BC_MOD {
+            s1 := sp - 1
+            s2 := sp - 2
+            lc := jv_clone(&vm.bc_stk[s2])
+            rc := jv_clone(&vm.bc_stk[s1])
+            sp -= 2
+            vm.bc_sp = sp
+            op_s := "%"
+            vm.bc_stk[sp] = js_eval_bin_vals(vm, &op_s, lc, rc)
+            if vm.sig == JS_SIG_NONE { sp += 1 }
+        } else if op == BC_POW {
+            s1 := sp - 1
+            s2 := sp - 2
+            lc := jv_clone(&vm.bc_stk[s2])
+            rc := jv_clone(&vm.bc_stk[s1])
+            sp -= 2
+            vm.bc_sp = sp
+            op_s := "**"
+            vm.bc_stk[sp] = js_eval_bin_vals(vm, &op_s, lc, rc)
+            if vm.sig == JS_SIG_NONE { sp += 1 }
+        } else if op == BC_BIT_OR || op == BC_BIT_XOR || op == BC_BIT_AND ||
+                  op == BC_SHL || op == BC_SHR || op == BC_USHR {
+            s1 := sp - 1
+            s2 := sp - 2
+            if vm.bc_stk[s2].kind == JS_NUM && vm.bc_stk[s1].kind == JS_NUM {
+                ia := js_to_i32(&vm.bc_stk[s2])
+                ib := js_to_i32(&vm.bc_stk[s1])
+                sh := int(js_to_u32(&vm.bc_stk[s1]) & i64(31))
+                $rn := 0.0
+                if op == BC_BIT_OR { rn = f64(ia | ib) }
+                else if op == BC_BIT_XOR { rn = f64(ia ^ ib) }
+                else if op == BC_BIT_AND { rn = f64(ia & ib) }
+                else if op == BC_SHL {
+                    $res32 := (ia << sh) & i64(0xFFFFFFFF)
+                    if res32 >= i64(2147483648) { res32 -= i64(4294967296) }
+                    rn = f64(res32)
+                }
+                else if op == BC_SHR { rn = f64(ia >> sh) }
+                else { rn = f64(js_to_u32(&vm.bc_stk[s2]) >> sh) }
+                vm.bc_stk[s2] = jv_num(rn)
+                sp -= 1
+            } else {
+                lc := jv_clone(&vm.bc_stk[s2])
+                rc := jv_clone(&vm.bc_stk[s1])
+                sp -= 2
+                vm.bc_sp = sp
+                op_s := hcore.aq_sel_s(op == BC_BIT_OR, "|", hcore.aq_sel_s(op == BC_BIT_XOR, "^", hcore.aq_sel_s(op == BC_BIT_AND, "&", hcore.aq_sel_s(op == BC_SHL, "<<", hcore.aq_sel_s(op == BC_SHR, ">>", ">>>")))))
+                vm.bc_stk[sp] = js_eval_bin_vals(vm, &op_s, lc, rc)
+                if vm.sig == JS_SIG_NONE { sp += 1 }
+            }
+        } else if op == BC_LT || op == BC_LE || op == BC_GT || op == BC_GE {
+            s1 := sp - 1
+            s2 := sp - 2
+            if vm.bc_stk[s2].kind == JS_NUM && vm.bc_stk[s1].kind == JS_NUM {
+                lvn := vm.bc_stk[s2].n
+                rvn := vm.bc_stk[s1].n
+                $res := false
+                if op == BC_LT { res = lvn < rvn }
+                else if op == BC_LE { res = lvn <= rvn }
+                else if op == BC_GT { res = lvn > rvn }
+                else { res = lvn >= rvn }
+                vm.bc_stk[s2] = jv_bool(res)
+                sp -= 1
+            } else {
+                lc := jv_clone(&vm.bc_stk[s2])
+                rc := jv_clone(&vm.bc_stk[s1])
+                sp -= 2
+                vm.bc_sp = sp
+                op_s := hcore.aq_sel_s(op == BC_LT, "<", hcore.aq_sel_s(op == BC_LE, "<=", hcore.aq_sel_s(op == BC_GT, ">", ">=")))
+                vm.bc_stk[sp] = js_eval_bin_vals(vm, &op_s, lc, rc)
+                if vm.sig == JS_SIG_NONE { sp += 1 }
+            }
+        } else if op == BC_SEQ || op == BC_SNE {
+            s1 := sp - 1
+            s2 := sp - 2
+            eq := js_strict_eq(&vm.bc_stk[s2], &vm.bc_stk[s1])
+            vm.bc_stk[s2] = jv_bool((op == BC_SEQ) == eq)
+            sp -= 1
+        } else if op == BC_EQ || op == BC_NE {
+            s1 := sp - 1
+            s2 := sp - 2
+            lc := jv_clone(&vm.bc_stk[s2])
+            rc := jv_clone(&vm.bc_stk[s1])
+            sp -= 2
+            vm.bc_sp = sp
+            eq := js_loose_eq_vm(vm, &lc, &rc)
+            if vm.sig == JS_SIG_NONE {
+                vm.bc_stk[sp] = jv_bool((op == BC_EQ) == eq)
+                sp += 1
+            }
+        } else if op == BC_IN || op == BC_INSTANCEOF {
+            s1 := sp - 1
+            s2 := sp - 2
+            lc := jv_clone(&vm.bc_stk[s2])
+            rc := jv_clone(&vm.bc_stk[s1])
+            sp -= 2
+            vm.bc_sp = sp
+            op_s := hcore.aq_sel_s(op == BC_IN, "in", "instanceof")
+            vm.bc_stk[sp] = js_eval_bin_vals(vm, &op_s, lc, rc)
+            if vm.sig == JS_SIG_NONE { sp += 1 }
+        } else if op == BC_NOT {
+            s1 := sp - 1
+            vm.bc_stk[s1] = jv_bool(!js_to_bool(&vm.bc_stk[s1]))
+        } else if op == BC_NEG {
+            s1 := sp - 1
+            if vm.bc_stk[s1].kind == JS_NUM {
+                vm.bc_stk[s1].n = -vm.bc_stk[s1].n
+            } else {
+                v := jv_clone(&vm.bc_stk[s1])
+                vm.bc_sp = sp
+                av := js_eval_unary_val(vm, &"-", &v)
+                if vm.sig == JS_SIG_NONE { vm.bc_stk[s1] = jv_clone(&av) }
+            }
+        } else if op == BC_POS {
+            s1 := sp - 1
+            if vm.bc_stk[s1].kind != JS_NUM {
+                v := jv_clone(&vm.bc_stk[s1])
+                vm.bc_sp = sp
+                av := js_eval_unary_val(vm, &"+", &v)
+                if vm.sig == JS_SIG_NONE { vm.bc_stk[s1] = jv_clone(&av) }
+            }
+        } else if op == BC_BIT_NOT {
+            s1 := sp - 1
+            if vm.bc_stk[s1].kind == JS_NUM {
+                i32v := js_to_i32(&vm.bc_stk[s1])
+                vm.bc_stk[s1] = jv_num(f64(-i32v - i64(1)))
+            } else {
+                v := jv_clone(&vm.bc_stk[s1])
+                vm.bc_sp = sp
+                av := js_eval_unary_val(vm, &"~", &v)
+                if vm.sig == JS_SIG_NONE { vm.bc_stk[s1] = jv_clone(&av) }
+            }
+        } else if op == BC_TYPEOF {
+            s1 := sp - 1
+            v := jv_clone(&vm.bc_stk[s1])
+            vm.bc_stk[s1] = jv_str(js_typeof_vm(vm, &v))
+        } else if op == BC_VOID {
+            vm.bc_stk[sp - 1] = jv_undef()
+        } else if op == BC_JMP {
+            pc = oa
+        } else if op == BC_JMP_F {
+            s1 := sp - 1
+            cond := &vm.bc_stk[s1]
+            sp -= 1
+            if !js_to_bool(cond) { pc = oa }
+        } else if op == BC_JMP_T {
+            s1 := sp - 1
+            cond := &vm.bc_stk[s1]
+            sp -= 1
+            if js_to_bool(cond) { pc = oa }
+        } else if op == BC_JMP_F_KEEP {
+            s1 := sp - 1
+            if !js_to_bool(&vm.bc_stk[s1]) { pc = oa }
+        } else if op == BC_JMP_T_KEEP {
+            s1 := sp - 1
+            if js_to_bool(&vm.bc_stk[s1]) { pc = oa }
+        } else if op == BC_JMP_NULLISH_KEEP {
+            knd := vm.bc_stk[sp - 1].kind
+            if knd != JS_UNDEF && knd != JS_NULL { pc = oa }
+        } else if op == BC_CASE_EQ {
+            s1 := sp - 1
+            s2 := sp - 2
+            eq := js_strict_eq(&vm.bc_stk[s2], &vm.bc_stk[s1])
+            sp -= 1
+            if eq {
+                sp -= 1
+                pc = oa
+            }
+        } else if op == BC_GET_PROP {
+            s1 := sp - 1
+            obj := jv_clone(&vm.bc_stk[s1])
+            nm := vm.bc_chunks[cid].names[oa] + ""
+            vm.bc_sp = sp
+            if obj.kind == JS_NULL || obj.kind == JS_UNDEF {
+                _ := js_throw_error(vm, "TypeError", "Cannot read properties of " + hcore.aq_sel_s(obj.kind == JS_NULL, "null", "undefined") + " (reading '" + nm + "')")
+            } else {
+                rv := js_bc_get_prop_ic(vm, jv_clone(&obj), &nm, ob)
+                if vm.sig == JS_SIG_NONE { vm.bc_stk[s1] = jv_clone(&rv) }
+            }
+        } else if op == BC_SET_PROP {
+            s1 := sp - 1
+            s2 := sp - 2
+            val := jv_clone(&vm.bc_stk[s1])
+            obj := jv_clone(&vm.bc_stk[s2])
+            nm := vm.bc_chunks[cid].names[oa] + ""
+            is_st := (oc & 1) != 0
+            pop_res := (oc & 2) != 0
+            sp -= 2
+            vm.bc_sp = sp
+            js_bc_set_prop_ic(vm, obj, &nm, jv_clone(&val), ob, is_st)
+            if vm.sig == JS_SIG_NONE && !pop_res {
+                vm.bc_stk[sp] = jv_clone(&val)
+                sp += 1
+            }
+        } else if op == BC_GET_ELEM {
+            s1 := sp - 1
+            s2 := sp - 2
+            idx_v := jv_clone(&vm.bc_stk[s1])
+            obj := jv_clone(&vm.bc_stk[s2])
+            if obj.kind == JS_ARR && idx_v.kind == JS_NUM && obj.id >= 0 && obj.id < vm.arrs.len {
+                ii := int(idx_v.n)
+                if f64(ii) == idx_v.n && ii >= 0 && ii < vm.arrs[obj.id].items.len &&
+                   vm.arrs[obj.id].re_input_id < 0 && vm.arrs[obj.id].items[ii].extra != "__hole" {
+                    a_oid := obj.id
+                    vm.bc_stk[s2] = jv_clone(&vm.arrs[a_oid].items[ii])
+                    sp -= 1
+                } else {
+                    sp -= 2
+                    vm.bc_sp = sp
+                    pk := js_prop_key(vm, &idx_v)
+                    if vm.sig == JS_SIG_NONE {
+                        vm.bc_stk[sp] = js_get_prop(vm, jv_clone(&obj), &pk)
+                        if vm.sig == JS_SIG_NONE { sp += 1 }
+                    }
+                }
+            } else if obj.kind == JS_TYPED_ARR && idx_v.kind == JS_NUM && obj.id >= 0 && obj.id < vm.typed_arrs.len {
+                ii := int(idx_v.n)
+                if f64(ii) == idx_v.n && ii >= 0 && ii < vm.typed_arrs[obj.id].length {
+                    vm.bc_stk[s2] = js_ta_read(vm, obj.id, ii)
+                    sp -= 1
+                } else {
+                    sp -= 2
+                    vm.bc_sp = sp
+                    pk := js_prop_key(vm, &idx_v)
+                    if vm.sig == JS_SIG_NONE {
+                        vm.bc_stk[sp] = js_get_prop(vm, jv_clone(&obj), &pk)
+                        if vm.sig == JS_SIG_NONE { sp += 1 }
+                    }
+                }
+            } else if obj.kind == JS_NULL || obj.kind == JS_UNDEF {
+                sp -= 2
+                vm.bc_sp = sp
+                _ := js_throw_error(vm, "TypeError", "Cannot read properties of " + hcore.aq_sel_s(obj.kind == JS_NULL, "null", "undefined"))
+            } else {
+                sp -= 2
+                vm.bc_sp = sp
+                pk := js_prop_key(vm, &idx_v)
+                if vm.sig == JS_SIG_NONE {
+                    vm.bc_stk[sp] = js_get_prop(vm, jv_clone(&obj), &pk)
+                    if vm.sig == JS_SIG_NONE { sp += 1 }
+                }
+            }
+        } else if op == BC_SET_ELEM {
+            s1 := sp - 1
+            s2 := sp - 2
+            s3 := sp - 3
+            val := jv_clone(&vm.bc_stk[s1])
+            idx_v := jv_clone(&vm.bc_stk[s2])
+            obj := jv_clone(&vm.bc_stk[s3])
+            is_st := oa != 0
+            pop_res := ob != 0
+            $done_fast := false
+            if obj.kind == JS_ARR && idx_v.kind == JS_NUM && obj.id >= 0 && obj.id < vm.arrs.len {
+                ii := int(idx_v.n)
+                aoid := vm.arrs[obj.id].props_obj
+                no_acc := aoid < 0 || aoid >= vm.objs.len || !vm.objs[aoid].has_accessors
+                if f64(ii) == idx_v.n && ii >= 0 && ii < vm.arrs[obj.id].items.len &&
+                   vm.arrs[obj.id].virt_len < 0 && no_acc {
+                    vm.arrs[obj.id].items[ii] = jv_clone(&val)
+                    sp -= 3
+                    if !pop_res {
+                        vm.bc_stk[sp] = jv_clone(&val)
+                        sp += 1
+                    }
+                    done_fast = true
+                }
+            } else if obj.kind == JS_TYPED_ARR && idx_v.kind == JS_NUM && obj.id >= 0 && obj.id < vm.typed_arrs.len {
+                ii := int(idx_v.n)
+                if f64(ii) == idx_v.n && ii >= 0 {
+                    vm.bc_sp = sp
+                    _ := js_ta_write(vm, obj.id, ii, &val)
+                    if vm.sig == JS_SIG_NONE {
+                        sp -= 3
+                        if !pop_res {
+                            vm.bc_stk[sp] = jv_clone(&val)
+                            sp += 1
+                        }
+                    }
+                    done_fast = true
+                }
+            }
+            if !done_fast {
+                sp -= 3
+                vm.bc_sp = sp
+                if obj.kind == JS_NULL || obj.kind == JS_UNDEF {
+                    _ := js_throw_error(vm, "TypeError", "Cannot set properties of " + hcore.aq_sel_s(obj.kind == JS_NULL, "null", "undefined"))
+                } else {
+                    pk := js_prop_key(vm, &idx_v)
+                    if vm.sig == JS_SIG_NONE {
+                        ok_sp := js_set_prop_checked(vm, jv_clone(&obj), pk + "", jv_clone(&val))
+                        if !ok_sp && vm.sig == JS_SIG_NONE && is_st {
+                            _ := js_throw_error(vm, "TypeError", "Cannot assign to read only property '" + pk + "' of object")
+                        } else if vm.sig == JS_SIG_NONE && !pop_res {
+                            vm.bc_stk[sp] = jv_clone(&val)
+                            sp += 1
+                        }
+                    }
+                }
+            }
+        } else if op == BC_NEW_ARR {
+            cnt := oa
+            $items := []JsVal{}
+            base := sp - cnt
+            for ai in 0:cnt {
+                si := base + ai
+                items.push(jv_clone(&vm.bc_stk[si]))
+            }
+            vm.bc_sp = sp
+            aid := js_new_arr(vm, items)
+            sp = base
+            vm.bc_stk[sp] = jv_arr(aid)
+            sp += 1
+            vm.bc_sp = sp
+        } else if op == BC_NEW_OBJ {
+            cnt := oa
+            base := sp - cnt * 2
+            vm.bc_sp = sp
+            oid := js_new_obj(vm, -1)
+            for oi in 0:cnt {
+                ko := vm.bc_stk[base + oi * 2].s + ""
+                vi := base + oi * 2 + 1
+                vo := jv_clone(&vm.bc_stk[vi])
+                js_obj_set(vm, oid, ko, vo)
+            }
+            sp = base
+            vm.bc_stk[sp] = jv_obj(oid)
+            sp += 1
+            vm.bc_sp = sp
+        } else if op == BC_CALL {
+            argc := oa
+            base := sp - 1 - argc
+            vm.bc_sp = sp
+            callee := jv_clone(&vm.bc_stk[base])
+            $cargs := []JsVal{}
+            for ai in 0:argc {
+                si := base + 1 + ai
+                cargs.push(jv_clone(&vm.bc_stk[si]))
+            }
+            res := js_bc_call_helper(vm, callee, jv_obj(vm.window_obj), &cargs, false)
+            sp = base
+            vm.bc_stk[sp] = jv_clone(&res)
+            if vm.sig == JS_SIG_NONE { sp += 1 }
+            vm.bc_sp = sp
+        } else if op == BC_CALL_METHOD {
+            argc := oa
+            base := sp - 1 - argc
+            nm := vm.bc_chunks[cid].names[ob] + ""
+            vm.bc_sp = sp
+            recv := jv_clone(&vm.bc_stk[base])
+            if recv.kind == JS_NULL || recv.kind == JS_UNDEF {
+                _ := js_throw_error(vm, "TypeError", "Cannot read properties of " + hcore.aq_sel_s(recv.kind == JS_NULL, "null", "undefined") + " (reading '" + nm + "')")
+            } else {
+                callee := js_bc_get_prop_ic(vm, jv_clone(&recv), &nm, oc)
+                if vm.sig == JS_SIG_NONE {
+                    $cargs := []JsVal{}
+                    for ai in 0:argc {
+                        si := base + 1 + ai
+                        cargs.push(jv_clone(&vm.bc_stk[si]))
+                    }
+                    res := js_bc_call_helper(vm, jv_clone(&callee), jv_clone(&recv), &cargs, true)
+                    sp = base
+                    vm.bc_stk[sp] = jv_clone(&res)
+                    if vm.sig == JS_SIG_NONE { sp += 1 }
+                }
+            }
+            vm.bc_sp = sp
+        } else if op == BC_CALL_ELEM_METHOD {
+            argc := oa
+            base := sp - 2 - argc
+            b1 := base + 1
+            vm.bc_sp = sp
+            recv := jv_clone(&vm.bc_stk[base])
+            key_v := jv_clone(&vm.bc_stk[b1])
+            if recv.kind == JS_NULL || recv.kind == JS_UNDEF {
+                _ := js_throw_error(vm, "TypeError", "Cannot read properties of " + hcore.aq_sel_s(recv.kind == JS_NULL, "null", "undefined"))
+            } else {
+                pk := js_prop_key(vm, &key_v)
+                if vm.sig == JS_SIG_NONE {
+                    callee := js_get_prop(vm, jv_clone(&recv), &pk)
+                    if vm.sig == JS_SIG_NONE {
+                        $cargs := []JsVal{}
+                        for ai in 0:argc {
+                            si := base + 2 + ai
+                            cargs.push(jv_clone(&vm.bc_stk[si]))
+                        }
+                        res := js_bc_call_helper(vm, jv_clone(&callee), jv_clone(&recv), &cargs, true)
+                        sp = base
+                        vm.bc_stk[sp] = jv_clone(&res)
+                        if vm.sig == JS_SIG_NONE { sp += 1 }
+                    }
+                }
+            }
+            vm.bc_sp = sp
+        } else if op == BC_NEW {
+            argc := oa
+            base := sp - 1 - argc
+            vm.bc_sp = sp
+            callee := jv_clone(&vm.bc_stk[base])
+            $cargs := []JsVal{}
+            for ai in 0:argc {
+                si := base + 1 + ai
+                cargs.push(jv_clone(&vm.bc_stk[si]))
+            }
+            res := js_construct_val(vm, callee, &cargs)
+            sp = base
+            vm.bc_stk[sp] = jv_clone(&res)
+            if vm.sig == JS_SIG_NONE { sp += 1 }
+            vm.bc_sp = sp
+        } else if op == BC_DELETE_PROP {
+            is_st := oa != 0
+            s1 := sp - 1
+            s2 := sp - 2
+            key_v := jv_clone(&vm.bc_stk[s1])
+            obj_v := jv_clone(&vm.bc_stk[s2])
+            sp -= 2
+            vm.bc_sp = sp
+            if obj_v.kind == JS_NULL || obj_v.kind == JS_UNDEF {
+                _ := js_throw_error(vm, "TypeError", "Cannot convert undefined or null to object")
+            } else {
+                pk := js_prop_key(vm, &key_v)
+                if vm.sig == JS_SIG_NONE {
+                    res_d := js_delete_prop(vm, jv_clone(&obj_v), &pk)
+                    if vm.sig == JS_SIG_NONE {
+                        if !res_d && is_st {
+                            _ := js_throw_error(vm, "TypeError", "Cannot delete property '" + pk + "' of object")
+                        } else {
+                            vm.bc_stk[sp] = jv_bool(res_d)
+                            sp += 1
+                        }
+                    }
+                }
+            }
+            vm.bc_sp = sp
+        } else if op == BC_RET {
+            s1 := sp - 1
+            ret_val = jv_clone(&vm.bc_stk[s1])
+            sp -= 1
+            <-
+        } else if op == BC_RET_UNDEF {
+            ret_val = jv_undef()
+            <-
+        } else if op == BC_THROW {
+            s1 := sp - 1
+            ev := jv_clone(&vm.bc_stk[s1])
+            sp -= 1
+            vm.sig = JS_SIG_THROW
+            vm.sig_val = ev
+            }
+        }
+
+        if vm.sig != JS_SIG_NONE {
+            if vm.sig == JS_SIG_THROW {
+                hi := js_bc_find_handler(vm, cid, cur_pc)
+                if hi >= 0 {
+                    ex_v := jv_clone(&vm.sig_val)
+                    vm.sig = JS_SIG_NONE
+                    vm.sig_val = jv_undef()
+                    if vm.steps >= JS_MAX_STEPS && vm.step_budget_grace < 2 {
+                        vm.step_budget_grace += 1
+                        vm.steps = JS_MAX_STEPS - 250000
+                    }
+                    c_slot := vm.bc_chunks[cid].handlers[hi].catch_slot
+                    c_pc := vm.bc_chunks[cid].handlers[hi].catch_pc
+                    c_sd := vm.bc_chunks[cid].handlers[hi].stack_depth
+                    if c_slot >= 0 {
+                        c_si := bp + c_slot
+                        vm.bc_stk[c_si] = jv_clone(&ex_v)
+                    }
+                    sp = bp + num_locals + c_sd
+                    vm.bc_sp = sp
+                    pc = c_pc
+                    ->
+                }
+            }
+            <-
+        }
+        if vm.in_initial_load && vm.pending_nav.len > 0 { <- }
+    }
+
+    vm.bc_sp = bp
+    vm.depth -= 1
+    vm.cur_class_id = prev_cid
+    << ret_val
+}

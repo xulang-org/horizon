@@ -269,6 +269,54 @@ const JS_PF_DEFAULT = 7
 
 const JS_HT_THRESH = 12
 
+const JS_TDZ = -1
+
+pub struct JsShape {
+    pub parent int
+    pub proto int
+    pub key string
+    pub slot int
+    pub flags int
+    pub trans_keys []string
+    pub trans_flags []int
+    pub trans_next []int
+}
+
+pub struct JsBcIc {
+    pub key string
+    pub shape_id int
+    pub slot int
+    pub proto_oid int
+    pub proto_epoch int
+    pub env_id int
+    pub env_ver int
+}
+
+pub struct JsBcHandler {
+    pub try_start int
+    pub try_end int
+    pub catch_pc int
+    pub catch_slot int
+    pub stack_depth int
+}
+
+pub struct JsBcChunk {
+    pub op []int
+    pub a []int
+    pub b []int
+    pub c []int
+    pub consts []JsVal
+    pub names []string
+    pub num_locals int
+    pub num_params int
+    pub this_slot int
+    pub self_slot int
+    pub is_strict bool
+    pub is_arrow bool
+    pub handlers []JsBcHandler
+    pub ast_idx int
+}
+
 pub struct JsVal {
     pub kind int
     pub b bool
@@ -289,6 +337,8 @@ pub struct JsObj {
     pub seal_level int // 0=extensible, 1=non-extensible, 2=sealed, 3=frozen
     pub proxy_id int   // -1 or index in vm.proxies
     pub cs_nid int     // -1 or DOM node id for getComputedStyle
+    pub shape_id int   // hidden class shape id (-1 = unshaped/dictionary)
+    pub is_proto bool  // true if object has been used as a prototype
 }
 
 pub struct JsProxy {
@@ -366,6 +416,8 @@ pub struct JsFunc {
     pub uses_this bool
     pub is_class_ctor bool
     pub var_hoists []string
+    pub bc_id int
+    pub bc_state int
 }
 
 pub struct JsEnv {
@@ -383,6 +435,8 @@ pub struct JsEnv {
     pub is_isolated bool
     pub live_env []int
     pub live_key []string
+    pub shape_ver int
+    pub has_child bool
 }
 
 pub struct JsCanvasPattern {
@@ -975,6 +1029,19 @@ pub struct JsVm {
     pub audio_ctxs []JsAudioCtx
     pub url_patterns []JsUrlPattern
     pub img_bitmaps []JsImgBitmap
+    pub shapes []JsShape
+    pub shape_root_protos []int
+    pub shape_root_ids []int
+    pub proto_epoch int
+    pub env_epoch int
+    pub bc_chunks []JsBcChunk
+    pub bc_ics []JsBcIc
+    pub bc_stk []JsVal
+    pub bc_sp int
+    pub bc_exec_cnt int
+    pub bc_ic_hits int
+    pub bc_ic_misses int
+    pub bc_enabled bool
 }
 
 fn jv_undef() JsVal { << JsVal{kind: JS_UNDEF, b: false, n: 0.0, s: "", extra: "", id: 0, aux: 0} }
@@ -2380,18 +2447,67 @@ fn js_env_ht_insert(e $&JsEnv, idx int) {
     e.ht[slot] = idx + 1
 }
 
+fn js_shape_root_for_proto(vm $&JsVm, proto int) int {
+    if proto >= 0 && proto < vm.objs.len {
+        vm.objs[proto].is_proto = true
+    }
+    for i in 0:vm.shape_root_protos.len {
+        if vm.shape_root_protos[i] == proto { << vm.shape_root_ids[i] }
+    }
+    if vm.shape_root_protos.len >= 4096 || vm.shapes.len >= 32768 { << -1 }
+    sid := vm.shapes.len
+    vm.shapes.push(JsShape{
+        parent: -1, proto: proto, key: "", slot: -1, flags: 0,
+        trans_keys: []string{}, trans_flags: []int{}, trans_next: []int{}
+    })
+    vm.shape_root_protos.push(proto)
+    vm.shape_root_ids.push(sid)
+    << sid
+}
+
+fn js_shape_transition(vm $&JsVm, cur_sid int, key &string, flags int, slot int) int {
+    if cur_sid < 0 || cur_sid >= vm.shapes.len || vm.shapes.len >= 32768 || slot > 64 { << -1 }
+    n_tr := vm.shapes[cur_sid].trans_keys.len
+    for i in 0:n_tr {
+        if vm.shapes[cur_sid].trans_flags[i] == flags && vm.shapes[cur_sid].trans_keys[i] == *key {
+            << vm.shapes[cur_sid].trans_next[i]
+        }
+    }
+    max_tr := hcore.aq_sel_i(vm.shapes[cur_sid].parent < 0, 512, 64)
+    if n_tr >= max_tr { << -1 }
+    proto := vm.shapes[cur_sid].proto
+    nsid := vm.shapes.len
+    vm.shapes.push(JsShape{
+        parent: cur_sid, proto: proto, key: *key + "", slot: slot, flags: flags,
+        trans_keys: []string{}, trans_flags: []int{}, trans_next: []int{}
+    })
+    vm.shapes[cur_sid].trans_keys.push(*key + "")
+    vm.shapes[cur_sid].trans_flags.push(flags)
+    vm.shapes[cur_sid].trans_next.push(nsid)
+    << nsid
+}
+
+fn js_obj_deopt_shape(vm $&JsVm, oid int) {
+    if oid < 0 || oid >= vm.objs.len { << }
+    vm.objs[oid].shape_id = -1
+    if vm.objs[oid].is_proto {
+        vm.proto_epoch += 1
+    }
+}
+
 fn js_new_obj(vm $&JsVm, proto int) int {
     vm.gc_allocs += 1
+    sid := js_shape_root_for_proto(vm, proto)
     while vm.obj_free.len > 0 {
         fid := vm.obj_free[vm.obj_free.len - 1]
         vm.obj_free = vm.obj_free[0 : vm.obj_free.len - 1]
         if fid >= 0 && fid < vm.objs.len {
-            vm.objs[fid] = JsObj{keys: []string{}, vals: []JsVal{}, pflags: []int{}, ht: []int{}, has_accessors: false, proto: proto, seal_level: 0, proxy_id: -1, cs_nid: -1}
+            vm.objs[fid] = JsObj{keys: []string{}, vals: []JsVal{}, pflags: []int{}, ht: []int{}, has_accessors: false, proto: proto, seal_level: 0, proxy_id: -1, cs_nid: -1, shape_id: sid, is_proto: false}
             << fid
         }
     }
     id := vm.objs.len
-    vm.objs.push(JsObj{keys: []string{}, vals: []JsVal{}, pflags: []int{}, ht: []int{}, has_accessors: false, proto: proto, seal_level: 0, proxy_id: -1, cs_nid: -1})
+    vm.objs.push(JsObj{keys: []string{}, vals: []JsVal{}, pflags: []int{}, ht: []int{}, has_accessors: false, proto: proto, seal_level: 0, proxy_id: -1, cs_nid: -1, shape_id: sid, is_proto: false})
     << id
 }
 
@@ -2507,6 +2623,9 @@ fn js_intern_re_input(vm $&JsVm, txt &string) int {
 }
 
 fn js_new_env_ex(vm $&JsVm, parent int, is_fn bool, with_oid int) int {
+    if parent >= 0 && parent < vm.envs.len {
+        vm.envs[parent].has_child = true
+    }
     p_strict := parent >= 0 && parent < vm.envs.len && vm.envs[parent].is_strict
     if vm.env_free_len > 0 {
         vm.env_free_len -= 1
@@ -2526,6 +2645,8 @@ fn js_new_env_ex(vm $&JsVm, parent int, is_fn bool, with_oid int) int {
             vm.envs[id].is_isolated = false
             vm.envs[id].live_env = []int{}
             vm.envs[id].live_key = []string{}
+            vm.envs[id].shape_ver += 1
+            vm.envs[id].has_child = false
             << id
         }
     }
@@ -2534,7 +2655,7 @@ fn js_new_env_ex(vm $&JsVm, parent int, is_fn bool, with_oid int) int {
         parent: parent, keys: []string{}, vals: []JsVal{},
         consts: []bool{}, silent_ro: []bool{}, uninit: []bool{}, is_lex: []bool{},
         ht: []int{}, is_fn_scope: is_fn, is_strict: p_strict, with_obj: with_oid, is_isolated: false,
-        live_env: []int{}, live_key: []string{}
+        live_env: []int{}, live_key: []string{}, shape_ver: 0, has_child: false
     })
     << id
 }
@@ -2553,6 +2674,7 @@ fn js_new_with_env(vm $&JsVm, parent int, with_oid int) int {
 
 fn js_env_recycle(vm $&JsVm, eid int) {
     if eid <= 0 || eid == vm.global_env || eid >= vm.envs.len { << }
+    was_shared := vm.envs[eid].has_child || vm.envs[eid].with_obj >= 0
     vm.envs[eid].parent = -1
     vm.envs[eid].keys = []string{}
     vm.envs[eid].vals = []JsVal{}
@@ -2566,6 +2688,9 @@ fn js_env_recycle(vm $&JsVm, eid int) {
     vm.envs[eid].with_obj = -1
     vm.envs[eid].live_env = []int{}
     vm.envs[eid].live_key = []string{}
+    vm.envs[eid].shape_ver += 1
+    vm.envs[eid].has_child = false
+    if was_shared { vm.env_epoch += 1 }
     if vm.env_free_len < vm.env_free.len {
         vm.env_free[vm.env_free_len] = eid
     } else {
@@ -2613,6 +2738,7 @@ fn js_apply_err_cause(vm $&JsVm, eo &JsVal, opt &JsVal) {
         vm.objs[eoid].pflags.push(JS_PF_WRITABLE | JS_PF_CONFIG)
         cidx := vm.objs[eoid].keys.len - 1
         js_obj_ht_insert($&vm.objs[eoid], cidx)
+        js_obj_deopt_shape(vm, eoid)
     }
 }
 
@@ -2658,6 +2784,7 @@ pub fn js_obj_set_internal(vm $&JsVm, oid int, key string, val JsVal) {
         is_int = js_is_internal_non_sym_key(&key)
         if hcore.aq_starts_with(&key, "__get_") || hcore.aq_starts_with(&key, "__set_") {
             vm.objs[oid].has_accessors = true
+            js_obj_deopt_shape(vm, oid)
         }
     }
     if vm.objs[oid].pflags.len < vm.objs[oid].keys.len {
@@ -2666,13 +2793,23 @@ pub fn js_obj_set_internal(vm $&JsVm, oid int, key string, val JsVal) {
     ei := js_obj_find_idx(&vm.objs[oid], &key)
     if ei >= 0 {
         vm.objs[oid].vals[ei] = val
+        if vm.objs[oid].is_proto { vm.proto_epoch += 1 }
         <<
     }
     new_idx := vm.objs[oid].keys.len
+    npf := hcore.aq_sel_i(is_int, 0, JS_PF_DEFAULT)
     vm.objs[oid].keys.push(key)
     vm.objs[oid].vals.push(val)
-    vm.objs[oid].pflags.push(hcore.aq_sel_i(is_int, 0, JS_PF_DEFAULT))
+    vm.objs[oid].pflags.push(npf)
     js_obj_ht_insert($&vm.objs[oid], new_idx)
+    if vm.objs[oid].shape_id >= 0 && !vm.objs[oid].has_accessors && vm.objs[oid].seal_level == 0 && vm.objs[oid].proxy_id < 0 && vm.objs[oid].cs_nid < 0 {
+        k_cp := vm.objs[oid].keys[new_idx] + ""
+        cur_sid := vm.objs[oid].shape_id
+        vm.objs[oid].shape_id = js_shape_transition(vm, cur_sid, &k_cp, npf, new_idx)
+    } else {
+        vm.objs[oid].shape_id = -1
+    }
+    if vm.objs[oid].is_proto { vm.proto_epoch += 1 }
 }
 
 fn js_obj_set_checked(vm $&JsVm, oid int, key string, val JsVal) bool {
@@ -2690,6 +2827,7 @@ fn js_obj_set_checked(vm $&JsVm, oid int, key string, val JsVal) bool {
             << false
         }
         vm.objs[oid].vals[ei] = val
+        if vm.objs[oid].is_proto { vm.proto_epoch += 1 }
         << true
     }
     if vm.objs[oid].seal_level >= 1 { << false }
@@ -2698,6 +2836,14 @@ fn js_obj_set_checked(vm $&JsVm, oid int, key string, val JsVal) bool {
     vm.objs[oid].vals.push(val)
     vm.objs[oid].pflags.push(JS_PF_DEFAULT)
     js_obj_ht_insert($&vm.objs[oid], new_idx)
+    if vm.objs[oid].shape_id >= 0 && !vm.objs[oid].has_accessors && vm.objs[oid].seal_level == 0 && vm.objs[oid].proxy_id < 0 && vm.objs[oid].cs_nid < 0 {
+        k_cp := vm.objs[oid].keys[new_idx] + ""
+        cur_sid := vm.objs[oid].shape_id
+        vm.objs[oid].shape_id = js_shape_transition(vm, cur_sid, &k_cp, JS_PF_DEFAULT, new_idx)
+    } else {
+        vm.objs[oid].shape_id = -1
+    }
+    if vm.objs[oid].is_proto { vm.proto_epoch += 1 }
     << true
 }
 
@@ -2708,6 +2854,7 @@ fn js_obj_set(vm $&JsVm, oid int, key string, val JsVal) {
 fn js_obj_set_accessor(vm $&JsVm, oid int, key string, is_get bool, fn_val JsVal, enum_flag bool) {
     if oid < 0 || oid >= vm.objs.len { << }
     vm.objs[oid].has_accessors = true
+    js_obj_deopt_shape(vm, oid)
     pfx := hcore.aq_sel_s(is_get, "__get_", "__set_")
     js_obj_set(vm, oid, pfx + key, fn_val)
     js_obj_ensure_pflags(vm, oid)
@@ -2753,6 +2900,7 @@ fn js_obj_delete(vm $&JsVm, oid int, key &string) bool {
     } else {
         vm.objs[oid].ht = []int{}
     }
+    js_obj_deopt_shape(vm, oid)
     << true
 }
 
@@ -2827,6 +2975,7 @@ fn js_obj_define_prop(vm $&JsVm, oid int, key string, desc_oid int) bool {
             vm.objs[oid].vals.push(jv_undef())
             vm.objs[oid].pflags.push(npf)
             js_obj_ht_insert($&vm.objs[oid], new_idx)
+            js_obj_deopt_shape(vm, oid)
         } else {
             if has_writ && wb { npf = npf | JS_PF_WRITABLE }
             new_idx := vm.objs[oid].keys.len
@@ -2834,6 +2983,14 @@ fn js_obj_define_prop(vm $&JsVm, oid int, key string, desc_oid int) bool {
             vm.objs[oid].vals.push(jv_clone(&dv))
             vm.objs[oid].pflags.push(npf)
             js_obj_ht_insert($&vm.objs[oid], new_idx)
+            if vm.objs[oid].shape_id >= 0 && !vm.objs[oid].has_accessors && vm.objs[oid].seal_level == 0 && vm.objs[oid].proxy_id < 0 && vm.objs[oid].cs_nid < 0 {
+                k_cp := vm.objs[oid].keys[new_idx] + ""
+                cur_sid := vm.objs[oid].shape_id
+                vm.objs[oid].shape_id = js_shape_transition(vm, cur_sid, &k_cp, npf, new_idx)
+            } else {
+                vm.objs[oid].shape_id = -1
+            }
+            if vm.objs[oid].is_proto { vm.proto_epoch += 1 }
         }
         << true
     }
@@ -2861,6 +3018,7 @@ fn js_obj_define_prop(vm $&JsVm, oid int, key string, desc_oid int) bool {
     }
     if has_get || has_set {
         vm.objs[oid].has_accessors = true
+        js_obj_deopt_shape(vm, oid)
         npf = (npf | JS_PF_ACCESSOR) & ((-1) ^ JS_PF_WRITABLE)
         vm.objs[oid].vals[found] = jv_undef()
         if has_get { js_obj_set(vm, oid, "__get_" + key, jv_clone(&gv)) }
@@ -2877,6 +3035,7 @@ fn js_obj_define_prop(vm $&JsVm, oid int, key string, desc_oid int) bool {
         if has_val { vm.objs[oid].vals[found] = jv_clone(&dv) }
     }
     vm.objs[oid].pflags[found] = npf
+    js_obj_deopt_shape(vm, oid)
     << true
 }
 
@@ -3357,6 +3516,10 @@ fn js_env_define_ex(vm $&JsVm, eid int, key string, val JsVal, is_const bool) {
     new_idx := vm.envs[eid].keys.len
     vm.envs[eid].keys.push(key)
     vm.envs[eid].vals.push(val)
+    vm.envs[eid].shape_ver += 1
+    if eid == vm.global_env || vm.envs[eid].has_child || vm.envs[eid].with_obj >= 0 {
+        vm.env_epoch += 1
+    }
     if is_const {
         while vm.envs[eid].consts.len < new_idx { vm.envs[eid].consts.push(false) }
         vm.envs[eid].consts.push(true)
@@ -3385,6 +3548,10 @@ fn js_env_define_tdz(vm $&JsVm, eid int, key string, is_const bool) bool {
     new_idx := vm.envs[eid].keys.len
     vm.envs[eid].keys.push(key)
     vm.envs[eid].vals.push(jv_undef())
+    vm.envs[eid].shape_ver += 1
+    if eid == vm.global_env || vm.envs[eid].has_child || vm.envs[eid].with_obj >= 0 {
+        vm.env_epoch += 1
+    }
     while vm.envs[eid].consts.len < new_idx { vm.envs[eid].consts.push(false) }
     vm.envs[eid].consts.push(is_const)
     while vm.envs[eid].uninit.len < new_idx { vm.envs[eid].uninit.push(false) }
@@ -3425,6 +3592,10 @@ fn js_env_define_live(vm $&JsVm, eid int, loc_key string, target_env int, target
         ei = vm.envs[eid].keys.len
         vm.envs[eid].keys.push(loc_key)
         vm.envs[eid].vals.push(jv_undef())
+        vm.envs[eid].shape_ver += 1
+        if eid == vm.global_env || vm.envs[eid].has_child || vm.envs[eid].with_obj >= 0 {
+            vm.env_epoch += 1
+        }
         js_env_ht_insert($&vm.envs[eid], ei)
     }
     while vm.envs[eid].consts.len <= ei { vm.envs[eid].consts.push(false) }
@@ -3637,26 +3808,26 @@ fn js_ast_sym_hash(vm &JsVm, ast_idx int, nid int, key &string) int {
 
 fn js_env_get_ast_ident(vm $&JsVm, ast_idx int, nid int, eid int, out_with_oid $&int) JsVal {
     *out_with_oid = -1
-    key := &vm.asts[ast_idx].nodes[nid].text
-    kh := js_ast_sym_hash(vm, ast_idx, nid, key)
+    key := vm.asts[ast_idx].nodes[nid].text + ""
+    kh := js_ast_sym_hash(vm, ast_idx, nid, &key)
     $cur := eid
     $iso_env := -1
     for g in 0:512 {
         if cur < 0 || cur >= vm.envs.len { <- }
         if vm.envs[cur].is_isolated { iso_env = cur }
         woid := vm.envs[cur].with_obj
-        if woid >= 0 && woid < vm.objs.len && js_obj_has(vm, woid, key) {
+        if woid >= 0 && woid < vm.objs.len && js_obj_has(vm, woid, &key) {
             *out_with_oid = woid
             << jv_undef()
         }
-        i := js_ht_find_h(&vm.envs[cur].keys, &vm.envs[cur].ht, key, kh)
-        if i >= 0 { << js_env_read_slot(vm, cur, i, key) }
+        i := js_ht_find_h(&vm.envs[cur].keys, &vm.envs[cur].ht, &key, kh)
+        if i >= 0 { << js_env_read_slot(vm, cur, i, &key) }
         cur = vm.envs[cur].parent
     }
-    if iso_env < 0 && vm.window_obj >= 0 && js_obj_has(vm, vm.window_obj, key) {
-        << jv_clone(&js_obj_get(vm, vm.window_obj, key))
+    if iso_env < 0 && vm.window_obj >= 0 && js_obj_has(vm, vm.window_obj, &key) {
+        << jv_clone(&js_obj_get(vm, vm.window_obj, &key))
     }
-    _ := js_throw_error(vm, "ReferenceError", *key + " is not defined")
+    _ := js_throw_error(vm, "ReferenceError", key + " is not defined")
     << jv_undef()
 }
 

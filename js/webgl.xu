@@ -974,7 +974,8 @@ fn gl_eval_builtin(ctx &JsWebGlCtx, sh &JsGlShader, fnm &string, cargs &[]JsGlVa
             }
         }
         if vals.len == 1 {
-            while vals.len < need { vals.push(vals[0]) }
+            v0 := vals[0]
+            while vals.len < need { vals.push(v0) }
         }
         while vals.len < 4 { vals.push(0.0) }
         if need == 2 { << glv_vec2(vals[0], vals[1]) }
@@ -1040,7 +1041,10 @@ fn gl_eval_builtin(ctx &JsWebGlCtx, sh &JsGlShader, fnm &string, cargs &[]JsGlVa
         l := math.sqrt(s)
         if l == 0.0 { << glv_clone(&cargs[0]) }
         $out := glv_clone(&cargs[0])
-        for i in 0:ln { glv_set_comp($&out, i, glv_comp_at(&out, i) / l) }
+        for i in 0:ln {
+            cv := glv_comp_at(&out, i) / l
+            glv_set_comp($&out, i, cv)
+        }
         << out
     }
     if *fnm == "reflect" && cargs.len >= 2 {
@@ -1215,10 +1219,22 @@ fn gl_eval_expr(ctx &JsWebGlCtx, sh &JsGlShader, env $&GlExecEnv, eid int, depth
                     if si >= 0 {
                         rv := gl_sel_f64(glv_vec_len(rhs.kind) == 1, rhs.x, glv_comp_at(&rhs, i))
                         if nd.op == "=" { glv_set_comp($&ov, si, rv) }
-                        else if nd.op == "+=" { glv_set_comp($&ov, si, glv_comp_at(&ov, si) + rv) }
-                        else if nd.op == "-=" { glv_set_comp($&ov, si, glv_comp_at(&ov, si) - rv) }
-                        else if nd.op == "*=" { glv_set_comp($&ov, si, glv_comp_at(&ov, si) * rv) }
-                        else if nd.op == "/=" && rv != 0.0 { glv_set_comp($&ov, si, glv_comp_at(&ov, si) / rv) }
+                        else if nd.op == "+=" {
+                            cur_c := glv_comp_at(&ov, si)
+                            glv_set_comp($&ov, si, cur_c + rv)
+                        }
+                        else if nd.op == "-=" {
+                            cur_c := glv_comp_at(&ov, si)
+                            glv_set_comp($&ov, si, cur_c - rv)
+                        }
+                        else if nd.op == "*=" {
+                            cur_c := glv_comp_at(&ov, si)
+                            glv_set_comp($&ov, si, cur_c * rv)
+                        }
+                        else if nd.op == "/=" && rv != 0.0 {
+                            cur_c := glv_comp_at(&ov, si)
+                            glv_set_comp($&ov, si, cur_c / rv)
+                        }
                     }
                 }
                 gle_set(env, vn, glv_clone(&ov))
@@ -1350,8 +1366,9 @@ fn gl_in_scissor(ctx &JsWebGlCtx, gx int, gy int) bool {
     << gx >= ctx.sc_x && gx < ctx.sc_x + ctx.sc_w && gy >= ctx.sc_y && gy < ctx.sc_y + ctx.sc_h
 }
 
-fn gl_read_pixel_rgba(vm &JsVm, ctx &JsWebGlCtx, gx int, gy int, tw int, th int) u32 {
+fn gl_read_pixel_rgba(vm &JsVm, ctx_id int, gx int, gy int, tw int, th int) u32 {
     if gx < 0 || gy < 0 || gx >= tw || gy >= th { << u32(0) }
+    ctx := &vm.webgl_ctxs[ctx_id]
     if ctx.bound_fbo >= 0 && ctx.bound_fbo < ctx.fbos.len {
         tid := ctx.fbos[ctx.bound_fbo].color_tex_id
         if tid >= 0 && tid < ctx.texs.len {
@@ -1381,21 +1398,25 @@ fn gl_read_pixel_rgba(vm &JsVm, ctx &JsWebGlCtx, gx int, gy int, tw int, th int)
 
 fn gl_write_pixel_rgba(vm $&JsVm, ctx_id int, gx int, gy int, tw int, th int, r_in int, g_in int, b_in int, a_in int) {
     if gx < 0 || gy < 0 || gx >= tw || gy >= th { << }
-    ctx := &vm.webgl_ctxs[ctx_id]
+    mr := vm.webgl_ctxs[ctx_id].mask_r
+    mg := vm.webgl_ctxs[ctx_id].mask_g
+    mb := vm.webgl_ctxs[ctx_id].mask_b
+    ma := vm.webgl_ctxs[ctx_id].mask_a
     $r := hcore.aq_clamp_i(r_in, 0, 255)
     $g := hcore.aq_clamp_i(g_in, 0, 255)
     $b := hcore.aq_clamp_i(b_in, 0, 255)
     $a := hcore.aq_clamp_i(a_in, 0, 255)
-    if !ctx.mask_r || !ctx.mask_g || !ctx.mask_b || !ctx.mask_a {
-        cur := gl_read_pixel_rgba(vm, ctx, gx, gy, tw, th)
-        if !ctx.mask_r { r = int((cur >> u32(16)) & u32(255)) }
-        if !ctx.mask_g { g = int((cur >> u32(8)) & u32(255)) }
-        if !ctx.mask_b { b = int(cur & u32(255)) }
-        if !ctx.mask_a { a = int((cur >> u32(24)) & u32(255)) }
+    if !mr || !mg || !mb || !ma {
+        cur := gl_read_pixel_rgba(vm, ctx_id, gx, gy, tw, th)
+        if !mr { r = int((cur >> u32(16)) & u32(255)) }
+        if !mg { g = int((cur >> u32(8)) & u32(255)) }
+        if !mb { b = int(cur & u32(255)) }
+        if !ma { a = int((cur >> u32(24)) & u32(255)) }
     }
-    if ctx.bound_fbo >= 0 && ctx.bound_fbo < ctx.fbos.len {
-        tid := ctx.fbos[ctx.bound_fbo].color_tex_id
-        if tid >= 0 && tid < ctx.texs.len {
+    bf := vm.webgl_ctxs[ctx_id].bound_fbo
+    if bf >= 0 && bf < vm.webgl_ctxs[ctx_id].fbos.len {
+        tid := vm.webgl_ctxs[ctx_id].fbos[bf].color_tex_id
+        if tid >= 0 && tid < vm.webgl_ctxs[ctx_id].texs.len {
             w := vm.webgl_ctxs[ctx_id].texs[tid].w
             h := vm.webgl_ctxs[ctx_id].texs[tid].h
             if gx < w && gy < h {
@@ -1410,7 +1431,7 @@ fn gl_write_pixel_rgba(vm $&JsVm, ctx_id int, gx int, gy int, tw int, th int, r_
         }
         <<
     }
-    cid := ctx.cid
+    cid := vm.webgl_ctxs[ctx_id].cid
     if cid >= 0 && cid < vm.canvases.len {
         cy := th - 1 - gy
         idx := cy * tw + gx
@@ -1575,17 +1596,22 @@ fn gl_emit_fragment(vm $&JsVm, ctx_id int, prog &JsGlProgram, fs &JsGlShader, tw
     }
     if fenv.discarded { << }
     // Write depth if enabled
-    if ctx.depth_test && ctx.depth_mask {
-        if ctx.bound_fbo >= 0 && ctx.bound_fbo < ctx.fbos.len {
-            w := vm.webgl_ctxs[ctx_id].fbos[ctx.bound_fbo].w
-            if gx >= 0 && gy >= 0 && gx < w && gy < vm.webgl_ctxs[ctx_id].fbos[ctx.bound_fbo].h {
+    d_test := vm.webgl_ctxs[ctx_id].depth_test
+    d_mask := vm.webgl_ctxs[ctx_id].depth_mask
+    d_bfbo := vm.webgl_ctxs[ctx_id].bound_fbo
+    d_w := vm.webgl_ctxs[ctx_id].depth_w
+    d_h := vm.webgl_ctxs[ctx_id].depth_h
+    if d_test && d_mask {
+        if d_bfbo >= 0 && d_bfbo < vm.webgl_ctxs[ctx_id].fbos.len {
+            w := vm.webgl_ctxs[ctx_id].fbos[d_bfbo].w
+            if gx >= 0 && gy >= 0 && gx < w && gy < vm.webgl_ctxs[ctx_id].fbos[d_bfbo].h {
                 didx := gy * w + gx
-                if didx < vm.webgl_ctxs[ctx_id].fbos[ctx.bound_fbo].depth_buf.len {
-                    vm.webgl_ctxs[ctx_id].fbos[ctx.bound_fbo].depth_buf[didx] = f32(fz)
+                if didx < vm.webgl_ctxs[ctx_id].fbos[d_bfbo].depth_buf.len {
+                    vm.webgl_ctxs[ctx_id].fbos[d_bfbo].depth_buf[didx] = f32(fz)
                 }
             }
-        } else if gx >= 0 && gy >= 0 && gx < ctx.depth_w && gy < ctx.depth_h {
-            didx := gy * ctx.depth_w + gx
+        } else if gx >= 0 && gy >= 0 && gx < d_w && gy < d_h {
+            didx := gy * d_w + gx
             if didx < vm.webgl_ctxs[ctx_id].depth_buf.len {
                 vm.webgl_ctxs[ctx_id].depth_buf[didx] = f32(fz)
             }
@@ -1597,7 +1623,7 @@ fn gl_emit_fragment(vm $&JsVm, ctx_id int, prog &JsGlProgram, fs &JsGlShader, tw
     $sb := gl_clamp_f64(fc.z, 0.0, 1.0)
     $sa := gl_clamp_f64(fc.w, 0.0, 1.0)
     if vm.webgl_ctxs[ctx_id].blend {
-        cur := gl_read_pixel_rgba(vm, &vm.webgl_ctxs[ctx_id], gx, gy, tw, th)
+        cur := gl_read_pixel_rgba(vm, ctx_id, gx, gy, tw, th)
         dr := f64(int((cur >> u32(16)) & u32(255))) / 255.0
         dg := f64(int((cur >> u32(8)) & u32(255))) / 255.0
         db := f64(int(cur & u32(255))) / 255.0
@@ -2177,9 +2203,9 @@ fn js_webgl_handle_native(vm $&JsVm, nm &string, aux int, this_v &JsVal, args &[
         if bid >= 0 && bid < vm.webgl_ctxs[ctx_id].bufs.len {
             raw := js_extract_wasm_bytes(vm, &args[2], 0)
             src_b := js_raw_str_to_bytes(&raw)
-            dst := &vm.webgl_ctxs[ctx_id].bufs[bid].data
+            dst_len := vm.webgl_ctxs[ctx_id].bufs[bid].data.len
             for i in 0:src_b.len {
-                if off + i < dst.len { vm.webgl_ctxs[ctx_id].bufs[bid].data[off + i] = src_b[i] }
+                if off + i < dst_len { vm.webgl_ctxs[ctx_id].bufs[bid].data[off + i] = src_b[i] }
             }
         }
         << jv_undef()
@@ -2384,15 +2410,22 @@ fn js_webgl_handle_native(vm $&JsVm, nm &string, aux int, this_v &JsVal, args &[
         pid := gl_get_handle_id(vm, &args[0])
         un := js_to_str(vm, &args[1])
         if pid >= 0 && pid < vm.webgl_ctxs[ctx_id].progs.len {
-            p := &vm.webgl_ctxs[ctx_id].progs[pid]
-            for i in 0:p.uni_names.len {
-                if p.uni_names[i] == un {
-                    o := js_new_obj(vm, -1)
-                    js_obj_set(vm, o, "__ctor", jv_str("WebGLUniformLocation"))
-                    js_obj_set(vm, o, "__prog_id", jv_num(f64(pid)))
-                    js_obj_set(vm, o, "__ui", jv_num(f64(i)))
-                    << jv_obj(o)
+            $match_i := -1
+            if true {
+                p := &vm.webgl_ctxs[ctx_id].progs[pid]
+                for i in 0:p.uni_names.len {
+                    if p.uni_names[i] == un {
+                        match_i = i
+                        <-
+                    }
                 }
+            }
+            if match_i >= 0 {
+                o := js_new_obj(vm, -1)
+                js_obj_set(vm, o, "__ctor", jv_str("WebGLUniformLocation"))
+                js_obj_set(vm, o, "__prog_id", jv_num(f64(pid)))
+                js_obj_set(vm, o, "__ui", jv_num(f64(match_i)))
+                << jv_obj(o)
             }
         }
         << jv_null()
@@ -2634,7 +2667,7 @@ fn js_webgl_handle_native(vm $&JsVm, nm &string, aux int, this_v &JsVal, args &[
             tid := args[6].id
             for row in 0:h {
                 for col in 0:w {
-                    px := gl_read_pixel_rgba(vm, &vm.webgl_ctxs[ctx_id], x0 + col, y0 + row, tw, th)
+                    px := gl_read_pixel_rgba(vm, ctx_id, x0 + col, y0 + row, tw, th)
                     base := (row * w + col) * 4
                     if base + 3 < vm.typed_arrs[tid].length {
                         _ := js_ta_write(vm, tid, base, &jv_num(f64(int((px >> u32(16)) & u32(255)))))
@@ -2659,8 +2692,11 @@ fn js_webgl_handle_native(vm $&JsVm, nm &string, aux int, this_v &JsVal, args &[
         if pn == 34921 { << jv_num(16.0) }
         if pn == 35661 { << jv_num(8.0) }
         if pn == 2978 {
-            c := &vm.webgl_ctxs[ctx_id]
-            << jv_arr(js_new_arr(vm, [jv_num(f64(c.vp_x)), jv_num(f64(c.vp_y)), jv_num(f64(c.vp_w)), jv_num(f64(c.vp_h))]))
+            vx := f64(vm.webgl_ctxs[ctx_id].vp_x)
+            vy := f64(vm.webgl_ctxs[ctx_id].vp_y)
+            vw := f64(vm.webgl_ctxs[ctx_id].vp_w)
+            vh := f64(vm.webgl_ctxs[ctx_id].vp_h)
+            << jv_arr(js_new_arr(vm, [jv_num(vx), jv_num(vy), jv_num(vw), jv_num(vh)]))
         }
         << jv_null()
     }

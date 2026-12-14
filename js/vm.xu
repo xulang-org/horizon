@@ -184,7 +184,20 @@ pub fn js_vm_bare() JsVm {
         webgl_ctxs: []JsWebGlCtx{},
         audio_ctxs: []JsAudioCtx{},
         url_patterns: []JsUrlPattern{},
-        img_bitmaps: []JsImgBitmap{}
+        img_bitmaps: []JsImgBitmap{},
+        shapes: []JsShape{},
+        shape_root_protos: []int{},
+        shape_root_ids: []int{},
+        proto_epoch: 0,
+        env_epoch: 0,
+        bc_chunks: []JsBcChunk{},
+        bc_ics: []JsBcIc{},
+        bc_stk: []JsVal{},
+        bc_sp: 0,
+        bc_exec_cnt: 0,
+        bc_ic_hits: 0,
+        bc_ic_misses: 0,
+        bc_enabled: true
     }
 }
 
@@ -383,7 +396,20 @@ pub fn js_vm_new_ex(url string, html &string, page_dark bool, is_private bool) J
         webgl_ctxs: []JsWebGlCtx{},
         audio_ctxs: []JsAudioCtx{},
         url_patterns: []JsUrlPattern{},
-        img_bitmaps: []JsImgBitmap{}
+        img_bitmaps: []JsImgBitmap{},
+        shapes: []JsShape{},
+        shape_root_protos: []int{},
+        shape_root_ids: []int{},
+        proto_epoch: 0,
+        env_epoch: 0,
+        bc_chunks: []JsBcChunk{},
+        bc_ics: []JsBcIc{},
+        bc_stk: []JsVal{},
+        bc_sp: 0,
+        bc_exec_cnt: 0,
+        bc_ic_hits: 0,
+        bc_ic_misses: 0,
+        bc_enabled: true
     }
     vm.perf_entries.push(JsPerfEntry{
         name: url + "", entry_type: "navigation", start_time: 0.0, duration: 0.0, detail: jv_null()
@@ -462,6 +488,7 @@ pub fn js_vm_new_ex(url string, html &string, page_dark bool, is_private bool) J
 
     // Object + Object.prototype (must exist before ctor prototypes)
     obj_proto := js_new_obj($&vm, -2)
+    vm.objs[obj_proto].is_proto = true
     vm.obj_proto_obj = obj_proto
     js_obj_set($&vm, obj_proto, "toString", jv_native("Object.proto.toString", 0))
     js_obj_set($&vm, obj_proto, "valueOf", jv_native("Object.proto.valueOf", 0))
@@ -701,7 +728,8 @@ pub fn js_vm_new_ex(url string, html &string, page_dark bool, is_private bool) J
     // Performance & Crypto & Screen
     perf := js_new_obj($&vm, -1)
     js_obj_set($&vm, perf, "now", jv_native("performance.now", 0))
-    js_obj_set($&vm, perf, "timeOrigin", jv_num(vm.perf_origin_epoch_ms))
+    t0_ms := vm.perf_origin_epoch_ms
+    js_obj_set($&vm, perf, "timeOrigin", jv_num(t0_ms))
     js_obj_set($&vm, perf, "mark", jv_native("perf.mark", 0))
     js_obj_set($&vm, perf, "measure", jv_native("perf.measure", 0))
     js_obj_set($&vm, perf, "getEntries", jv_native("perf.getEntries", 0))
@@ -877,7 +905,8 @@ pub fn js_vm_new_ex(url string, html &string, page_dark bool, is_private bool) J
     js_bind_global($&vm, win, genv, "SuppressedError", jv_native("SuppressedError", 0))
     js_bind_global($&vm, win, genv, "DisposableStack", jv_native("DisposableStack", 0))
     js_bind_global($&vm, win, genv, "AsyncDisposableStack", jv_native("AsyncDisposableStack", 0))
-    js_bind_global($&vm, win, genv, "Temporal", js_temporal_init_obj($&vm))
+    temp_obj := js_temporal_init_obj($&vm)
+    js_bind_global($&vm, win, genv, "Temporal", temp_obj)
     js_bind_global($&vm, win, genv, "__xjs_disp_stack", jv_native("__xjs_disp_stack", 0))
     js_bind_global($&vm, win, genv, "__xjs_use", jv_native("__xjs_use", 0))
     js_bind_global($&vm, win, genv, "Promise", jv_native("Promise", 0))
@@ -1201,7 +1230,7 @@ pub fn js_vm_clone(src &JsVm) JsVm {
         for pi in 0:o.pflags.len { pfs.push(o.pflags[pi]) }
         $oht := []int{}
         for hti in 0:o.ht.len { oht.push(o.ht[hti]) }
-        objs_c.push(JsObj{keys: ks, vals: vs, pflags: pfs, ht: oht, has_accessors: o.has_accessors, proto: o.proto, seal_level: o.seal_level, proxy_id: o.proxy_id, cs_nid: o.cs_nid})
+        objs_c.push(JsObj{keys: ks, vals: vs, pflags: pfs, ht: oht, has_accessors: o.has_accessors, proto: o.proto, seal_level: o.seal_level, proxy_id: o.proxy_id, cs_nid: o.cs_nid, shape_id: -1, is_proto: o.is_proto})
     }
     $arrs_c := []JsArr{}
     for i in 0:src.arrs.len {
@@ -1231,7 +1260,8 @@ pub fn js_vm_clone(src &JsVm) JsVm {
             field_specs: fsp, field_inits: fin, class_id: f.class_id,
             meta_ready: f.meta_ready, is_strict: f.is_strict, uses_args: f.uses_args,
             uses_new_target: f.uses_new_target, uses_this: f.uses_this,
-            is_class_ctor: f.is_class_ctor, var_hoists: fvh
+            is_class_ctor: f.is_class_ctor, var_hoists: fvh,
+            bc_id: -1, bc_state: 0
         })
     }
     $envs_c := []JsEnv{}
@@ -1258,7 +1288,8 @@ pub fn js_vm_clone(src &JsVm) JsVm {
         envs_c.push(JsEnv{
             parent: e.parent, keys: ks, vals: vs, consts: cs, silent_ro: srs,
             uninit: uis, is_lex: ils, ht: eht, is_fn_scope: e.is_fn_scope,
-            is_strict: e.is_strict, with_obj: e.with_obj, is_isolated: e.is_isolated, live_env: les, live_key: lks
+            is_strict: e.is_strict, with_obj: e.with_obj, is_isolated: e.is_isolated, live_env: les, live_key: lks,
+            shape_ver: e.shape_ver, has_child: e.has_child
         })
     }
     $clogs := []string{}
@@ -1719,7 +1750,20 @@ pub fn js_vm_clone(src &JsVm) JsVm {
         webgl_ctxs: []JsWebGlCtx{},
         audio_ctxs: []JsAudioCtx{},
         url_patterns: []JsUrlPattern{},
-        img_bitmaps: []JsImgBitmap{}
+        img_bitmaps: []JsImgBitmap{},
+        shapes: []JsShape{},
+        shape_root_protos: []int{},
+        shape_root_ids: []int{},
+        proto_epoch: 0,
+        env_epoch: 0,
+        bc_chunks: []JsBcChunk{},
+        bc_ics: []JsBcIc{},
+        bc_stk: []JsVal{},
+        bc_sp: 0,
+        bc_exec_cnt: 0,
+        bc_ic_hits: 0,
+        bc_ic_misses: 0,
+        bc_enabled: src.bc_enabled
     }
 }
 
@@ -2472,13 +2516,14 @@ fn js_cs_lookup_prop_meta(vm $&JsVm, vname &string, out_inh $&bool, out_syn $&st
             if rp_v.kind == JS_ARR && rp_v.id >= 0 && rp_v.id < vm.arrs.len {
                 aid := rp_v.id
                 for i in 0:vm.arrs[aid].items.len {
-                    it := &vm.arrs[aid].items[i]
-                    if it.kind == JS_OBJ && it.id >= 0 && it.id < vm.objs.len {
-                        nm_v := js_obj_get(vm, it.id, &"name")
+                    it_k := vm.arrs[aid].items[i].kind
+                    it_id := vm.arrs[aid].items[i].id
+                    if it_k == JS_OBJ && it_id >= 0 && it_id < vm.objs.len {
+                        nm_v := js_obj_get(vm, it_id, &"name")
                         if nm_v.kind == JS_STR && nm_v.s == *vname {
-                            inh_v := js_obj_get(vm, it.id, &"inherits")
-                            syn_v := js_obj_get(vm, it.id, &"syntax")
-                            init_v := js_obj_get(vm, it.id, &"initialValue")
+                            inh_v := js_obj_get(vm, it_id, &"inherits")
+                            syn_v := js_obj_get(vm, it_id, &"syntax")
+                            init_v := js_obj_get(vm, it_id, &"initialValue")
                             *out_inh = inh_v.kind != JS_BOOL || inh_v.b
                             *out_syn = hcore.aq_sel_s(syn_v.kind == JS_STR, syn_v.s + "", "*")
                             *out_init = hcore.aq_sel_s(init_v.kind == JS_STR, init_v.s + "", "")
@@ -4642,11 +4687,11 @@ fn js_get_prop_recv_impl(vm $&JsVm, obj JsVal, key &string, receiver JsVal) JsVa
             $op_c := vm.dom.nodes[nid].parent
             for _ in 0:512 {
                 if op_c <= 0 || op_c >= vm.dom.nodes.len { <- }
-                optg := &vm.dom.nodes[op_c].tag
-                if *optg == "body" { << jv_dom(op_c) }
+                optg := vm.dom.nodes[op_c].tag + ""
+                if optg == "body" { << jv_dom(op_c) }
                 pos_op := js_compute_style_prop(vm, op_c, &"position")
                 if pos_op == "relative" || pos_op == "absolute" || pos_op == "fixed" || pos_op == "sticky" ||
-                   *optg == "td" || *optg == "th" || *optg == "table" {
+                   optg == "td" || optg == "th" || optg == "table" {
                     << jv_dom(op_c)
                 }
                 op_c = vm.dom.nodes[op_c].parent
@@ -4664,10 +4709,10 @@ fn js_get_prop_recv_impl(vm $&JsVm, obj JsVal, key &string, receiver JsVal) JsVa
                 $op_c := vm.dom.nodes[nid].parent
                 for _ in 0:512 {
                     if op_c <= 0 || op_c >= vm.dom.nodes.len { <- }
-                    optg := &vm.dom.nodes[op_c].tag
+                    optg := vm.dom.nodes[op_c].tag + ""
                     pos_op := js_compute_style_prop(vm, op_c, &"position")
                     is_op := pos_op == "relative" || pos_op == "absolute" || pos_op == "fixed" || pos_op == "sticky" ||
-                             *optg == "td" || *optg == "th" || *optg == "table"
+                             optg == "td" || optg == "th" || optg == "table"
                     if is_op {
                         $prx := 0
                         $pry := 0
@@ -4679,7 +4724,7 @@ fn js_get_prop_recv_impl(vm $&JsVm, obj JsVal, key &string, receiver JsVal) JsVa
                         }
                         <-
                     }
-                    if *optg == "body" { <- }
+                    if optg == "body" { <- }
                     op_c = vm.dom.nodes[op_c].parent
                 }
                 if *key == "offsetLeft" { << jv_num(f64(rx - px)) }
@@ -4966,6 +5011,7 @@ fn js_set_prop_recv(vm $&JsVm, obj JsVal, key string, val JsVal, receiver JsVal)
             if vm.objs[obj.id].seal_level >= 1 { << false }
             if val.kind == JS_NULL {
                 vm.objs[obj.id].proto = -2
+                js_obj_deopt_shape(vm, obj.id)
                 << true
             }
             if val.kind == JS_OBJ && val.id >= 0 && val.id < vm.objs.len {
@@ -4978,7 +5024,9 @@ fn js_set_prop_recv(vm $&JsVm, obj JsVal, key string, val JsVal, receiver JsVal)
                     if pcur < 0 || pcur >= vm.objs.len { <- }
                     pcur = vm.objs[pcur].proto
                 }
+                vm.objs[val.id].is_proto = true
                 vm.objs[obj.id].proto = val.id
+                js_obj_deopt_shape(vm, obj.id)
                 << true
             }
             << true
@@ -5299,7 +5347,8 @@ fn js_set_prop_recv(vm $&JsVm, obj JsVal, key string, val JsVal, receiver JsVal)
                 else { hdom.js_dom_remove_attr($&vm.dom, nid, "selected") }
             }
         } else if key == "httpEquiv" && vm.dom.nodes[nid].tag == "meta" {
-            hdom.js_dom_set_attr($&vm.dom, nid, "http-equiv", js_to_str(vm, &val))
+            hv := js_to_str(vm, &val)
+            hdom.js_dom_set_attr($&vm.dom, nid, "http-equiv", hv)
         } else if key == "selected" && vm.dom.nodes[nid].tag == "option" {
             sb := js_to_bool(&val)
             eoid := js_dom_ensure_exp(vm, nid)
@@ -5483,7 +5532,8 @@ fn js_set_prop_recv(vm $&JsVm, obj JsVal, key string, val JsVal, receiver JsVal)
                 js_canvas_resize(vm, nid, nw, nh)
             }
         } else if key == "slot" {
-            hdom.js_dom_set_attr($&vm.dom, nid, "slot", js_to_str(vm, &val))
+            slot_s := js_to_str(vm, &val)
+            hdom.js_dom_set_attr($&vm.dom, nid, "slot", slot_s)
             vm.dom.dirty = true
             par_sl := vm.dom.nodes[nid].parent
             if par_sl >= 0 { js_maybe_dispatch_slotchange(vm, par_sl) }
@@ -5515,9 +5565,11 @@ fn js_set_prop_recv(vm $&JsVm, obj JsVal, key string, val JsVal, receiver JsVal)
                 hdom.js_dom_remove_attr($&vm.dom, nid, "popovertarget")
             }
         } else if key == "popoverTargetAction" {
-            hdom.js_dom_set_attr($&vm.dom, nid, "popovertargetaction", js_to_str(vm, &val))
+            pta_s := js_to_str(vm, &val)
+            hdom.js_dom_set_attr($&vm.dom, nid, "popovertargetaction", pta_s)
         } else if key == "contentEditable" {
-            ce_vs := hcore.br_to_lower_ascii(&js_to_str(vm, &val))
+            ce_raw := js_to_str(vm, &val)
+            ce_vs := hcore.br_to_lower_ascii(&ce_raw)
             if ce_vs == "true" || ce_vs == "" {
                 hdom.js_dom_set_attr($&vm.dom, nid, "contenteditable", "true")
             } else if ce_vs == "false" {
@@ -5528,9 +5580,13 @@ fn js_set_prop_recv(vm $&JsVm, obj JsVal, key string, val JsVal, receiver JsVal)
                 hdom.js_dom_remove_attr($&vm.dom, nid, "contenteditable")
             }
         } else if key == "closedBy" && vm.dom.nodes[nid].tag == "dialog" {
-            hdom.js_dom_set_attr($&vm.dom, nid, "closedby", hcore.br_to_lower_ascii(&strings.trim_space(&js_to_str(vm, &val))))
+            cb_s := js_to_str(vm, &val)
+            cb_t := strings.trim_space(&cb_s)
+            cb_lo := hcore.br_to_lower_ascii(&cb_t)
+            hdom.js_dom_set_attr($&vm.dom, nid, "closedby", cb_lo)
         } else if key == "command" && vm.dom.nodes[nid].tag == "button" {
-            hdom.js_dom_set_attr($&vm.dom, nid, "command", js_to_str(vm, &val))
+            cmd_s := js_to_str(vm, &val)
+            hdom.js_dom_set_attr($&vm.dom, nid, "command", cmd_s)
         } else if key == "commandForElement" && vm.dom.nodes[nid].tag == "button" {
             if val.kind == JS_DOM && val.id >= 0 && val.id < vm.dom.nodes.len {
                 hdom.js_dom_set_attr($&vm.dom, nid, "__xjs_cmd_target_nid", str(val.id))
@@ -5645,6 +5701,13 @@ pub fn js_vm_release(vm $&JsVm) {
     vm.arrs = []JsArr{}
     vm.funcs = []JsFunc{}
     vm.envs = []JsEnv{}
+    vm.shapes = []JsShape{}
+    vm.shape_root_protos = []int{}
+    vm.shape_root_ids = []int{}
+    vm.bc_chunks = []JsBcChunk{}
+    vm.bc_ics = []JsBcIc{}
+    vm.bc_stk = []JsVal{}
+    vm.bc_sp = 0
     vm.env_free = []int{}
     vm.env_free_len = 0
     vm.dom = hdom.JsDomDoc{
