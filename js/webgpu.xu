@@ -1,0 +1,2039 @@
+@"github.com/xulang-org/horizon/js"
+
+hcore #"github.com/xulang-org/horizon/core"
+#math
+
+// ============================================================================
+// Pure-Xu WebGPU Runtime: Adapter/Device/Queue/Buffer/Texture/Sampler/
+// BindGroup/ComputePipeline/RenderPipeline/CommandEncoder/GPUCanvasContext
+// ============================================================================
+
+pub struct JsGpuBuffer {
+    pub oid int
+    pub size int
+    pub usage int
+    pub map_state string
+    pub mapped_ab_oid int
+    pub mapped_ab_buf_id int
+    pub mapped_off int
+    pub mapped_sz int
+    pub destroyed bool
+    pub data []u8
+}
+
+pub struct JsGpuTexture {
+    pub oid int
+    pub w int
+    pub h int
+    pub d int
+    pub format string
+    pub usage int
+    pub destroyed bool
+    pub rgba []u8
+    pub f32_data []f32
+    pub depth_buf []f32
+    pub canvas_cid int
+}
+
+pub struct JsGpuTextureView {
+    pub oid int
+    pub tex_id int
+}
+
+pub struct JsGpuSampler {
+    pub oid int
+    pub mag_filter string
+    pub min_filter string
+    pub address_u string
+    pub address_v string
+}
+
+pub struct JsGpuShaderModule {
+    pub oid int
+    pub code string
+    pub mod WgslModule
+}
+
+pub struct JsGpuBindGroup {
+    pub oid int
+    pub entry_bindings []int
+    pub entry_buf_ids []int
+    pub entry_offsets []int
+    pub entry_sizes []int
+    pub entry_tex_ids []int
+    pub entry_samp_ids []int
+}
+
+pub struct JsGpuComputePipeline {
+    pub oid int
+    pub mod_id int
+    pub entry string
+}
+
+pub struct JsGpuVertAttr {
+    pub shader_loc int
+    pub offset int
+    pub format string
+}
+
+pub struct JsGpuVertBufLayout {
+    pub stride int
+    pub step_mode string
+    pub attrs []JsGpuVertAttr
+}
+
+pub struct JsGpuRenderPipeline {
+    pub oid int
+    pub vs_mod_id int
+    pub vs_entry string
+    pub fs_mod_id int
+    pub fs_entry string
+    pub topology string
+    pub cull_mode string
+    pub front_face string
+    pub depth_compare string
+    pub depth_write bool
+    pub blend_enable bool
+    pub write_mask int
+    pub vert_layouts []JsGpuVertBufLayout
+}
+
+pub struct JsGpuDrawCall {
+    pub kind int // 0=draw, 1=drawIndexed
+    pub pipe_id int
+    pub bg_ids []int
+    pub vb_ids []int
+    pub vb_offs []int
+    pub ib_id int
+    pub ib_fmt string
+    pub ib_off int
+    pub vert_cnt int
+    pub inst_cnt int
+    pub first_vert int
+    pub base_vert int
+    pub first_inst int
+    pub vp_x f64
+    pub vp_y f64
+    pub vp_w f64
+    pub vp_h f64
+    pub vp_min_z f64
+    pub vp_max_z f64
+    pub sc_x int
+    pub sc_y int
+    pub sc_w int
+    pub sc_h int
+}
+
+pub struct JsGpuColorAtt {
+    pub view_id int
+    pub load_clear bool
+    pub cr f64
+    pub cg f64
+    pub cb f64
+    pub ca f64
+}
+
+pub struct JsGpuCmd {
+    pub kind int // 1=compute, 2=render, 3=copyB2B, 4=clearBuf, 5=copyT2B, 6=copyB2T, 7=copyT2T
+    pub comp_pipe_id int
+    pub bg_ids []int
+    pub wx int
+    pub wy int
+    pub wz int
+    pub src_id int
+    pub src_off int
+    pub dst_id int
+    pub dst_off int
+    pub sz int
+    pub w int
+    pub h int
+    pub bpr int
+    pub color_atts []JsGpuColorAtt
+    pub depth_view_id int
+    pub depth_clear bool
+    pub depth_val f64
+    pub draws []JsGpuDrawCall
+}
+
+pub struct JsGpuCommandEncoder {
+    pub oid int
+    pub finished bool
+    pub cmds []JsGpuCmd
+    pub in_compute bool
+    pub in_render bool
+    pub cur_comp_pipe int
+    pub cur_comp_bgs []int
+    pub cur_rp_idx int
+}
+
+pub struct JsGpuCommandBuffer {
+    pub oid int
+    pub cmds []JsGpuCmd
+}
+
+pub struct JsGpuDevice {
+    pub oid int
+    pub queue_oid int
+    pub lost_prom_oid int
+    pub destroyed bool
+    pub err_scopes []string
+    pub err_msgs []string
+    pub bufs []JsGpuBuffer
+    pub texs []JsGpuTexture
+    pub views []JsGpuTextureView
+    pub samplers []JsGpuSampler
+    pub shaders []JsGpuShaderModule
+    pub bind_groups []JsGpuBindGroup
+    pub comp_pipes []JsGpuComputePipeline
+    pub rend_pipes []JsGpuRenderPipeline
+    pub encoders []JsGpuCommandEncoder
+    pub cmd_bufs []JsGpuCommandBuffer
+}
+
+pub struct JsGpuCanvasCtx {
+    pub ctx_oid int
+    pub cid int
+    pub canvas_nid int
+    pub dev_id int
+    pub format string
+    pub configured bool
+    pub cur_tex_id int
+    pub cur_tex_oid int
+}
+
+// ============================================================================
+// Small Helpers (cloning & object property extraction)
+// ============================================================================
+
+fn gpu_clone_ints(s &[]int) []int {
+    $o := []int{}
+    for i in 0:s.len { o.push(s[i]) }
+    << o
+}
+
+fn gpu_clone_wgsl_vals(s &[]WgslVal) []WgslVal {
+    $o := []WgslVal{}
+    for i in 0:s.len { o.push(wgsl_clone_val(&s[i])) }
+    << o
+}
+
+fn gpu_clone_color_atts(s &[]JsGpuColorAtt) []JsGpuColorAtt {
+    $o := []JsGpuColorAtt{}
+    for i in 0:s.len {
+        o.push(JsGpuColorAtt{
+            view_id: s[i].view_id, load_clear: s[i].load_clear,
+            cr: s[i].cr, cg: s[i].cg, cb: s[i].cb, ca: s[i].ca
+        })
+    }
+    << o
+}
+
+fn gpu_clone_draws(s &[]JsGpuDrawCall) []JsGpuDrawCall {
+    $o := []JsGpuDrawCall{}
+    for i in 0:s.len {
+        o.push(JsGpuDrawCall{
+            kind: s[i].kind, pipe_id: s[i].pipe_id,
+            bg_ids: gpu_clone_ints(&s[i].bg_ids),
+            vb_ids: gpu_clone_ints(&s[i].vb_ids),
+            vb_offs: gpu_clone_ints(&s[i].vb_offs),
+            ib_id: s[i].ib_id, ib_fmt: s[i].ib_fmt + "", ib_off: s[i].ib_off,
+            vert_cnt: s[i].vert_cnt, inst_cnt: s[i].inst_cnt,
+            first_vert: s[i].first_vert, base_vert: s[i].base_vert, first_inst: s[i].first_inst,
+            vp_x: s[i].vp_x, vp_y: s[i].vp_y, vp_w: s[i].vp_w, vp_h: s[i].vp_h,
+            vp_min_z: s[i].vp_min_z, vp_max_z: s[i].vp_max_z,
+            sc_x: s[i].sc_x, sc_y: s[i].sc_y, sc_w: s[i].sc_w, sc_h: s[i].sc_h
+        })
+    }
+    << o
+}
+
+fn gpu_clone_cmds(s &[]JsGpuCmd) []JsGpuCmd {
+    $o := []JsGpuCmd{}
+    for i in 0:s.len {
+        o.push(JsGpuCmd{
+            kind: s[i].kind, comp_pipe_id: s[i].comp_pipe_id,
+            bg_ids: gpu_clone_ints(&s[i].bg_ids),
+            wx: s[i].wx, wy: s[i].wy, wz: s[i].wz,
+            src_id: s[i].src_id, src_off: s[i].src_off, dst_id: s[i].dst_id, dst_off: s[i].dst_off,
+            sz: s[i].sz, w: s[i].w, h: s[i].h, bpr: s[i].bpr,
+            color_atts: gpu_clone_color_atts(&s[i].color_atts),
+            depth_view_id: s[i].depth_view_id, depth_clear: s[i].depth_clear, depth_val: s[i].depth_val,
+            draws: gpu_clone_draws(&s[i].draws)
+        })
+    }
+    << o
+}
+
+fn gpu_make_resolved_promise(vm $&JsVm, v JsVal) JsVal {
+    p := js_make_promise(vm)
+    js_promise_settle(vm, p, false, v)
+    << jv_obj(p)
+}
+
+fn gpu_get_id(vm &JsVm, v &JsVal, field string) int {
+    if v.kind != JS_OBJ || v.id < 0 || v.id >= vm.objs.len { << -1 }
+    pv := js_obj_get(vm, v.id, &field)
+    if pv.kind == JS_NUM { << int(pv.n) }
+    << -1
+}
+
+fn gpu_prop_str(vm &JsVm, oid int, k string, def string) string {
+    if oid < 0 || oid >= vm.objs.len { << def }
+    v := js_obj_get(vm, oid, &k)
+    if v.kind == JS_STR { << v.s + "" }
+    << def
+}
+
+fn gpu_prop_int(vm &JsVm, oid int, k string, def int) int {
+    if oid < 0 || oid >= vm.objs.len { << def }
+    v := js_obj_get(vm, oid, &k)
+    if v.kind == JS_NUM { << int(v.n) }
+    << def
+}
+
+fn gpu_prop_f64(vm &JsVm, oid int, k string, def f64) f64 {
+    if oid < 0 || oid >= vm.objs.len { << def }
+    v := js_obj_get(vm, oid, &k)
+    if v.kind == JS_NUM { << v.n }
+    << def
+}
+
+fn gpu_prop_bool(vm &JsVm, oid int, k string, def bool) bool {
+    if oid < 0 || oid >= vm.objs.len { << def }
+    v := js_obj_get(vm, oid, &k)
+    if v.kind == JS_BOOL { << v.b }
+    << def
+}
+
+fn gpu_push_dev_error(vm $&JsVm, dev_id int, msg string) {
+    if dev_id < 0 || dev_id >= vm.gpu_devs.len { << }
+    n := vm.gpu_devs[dev_id].err_msgs.len
+    if n > 0 && vm.gpu_devs[dev_id].err_msgs[n - 1].len == 0 {
+        vm.gpu_devs[dev_id].err_msgs[n - 1] = msg + ""
+    }
+}
+
+fn gpu_make_set(vm $&JsVm, items &[]string) JsVal {
+    so := js_make_map_or_set(vm, true)
+    ks := js_obj_get(vm, so, &"__keys")
+    vs := js_obj_get(vm, so, &"__vals")
+    for i in 0:items.len {
+        if ks.kind == JS_ARR && ks.id >= 0 && ks.id < vm.arrs.len {
+            vm.arrs[ks.id].items.push(jv_str(items[i] + ""))
+        }
+        if vs.kind == JS_ARR && vs.id >= 0 && vs.id < vm.arrs.len {
+            vm.arrs[vs.id].items.push(jv_str(items[i] + ""))
+        }
+    }
+    js_obj_set(vm, so, "size", jv_num(f64(items.len)))
+    << jv_obj(so)
+}
+
+// ============================================================================
+// Globals, Constants, Adapter, Device & Canvas Context Constructors
+// ============================================================================
+
+fn js_webgpu_is_ctor_name(nm &string) bool {
+    << *nm == "GPU" || *nm == "GPUAdapter" || *nm == "GPUAdapterInfo" ||
+       *nm == "GPUDevice" || *nm == "GPUQueue" || *nm == "GPUBuffer" ||
+       *nm == "GPUTexture" || *nm == "GPUTextureView" || *nm == "GPUSampler" ||
+       *nm == "GPUShaderModule" || *nm == "GPUBindGroup" || *nm == "GPUBindGroupLayout" ||
+       *nm == "GPUPipelineLayout" || *nm == "GPUComputePipeline" || *nm == "GPURenderPipeline" ||
+       *nm == "GPUCommandEncoder" || *nm == "GPUCommandBuffer" || *nm == "GPUComputePassEncoder" ||
+       *nm == "GPURenderPassEncoder" || *nm == "GPUCanvasContext"
+}
+
+fn gpu_bind_usage_obj(vm $&JsVm, win int, genv int, name string, ks &[]string, vs &[]f64) {
+    o := js_new_obj(vm, -1)
+    for i in 0:ks.len { js_obj_set(vm, o, ks[i] + "", jv_num(vs[i])) }
+    js_bind_global(vm, win, genv, name, jv_obj(o))
+}
+
+pub fn js_webgpu_init_globals(vm $&JsVm, win int, genv int, nav int) {
+    gpu_o := js_new_obj(vm, -1)
+    js_obj_set(vm, gpu_o, "__ctor", jv_str("GPU"))
+    js_obj_set(vm, gpu_o, "requestAdapter", jv_native("gpu.requestAdapter", 0))
+    js_obj_set(vm, gpu_o, "getPreferredCanvasFormat", jv_native("gpu.getPreferredCanvasFormat", 0))
+    wfeats := ["readonly_storage_texture", "unorm8x4-bgra", "packed_4x8_integer_dot_product"]
+    js_obj_set(vm, gpu_o, "wgslLanguageFeatures", gpu_make_set(vm, &wfeats))
+    js_obj_set(vm, nav, "gpu", jv_obj(gpu_o))
+
+    gpu_bind_usage_obj(vm, win, genv, "GPUBufferUsage",
+        &["MAP_READ", "MAP_WRITE", "COPY_SRC", "COPY_DST", "INDEX", "VERTEX", "UNIFORM", "STORAGE", "INDIRECT", "QUERY_RESOLVE"],
+        &[1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0])
+    gpu_bind_usage_obj(vm, win, genv, "GPUMapMode", &["READ", "WRITE"], &[1.0, 2.0])
+    gpu_bind_usage_obj(vm, win, genv, "GPUTextureUsage",
+        &["COPY_SRC", "COPY_DST", "TEXTURE_BINDING", "STORAGE_BINDING", "RENDER_ATTACHMENT"],
+        &[1.0, 2.0, 4.0, 8.0, 16.0])
+    gpu_bind_usage_obj(vm, win, genv, "GPUShaderStage",
+        &["VERTEX", "FRAGMENT", "COMPUTE"], &[1.0, 2.0, 4.0])
+    gpu_bind_usage_obj(vm, win, genv, "GPUColorWrite",
+        &["RED", "GREEN", "BLUE", "ALPHA", "ALL"], &[1.0, 2.0, 4.0, 8.0, 15.0])
+
+    ctors := [
+        "GPU", "GPUAdapter", "GPUAdapterInfo", "GPUDevice", "GPUQueue",
+        "GPUBuffer", "GPUTexture", "GPUTextureView", "GPUSampler",
+        "GPUShaderModule", "GPUBindGroup", "GPUBindGroupLayout", "GPUPipelineLayout",
+        "GPUComputePipeline", "GPURenderPipeline",
+        "GPUCommandEncoder", "GPUCommandBuffer", "GPUComputePassEncoder",
+        "GPURenderPassEncoder", "GPUCanvasContext"
+    ]
+    for ci in 0:ctors.len {
+        cn := ctors[ci] + ""
+        cn2 := cn + ""
+        js_bind_global(vm, win, genv, cn2, jv_native(cn, 0))
+    }
+}
+
+fn gpu_make_limits_obj(vm $&JsVm) JsVal {
+    lo := js_new_obj(vm, -1)
+    js_obj_set(vm, lo, "maxTextureDimension1D", jv_num(2048.0))
+    js_obj_set(vm, lo, "maxTextureDimension2D", jv_num(2048.0))
+    js_obj_set(vm, lo, "maxTextureDimension3D", jv_num(256.0))
+    js_obj_set(vm, lo, "maxTextureArrayLayers", jv_num(256.0))
+    js_obj_set(vm, lo, "maxBindGroups", jv_num(4.0))
+    js_obj_set(vm, lo, "maxBindingsPerBindGroup", jv_num(64.0))
+    js_obj_set(vm, lo, "maxDynamicUniformBuffersPerPipelineLayout", jv_num(8.0))
+    js_obj_set(vm, lo, "maxStorageBuffersPerShaderStage", jv_num(8.0))
+    js_obj_set(vm, lo, "maxUniformBufferBindingSize", jv_num(65536.0))
+    js_obj_set(vm, lo, "maxStorageBufferBindingSize", jv_num(134217728.0))
+    js_obj_set(vm, lo, "maxBufferSize", jv_num(268435456.0))
+    js_obj_set(vm, lo, "maxVertexBuffers", jv_num(8.0))
+    js_obj_set(vm, lo, "maxVertexAttributes", jv_num(16.0))
+    js_obj_set(vm, lo, "maxVertexBufferArrayStride", jv_num(2048.0))
+    js_obj_set(vm, lo, "maxColorAttachments", jv_num(8.0))
+    js_obj_set(vm, lo, "maxComputeWorkgroupStorageSize", jv_num(16384.0))
+    js_obj_set(vm, lo, "maxComputeInvocationsPerWorkgroup", jv_num(256.0))
+    js_obj_set(vm, lo, "maxComputeWorkgroupSizeX", jv_num(256.0))
+    js_obj_set(vm, lo, "maxComputeWorkgroupSizeY", jv_num(256.0))
+    js_obj_set(vm, lo, "maxComputeWorkgroupSizeZ", jv_num(64.0))
+    js_obj_set(vm, lo, "maxComputeWorkgroupsPerDimension", jv_num(65535.0))
+    << jv_obj(lo)
+}
+
+fn gpu_make_adapter_info_obj(vm $&JsVm) JsVal {
+    io := js_new_obj(vm, -1)
+    js_obj_set(vm, io, "__ctor", jv_str("GPUAdapterInfo"))
+    js_obj_set(vm, io, "vendor", jv_str("Horizon"))
+    js_obj_set(vm, io, "architecture", jv_str("software-cpu"))
+    js_obj_set(vm, io, "device", jv_str("Horizon Software WebGPU"))
+    js_obj_set(vm, io, "description", jv_str("Pure-Xu WebGPU + WGSL Software Compute/Render Engine"))
+    << jv_obj(io)
+}
+
+fn gpu_make_adapter_obj(vm $&JsVm) JsVal {
+    ao := js_new_obj(vm, -1)
+    js_obj_set(vm, ao, "__ctor", jv_str("GPUAdapter"))
+    js_obj_set(vm, ao, "isFallbackAdapter", jv_bool(true))
+    feats := ["depth-clip-control", "float32-filterable", "bgra8unorm-storage"]
+    js_obj_set(vm, ao, "features", gpu_make_set(vm, &feats))
+    js_obj_set(vm, ao, "limits", gpu_make_limits_obj(vm))
+    js_obj_set(vm, ao, "info", gpu_make_adapter_info_obj(vm))
+    js_obj_set(vm, ao, "requestDevice", jv_native("gpu.adapter.requestDevice", 0))
+    js_obj_set(vm, ao, "requestAdapterInfo", jv_native("gpu.adapter.requestAdapterInfo", 0))
+    << jv_obj(ao)
+}
+
+fn gpu_create_device_obj(vm $&JsVm) JsVal {
+    dev_id := vm.gpu_devs.len
+    do_id := js_new_obj(vm, -1)
+    qo_id := js_new_obj(vm, -1)
+    lost_p := js_make_promise(vm)
+
+    vm.gpu_devs.push(JsGpuDevice{
+        oid: do_id, queue_oid: qo_id, lost_prom_oid: lost_p, destroyed: false,
+        err_scopes: []string{}, err_msgs: []string{},
+        bufs: []JsGpuBuffer{}, texs: []JsGpuTexture{}, views: []JsGpuTextureView{},
+        samplers: []JsGpuSampler{}, shaders: []JsGpuShaderModule{}, bind_groups: []JsGpuBindGroup{},
+        comp_pipes: []JsGpuComputePipeline{}, rend_pipes: []JsGpuRenderPipeline{},
+        encoders: []JsGpuCommandEncoder{}, cmd_bufs: []JsGpuCommandBuffer{}
+    })
+
+    js_obj_set(vm, qo_id, "__ctor", jv_str("GPUQueue"))
+    js_obj_set(vm, qo_id, "__gpu_dev_id", jv_num(f64(dev_id)))
+    js_obj_set(vm, qo_id, "label", jv_str("Horizon Default Queue"))
+    js_obj_set(vm, qo_id, "submit", jv_native("gpu.queue.submit", dev_id))
+    js_obj_set(vm, qo_id, "writeBuffer", jv_native("gpu.queue.writeBuffer", dev_id))
+    js_obj_set(vm, qo_id, "writeTexture", jv_native("gpu.queue.writeTexture", dev_id))
+    js_obj_set(vm, qo_id, "copyExternalImageToTexture", jv_native("gpu.queue.copyExternalImageToTexture", dev_id))
+    js_obj_set(vm, qo_id, "onSubmittedWorkDone", jv_native("gpu.queue.onSubmittedWorkDone", dev_id))
+
+    js_et_init(vm, do_id)
+    js_obj_set(vm, do_id, "__ctor", jv_str("GPUDevice"))
+    js_obj_set(vm, do_id, "__gpu_dev_id", jv_num(f64(dev_id)))
+    js_obj_set(vm, do_id, "addEventListener", jv_native("et.add", do_id))
+    js_obj_set(vm, do_id, "removeEventListener", jv_native("et.remove", do_id))
+    js_obj_set(vm, do_id, "dispatchEvent", jv_native("et.dispatch", do_id))
+    feats := ["depth-clip-control", "float32-filterable", "bgra8unorm-storage"]
+    js_obj_set(vm, do_id, "features", gpu_make_set(vm, &feats))
+    js_obj_set(vm, do_id, "limits", gpu_make_limits_obj(vm))
+    js_obj_set(vm, do_id, "queue", jv_obj(qo_id))
+    js_obj_set(vm, do_id, "lost", jv_obj(lost_p))
+    js_obj_set(vm, do_id, "label", jv_str("Horizon Software GPUDevice"))
+    js_obj_set(vm, do_id, "createBuffer", jv_native("gpu.dev.createBuffer", dev_id))
+    js_obj_set(vm, do_id, "createTexture", jv_native("gpu.dev.createTexture", dev_id))
+    js_obj_set(vm, do_id, "createSampler", jv_native("gpu.dev.createSampler", dev_id))
+    js_obj_set(vm, do_id, "createShaderModule", jv_native("gpu.dev.createShaderModule", dev_id))
+    js_obj_set(vm, do_id, "createBindGroupLayout", jv_native("gpu.dev.createBindGroupLayout", dev_id))
+    js_obj_set(vm, do_id, "createPipelineLayout", jv_native("gpu.dev.createPipelineLayout", dev_id))
+    js_obj_set(vm, do_id, "createBindGroup", jv_native("gpu.dev.createBindGroup", dev_id))
+    js_obj_set(vm, do_id, "createComputePipeline", jv_native("gpu.dev.createComputePipeline", dev_id))
+    js_obj_set(vm, do_id, "createComputePipelineAsync", jv_native("gpu.dev.createComputePipelineAsync", dev_id))
+    js_obj_set(vm, do_id, "createRenderPipeline", jv_native("gpu.dev.createRenderPipeline", dev_id))
+    js_obj_set(vm, do_id, "createRenderPipelineAsync", jv_native("gpu.dev.createRenderPipelineAsync", dev_id))
+    js_obj_set(vm, do_id, "createCommandEncoder", jv_native("gpu.dev.createCommandEncoder", dev_id))
+    js_obj_set(vm, do_id, "pushErrorScope", jv_native("gpu.dev.pushErrorScope", dev_id))
+    js_obj_set(vm, do_id, "popErrorScope", jv_native("gpu.dev.popErrorScope", dev_id))
+    js_obj_set(vm, do_id, "destroy", jv_native("gpu.dev.destroy", dev_id))
+    << jv_obj(do_id)
+}
+
+pub fn js_webgpu_create_canvas_ctx(vm $&JsVm, cid int, canvas_nid int, canvas_val JsVal) JsVal {
+    cidx := vm.gpu_canvas_ctxs.len
+    co := js_new_obj(vm, -1)
+    vm.gpu_canvas_ctxs.push(JsGpuCanvasCtx{
+        ctx_oid: co, cid: cid, canvas_nid: canvas_nid,
+        dev_id: -1, format: "rgba8unorm", configured: false,
+        cur_tex_id: -1, cur_tex_oid: -1
+    })
+    js_obj_set(vm, co, "__ctor", jv_str("GPUCanvasContext"))
+    js_obj_set(vm, co, "__gpu_cctx_id", jv_num(f64(cidx)))
+    js_obj_set(vm, co, "canvas", canvas_val)
+    js_obj_set(vm, co, "configure", jv_native("gpu.cctx.configure", cidx))
+    js_obj_set(vm, co, "unconfigure", jv_native("gpu.cctx.unconfigure", cidx))
+    js_obj_set(vm, co, "getCurrentTexture", jv_native("gpu.cctx.getCurrentTexture", cidx))
+    << jv_obj(co)
+}
+
+// ============================================================================
+// Resource Creation Helpers
+// ============================================================================
+
+fn gpu_alloc_texture(vm $&JsVm, dev_id int, w int, h int, d int, fmt string, usage int, canvas_cid int) int {
+    cw := hcore.aq_clamp_i(w, 1, 2048)
+    ch := hcore.aq_clamp_i(h, 1, 2048)
+    cd := hcore.aq_clamp_i(d, 1, 256)
+    tid := vm.gpu_devs[dev_id].texs.len
+    to_id := js_new_obj(vm, -1)
+    $rgba := []u8{}
+    rgba.resize_zero(cw * ch * cd * 4)
+    $f32s := []f32{}
+    if fmt == "rgba32float" || fmt == "r32float" { f32s.resize_zero(cw * ch * cd * 4) }
+    $db := []f32{}
+    if hcore.aq_starts_with(&fmt, "depth") {
+        db.resize_zero(cw * ch)
+        for i in 0:db.len { db[i] = f32(1.0) }
+    }
+    vm.gpu_devs[dev_id].texs.push(JsGpuTexture{
+        oid: to_id, w: cw, h: ch, d: cd, format: fmt + "", usage: usage, destroyed: false,
+        rgba: rgba, f32_data: f32s, depth_buf: db, canvas_cid: canvas_cid
+    })
+    js_obj_set(vm, to_id, "__ctor", jv_str("GPUTexture"))
+    js_obj_set(vm, to_id, "__gpu_dev_id", jv_num(f64(dev_id)))
+    js_obj_set(vm, to_id, "__gpu_tex_id", jv_num(f64(tid)))
+    js_obj_set(vm, to_id, "width", jv_num(f64(cw)))
+    js_obj_set(vm, to_id, "height", jv_num(f64(ch)))
+    js_obj_set(vm, to_id, "depthOrArrayLayers", jv_num(f64(cd)))
+    js_obj_set(vm, to_id, "format", jv_str(fmt + ""))
+    js_obj_set(vm, to_id, "usage", jv_num(f64(usage)))
+    js_obj_set(vm, to_id, "mipLevelCount", jv_num(1.0))
+    js_obj_set(vm, to_id, "sampleCount", jv_num(1.0))
+    js_obj_set(vm, to_id, "dimension", jv_str("2d"))
+    js_obj_set(vm, to_id, "createView", jv_native("gpu.tex.createView", dev_id))
+    js_obj_set(vm, to_id, "destroy", jv_native("gpu.tex.destroy", dev_id))
+    << tid
+}
+
+fn gpu_alloc_tex_view(vm $&JsVm, dev_id int, tex_id int) JsVal {
+    vid := vm.gpu_devs[dev_id].views.len
+    vo_id := js_new_obj(vm, -1)
+    vm.gpu_devs[dev_id].views.push(JsGpuTextureView{oid: vo_id, tex_id: tex_id})
+    js_obj_set(vm, vo_id, "__ctor", jv_str("GPUTextureView"))
+    js_obj_set(vm, vo_id, "__gpu_dev_id", jv_num(f64(dev_id)))
+    js_obj_set(vm, vo_id, "__gpu_view_id", jv_num(f64(vid)))
+    << jv_obj(vo_id)
+}
+
+fn gpu_flush_tex_to_canvas(vm $&JsVm, dev_id int, tex_id int) {
+    if dev_id < 0 || dev_id >= vm.gpu_devs.len { << }
+    if tex_id < 0 || tex_id >= vm.gpu_devs[dev_id].texs.len { << }
+    cid := vm.gpu_devs[dev_id].texs[tex_id].canvas_cid
+    if cid < 0 || cid >= vm.canvases.len { << }
+    tw := vm.gpu_devs[dev_id].texs[tex_id].w
+    th := vm.gpu_devs[dev_id].texs[tex_id].h
+    cw := vm.canvases[cid].w
+    ch := vm.canvases[cid].h
+    lim_w := hcore.aq_min_i(tw, cw)
+    lim_h := hcore.aq_min_i(th, ch)
+    for y in 0:lim_h {
+        for x in 0:lim_w {
+            toff := (y * tw + x) * 4
+            coff := y * cw + x
+            if toff + 3 < vm.gpu_devs[dev_id].texs[tex_id].rgba.len && coff < vm.canvases[cid].pixels.len {
+                r := u32(vm.gpu_devs[dev_id].texs[tex_id].rgba[toff] & 255)
+                g := u32(vm.gpu_devs[dev_id].texs[tex_id].rgba[toff + 1] & 255)
+                b := u32(vm.gpu_devs[dev_id].texs[tex_id].rgba[toff + 2] & 255)
+                a := u32(vm.gpu_devs[dev_id].texs[tex_id].rgba[toff + 3] & 255)
+                vm.canvases[cid].pixels[coff] = (a << u32(24)) | (r << u32(16)) | (g << u32(8)) | b
+            }
+        }
+    }
+    vm.canvases[cid].dirty = true
+}
+
+// ============================================================================
+// Render Pipeline Execution & Software Rasterizer
+// ============================================================================
+
+fn gpu_read_vert_attr(buf &[]u8, base_off int, fmt &string) WgslVal {
+    if *fmt == "float32" {
+        if base_off + 4 <= buf.len { << wgsl_val_f32(js_buf_read_val(buf, TA_F32, base_off, true).n) }
+        << wgsl_val_f32(0.0)
+    }
+    if *fmt == "float32x2" {
+        $x := 0.0
+        $y := 0.0
+        if base_off + 4 <= buf.len { x = js_buf_read_val(buf, TA_F32, base_off, true).n }
+        if base_off + 8 <= buf.len { y = js_buf_read_val(buf, TA_F32, base_off + 4, true).n }
+        << wgsl_val_vec2f(x, y)
+    }
+    if *fmt == "float32x3" {
+        $x := 0.0
+        $y := 0.0
+        $z := 0.0
+        if base_off + 4 <= buf.len { x = js_buf_read_val(buf, TA_F32, base_off, true).n }
+        if base_off + 8 <= buf.len { y = js_buf_read_val(buf, TA_F32, base_off + 4, true).n }
+        if base_off + 12 <= buf.len { z = js_buf_read_val(buf, TA_F32, base_off + 8, true).n }
+        << wgsl_val_vec3f(x, y, z)
+    }
+    if *fmt == "float32x4" {
+        $x := 0.0
+        $y := 0.0
+        $z := 0.0
+        $w := 1.0
+        if base_off + 4 <= buf.len { x = js_buf_read_val(buf, TA_F32, base_off, true).n }
+        if base_off + 8 <= buf.len { y = js_buf_read_val(buf, TA_F32, base_off + 4, true).n }
+        if base_off + 12 <= buf.len { z = js_buf_read_val(buf, TA_F32, base_off + 8, true).n }
+        if base_off + 16 <= buf.len { w = js_buf_read_val(buf, TA_F32, base_off + 12, true).n }
+        << wgsl_val_vec4f(x, y, z, w)
+    }
+    if *fmt == "unorm8x4" {
+        if base_off + 4 <= buf.len {
+            << wgsl_val_vec4f(f64(int(buf[base_off] & 255)) / 255.0, f64(int(buf[base_off + 1] & 255)) / 255.0,
+                              f64(int(buf[base_off + 2] & 255)) / 255.0, f64(int(buf[base_off + 3] & 255)) / 255.0)
+        }
+        << wgsl_val_vec4f(0.0, 0.0, 0.0, 1.0)
+    }
+    if *fmt == "sint32" {
+        if base_off + 4 <= buf.len { << wgsl_val_i32(i64(js_buf_read_val(buf, TA_I32, base_off, true).n)) }
+        << wgsl_val_i32(0)
+    }
+    if *fmt == "uint32" {
+        if base_off + 4 <= buf.len { << wgsl_val_u32(i64(js_buf_read_val(buf, TA_U32, base_off, true).n)) }
+        << wgsl_val_u32(0)
+    }
+    << wgsl_val_vec4f(0.0, 0.0, 0.0, 1.0)
+}
+
+struct GpuVertStageOut {
+    pub clip_x f64
+    pub clip_y f64
+    pub clip_z f64
+    pub clip_w f64
+    pub sx f64
+    pub sy f64
+    pub sz f64
+    pub inv_w f64
+    pub locs []int
+    pub vals []WgslVal
+}
+
+fn gpu_fetch_stage_inputs(vm &JsVm, dev_id int, layouts &[]JsGpuVertBufLayout, vb_ids &[]int, vb_offs &[]int,
+                          mod &WgslModule, v_idx int, inst_id int, p_loc int, p_bi &string, p_typ &WgslType) WgslVal {
+    if *p_bi == "vertex_index" { << wgsl_val_u32(i64(v_idx)) }
+    if *p_bi == "instance_index" { << wgsl_val_u32(i64(inst_id)) }
+    if p_typ.kind == WT_STRUCT && p_typ.struct_idx >= 0 && p_typ.struct_idx < mod.structs.len {
+        << wgsl_default_for_kind(p_typ.kind)
+    }
+    if p_loc < 0 { << wgsl_default_for_kind(p_typ.kind) }
+    for li in 0:layouts.len {
+        if li >= vb_ids.len { <- }
+        bid := vb_ids[li]
+        boff0 := vb_offs[li]
+        if bid < 0 || bid >= vm.gpu_devs[dev_id].bufs.len { -> }
+        elem_i := hcore.aq_sel_i(layouts[li].step_mode == "instance", inst_id, v_idx)
+        for ai in 0:layouts[li].attrs.len {
+            if layouts[li].attrs[ai].shader_loc == p_loc {
+                bo := boff0 + elem_i * layouts[li].stride + layouts[li].attrs[ai].offset
+                v := gpu_read_vert_attr(&vm.gpu_devs[dev_id].bufs[bid].data, bo, &layouts[li].attrs[ai].format)
+                << wgsl_coerce_val(&v, p_typ.kind)
+            }
+        }
+    }
+    << wgsl_default_for_kind(p_typ.kind)
+}
+
+fn gpu_run_vertex(vm $&JsVm, dev_id int, pipe &JsGpuRenderPipeline, draw &JsGpuDrawCall,
+                  vmod &WgslModule, vfn_i int, v_idx int, inst_id int, tw int, th int) GpuVertStageOut {
+    $ctx := WgslExecCtx{dev_id: dev_id, bg_ids: gpu_clone_ints(&draw.bg_ids), wg_mem: WgslWorkgroupMem{bufs: [][]u8{}}}
+    $env := WgslExecEnv{
+        names: []string{}, vals: []WgslVal{},
+        pool_names: []string{}, pool_vals: []WgslVal{},
+        returned: false, discarded: false, break_hit: false, cont_hit: false,
+        ret_val: wgsl_val_f32(0.0)
+    }
+    wgsl_seed_consts(vm, $&ctx, vmod, $&env)
+    vf := &vmod.funcs[vfn_i]
+    for pi in 0:vf.params.len {
+        prm := &vf.params[pi]
+        psidx := prm.typ.struct_idx
+        if prm.typ.kind == WT_STRUCT && psidx >= 0 && psidx < vmod.structs.len {
+            sd := &vmod.structs[psidx]
+            $fvs := []WgslVal{}
+            for fi in 0:sd.fields.len {
+                fv := gpu_fetch_stage_inputs(vm, dev_id, &pipe.vert_layouts, &draw.vb_ids, &draw.vb_offs,
+                    vmod, v_idx, inst_id, sd.fields[fi].loc, &sd.fields[fi].builtin, &sd.fields[fi].typ)
+                fvs.push(fv)
+            }
+            sv := wgsl_alloc_struct_val(vmod, $&env, psidx, &fvs)
+            wgsl_env_set($&env, &prm.name, sv)
+        } else {
+            pv := gpu_fetch_stage_inputs(vm, dev_id, &pipe.vert_layouts, &draw.vb_ids, &draw.vb_offs,
+                vmod, v_idx, inst_id, prm.loc, &prm.builtin, &prm.typ)
+            wgsl_env_set($&env, &prm.name, pv)
+        }
+    }
+    wgsl_exec_stmt(vm, $&ctx, vmod, $&env, vf.body_sid, 0)
+
+    $cx := 0.0
+    $cy := 0.0
+    $cz := 0.0
+    $cw := 1.0
+    $olocs := []int{}
+    $ovals := []WgslVal{}
+    rsidx := vf.ret_typ.struct_idx
+    if vf.ret_typ.kind == WT_STRUCT && rsidx >= 0 && rsidx < vmod.structs.len {
+        sd := &vmod.structs[rsidx]
+        for fi in 0:sd.fields.len {
+            pvi := env.ret_val.f_start + fi
+            if fi < env.ret_val.f_len && pvi < env.pool_vals.len {
+                fv := &env.pool_vals[pvi]
+                if sd.fields[fi].builtin == "position" {
+                    cx = fv.x
+                    cy = fv.y
+                    cz = fv.z
+                    cw = fv.w
+                } else if sd.fields[fi].loc >= 0 {
+                    olocs.push(sd.fields[fi].loc)
+                    ovals.push(wgsl_clone_val(fv))
+                }
+            }
+        }
+    } else {
+        cx = env.ret_val.x
+        cy = env.ret_val.y
+        cz = env.ret_val.z
+        cw = env.ret_val.w
+    }
+    $inv_w := 1.0
+    if cw != 0.0 { inv_w = 1.0 / cw }
+    ndc_x := cx * inv_w
+    ndc_y := cy * inv_w
+    ndc_z := cz * inv_w
+    $vx := draw.vp_x
+    $vy := draw.vp_y
+    $vw := draw.vp_w
+    $vh := draw.vp_h
+    if vw <= 0.0 || vh <= 0.0 {
+        vx = 0.0
+        vy = 0.0
+        vw = f64(tw)
+        vh = f64(th)
+    }
+    sx := vx + (ndc_x * 0.5 + 0.5) * vw
+    sy := vy + (0.5 - ndc_y * 0.5) * vh
+    sz := draw.vp_min_z + ndc_z * (draw.vp_max_z - draw.vp_min_z)
+    << GpuVertStageOut{
+        clip_x: cx, clip_y: cy, clip_z: cz, clip_w: cw,
+        sx: sx, sy: sy, sz: sz, inv_w: inv_w, locs: olocs, vals: ovals
+    }
+}
+
+fn gpu_depth_compare_pass(cmp &string, z f64, bz f64) bool {
+    if *cmp == "always" { << true }
+    if *cmp == "never" { << false }
+    if *cmp == "less-equal" { << z <= bz }
+    if *cmp == "greater" { << z > bz }
+    if *cmp == "greater-equal" { << z >= bz }
+    if *cmp == "equal" { << z == bz }
+    if *cmp == "not-equal" { << z != bz }
+    << z < bz // "less"
+}
+
+fn gpu_write_tex_pixel(vm $&JsVm, dev_id int, view_id int, gx int, gy int, r_in f64, g_in f64, b_in f64, a_in f64, blend_en bool, wmask int) {
+    if view_id < 0 || view_id >= vm.gpu_devs[dev_id].views.len { << }
+    tid := vm.gpu_devs[dev_id].views[view_id].tex_id
+    if tid < 0 || tid >= vm.gpu_devs[dev_id].texs.len { << }
+    tw := vm.gpu_devs[dev_id].texs[tid].w
+    th := vm.gpu_devs[dev_id].texs[tid].h
+    if gx < 0 || gy < 0 || gx >= tw || gy >= th { << }
+    off := (gy * tw + gx) * 4
+    if off + 3 >= vm.gpu_devs[dev_id].texs[tid].rgba.len { << }
+    $sr := gl_clamp_f64(r_in, 0.0, 1.0)
+    $sg := gl_clamp_f64(g_in, 0.0, 1.0)
+    $sb := gl_clamp_f64(b_in, 0.0, 1.0)
+    $sa := gl_clamp_f64(a_in, 0.0, 1.0)
+    dr := f64(int(vm.gpu_devs[dev_id].texs[tid].rgba[off] & 255)) / 255.0
+    dg := f64(int(vm.gpu_devs[dev_id].texs[tid].rgba[off + 1] & 255)) / 255.0
+    db := f64(int(vm.gpu_devs[dev_id].texs[tid].rgba[off + 2] & 255)) / 255.0
+    da := f64(int(vm.gpu_devs[dev_id].texs[tid].rgba[off + 3] & 255)) / 255.0
+    if blend_en {
+        sr = gl_clamp_f64(sr * sa + dr * (1.0 - sa), 0.0, 1.0)
+        sg = gl_clamp_f64(sg * sa + dg * (1.0 - sa), 0.0, 1.0)
+        sb = gl_clamp_f64(sb * sa + db * (1.0 - sa), 0.0, 1.0)
+        sa = gl_clamp_f64(sa + da * (1.0 - sa), 0.0, 1.0)
+    }
+    if (wmask & 1) != 0 { vm.gpu_devs[dev_id].texs[tid].rgba[off] = u8(hcore.aq_clamp_i(int(math.round(sr * 255.0)), 0, 255)) }
+    if (wmask & 2) != 0 { vm.gpu_devs[dev_id].texs[tid].rgba[off + 1] = u8(hcore.aq_clamp_i(int(math.round(sg * 255.0)), 0, 255)) }
+    if (wmask & 4) != 0 { vm.gpu_devs[dev_id].texs[tid].rgba[off + 2] = u8(hcore.aq_clamp_i(int(math.round(sb * 255.0)), 0, 255)) }
+    if (wmask & 8) != 0 { vm.gpu_devs[dev_id].texs[tid].rgba[off + 3] = u8(hcore.aq_clamp_i(int(math.round(sa * 255.0)), 0, 255)) }
+    if off + 3 < vm.gpu_devs[dev_id].texs[tid].f32_data.len {
+        if (wmask & 1) != 0 { vm.gpu_devs[dev_id].texs[tid].f32_data[off] = f32(sr) }
+        if (wmask & 2) != 0 { vm.gpu_devs[dev_id].texs[tid].f32_data[off + 1] = f32(sg) }
+        if (wmask & 4) != 0 { vm.gpu_devs[dev_id].texs[tid].f32_data[off + 2] = f32(sb) }
+        if (wmask & 8) != 0 { vm.gpu_devs[dev_id].texs[tid].f32_data[off + 3] = f32(sa) }
+    }
+}
+
+fn gpu_emit_frag(vm $&JsVm, dev_id int, cmd &JsGpuCmd, pipe &JsGpuRenderPipeline, draw &JsGpuDrawCall,
+                 fmod &WgslModule, ffn_i int, gx int, gy int, fz f64, iw f64,
+                 locs &[]int, ivals &[]WgslVal) {
+    if draw.sc_w > 0 && draw.sc_h > 0 {
+        if gx < draw.sc_x || gy < draw.sc_y || gx >= draw.sc_x + draw.sc_w || gy >= draw.sc_y + draw.sc_h { << }
+    }
+    if fz < 0.0 || fz > 1.0 { << }
+    $dtex := -1
+    if cmd.depth_view_id >= 0 && cmd.depth_view_id < vm.gpu_devs[dev_id].views.len {
+        dtex = vm.gpu_devs[dev_id].views[cmd.depth_view_id].tex_id
+    }
+    if dtex >= 0 && dtex < vm.gpu_devs[dev_id].texs.len {
+        dw := vm.gpu_devs[dev_id].texs[dtex].w
+        dh := vm.gpu_devs[dev_id].texs[dtex].h
+        if gx >= 0 && gy >= 0 && gx < dw && gy < dh {
+            didx := gy * dw + gx
+            if didx < vm.gpu_devs[dev_id].texs[dtex].depth_buf.len {
+                bz := f64(vm.gpu_devs[dev_id].texs[dtex].depth_buf[didx])
+                if !gpu_depth_compare_pass(&pipe.depth_compare, fz, bz) { << }
+            }
+        }
+    }
+
+    $ctx := WgslExecCtx{dev_id: dev_id, bg_ids: gpu_clone_ints(&draw.bg_ids), wg_mem: WgslWorkgroupMem{bufs: [][]u8{}}}
+    $env := WgslExecEnv{
+        names: []string{}, vals: []WgslVal{},
+        pool_names: []string{}, pool_vals: []WgslVal{},
+        returned: false, discarded: false, break_hit: false, cont_hit: false,
+        ret_val: wgsl_val_f32(0.0)
+    }
+    wgsl_seed_consts(vm, $&ctx, fmod, $&env)
+    ff := &fmod.funcs[ffn_i]
+    for pi in 0:ff.params.len {
+        prm := &ff.params[pi]
+        fsidx := prm.typ.struct_idx
+        if prm.typ.kind == WT_STRUCT && fsidx >= 0 && fsidx < fmod.structs.len {
+            sd := &fmod.structs[fsidx]
+            $fvs := []WgslVal{}
+            for fi in 0:sd.fields.len {
+                $fv := wgsl_default_for_kind(sd.fields[fi].typ.kind)
+                if sd.fields[fi].builtin == "position" {
+                    fv = wgsl_val_vec4f(f64(gx) + 0.5, f64(gy) + 0.5, fz, iw)
+                } else {
+                    for li in 0:locs.len {
+                        if locs[li] == sd.fields[fi].loc {
+                            fv = wgsl_coerce_val(&ivals[li], sd.fields[fi].typ.kind)
+                            <-
+                        }
+                    }
+                }
+                fvs.push(fv)
+            }
+            sv := wgsl_alloc_struct_val(fmod, $&env, fsidx, &fvs)
+            wgsl_env_set($&env, &prm.name, sv)
+        } else {
+            $pv := wgsl_default_for_kind(prm.typ.kind)
+            if prm.builtin == "position" {
+                pv = wgsl_val_vec4f(f64(gx) + 0.5, f64(gy) + 0.5, fz, iw)
+            } else {
+                for li in 0:locs.len {
+                    if locs[li] == prm.loc {
+                        pv = wgsl_coerce_val(&ivals[li], prm.typ.kind)
+                        <-
+                    }
+                }
+            }
+            wgsl_env_set($&env, &prm.name, pv)
+        }
+    }
+    wgsl_exec_stmt(vm, $&ctx, fmod, $&env, ff.body_sid, 0)
+    if env.discarded { << }
+
+    if pipe.depth_write && dtex >= 0 && dtex < vm.gpu_devs[dev_id].texs.len {
+        dw := vm.gpu_devs[dev_id].texs[dtex].w
+        dh := vm.gpu_devs[dev_id].texs[dtex].h
+        if gx >= 0 && gy >= 0 && gx < dw && gy < dh {
+            didx := gy * dw + gx
+            if didx < vm.gpu_devs[dev_id].texs[dtex].depth_buf.len {
+                vm.gpu_devs[dev_id].texs[dtex].depth_buf[didx] = f32(fz)
+            }
+        }
+    }
+
+    rsidx := ff.ret_typ.struct_idx
+    if ff.ret_typ.kind == WT_STRUCT && rsidx >= 0 && rsidx < fmod.structs.len {
+        sd := &fmod.structs[rsidx]
+        for fi in 0:sd.fields.len {
+            pvi := env.ret_val.f_start + fi
+            if fi < env.ret_val.f_len && pvi < env.pool_vals.len {
+                aloc := hcore.aq_sel_i(sd.fields[fi].loc >= 0, sd.fields[fi].loc, fi)
+                if aloc >= 0 && aloc < cmd.color_atts.len {
+                    cv := &env.pool_vals[pvi]
+                    gpu_write_tex_pixel(vm, dev_id, cmd.color_atts[aloc].view_id, gx, gy,
+                        cv.x, cv.y, cv.z, cv.w, pipe.blend_enable, pipe.write_mask)
+                }
+            }
+        }
+    } else if cmd.color_atts.len > 0 {
+        aloc := hcore.aq_max_i(0, ff.ret_loc)
+        if aloc < cmd.color_atts.len {
+            gpu_write_tex_pixel(vm, dev_id, cmd.color_atts[aloc].view_id, gx, gy,
+                env.ret_val.x, env.ret_val.y, env.ret_val.z, env.ret_val.w, pipe.blend_enable, pipe.write_mask)
+        }
+    }
+}
+
+fn gpu_raster_tri(vm $&JsVm, dev_id int, cmd &JsGpuCmd, pipe &JsGpuRenderPipeline, draw &JsGpuDrawCall,
+                  fmod &WgslModule, ffn_i int, v0 &GpuVertStageOut, v1 &GpuVertStageOut, v2 &GpuVertStageOut,
+                  tw int, th int) {
+    area := (v2.sx - v0.sx) * (v1.sy - v0.sy) - (v2.sy - v0.sy) * (v1.sx - v0.sx)
+    if math.abs(area) < 1e-6 { << }
+    // Because Y points down on screen, CCW in NDC has area > 0 or < 0; check frontFace/cullMode consistently
+    is_ccw := area < 0.0
+    is_front := (pipe.front_face == "cw" && !is_ccw) || (pipe.front_face != "cw" && is_ccw)
+    if pipe.cull_mode == "front" && is_front { << }
+    if pipe.cull_mode == "back" && !is_front { << }
+
+    min_x := hcore.aq_clamp_i(int(math.floor(gl_sel_f64(v0.sx < v1.sx, gl_sel_f64(v0.sx < v2.sx, v0.sx, v2.sx), gl_sel_f64(v1.sx < v2.sx, v1.sx, v2.sx)))), 0, tw - 1)
+    max_x := hcore.aq_clamp_i(int(math.ceil(gl_sel_f64(v0.sx > v1.sx, gl_sel_f64(v0.sx > v2.sx, v0.sx, v2.sx), gl_sel_f64(v1.sx > v2.sx, v1.sx, v2.sx)))), 0, tw - 1)
+    min_y := hcore.aq_clamp_i(int(math.floor(gl_sel_f64(v0.sy < v1.sy, gl_sel_f64(v0.sy < v2.sy, v0.sy, v2.sy), gl_sel_f64(v1.sy < v2.sy, v1.sy, v2.sy)))), 0, th - 1)
+    max_y := hcore.aq_clamp_i(int(math.ceil(gl_sel_f64(v0.sy > v1.sy, gl_sel_f64(v0.sy > v2.sy, v0.sy, v2.sy), gl_sel_f64(v1.sy > v2.sy, v1.sy, v2.sy)))), 0, th - 1)
+
+    inv_area := 1.0 / area
+    for gy in min_y:(max_y + 1) {
+        py := f64(gy) + 0.5
+        for gx in min_x:(max_x + 1) {
+            px := f64(gx) + 0.5
+            w0 := ((px - v1.sx) * (v2.sy - v1.sy) - (py - v1.sy) * (v2.sx - v1.sx)) * inv_area
+            w1 := ((px - v2.sx) * (v0.sy - v2.sy) - (py - v2.sy) * (v0.sx - v2.sx)) * inv_area
+            w2 := ((px - v0.sx) * (v1.sy - v0.sy) - (py - v0.sy) * (v1.sx - v0.sx)) * inv_area
+            if w0 < -1e-6 || w1 < -1e-6 || w2 < -1e-6 { -> }
+            fz := w0 * v0.sz + w1 * v1.sz + w2 * v2.sz
+            iw := w0 * v0.inv_w + w1 * v1.inv_w + w2 * v2.inv_w
+            $corr_w := 1.0
+            if math.abs(iw) > 1e-12 { corr_w = 1.0 / iw }
+            $ivals := []WgslVal{}
+            for vi in 0:v0.locs.len {
+                a := &v0.vals[vi]
+                b := &v1.vals[vi]
+                c := &v2.vals[vi]
+                $iv := wgsl_default_for_kind(a.kind)
+                ln := wgsl_vec_len(a.kind)
+                for ci in 0:ln {
+                    val := (w0 * wgsl_comp_at(a, ci) * v0.inv_w +
+                            w1 * wgsl_comp_at(b, ci) * v1.inv_w +
+                            w2 * wgsl_comp_at(c, ci) * v2.inv_w) * corr_w
+                    wgsl_set_comp($&iv, ci, val)
+                }
+                ivals.push(iv)
+            }
+            gpu_emit_frag(vm, dev_id, cmd, pipe, draw, fmod, ffn_i, gx, gy, fz, iw, &v0.locs, &ivals)
+        }
+    }
+}
+
+fn gpu_clone_render_pipe(p &JsGpuRenderPipeline) JsGpuRenderPipeline {
+    $vls := []JsGpuVertBufLayout{}
+    for i in 0:p.vert_layouts.len {
+        $vas := []JsGpuVertAttr{}
+        for j in 0:p.vert_layouts[i].attrs.len {
+            va := &p.vert_layouts[i].attrs[j]
+            vas.push(JsGpuVertAttr{shader_loc: va.shader_loc, offset: va.offset, format: va.format + ""})
+        }
+        vls.push(JsGpuVertBufLayout{stride: p.vert_layouts[i].stride, step_mode: p.vert_layouts[i].step_mode + "", attrs: vas})
+    }
+    << JsGpuRenderPipeline{
+        oid: p.oid, vs_mod_id: p.vs_mod_id, vs_entry: p.vs_entry + "",
+        fs_mod_id: p.fs_mod_id, fs_entry: p.fs_entry + "",
+        topology: p.topology + "", cull_mode: p.cull_mode + "", front_face: p.front_face + "",
+        depth_compare: p.depth_compare + "", depth_write: p.depth_write,
+        blend_enable: p.blend_enable, write_mask: p.write_mask, vert_layouts: vls
+    }
+}
+
+fn gpu_exec_draw(vm $&JsVm, dev_id int, cmd &JsGpuCmd, draw &JsGpuDrawCall, tw int, th int) {
+    rpid := draw.pipe_id
+    if rpid < 0 || rpid >= vm.gpu_devs[dev_id].rend_pipes.len { << }
+    pipe := gpu_clone_render_pipe(&vm.gpu_devs[dev_id].rend_pipes[rpid])
+    vs_mid := pipe.vs_mod_id
+    fs_mid := pipe.fs_mod_id
+    if vs_mid < 0 || vs_mid >= vm.gpu_devs[dev_id].shaders.len { << }
+    if fs_mid < 0 || fs_mid >= vm.gpu_devs[dev_id].shaders.len { << }
+    vmod := wgsl_clone_module(&vm.gpu_devs[dev_id].shaders[vs_mid].mod)
+    fmod := wgsl_clone_module(&vm.gpu_devs[dev_id].shaders[fs_mid].mod)
+    if !vmod.ok || !fmod.ok { << }
+    vfn_i := wgsl_find_entry(&vmod, WSTG_VERTEX, &pipe.vs_entry)
+    ffn_i := wgsl_find_entry(&fmod, WSTG_FRAGMENT, &pipe.fs_entry)
+    if vfn_i < 0 || ffn_i < 0 { << }
+
+    $indices := []int{}
+    ibid := draw.ib_id
+    if draw.kind == 1 && ibid >= 0 && ibid < vm.gpu_devs[dev_id].bufs.len {
+        step := hcore.aq_sel_i(draw.ib_fmt == "uint32", 4, 2)
+        ibuf := &vm.gpu_devs[dev_id].bufs[ibid].data
+        for ii in 0:draw.vert_cnt {
+            bo := draw.ib_off + (draw.first_vert + ii) * step
+            if bo + step <= ibuf.len {
+                if step == 4 { indices.push(int(js_buf_read_val(ibuf, TA_U32, bo, true).n) + draw.base_vert) }
+                else { indices.push(int(js_buf_read_val(ibuf, TA_U16, bo, true).n) + draw.base_vert) }
+            }
+        }
+    } else {
+        for vi in 0:draw.vert_cnt { indices.push(draw.first_vert + vi) }
+    }
+    if indices.len == 0 { << }
+
+    for ii in 0:draw.inst_cnt {
+        inst_id := draw.first_inst + ii
+        $vouts := []GpuVertStageOut{}
+        for k in 0:indices.len {
+            vouts.push(gpu_run_vertex(vm, dev_id, &pipe, draw, &vmod, vfn_i, indices[k], inst_id, tw, th))
+        }
+        if pipe.topology == "triangle-list" {
+            $k := 0
+            while k + 2 < vouts.len {
+                k1 := k + 1
+                k2 := k + 2
+                gpu_raster_tri(vm, dev_id, cmd, &pipe, draw, &fmod, ffn_i, &vouts[k], &vouts[k1], &vouts[k2], tw, th)
+                k += 3
+            }
+        } else if pipe.topology == "triangle-strip" {
+            for k in 0:(vouts.len - 2) {
+                k1 := k + 1
+                k2 := k + 2
+                if (k & 1) == 0 {
+                    gpu_raster_tri(vm, dev_id, cmd, &pipe, draw, &fmod, ffn_i, &vouts[k], &vouts[k1], &vouts[k2], tw, th)
+                } else {
+                    gpu_raster_tri(vm, dev_id, cmd, &pipe, draw, &fmod, ffn_i, &vouts[k1], &vouts[k], &vouts[k2], tw, th)
+                }
+            }
+        } else if pipe.topology == "point-list" {
+            for k in 0:vouts.len {
+                gx := int(math.floor(vouts[k].sx))
+                gy := int(math.floor(vouts[k].sy))
+                gpu_emit_frag(vm, dev_id, cmd, &pipe, draw, &fmod, ffn_i, gx, gy, vouts[k].sz, vouts[k].inv_w, &vouts[k].locs, &vouts[k].vals)
+            }
+        }
+    }
+}
+
+fn gpu_exec_cmd_buf(vm $&JsVm, dev_id int, cbid int) {
+    if dev_id < 0 || dev_id >= vm.gpu_devs.len { << }
+    if cbid < 0 || cbid >= vm.gpu_devs[dev_id].cmd_bufs.len { << }
+    cmds := gpu_clone_cmds(&vm.gpu_devs[dev_id].cmd_bufs[cbid].cmds)
+    for ci in 0:cmds.len {
+        cmd := &cmds[ci]
+        if cmd.kind == 1 { // compute
+            cpid := cmd.comp_pipe_id
+            if cpid >= 0 && cpid < vm.gpu_devs[dev_id].comp_pipes.len {
+                mid := vm.gpu_devs[dev_id].comp_pipes[cpid].mod_id
+                ent := vm.gpu_devs[dev_id].comp_pipes[cpid].entry + ""
+                if mid >= 0 && mid < vm.gpu_devs[dev_id].shaders.len {
+                    cmod := wgsl_clone_module(&vm.gpu_devs[dev_id].shaders[mid].mod)
+                    if cmod.ok {
+                        fn_idx := wgsl_find_entry(&cmod, WSTG_COMPUTE, &ent)
+                        if fn_idx >= 0 {
+                            for gz in 0:hcore.aq_clamp_i(cmd.wz, 1, 64) {
+                                for gy in 0:hcore.aq_clamp_i(cmd.wy, 1, 64) {
+                                    for gx in 0:hcore.aq_clamp_i(cmd.wx, 1, 64) {
+                                        wgsl_run_compute_workgroup(vm, dev_id, &cmd.bg_ids, &cmod, fn_idx, gx, gy, gz)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if cmd.kind == 2 { // render
+            $tw := 300
+            $th := 150
+            if cmd.color_atts.len > 0 {
+                vid0 := cmd.color_atts[0].view_id
+                if vid0 >= 0 && vid0 < vm.gpu_devs[dev_id].views.len {
+                    tid0 := vm.gpu_devs[dev_id].views[vid0].tex_id
+                    if tid0 >= 0 && tid0 < vm.gpu_devs[dev_id].texs.len {
+                        tw = vm.gpu_devs[dev_id].texs[tid0].w
+                        th = vm.gpu_devs[dev_id].texs[tid0].h
+                    }
+                }
+            }
+            for ai in 0:cmd.color_atts.len {
+                att := &cmd.color_atts[ai]
+                if att.load_clear && att.view_id >= 0 && att.view_id < vm.gpu_devs[dev_id].views.len {
+                    tid := vm.gpu_devs[dev_id].views[att.view_id].tex_id
+                    if tid >= 0 && tid < vm.gpu_devs[dev_id].texs.len {
+                        aw := vm.gpu_devs[dev_id].texs[tid].w
+                        ah := vm.gpu_devs[dev_id].texs[tid].h
+                        cr := u8(hcore.aq_clamp_i(int(math.round(att.cr * 255.0)), 0, 255))
+                        cg := u8(hcore.aq_clamp_i(int(math.round(att.cg * 255.0)), 0, 255))
+                        cb := u8(hcore.aq_clamp_i(int(math.round(att.cb * 255.0)), 0, 255))
+                        ca := u8(hcore.aq_clamp_i(int(math.round(att.ca * 255.0)), 0, 255))
+                        for pi in 0:(aw * ah) {
+                            off := pi * 4
+                            if off + 3 < vm.gpu_devs[dev_id].texs[tid].rgba.len {
+                                vm.gpu_devs[dev_id].texs[tid].rgba[off] = cr
+                                vm.gpu_devs[dev_id].texs[tid].rgba[off + 1] = cg
+                                vm.gpu_devs[dev_id].texs[tid].rgba[off + 2] = cb
+                                vm.gpu_devs[dev_id].texs[tid].rgba[off + 3] = ca
+                            }
+                        }
+                    }
+                }
+            }
+            if cmd.depth_clear && cmd.depth_view_id >= 0 && cmd.depth_view_id < vm.gpu_devs[dev_id].views.len {
+                dtid := vm.gpu_devs[dev_id].views[cmd.depth_view_id].tex_id
+                if dtid >= 0 && dtid < vm.gpu_devs[dev_id].texs.len {
+                    dv := f32(cmd.depth_val)
+                    for di in 0:vm.gpu_devs[dev_id].texs[dtid].depth_buf.len {
+                        vm.gpu_devs[dev_id].texs[dtid].depth_buf[di] = dv
+                    }
+                }
+            }
+            for di in 0:cmd.draws.len {
+                gpu_exec_draw(vm, dev_id, cmd, &cmd.draws[di], tw, th)
+            }
+            for ai in 0:cmd.color_atts.len {
+                vid := cmd.color_atts[ai].view_id
+                if vid >= 0 && vid < vm.gpu_devs[dev_id].views.len {
+                    tid := vm.gpu_devs[dev_id].views[vid].tex_id
+                    gpu_flush_tex_to_canvas(vm, dev_id, tid)
+                }
+            }
+        } else if cmd.kind == 3 { // copyBufferToBuffer
+            if cmd.src_id >= 0 && cmd.dst_id >= 0 && cmd.src_id < vm.gpu_devs[dev_id].bufs.len && cmd.dst_id < vm.gpu_devs[dev_id].bufs.len {
+                $tmp := []u8{}
+                for i in 0:cmd.sz {
+                    if cmd.src_off + i < vm.gpu_devs[dev_id].bufs[cmd.src_id].data.len {
+                        tmp.push(vm.gpu_devs[dev_id].bufs[cmd.src_id].data[cmd.src_off + i])
+                    } else { tmp.push(u8(0)) }
+                }
+                for i in 0:tmp.len {
+                    if cmd.dst_off + i < vm.gpu_devs[dev_id].bufs[cmd.dst_id].data.len {
+                        vm.gpu_devs[dev_id].bufs[cmd.dst_id].data[cmd.dst_off + i] = tmp[i]
+                    }
+                }
+            }
+        } else if cmd.kind == 4 { // clearBuffer
+            if cmd.dst_id >= 0 && cmd.dst_id < vm.gpu_devs[dev_id].bufs.len {
+                dlen := vm.gpu_devs[dev_id].bufs[cmd.dst_id].data.len
+                cnt := hcore.aq_sel_i(cmd.sz >= 0, cmd.sz, dlen - cmd.dst_off)
+                for i in 0:cnt {
+                    if cmd.dst_off + i >= 0 && cmd.dst_off + i < dlen {
+                        vm.gpu_devs[dev_id].bufs[cmd.dst_id].data[cmd.dst_off + i] = u8(0)
+                    }
+                }
+            }
+        } else if cmd.kind == 5 { // copyTextureToBuffer
+            if cmd.src_id >= 0 && cmd.dst_id >= 0 && cmd.src_id < vm.gpu_devs[dev_id].texs.len && cmd.dst_id < vm.gpu_devs[dev_id].bufs.len {
+                tw := vm.gpu_devs[dev_id].texs[cmd.src_id].w
+                bpr := hcore.aq_max_i(cmd.w * 4, cmd.bpr)
+                for row in 0:cmd.h {
+                    for bx in 0:(cmd.w * 4) {
+                        soff := (row * tw) * 4 + bx
+                        doff := cmd.dst_off + row * bpr + bx
+                        if soff < vm.gpu_devs[dev_id].texs[cmd.src_id].rgba.len && doff < vm.gpu_devs[dev_id].bufs[cmd.dst_id].data.len {
+                            vm.gpu_devs[dev_id].bufs[cmd.dst_id].data[doff] = vm.gpu_devs[dev_id].texs[cmd.src_id].rgba[soff]
+                        }
+                    }
+                }
+            }
+        } else if cmd.kind == 6 { // copyBufferToTexture
+            if cmd.src_id >= 0 && cmd.dst_id >= 0 && cmd.src_id < vm.gpu_devs[dev_id].bufs.len && cmd.dst_id < vm.gpu_devs[dev_id].texs.len {
+                tw := vm.gpu_devs[dev_id].texs[cmd.dst_id].w
+                bpr := hcore.aq_max_i(cmd.w * 4, cmd.bpr)
+                for row in 0:cmd.h {
+                    for bx in 0:(cmd.w * 4) {
+                        soff := cmd.src_off + row * bpr + bx
+                        doff := (row * tw) * 4 + bx
+                        if soff < vm.gpu_devs[dev_id].bufs[cmd.src_id].data.len && doff < vm.gpu_devs[dev_id].texs[cmd.dst_id].rgba.len {
+                            vm.gpu_devs[dev_id].texs[cmd.dst_id].rgba[doff] = vm.gpu_devs[dev_id].bufs[cmd.src_id].data[soff]
+                        }
+                    }
+                }
+                gpu_flush_tex_to_canvas(vm, dev_id, cmd.dst_id)
+            }
+        }
+    }
+}
+
+// ============================================================================
+// JS Native Method Dispatcher
+// ============================================================================
+
+fn gpu_parse_clear_color(vm &JsVm, cv &JsVal, out_r $&f64, out_g $&f64, out_b $&f64, out_a $&f64) {
+    *out_r = 0.0
+    *out_g = 0.0
+    *out_b = 0.0
+    *out_a = 0.0
+    cid_arr := cv.id
+    if cv.kind == JS_ARR && cid_arr >= 0 && cid_arr < vm.arrs.len {
+        a := &vm.arrs[cid_arr].items
+        if a.len >= 1 { *out_r = js_to_num(&a[0]) }
+        if a.len >= 2 { *out_g = js_to_num(&a[1]) }
+        if a.len >= 3 { *out_b = js_to_num(&a[2]) }
+        if a.len >= 4 { *out_a = js_to_num(&a[3]) }
+    } else if cv.kind == JS_OBJ && cv.id >= 0 && cv.id < vm.objs.len {
+        *out_r = gpu_prop_f64(vm, cv.id, "r", 0.0)
+        *out_g = gpu_prop_f64(vm, cv.id, "g", 0.0)
+        *out_b = gpu_prop_f64(vm, cv.id, "b", 0.0)
+        *out_a = gpu_prop_f64(vm, cv.id, "a", 0.0)
+    }
+}
+
+fn gpu_parse_vert_layouts(vm &JsVm, bufs_v &JsVal) []JsGpuVertBufLayout {
+    $out := []JsGpuVertBufLayout{}
+    if bufs_v.kind != JS_ARR || bufs_v.id < 0 || bufs_v.id >= vm.arrs.len { << out }
+    arr_id := bufs_v.id
+    for bi in 0:vm.arrs[arr_id].items.len {
+        bv := &vm.arrs[arr_id].items[bi]
+        if bv.kind != JS_OBJ || bv.id < 0 || bv.id >= vm.objs.len {
+            out.push(JsGpuVertBufLayout{stride: 0, step_mode: "vertex", attrs: []JsGpuVertAttr{}})
+            ->
+        }
+        bo := bv.id
+        stride := hcore.aq_max_i(0, gpu_prop_int(vm, bo, "arrayStride", 0))
+        sm := gpu_prop_str(vm, bo, "stepMode", "vertex")
+        $vas := []JsGpuVertAttr{}
+        av := js_obj_get(vm, bo, &"attributes")
+        if av.kind == JS_ARR && av.id >= 0 && av.id < vm.arrs.len {
+            aa_id := av.id
+            for ai in 0:vm.arrs[aa_id].items.len {
+                itv := &vm.arrs[aa_id].items[ai]
+                if itv.kind == JS_OBJ && itv.id >= 0 && itv.id < vm.objs.len {
+                    io := itv.id
+                    vas.push(JsGpuVertAttr{
+                        shader_loc: gpu_prop_int(vm, io, "shaderLocation", 0),
+                        offset: hcore.aq_max_i(0, gpu_prop_int(vm, io, "offset", 0)),
+                        format: gpu_prop_str(vm, io, "format", "float32x4")
+                    })
+                }
+            }
+        }
+        out.push(JsGpuVertBufLayout{stride: stride, step_mode: sm, attrs: vas})
+    }
+    << out
+}
+
+pub fn js_webgpu_handle_native(vm $&JsVm, nm &string, aux int, this_v &JsVal, args &[]JsVal, handled $&bool) JsVal {
+    *handled = true
+    if js_webgpu_is_ctor_name(nm) {
+        << js_throw_error(vm, "TypeError", "Illegal constructor")
+    }
+    if *nm == "gpu.getPreferredCanvasFormat" { << jv_str("rgba8unorm") }
+    if *nm == "gpu.requestAdapter" {
+        ad := gpu_make_adapter_obj(vm)
+        << gpu_make_resolved_promise(vm, ad)
+    }
+    if *nm == "gpu.adapter.requestAdapterInfo" {
+        inf := gpu_make_adapter_info_obj(vm)
+        << gpu_make_resolved_promise(vm, inf)
+    }
+    if *nm == "gpu.adapter.requestDevice" {
+        dev := gpu_create_device_obj(vm)
+        << gpu_make_resolved_promise(vm, dev)
+    }
+
+    // GPUCanvasContext
+    if hcore.aq_starts_with(nm, "gpu.cctx.") {
+        cidx := aux
+        if cidx < 0 || cidx >= vm.gpu_canvas_ctxs.len { << jv_undef() }
+        if *nm == "gpu.cctx.configure" && args.len >= 1 && args[0].kind == JS_OBJ {
+            co := args[0].id
+            dv := js_obj_get(vm, co, &"device")
+            did := gpu_get_id(vm, &dv, "__gpu_dev_id")
+            fmt := gpu_prop_str(vm, co, "format", "rgba8unorm")
+            vm.gpu_canvas_ctxs[cidx].dev_id = did
+            vm.gpu_canvas_ctxs[cidx].format = fmt
+            vm.gpu_canvas_ctxs[cidx].configured = did >= 0
+            vm.gpu_canvas_ctxs[cidx].cur_tex_id = -1
+            vm.gpu_canvas_ctxs[cidx].cur_tex_oid = -1
+            << jv_undef()
+        }
+        if *nm == "gpu.cctx.unconfigure" {
+            vm.gpu_canvas_ctxs[cidx].configured = false
+            vm.gpu_canvas_ctxs[cidx].cur_tex_id = -1
+            vm.gpu_canvas_ctxs[cidx].cur_tex_oid = -1
+            << jv_undef()
+        }
+        if *nm == "gpu.cctx.getCurrentTexture" {
+            did := vm.gpu_canvas_ctxs[cidx].dev_id
+            cid := vm.gpu_canvas_ctxs[cidx].cid
+            $cw := 300
+            $ch := 150
+            if cid >= 0 && cid < vm.canvases.len { cw = vm.canvases[cid].w
+            ch = vm.canvases[cid].h }
+            if did < 0 || did >= vm.gpu_devs.len {
+                << js_throw_error(vm, "OperationError", "GPUCanvasContext is not configured")
+            }
+            fmt := vm.gpu_canvas_ctxs[cidx].format + ""
+            tid := gpu_alloc_texture(vm, did, cw, ch, 1, fmt, 16, cid)
+            toid := vm.gpu_devs[did].texs[tid].oid
+            vm.gpu_canvas_ctxs[cidx].cur_tex_id = tid
+            vm.gpu_canvas_ctxs[cidx].cur_tex_oid = toid
+            << jv_obj(toid)
+        }
+        << jv_undef()
+    }
+
+    dev_id := aux
+    if dev_id < 0 || dev_id >= vm.gpu_devs.len { << jv_undef() }
+
+    // GPUDevice methods
+    if *nm == "gpu.dev.pushErrorScope" && args.len >= 1 {
+        vm.gpu_devs[dev_id].err_scopes.push(js_to_str(vm, &args[0]))
+        vm.gpu_devs[dev_id].err_msgs.push("")
+        << jv_undef()
+    }
+    if *nm == "gpu.dev.popErrorScope" {
+        n := vm.gpu_devs[dev_id].err_msgs.len
+        if n > 0 {
+            msg := vm.gpu_devs[dev_id].err_msgs[n - 1] + ""
+            ft := vm.gpu_devs[dev_id].err_scopes[n - 1] + ""
+            vm.gpu_devs[dev_id].err_msgs = vm.gpu_devs[dev_id].err_msgs[0 : n - 1]
+            vm.gpu_devs[dev_id].err_scopes = vm.gpu_devs[dev_id].err_scopes[0 : n - 1]
+            if msg.len > 0 {
+                eo := js_new_obj(vm, -1)
+                js_obj_set(vm, eo, "__ctor", jv_str(hcore.aq_sel_s(ft == "out-of-memory", "GPUOutOfMemoryError", "GPUValidationError")))
+                js_obj_set(vm, eo, "message", jv_str(msg))
+                << gpu_make_resolved_promise(vm, jv_obj(eo))
+            }
+        }
+        << gpu_make_resolved_promise(vm, jv_null())
+    }
+    if *nm == "gpu.dev.destroy" {
+        vm.gpu_devs[dev_id].destroyed = true
+        res := js_new_obj(vm, -1)
+        js_obj_set(vm, res, "reason", jv_str("destroyed"))
+        js_obj_set(vm, res, "message", jv_str("Device was destroyed"))
+        js_promise_settle(vm, vm.gpu_devs[dev_id].lost_prom_oid, false, jv_obj(res))
+        << jv_undef()
+    }
+    if *nm == "gpu.dev.createBindGroupLayout" || *nm == "gpu.dev.createPipelineLayout" {
+        lo := js_new_obj(vm, -1)
+        js_obj_set(vm, lo, "__ctor", jv_str(hcore.aq_sel_s(*nm == "gpu.dev.createBindGroupLayout", "GPUBindGroupLayout", "GPUPipelineLayout")))
+        js_obj_set(vm, lo, "__gpu_dev_id", jv_num(f64(dev_id)))
+        << jv_obj(lo)
+    }
+
+    if *nm == "gpu.dev.createBuffer" && args.len >= 1 && args[0].kind == JS_OBJ {
+        do_id := args[0].id
+        sz := hcore.aq_clamp_i(gpu_prop_int(vm, do_id, "size", 0), 0, 67108864)
+        usage := gpu_prop_int(vm, do_id, "usage", 0)
+        mac := gpu_prop_bool(vm, do_id, "mappedAtCreation", false)
+        bid := vm.gpu_devs[dev_id].bufs.len
+        bo := js_new_obj(vm, -1)
+        $bytes := []u8{}
+        bytes.resize_zero(sz)
+        ms := hcore.aq_sel_s(mac, "mapped", "unmapped")
+        vm.gpu_devs[dev_id].bufs.push(JsGpuBuffer{
+            oid: bo, size: sz, usage: usage, map_state: ms + "",
+            mapped_ab_oid: -1, mapped_ab_buf_id: -1, mapped_off: 0, mapped_sz: 0,
+            destroyed: false, data: bytes
+        })
+        js_obj_set(vm, bo, "__ctor", jv_str("GPUBuffer"))
+        js_obj_set(vm, bo, "__gpu_dev_id", jv_num(f64(dev_id)))
+        js_obj_set(vm, bo, "__gpu_buf_id", jv_num(f64(bid)))
+        js_obj_set(vm, bo, "size", jv_num(f64(sz)))
+        js_obj_set(vm, bo, "usage", jv_num(f64(usage)))
+        js_obj_set(vm, bo, "mapState", jv_str(ms + ""))
+        js_obj_set(vm, bo, "mapAsync", jv_native("gpu.buf.mapAsync", dev_id))
+        js_obj_set(vm, bo, "getMappedRange", jv_native("gpu.buf.getMappedRange", dev_id))
+        js_obj_set(vm, bo, "unmap", jv_native("gpu.buf.unmap", dev_id))
+        js_obj_set(vm, bo, "destroy", jv_native("gpu.buf.destroy", dev_id))
+        << jv_obj(bo)
+    }
+
+    if *nm == "gpu.buf.mapAsync" {
+        bid := gpu_get_id(vm, this_v, "__gpu_buf_id")
+        if bid >= 0 && bid < vm.gpu_devs[dev_id].bufs.len {
+            vm.gpu_devs[dev_id].bufs[bid].map_state = "mapped"
+            js_obj_set(vm, vm.gpu_devs[dev_id].bufs[bid].oid, "mapState", jv_str("mapped"))
+        }
+        << gpu_make_resolved_promise(vm, jv_undef())
+    }
+    if *nm == "gpu.buf.getMappedRange" {
+        bid := gpu_get_id(vm, this_v, "__gpu_buf_id")
+        if bid < 0 || bid >= vm.gpu_devs[dev_id].bufs.len { << js_make_ab_obj_zero(vm, 0) }
+        bsz := vm.gpu_devs[dev_id].bufs[bid].size
+        off := hcore.aq_clamp_i(js_arg_int(args, 0, 0), 0, bsz)
+        sz := hcore.aq_clamp_i(js_arg_int(args, 1, bsz - off), 0, bsz - off)
+        $sub := []u8{}
+        for i in 0:sz {
+            if off + i < vm.gpu_devs[dev_id].bufs[bid].data.len {
+                sub.push(vm.gpu_devs[dev_id].bufs[bid].data[off + i])
+            } else { sub.push(u8(0)) }
+        }
+        ab := js_make_ab_obj_bytes(vm, sub)
+        ab_bid := int(js_obj_get(vm, ab.id, &"__buf_id").n)
+        vm.gpu_devs[dev_id].bufs[bid].mapped_ab_oid = ab.id
+        vm.gpu_devs[dev_id].bufs[bid].mapped_ab_buf_id = ab_bid
+        vm.gpu_devs[dev_id].bufs[bid].mapped_off = off
+        vm.gpu_devs[dev_id].bufs[bid].mapped_sz = sz
+        << ab
+    }
+    if *nm == "gpu.buf.unmap" {
+        bid := gpu_get_id(vm, this_v, "__gpu_buf_id")
+        if bid >= 0 && bid < vm.gpu_devs[dev_id].bufs.len {
+            ab_oid := vm.gpu_devs[dev_id].bufs[bid].mapped_ab_oid
+            ab_bid := vm.gpu_devs[dev_id].bufs[bid].mapped_ab_buf_id
+            moff := vm.gpu_devs[dev_id].bufs[bid].mapped_off
+            msz := vm.gpu_devs[dev_id].bufs[bid].mapped_sz
+            if ab_bid >= 0 && ab_bid < vm.bufs.len {
+                for i in 0:msz {
+                    if i < vm.bufs[ab_bid].data.len && moff + i < vm.gpu_devs[dev_id].bufs[bid].data.len {
+                        vm.gpu_devs[dev_id].bufs[bid].data[moff + i] = vm.bufs[ab_bid].data[i]
+                    }
+                }
+            }
+            if ab_oid >= 0 && ab_oid < vm.objs.len {
+                js_obj_set(vm, ab_oid, "detached", jv_bool(true))
+                js_obj_set(vm, ab_oid, "byteLength", jv_num(0.0))
+            }
+            vm.gpu_devs[dev_id].bufs[bid].mapped_ab_oid = -1
+            vm.gpu_devs[dev_id].bufs[bid].mapped_ab_buf_id = -1
+            vm.gpu_devs[dev_id].bufs[bid].map_state = "unmapped"
+            js_obj_set(vm, vm.gpu_devs[dev_id].bufs[bid].oid, "mapState", jv_str("unmapped"))
+        }
+        << jv_undef()
+    }
+    if *nm == "gpu.buf.destroy" {
+        bid := gpu_get_id(vm, this_v, "__gpu_buf_id")
+        if bid >= 0 && bid < vm.gpu_devs[dev_id].bufs.len {
+            vm.gpu_devs[dev_id].bufs[bid].destroyed = true
+        }
+        << jv_undef()
+    }
+
+    if *nm == "gpu.dev.createTexture" && args.len >= 1 && args[0].kind == JS_OBJ {
+        do_id := args[0].id
+        $w := 1
+        $h := 1
+        $d := 1
+        szv := js_obj_get(vm, do_id, &"size")
+        sz_aid := szv.id
+        if szv.kind == JS_ARR && sz_aid >= 0 && sz_aid < vm.arrs.len {
+            a := &vm.arrs[sz_aid].items
+            if a.len >= 1 { w = int(js_to_num(&a[0])) }
+            if a.len >= 2 { h = int(js_to_num(&a[1])) }
+            if a.len >= 3 { d = int(js_to_num(&a[2])) }
+        } else if szv.kind == JS_OBJ && szv.id >= 0 {
+            w = gpu_prop_int(vm, szv.id, "width", 1)
+            h = gpu_prop_int(vm, szv.id, "height", 1)
+            d = gpu_prop_int(vm, szv.id, "depthOrArrayLayers", 1)
+        }
+        fmt := gpu_prop_str(vm, do_id, "format", "rgba8unorm")
+        usage := gpu_prop_int(vm, do_id, "usage", 0)
+        tid := gpu_alloc_texture(vm, dev_id, w, h, d, fmt, usage, -1)
+        << jv_obj(vm.gpu_devs[dev_id].texs[tid].oid)
+    }
+    if *nm == "gpu.tex.createView" {
+        tid := gpu_get_id(vm, this_v, "__gpu_tex_id")
+        << gpu_alloc_tex_view(vm, dev_id, tid)
+    }
+    if *nm == "gpu.tex.destroy" {
+        tid := gpu_get_id(vm, this_v, "__gpu_tex_id")
+        if tid >= 0 && tid < vm.gpu_devs[dev_id].texs.len { vm.gpu_devs[dev_id].texs[tid].destroyed = true }
+        << jv_undef()
+    }
+
+    if *nm == "gpu.dev.createSampler" {
+        $mag := "nearest"
+        $min := "nearest"
+        $au := "clamp-to-edge"
+        $av := "clamp-to-edge"
+        if args.len >= 1 && args[0].kind == JS_OBJ {
+            so := args[0].id
+            mag = gpu_prop_str(vm, so, "magFilter", "nearest")
+            min = gpu_prop_str(vm, so, "minFilter", "nearest")
+            au = gpu_prop_str(vm, so, "addressModeU", "clamp-to-edge")
+            av = gpu_prop_str(vm, so, "addressModeV", "clamp-to-edge")
+        }
+        sid := vm.gpu_devs[dev_id].samplers.len
+        so_id := js_new_obj(vm, -1)
+        vm.gpu_devs[dev_id].samplers.push(JsGpuSampler{oid: so_id, mag_filter: mag, min_filter: min, address_u: au, address_v: av})
+        js_obj_set(vm, so_id, "__ctor", jv_str("GPUSampler"))
+        js_obj_set(vm, so_id, "__gpu_dev_id", jv_num(f64(dev_id)))
+        js_obj_set(vm, so_id, "__gpu_samp_id", jv_num(f64(sid)))
+        << jv_obj(so_id)
+    }
+
+    if *nm == "gpu.dev.createShaderModule" && args.len >= 1 && args[0].kind == JS_OBJ {
+        code := gpu_prop_str(vm, args[0].id, "code", "")
+        mod := wgsl_compile_module(&code)
+        if !mod.ok { gpu_push_dev_error(vm, dev_id, mod.err + "") }
+        mid := vm.gpu_devs[dev_id].shaders.len
+        mo_id := js_new_obj(vm, -1)
+        vm.gpu_devs[dev_id].shaders.push(JsGpuShaderModule{oid: mo_id, code: code, mod: mod})
+        js_obj_set(vm, mo_id, "__ctor", jv_str("GPUShaderModule"))
+        js_obj_set(vm, mo_id, "__gpu_dev_id", jv_num(f64(dev_id)))
+        js_obj_set(vm, mo_id, "__gpu_mod_id", jv_num(f64(mid)))
+        js_obj_set(vm, mo_id, "getCompilationInfo", jv_native("gpu.shader.getCompilationInfo", dev_id))
+        << jv_obj(mo_id)
+    }
+    if *nm == "gpu.shader.getCompilationInfo" {
+        mid := gpu_get_id(vm, this_v, "__gpu_mod_id")
+        $msgs := []JsVal{}
+        if mid >= 0 && mid < vm.gpu_devs[dev_id].shaders.len {
+            if !vm.gpu_devs[dev_id].shaders[mid].mod.ok {
+                mo := js_new_obj(vm, -1)
+                js_obj_set(vm, mo, "type", jv_str("error"))
+                js_obj_set(vm, mo, "message", jv_str(vm.gpu_devs[dev_id].shaders[mid].mod.err + ""))
+                js_obj_set(vm, mo, "lineNum", jv_num(1.0))
+                js_obj_set(vm, mo, "linePos", jv_num(1.0))
+                msgs.push(jv_obj(mo))
+            }
+        }
+        cio := js_new_obj(vm, -1)
+        js_obj_set(vm, cio, "messages", jv_arr(js_new_arr(vm, msgs)))
+        << gpu_make_resolved_promise(vm, jv_obj(cio))
+    }
+
+    if *nm == "gpu.dev.createBindGroup" && args.len >= 1 && args[0].kind == JS_OBJ {
+        ev := js_obj_get(vm, args[0].id, &"entries")
+        $eb := []int{}
+        $ebids := []int{}
+        $eoffs := []int{}
+        $eszs := []int{}
+        $etids := []int{}
+        $esids := []int{}
+        if ev.kind == JS_ARR && ev.id >= 0 && ev.id < vm.arrs.len {
+            arr_id := ev.id
+            for i in 0:vm.arrs[arr_id].items.len {
+                ent := &vm.arrs[arr_id].items[i]
+                if ent.kind == JS_OBJ && ent.id >= 0 && ent.id < vm.objs.len {
+                    eo := ent.id
+                    bnd := gpu_prop_int(vm, eo, "binding", i)
+                    res := js_obj_get(vm, eo, &"resource")
+                    $bid := -1
+                    $boff := 0
+                    $bsz := -1
+                    $tid := -1
+                    $sid := -1
+                    if res.kind == JS_OBJ && res.id >= 0 && res.id < vm.objs.len {
+                        rctor := gpu_prop_str(vm, res.id, "__ctor", "")
+                        if rctor == "GPUTextureView" {
+                            vid := gpu_get_id(vm, &res, "__gpu_view_id")
+                            if vid >= 0 && vid < vm.gpu_devs[dev_id].views.len { tid = vm.gpu_devs[dev_id].views[vid].tex_id }
+                        } else if rctor == "GPUSampler" {
+                            sid = gpu_get_id(vm, &res, "__gpu_samp_id")
+                        } else {
+                            bv := js_obj_get(vm, res.id, &"buffer")
+                            bid = gpu_get_id(vm, &bv, "__gpu_buf_id")
+                            boff = hcore.aq_max_i(0, gpu_prop_int(vm, res.id, "offset", 0))
+                            bsz = gpu_prop_int(vm, res.id, "size", -1)
+                        }
+                    }
+                    eb.push(bnd)
+                    ebids.push(bid)
+                    eoffs.push(boff)
+                    eszs.push(bsz)
+                    etids.push(tid)
+                    esids.push(sid)
+                }
+            }
+        }
+        bgid := vm.gpu_devs[dev_id].bind_groups.len
+        bgo_id := js_new_obj(vm, -1)
+        vm.gpu_devs[dev_id].bind_groups.push(JsGpuBindGroup{
+            oid: bgo_id, entry_bindings: eb, entry_buf_ids: ebids,
+            entry_offsets: eoffs, entry_sizes: eszs, entry_tex_ids: etids, entry_samp_ids: esids
+        })
+        js_obj_set(vm, bgo_id, "__ctor", jv_str("GPUBindGroup"))
+        js_obj_set(vm, bgo_id, "__gpu_dev_id", jv_num(f64(dev_id)))
+        js_obj_set(vm, bgo_id, "__gpu_bg_id", jv_num(f64(bgid)))
+        << jv_obj(bgo_id)
+    }
+
+    if (*nm == "gpu.dev.createComputePipeline" || *nm == "gpu.dev.createComputePipelineAsync") && args.len >= 1 && args[0].kind == JS_OBJ {
+        cv := js_obj_get(vm, args[0].id, &"compute")
+        $mid := -1
+        $ent := "main"
+        if cv.kind == JS_OBJ && cv.id >= 0 && cv.id < vm.objs.len {
+            mv := js_obj_get(vm, cv.id, &"module")
+            mid = gpu_get_id(vm, &mv, "__gpu_mod_id")
+            ent = gpu_prop_str(vm, cv.id, "entryPoint", "main")
+        }
+        pid := vm.gpu_devs[dev_id].comp_pipes.len
+        po_id := js_new_obj(vm, -1)
+        vm.gpu_devs[dev_id].comp_pipes.push(JsGpuComputePipeline{oid: po_id, mod_id: mid, entry: ent})
+        js_obj_set(vm, po_id, "__ctor", jv_str("GPUComputePipeline"))
+        js_obj_set(vm, po_id, "__gpu_dev_id", jv_num(f64(dev_id)))
+        js_obj_set(vm, po_id, "__gpu_cp_id", jv_num(f64(pid)))
+        js_obj_set(vm, po_id, "getBindGroupLayout", jv_native("gpu.dev.createBindGroupLayout", dev_id))
+        if *nm == "gpu.dev.createComputePipelineAsync" { << gpu_make_resolved_promise(vm, jv_obj(po_id)) }
+        << jv_obj(po_id)
+    }
+
+    if (*nm == "gpu.dev.createRenderPipeline" || *nm == "gpu.dev.createRenderPipelineAsync") && args.len >= 1 && args[0].kind == JS_OBJ {
+        do_id := args[0].id
+        vv := js_obj_get(vm, do_id, &"vertex")
+        fv := js_obj_get(vm, do_id, &"fragment")
+        $vmid := -1
+        $vent := "vs_main"
+        $vlayouts := []JsGpuVertBufLayout{}
+        if vv.kind == JS_OBJ && vv.id >= 0 && vv.id < vm.objs.len {
+            mv := js_obj_get(vm, vv.id, &"module")
+            vmid = gpu_get_id(vm, &mv, "__gpu_mod_id")
+            vent = gpu_prop_str(vm, vv.id, "entryPoint", "")
+            bvs := js_obj_get(vm, vv.id, &"buffers")
+            vlayouts = gpu_parse_vert_layouts(vm, &bvs)
+        }
+        $fmid := vmid
+        $fent := ""
+        $blend_en := false
+        $wmask := 15
+        if fv.kind == JS_OBJ && fv.id >= 0 && fv.id < vm.objs.len {
+            fmv := js_obj_get(vm, fv.id, &"module")
+            fmid = gpu_get_id(vm, &fmv, "__gpu_mod_id")
+            fent = gpu_prop_str(vm, fv.id, "entryPoint", "")
+            tvs := js_obj_get(vm, fv.id, &"targets")
+            tvs_aid := tvs.id
+            if tvs.kind == JS_ARR && tvs_aid >= 0 && tvs_aid < vm.arrs.len && vm.arrs[tvs_aid].items.len > 0 {
+                t0 := &vm.arrs[tvs_aid].items[0]
+                if t0.kind == JS_OBJ && t0.id >= 0 && t0.id < vm.objs.len {
+                    wmask = gpu_prop_int(vm, t0.id, "writeMask", 15)
+                    blv := js_obj_get(vm, t0.id, &"blend")
+                    if blv.kind == JS_OBJ { blend_en = true }
+                }
+            }
+        }
+        $topo := "triangle-list"
+        $cull := "none"
+        $ff := "ccw"
+        pv := js_obj_get(vm, do_id, &"primitive")
+        if pv.kind == JS_OBJ && pv.id >= 0 && pv.id < vm.objs.len {
+            topo = gpu_prop_str(vm, pv.id, "topology", "triangle-list")
+            cull = gpu_prop_str(vm, pv.id, "cullMode", "none")
+            ff = gpu_prop_str(vm, pv.id, "frontFace", "ccw")
+        }
+        $dcmp := "always"
+        $dwr := false
+        dsv := js_obj_get(vm, do_id, &"depthStencil")
+        if dsv.kind == JS_OBJ && dsv.id >= 0 && dsv.id < vm.objs.len {
+            dcmp = gpu_prop_str(vm, dsv.id, "depthCompare", "always")
+            dwr = gpu_prop_bool(vm, dsv.id, "depthWriteEnabled", false)
+        }
+        pid := vm.gpu_devs[dev_id].rend_pipes.len
+        po_id := js_new_obj(vm, -1)
+        vm.gpu_devs[dev_id].rend_pipes.push(JsGpuRenderPipeline{
+            oid: po_id, vs_mod_id: vmid, vs_entry: vent, fs_mod_id: fmid, fs_entry: fent,
+            topology: topo, cull_mode: cull, front_face: ff,
+            depth_compare: dcmp, depth_write: dwr, blend_enable: blend_en, write_mask: wmask,
+            vert_layouts: vlayouts
+        })
+        js_obj_set(vm, po_id, "__ctor", jv_str("GPURenderPipeline"))
+        js_obj_set(vm, po_id, "__gpu_dev_id", jv_num(f64(dev_id)))
+        js_obj_set(vm, po_id, "__gpu_rp_id", jv_num(f64(pid)))
+        js_obj_set(vm, po_id, "getBindGroupLayout", jv_native("gpu.dev.createBindGroupLayout", dev_id))
+        if *nm == "gpu.dev.createRenderPipelineAsync" { << gpu_make_resolved_promise(vm, jv_obj(po_id)) }
+        << jv_obj(po_id)
+    }
+
+    // Command Encoder
+    if *nm == "gpu.dev.createCommandEncoder" {
+        eid := vm.gpu_devs[dev_id].encoders.len
+        eo_id := js_new_obj(vm, -1)
+        vm.gpu_devs[dev_id].encoders.push(JsGpuCommandEncoder{
+            oid: eo_id, finished: false, cmds: []JsGpuCmd{},
+            in_compute: false, in_render: false,
+            cur_comp_pipe: -1, cur_comp_bgs: [-1, -1, -1, -1], cur_rp_idx: -1
+        })
+        js_obj_set(vm, eo_id, "__ctor", jv_str("GPUCommandEncoder"))
+        js_obj_set(vm, eo_id, "__gpu_dev_id", jv_num(f64(dev_id)))
+        js_obj_set(vm, eo_id, "__gpu_enc_id", jv_num(f64(eid)))
+        js_obj_set(vm, eo_id, "beginComputePass", jv_native("gpu.enc.beginComputePass", dev_id))
+        js_obj_set(vm, eo_id, "beginRenderPass", jv_native("gpu.enc.beginRenderPass", dev_id))
+        js_obj_set(vm, eo_id, "copyBufferToBuffer", jv_native("gpu.enc.copyBufferToBuffer", dev_id))
+        js_obj_set(vm, eo_id, "clearBuffer", jv_native("gpu.enc.clearBuffer", dev_id))
+        js_obj_set(vm, eo_id, "copyTextureToBuffer", jv_native("gpu.enc.copyTextureToBuffer", dev_id))
+        js_obj_set(vm, eo_id, "copyBufferToTexture", jv_native("gpu.enc.copyBufferToTexture", dev_id))
+        js_obj_set(vm, eo_id, "finish", jv_native("gpu.enc.finish", dev_id))
+        << jv_obj(eo_id)
+    }
+    if *nm == "gpu.enc.beginComputePass" {
+        eid := gpu_get_id(vm, this_v, "__gpu_enc_id")
+        if eid >= 0 && eid < vm.gpu_devs[dev_id].encoders.len {
+            vm.gpu_devs[dev_id].encoders[eid].in_compute = true
+            vm.gpu_devs[dev_id].encoders[eid].cur_comp_pipe = -1
+            vm.gpu_devs[dev_id].encoders[eid].cur_comp_bgs = [-1, -1, -1, -1]
+        }
+        po := js_new_obj(vm, -1)
+        js_obj_set(vm, po, "__ctor", jv_str("GPUComputePassEncoder"))
+        js_obj_set(vm, po, "__gpu_dev_id", jv_num(f64(dev_id)))
+        js_obj_set(vm, po, "__gpu_enc_id", jv_num(f64(eid)))
+        js_obj_set(vm, po, "setPipeline", jv_native("gpu.cpass.setPipeline", dev_id))
+        js_obj_set(vm, po, "setBindGroup", jv_native("gpu.cpass.setBindGroup", dev_id))
+        js_obj_set(vm, po, "dispatchWorkgroups", jv_native("gpu.cpass.dispatchWorkgroups", dev_id))
+        js_obj_set(vm, po, "end", jv_native("gpu.cpass.end", dev_id))
+        << jv_obj(po)
+    }
+    if *nm == "gpu.cpass.setPipeline" && args.len >= 1 {
+        eid := gpu_get_id(vm, this_v, "__gpu_enc_id")
+        pid := gpu_get_id(vm, &args[0], "__gpu_cp_id")
+        if eid >= 0 && eid < vm.gpu_devs[dev_id].encoders.len { vm.gpu_devs[dev_id].encoders[eid].cur_comp_pipe = pid }
+        << jv_undef()
+    }
+    if *nm == "gpu.cpass.setBindGroup" && args.len >= 2 {
+        eid := gpu_get_id(vm, this_v, "__gpu_enc_id")
+        grp := hcore.aq_clamp_i(js_arg_int(args, 0, 0), 0, 3)
+        bgid := gpu_get_id(vm, &args[1], "__gpu_bg_id")
+        if eid >= 0 && eid < vm.gpu_devs[dev_id].encoders.len { vm.gpu_devs[dev_id].encoders[eid].cur_comp_bgs[grp] = bgid }
+        << jv_undef()
+    }
+    if *nm == "gpu.cpass.dispatchWorkgroups" && args.len >= 1 {
+        eid := gpu_get_id(vm, this_v, "__gpu_enc_id")
+        if eid >= 0 && eid < vm.gpu_devs[dev_id].encoders.len {
+            wx := hcore.aq_max_i(1, js_arg_int(args, 0, 1))
+            wy := hcore.aq_max_i(1, js_arg_int(args, 1, 1))
+            wz := hcore.aq_max_i(1, js_arg_int(args, 2, 1))
+            cp := vm.gpu_devs[dev_id].encoders[eid].cur_comp_pipe
+            bgs := gpu_clone_ints(&vm.gpu_devs[dev_id].encoders[eid].cur_comp_bgs)
+            vm.gpu_devs[dev_id].encoders[eid].cmds.push(JsGpuCmd{
+                kind: 1, comp_pipe_id: cp, bg_ids: bgs,
+                wx: wx, wy: wy, wz: wz, src_id: -1, src_off: 0, dst_id: -1, dst_off: 0,
+                sz: 0, w: 0, h: 0, bpr: 0, color_atts: []JsGpuColorAtt{},
+                depth_view_id: -1, depth_clear: false, depth_val: 1.0, draws: []JsGpuDrawCall{}
+            })
+        }
+        << jv_undef()
+    }
+    if *nm == "gpu.cpass.end" {
+        eid := gpu_get_id(vm, this_v, "__gpu_enc_id")
+        if eid >= 0 && eid < vm.gpu_devs[dev_id].encoders.len { vm.gpu_devs[dev_id].encoders[eid].in_compute = false }
+        << jv_undef()
+    }
+
+    if *nm == "gpu.enc.beginRenderPass" && args.len >= 1 && args[0].kind == JS_OBJ {
+        eid := gpu_get_id(vm, this_v, "__gpu_enc_id")
+        do_id := args[0].id
+        $cmd_idx := -1
+        if eid >= 0 && eid < vm.gpu_devs[dev_id].encoders.len {
+            $catts := []JsGpuColorAtt{}
+            cav := js_obj_get(vm, do_id, &"colorAttachments")
+            if cav.kind == JS_ARR && cav.id >= 0 && cav.id < vm.arrs.len {
+                arr_id := cav.id
+                for i in 0:vm.arrs[arr_id].items.len {
+                    itv := &vm.arrs[arr_id].items[i]
+                    if itv.kind == JS_OBJ && itv.id >= 0 && itv.id < vm.objs.len {
+                        vv := js_obj_get(vm, itv.id, &"view")
+                        vid := gpu_get_id(vm, &vv, "__gpu_view_id")
+                        lop := gpu_prop_str(vm, itv.id, "loadOp", "clear")
+                        cv := js_obj_get(vm, itv.id, &"clearValue")
+                        $cr := 0.0
+                        $cg := 0.0
+                        $cb := 0.0
+                        $ca := 0.0
+                        gpu_parse_clear_color(vm, &cv, $&cr, $&cg, $&cb, $&ca)
+                        catts.push(JsGpuColorAtt{view_id: vid, load_clear: lop == "clear", cr: cr, cg: cg, cb: cb, ca: ca})
+                    }
+                }
+            }
+            $dvid := -1
+            $dclr := false
+            $dval := 1.0
+            dsv := js_obj_get(vm, do_id, &"depthStencilAttachment")
+            if dsv.kind == JS_OBJ && dsv.id >= 0 && dsv.id < vm.objs.len {
+                dvv := js_obj_get(vm, dsv.id, &"view")
+                dvid = gpu_get_id(vm, &dvv, "__gpu_view_id")
+                dlop := gpu_prop_str(vm, dsv.id, "depthLoadOp", "clear")
+                dclr = dlop == "clear"
+                dval = gpu_prop_f64(vm, dsv.id, "depthClearValue", 1.0)
+            }
+            cmd_idx = vm.gpu_devs[dev_id].encoders[eid].cmds.len
+            vm.gpu_devs[dev_id].encoders[eid].cmds.push(JsGpuCmd{
+                kind: 2, comp_pipe_id: -1, bg_ids: []int{}, wx: 0, wy: 0, wz: 0,
+                src_id: -1, src_off: 0, dst_id: -1, dst_off: 0, sz: 0, w: 0, h: 0, bpr: 0,
+                color_atts: catts, depth_view_id: dvid, depth_clear: dclr, depth_val: dval,
+                draws: []JsGpuDrawCall{}
+            })
+            vm.gpu_devs[dev_id].encoders[eid].in_render = true
+            vm.gpu_devs[dev_id].encoders[eid].cur_rp_idx = cmd_idx
+        }
+        ro := js_new_obj(vm, -1)
+        js_obj_set(vm, ro, "__ctor", jv_str("GPURenderPassEncoder"))
+        js_obj_set(vm, ro, "__gpu_dev_id", jv_num(f64(dev_id)))
+        js_obj_set(vm, ro, "__gpu_enc_id", jv_num(f64(eid)))
+        js_obj_set(vm, ro, "__gpu_cmd_idx", jv_num(f64(cmd_idx)))
+        js_obj_set(vm, ro, "__rp_pipe", jv_num(-1.0))
+        js_obj_set(vm, ro, "__rp_bg0", jv_num(-1.0))
+        js_obj_set(vm, ro, "__rp_bg1", jv_num(-1.0))
+        js_obj_set(vm, ro, "__rp_bg2", jv_num(-1.0))
+        js_obj_set(vm, ro, "__rp_bg3", jv_num(-1.0))
+        for si in 0:8 {
+            js_obj_set(vm, ro, "__rp_vb" + str(si), jv_num(-1.0))
+            js_obj_set(vm, ro, "__rp_vo" + str(si), jv_num(0.0))
+        }
+        js_obj_set(vm, ro, "__rp_ib", jv_num(-1.0))
+        js_obj_set(vm, ro, "__rp_ibf", jv_str("uint16"))
+        js_obj_set(vm, ro, "__rp_ibo", jv_num(0.0))
+        js_obj_set(vm, ro, "__rp_vpw", jv_num(0.0))
+        js_obj_set(vm, ro, "__rp_scw", jv_num(0.0))
+        js_obj_set(vm, ro, "setPipeline", jv_native("gpu.rpass.setPipeline", dev_id))
+        js_obj_set(vm, ro, "setBindGroup", jv_native("gpu.rpass.setBindGroup", dev_id))
+        js_obj_set(vm, ro, "setVertexBuffer", jv_native("gpu.rpass.setVertexBuffer", dev_id))
+        js_obj_set(vm, ro, "setIndexBuffer", jv_native("gpu.rpass.setIndexBuffer", dev_id))
+        js_obj_set(vm, ro, "setViewport", jv_native("gpu.rpass.setViewport", dev_id))
+        js_obj_set(vm, ro, "setScissorRect", jv_native("gpu.rpass.setScissorRect", dev_id))
+        js_obj_set(vm, ro, "draw", jv_native("gpu.rpass.draw", dev_id))
+        js_obj_set(vm, ro, "drawIndexed", jv_native("gpu.rpass.drawIndexed", dev_id))
+        js_obj_set(vm, ro, "end", jv_native("gpu.rpass.end", dev_id))
+        << jv_obj(ro)
+    }
+
+    if *nm == "gpu.rpass.setPipeline" && args.len >= 1 && this_v.kind == JS_OBJ {
+        js_obj_set(vm, this_v.id, "__rp_pipe", jv_num(f64(gpu_get_id(vm, &args[0], "__gpu_rp_id"))))
+        << jv_undef()
+    }
+    if *nm == "gpu.rpass.setBindGroup" && args.len >= 2 && this_v.kind == JS_OBJ {
+        grp := hcore.aq_clamp_i(js_arg_int(args, 0, 0), 0, 3)
+        js_obj_set(vm, this_v.id, "__rp_bg" + str(grp), jv_num(f64(gpu_get_id(vm, &args[1], "__gpu_bg_id"))))
+        << jv_undef()
+    }
+    if *nm == "gpu.rpass.setVertexBuffer" && args.len >= 2 && this_v.kind == JS_OBJ {
+        slot := hcore.aq_clamp_i(js_arg_int(args, 0, 0), 0, 7)
+        js_obj_set(vm, this_v.id, "__rp_vb" + str(slot), jv_num(f64(gpu_get_id(vm, &args[1], "__gpu_buf_id"))))
+        js_obj_set(vm, this_v.id, "__rp_vo" + str(slot), jv_num(f64(hcore.aq_max_i(0, js_arg_int(args, 2, 0)))))
+        << jv_undef()
+    }
+    if *nm == "gpu.rpass.setIndexBuffer" && args.len >= 2 && this_v.kind == JS_OBJ {
+        js_obj_set(vm, this_v.id, "__rp_ib", jv_num(f64(gpu_get_id(vm, &args[0], "__gpu_buf_id"))))
+        js_obj_set(vm, this_v.id, "__rp_ibf", jv_str(js_to_str(vm, &args[1])))
+        js_obj_set(vm, this_v.id, "__rp_ibo", jv_num(f64(hcore.aq_max_i(0, js_arg_int(args, 2, 0)))))
+        << jv_undef()
+    }
+    if *nm == "gpu.rpass.setViewport" && args.len >= 6 && this_v.kind == JS_OBJ {
+        js_obj_set(vm, this_v.id, "__rp_vpx", jv_num(js_to_num(&args[0])))
+        js_obj_set(vm, this_v.id, "__rp_vpy", jv_num(js_to_num(&args[1])))
+        js_obj_set(vm, this_v.id, "__rp_vpw", jv_num(js_to_num(&args[2])))
+        js_obj_set(vm, this_v.id, "__rp_vph", jv_num(js_to_num(&args[3])))
+        js_obj_set(vm, this_v.id, "__rp_vpmin", jv_num(js_to_num(&args[4])))
+        js_obj_set(vm, this_v.id, "__rp_vpmax", jv_num(js_to_num(&args[5])))
+        << jv_undef()
+    }
+    if *nm == "gpu.rpass.setScissorRect" && args.len >= 4 && this_v.kind == JS_OBJ {
+        js_obj_set(vm, this_v.id, "__rp_scx", jv_num(f64(js_arg_int(args, 0, 0))))
+        js_obj_set(vm, this_v.id, "__rp_scy", jv_num(f64(js_arg_int(args, 1, 0))))
+        js_obj_set(vm, this_v.id, "__rp_scw", jv_num(f64(js_arg_int(args, 2, 0))))
+        js_obj_set(vm, this_v.id, "__rp_sch", jv_num(f64(js_arg_int(args, 3, 0))))
+        << jv_undef()
+    }
+    if (*nm == "gpu.rpass.draw" || *nm == "gpu.rpass.drawIndexed") && args.len >= 1 && this_v.kind == JS_OBJ {
+        ro := this_v.id
+        eid := gpu_get_id(vm, this_v, "__gpu_enc_id")
+        cidx := gpu_get_id(vm, this_v, "__gpu_cmd_idx")
+        $bgs := []int{}
+        for g in 0:4 { bgs.push(gpu_prop_int(vm, ro, "__rp_bg" + str(g), -1)) }
+        $vbs := []int{}
+        $vos := []int{}
+        for s in 0:8 {
+            vbs.push(gpu_prop_int(vm, ro, "__rp_vb" + str(s), -1))
+            vos.push(gpu_prop_int(vm, ro, "__rp_vo" + str(s), 0))
+        }
+        is_idx := *nm == "gpu.rpass.drawIndexed"
+        vc := hcore.aq_max_i(0, js_arg_int(args, 0, 0))
+        ic := hcore.aq_max_i(1, js_arg_int(args, 1, 1))
+        fv := hcore.aq_max_i(0, js_arg_int(args, 2, 0))
+        bv := hcore.aq_sel_i(is_idx, js_arg_int(args, 3, 0), 0)
+        fi := hcore.aq_sel_i(is_idx, hcore.aq_max_i(0, js_arg_int(args, 4, 0)), hcore.aq_max_i(0, js_arg_int(args, 3, 0)))
+        if eid < 0 || eid >= vm.gpu_devs[dev_id].encoders.len { << jv_undef() }
+        if cidx < 0 || cidx >= vm.gpu_devs[dev_id].encoders[eid].cmds.len { << jv_undef() }
+        vm.gpu_devs[dev_id].encoders[eid].cmds[cidx].draws.push(JsGpuDrawCall{
+            kind: hcore.aq_sel_i(is_idx, 1, 0),
+            pipe_id: gpu_prop_int(vm, ro, "__rp_pipe", -1),
+            bg_ids: bgs, vb_ids: vbs, vb_offs: vos,
+            ib_id: gpu_prop_int(vm, ro, "__rp_ib", -1),
+            ib_fmt: gpu_prop_str(vm, ro, "__rp_ibf", "uint16"),
+            ib_off: gpu_prop_int(vm, ro, "__rp_ibo", 0),
+            vert_cnt: vc, inst_cnt: ic, first_vert: fv, base_vert: bv, first_inst: fi,
+            vp_x: gpu_prop_f64(vm, ro, "__rp_vpx", 0.0), vp_y: gpu_prop_f64(vm, ro, "__rp_vpy", 0.0),
+            vp_w: gpu_prop_f64(vm, ro, "__rp_vpw", 0.0), vp_h: gpu_prop_f64(vm, ro, "__rp_vph", 0.0),
+            vp_min_z: gpu_prop_f64(vm, ro, "__rp_vpmin", 0.0), vp_max_z: gpu_prop_f64(vm, ro, "__rp_vpmax", 1.0),
+            sc_x: gpu_prop_int(vm, ro, "__rp_scx", 0), sc_y: gpu_prop_int(vm, ro, "__rp_scy", 0),
+            sc_w: gpu_prop_int(vm, ro, "__rp_scw", 0), sc_h: gpu_prop_int(vm, ro, "__rp_sch", 0)
+        })
+        << jv_undef()
+    }
+    if *nm == "gpu.rpass.end" {
+        eid := gpu_get_id(vm, this_v, "__gpu_enc_id")
+        if eid >= 0 && eid < vm.gpu_devs[dev_id].encoders.len { vm.gpu_devs[dev_id].encoders[eid].in_render = false }
+        << jv_undef()
+    }
+
+    if *nm == "gpu.enc.copyBufferToBuffer" && args.len >= 5 {
+        eid := gpu_get_id(vm, this_v, "__gpu_enc_id")
+        if eid >= 0 && eid < vm.gpu_devs[dev_id].encoders.len {
+            vm.gpu_devs[dev_id].encoders[eid].cmds.push(JsGpuCmd{
+                kind: 3, comp_pipe_id: -1, bg_ids: []int{}, wx: 0, wy: 0, wz: 0,
+                src_id: gpu_get_id(vm, &args[0], "__gpu_buf_id"), src_off: js_arg_int(args, 1, 0),
+                dst_id: gpu_get_id(vm, &args[2], "__gpu_buf_id"), dst_off: js_arg_int(args, 3, 0),
+                sz: hcore.aq_max_i(0, js_arg_int(args, 4, 0)), w: 0, h: 0, bpr: 0,
+                color_atts: []JsGpuColorAtt{}, depth_view_id: -1, depth_clear: false, depth_val: 1.0, draws: []JsGpuDrawCall{}
+            })
+        }
+        << jv_undef()
+    }
+    if *nm == "gpu.enc.clearBuffer" && args.len >= 1 {
+        eid := gpu_get_id(vm, this_v, "__gpu_enc_id")
+        if eid >= 0 && eid < vm.gpu_devs[dev_id].encoders.len {
+            vm.gpu_devs[dev_id].encoders[eid].cmds.push(JsGpuCmd{
+                kind: 4, comp_pipe_id: -1, bg_ids: []int{}, wx: 0, wy: 0, wz: 0,
+                src_id: -1, src_off: 0,
+                dst_id: gpu_get_id(vm, &args[0], "__gpu_buf_id"), dst_off: js_arg_int(args, 1, 0),
+                sz: js_arg_int(args, 2, -1), w: 0, h: 0, bpr: 0,
+                color_atts: []JsGpuColorAtt{}, depth_view_id: -1, depth_clear: false, depth_val: 1.0, draws: []JsGpuDrawCall{}
+            })
+        }
+        << jv_undef()
+    }
+    if (*nm == "gpu.enc.copyTextureToBuffer" || *nm == "gpu.enc.copyBufferToTexture") && args.len >= 3 &&
+       args[0].kind == JS_OBJ && args[1].kind == JS_OBJ {
+        eid := gpu_get_id(vm, this_v, "__gpu_enc_id")
+        is_t2b := *nm == "gpu.enc.copyTextureToBuffer"
+        tv := hcore.aq_sel_i(is_t2b, args[0].id, args[1].id)
+        bv := hcore.aq_sel_i(is_t2b, args[1].id, args[0].id)
+        tobj := js_obj_get(vm, tv, &"texture")
+        bobj := js_obj_get(vm, bv, &"buffer")
+        tid := gpu_get_id(vm, &tobj, "__gpu_tex_id")
+        bid := gpu_get_id(vm, &bobj, "__gpu_buf_id")
+        boff := gpu_prop_int(vm, bv, "offset", 0)
+        bpr := gpu_prop_int(vm, bv, "bytesPerRow", 0)
+        $cw := 1
+        $ch := 1
+        a2_id := args[2].id
+        if args[2].kind == JS_ARR && a2_id >= 0 && a2_id < vm.arrs.len {
+            a := &vm.arrs[a2_id].items
+            if a.len >= 1 { cw = int(js_to_num(&a[0])) }
+            if a.len >= 2 { ch = int(js_to_num(&a[1])) }
+        } else if args[2].kind == JS_OBJ && a2_id >= 0 {
+            cw = gpu_prop_int(vm, a2_id, "width", 1)
+            ch = gpu_prop_int(vm, a2_id, "height", 1)
+        }
+        if eid >= 0 && eid < vm.gpu_devs[dev_id].encoders.len {
+            vm.gpu_devs[dev_id].encoders[eid].cmds.push(JsGpuCmd{
+                kind: hcore.aq_sel_i(is_t2b, 5, 6), comp_pipe_id: -1, bg_ids: []int{}, wx: 0, wy: 0, wz: 0,
+                src_id: hcore.aq_sel_i(is_t2b, tid, bid), src_off: hcore.aq_sel_i(is_t2b, 0, boff),
+                dst_id: hcore.aq_sel_i(is_t2b, bid, tid), dst_off: hcore.aq_sel_i(is_t2b, boff, 0),
+                sz: 0, w: cw, h: ch, bpr: bpr,
+                color_atts: []JsGpuColorAtt{}, depth_view_id: -1, depth_clear: false, depth_val: 1.0, draws: []JsGpuDrawCall{}
+            })
+        }
+        << jv_undef()
+    }
+    if *nm == "gpu.enc.finish" {
+        eid := gpu_get_id(vm, this_v, "__gpu_enc_id")
+        cbid := vm.gpu_devs[dev_id].cmd_bufs.len
+        cbo_id := js_new_obj(vm, -1)
+        $cmds := []JsGpuCmd{}
+        if eid >= 0 && eid < vm.gpu_devs[dev_id].encoders.len {
+            vm.gpu_devs[dev_id].encoders[eid].finished = true
+            cmds = gpu_clone_cmds(&vm.gpu_devs[dev_id].encoders[eid].cmds)
+        }
+        vm.gpu_devs[dev_id].cmd_bufs.push(JsGpuCommandBuffer{oid: cbo_id, cmds: cmds})
+        js_obj_set(vm, cbo_id, "__ctor", jv_str("GPUCommandBuffer"))
+        js_obj_set(vm, cbo_id, "__gpu_dev_id", jv_num(f64(dev_id)))
+        js_obj_set(vm, cbo_id, "__gpu_cb_id", jv_num(f64(cbid)))
+        << jv_obj(cbo_id)
+    }
+
+    // GPUQueue
+    if *nm == "gpu.queue.writeBuffer" && args.len >= 3 {
+        bid := gpu_get_id(vm, &args[0], "__gpu_buf_id")
+        boff := hcore.aq_max_i(0, js_arg_int(args, 1, 0))
+        data_off := hcore.aq_max_i(0, js_arg_int(args, 3, 0))
+        src_b := gl_extract_slice_bytes(vm, &args[2], data_off)
+        $copy_n := src_b.len
+        if args.len >= 5 && args[4].kind == JS_NUM {
+            $elem_sz := 1
+            if args[2].kind == JS_TYPED_ARR && args[2].id >= 0 && args[2].id < vm.typed_arrs.len {
+                elem_sz = vm.typed_arrs[args[2].id].elem_size
+            }
+            copy_n = hcore.aq_clamp_i(js_arg_int(args, 4, 0) * elem_sz, 0, src_b.len)
+        }
+        if bid >= 0 && bid < vm.gpu_devs[dev_id].bufs.len {
+            dlen := vm.gpu_devs[dev_id].bufs[bid].data.len
+            for i in 0:copy_n {
+                if boff + i < dlen { vm.gpu_devs[dev_id].bufs[bid].data[boff + i] = src_b[i] }
+            }
+        }
+        << jv_undef()
+    }
+    if *nm == "gpu.queue.writeTexture" && args.len >= 4 && args[0].kind == JS_OBJ && args[2].kind == JS_OBJ {
+        tobj := js_obj_get(vm, args[0].id, &"texture")
+        tid := gpu_get_id(vm, &tobj, "__gpu_tex_id")
+        bpr := gpu_prop_int(vm, args[2].id, "bytesPerRow", 0)
+        off := hcore.aq_max_i(0, gpu_prop_int(vm, args[2].id, "offset", 0))
+        $w := 1
+        $h := 1
+        a3_id := args[3].id
+        if args[3].kind == JS_ARR && a3_id >= 0 && a3_id < vm.arrs.len {
+            a := &vm.arrs[a3_id].items
+            if a.len >= 1 { w = int(js_to_num(&a[0])) }
+            if a.len >= 2 { h = int(js_to_num(&a[1])) }
+        } else if args[3].kind == JS_OBJ && a3_id >= 0 {
+            w = gpu_prop_int(vm, a3_id, "width", 1)
+            h = gpu_prop_int(vm, a3_id, "height", 1)
+        }
+        src_b := gl_extract_slice_bytes(vm, &args[1], 0)
+        if tid >= 0 && tid < vm.gpu_devs[dev_id].texs.len {
+            tw := vm.gpu_devs[dev_id].texs[tid].w
+            row_stride := hcore.aq_max_i(w * 4, bpr)
+            for r in 0:h {
+                for bx in 0:(w * 4) {
+                    soff := off + r * row_stride + bx
+                    doff := (r * tw) * 4 + bx
+                    if soff < src_b.len && doff < vm.gpu_devs[dev_id].texs[tid].rgba.len {
+                        vm.gpu_devs[dev_id].texs[tid].rgba[doff] = src_b[soff]
+                    }
+                }
+            }
+            gpu_flush_tex_to_canvas(vm, dev_id, tid)
+        }
+        << jv_undef()
+    }
+    if *nm == "gpu.queue.copyExternalImageToTexture" { << jv_undef() }
+    if *nm == "gpu.queue.onSubmittedWorkDone" { << gpu_make_resolved_promise(vm, jv_undef()) }
+    if *nm == "gpu.queue.submit" && args.len >= 1 {
+        if args[0].kind == JS_ARR && args[0].id >= 0 && args[0].id < vm.arrs.len {
+            $cbids := []int{}
+            arr_id := args[0].id
+            for i in 0:vm.arrs[arr_id].items.len {
+                cbids.push(gpu_get_id(vm, &vm.arrs[arr_id].items[i], "__gpu_cb_id"))
+            }
+            for i in 0:cbids.len {
+                gpu_exec_cmd_buf(vm, dev_id, cbids[i])
+            }
+        }
+        << jv_undef()
+    }
+
+    *handled = false
+    << jv_undef()
+}

@@ -118,8 +118,34 @@ pub fn aq_default_html5test_html() string {
         "var waOk = false;\n" +
         "var pWa = (typeof OfflineAudioContext === 'function') ? (function() { try { var oac = new OfflineAudioContext(1, 128, 8000); var o = oac.createOscillator(); var g = oac.createGain(); o.frequency.value = 440; g.gain.value = 0.5; o.connect(g); g.connect(oac.destination); o.start(0); return oac.startRendering().then(function(b) { waOk = !!(b && b.length === 128 && b.numberOfChannels === 1 && Math.abs(b.getChannelData(0)[10]) > 0.01); }).catch(function() { waOk = false; }); } catch (e) { return Promise.resolve(); } })() : Promise.resolve();\n" +
         "chkExp('MediaSource', 'MSE & MediaRecorder (real PCM WAV, HLS/VTT, MP4/WebM & RTP streams; partial MSE buffer codec)', typeof MediaSource === 'function');\n" +
-        "chkExp('WebGPU', 'Unimplemented (no GPU adapter; navigator.gpu absent)', !!navigator.gpu);\n" +
-        "Promise.all([pProm, pWasm, pWorkerBc, pStor, pWa]).then(function() {\n" +
+        "var gpuOk = false;\n" +
+        "var pGpu = (navigator.gpu && typeof navigator.gpu.requestAdapter === 'function') ? navigator.gpu.requestAdapter().then(function(ad) { return ad ? ad.requestDevice() : null; }).then(function(dev) {\n" +
+        "  if (!dev) return false;\n" +
+        "  var cMod = dev.createShaderModule({ code: '@group(0) @binding(0) var<storage, read_write> outB: array<f32>; @compute @workgroup_size(1) fn main() { outB[0] = 42.0; }' });\n" +
+        "  var cBuf = dev.createBuffer({ size: 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });\n" +
+        "  var rBuf = dev.createBuffer({ size: 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });\n" +
+        "  var cPipe = dev.createComputePipeline({ layout: 'auto', compute: { module: cMod, entryPoint: 'main' } });\n" +
+        "  var bg = dev.createBindGroup({ layout: cPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: cBuf } }] });\n" +
+        "  var gCv = document.createElement('canvas'); gCv.width = 4; gCv.height = 4;\n" +
+        "  var gCtx = gCv.getContext('webgpu'); gCtx.configure({ device: dev, format: navigator.gpu.getPreferredCanvasFormat() });\n" +
+        "  var rMod = dev.createShaderModule({ code: '@vertex fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4f { var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0)); return vec4f(p[vi], 0.0, 1.0); } @fragment fn fs() -> @location(0) vec4f { return vec4f(1.0, 0.0, 0.0, 1.0); }' });\n" +
+        "  var rPipe = dev.createRenderPipeline({ layout: 'auto', vertex: { module: rMod, entryPoint: 'vs' }, fragment: { module: rMod, entryPoint: 'fs', targets: [{ format: 'rgba8unorm' }] } });\n" +
+        "  var rTex = gCtx.getCurrentTexture(); var pxBuf = dev.createBuffer({ size: 64, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });\n" +
+        "  var enc = dev.createCommandEncoder();\n" +
+        "  var cp = enc.beginComputePass(); cp.setPipeline(cPipe); cp.setBindGroup(0, bg); cp.dispatchWorkgroups(1); cp.end();\n" +
+        "  enc.copyBufferToBuffer(cBuf, 0, rBuf, 0, 4);\n" +
+        "  var rp = enc.beginRenderPass({ colorAttachments: [{ view: rTex.createView(), loadOp: 'clear', storeOp: 'store' }] });\n" +
+        "  rp.setPipeline(rPipe); rp.draw(3); rp.end();\n" +
+        "  enc.copyTextureToBuffer({ texture: rTex }, { buffer: pxBuf, bytesPerRow: 16 }, [4, 4]);\n" +
+        "  dev.queue.submit([enc.finish()]);\n" +
+        "  return Promise.all([rBuf.mapAsync(GPUMapMode.READ), pxBuf.mapAsync(GPUMapMode.READ)]).then(function() {\n" +
+        "    var cf = new Float32Array(rBuf.getMappedRange()); var px = new Uint8Array(pxBuf.getMappedRange());\n" +
+        "    gpuOk = (cf[0] === 42 && px[0] === 255 && px[1] === 0 && px[3] === 255);\n" +
+        "    rBuf.unmap(); pxBuf.unmap();\n" +
+        "  });\n" +
+        "}).catch(function() { gpuOk = false; }) : Promise.resolve();\n" +
+        "Promise.all([pProm, pWasm, pWorkerBc, pStor, pWa, pGpu]).then(function() {\n" +
+        "chk('WebGPU', 'Real WebGPU + WGSL Software Compute & Render Engine (navigator.gpu, compute/render pipelines)', gpuOk);\n" +
         "chk('WebAudio DSP', 'OfflineAudioContext, Oscillator, Gain, Biquad, Delay, Panner, FFT Analyser graph', typeof AudioContext === 'function' && typeof OfflineAudioContext === 'function' && waOk);\n" +
         "chk('ES6+ JS', 'class/extends, async/await, destructuring, Map/Set, Date.UTC', new H5Sub(40).val() === 42 && fRest(5, undefined, 1, 2) === 17 && tpl === 'x=3' && promVal === 42 && mp.get('a') === 1 && Date.UTC(2026, 0, 1) > 0);\n" +
         "chk('WebAssembly 2.0 + SIMD128', 'Wasm 2.0 multi-value, ref types, multi-table, bulk ops, Fixed-Width SIMD128 & Streaming', !!window.WebAssembly && WebAssembly.validate(wBytes) && typeof WebAssembly.Memory === 'function' && typeof WebAssembly.Table === 'function' && typeof WebAssembly.Global === 'function' && typeof WebAssembly.compileStreaming === 'function' && typeof WebAssembly.instantiateStreaming === 'function' && wExec);\n" +
