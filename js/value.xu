@@ -11,6 +11,7 @@ hstyle #"github.com/xulang-org/horizon/style"
 #net/url
 #regexp
 #strings
+#time
 #ui/font
 
 pub const JS_UNDEF = 0
@@ -220,6 +221,14 @@ const OP_PUSH_THIS = 68
 
 const OP_PUSH_NEW_TARGET = 69
 
+const OP_INIT_LEX = 70
+
+const OP_PUSH_IMPORT_META = 71
+
+const OP_IMPORT_CALL = 72
+
+const OP_AWAIT_MOD = 73
+
 const CORO_PEND_NONE = 0
 
 const CORO_PEND_RETURN = 1
@@ -238,7 +247,7 @@ const JS_SIG_CONT = 3
 
 const JS_SIG_THROW = 4
 
-const JS_MAX_STEPS = 40000000
+const JS_MAX_STEPS = 10000000
 
 const JS_MAX_DEPTH = 64
 
@@ -351,6 +360,7 @@ pub struct JsFunc {
     pub uses_args bool
     pub uses_new_target bool
     pub uses_this bool
+    pub is_class_ctor bool
     pub var_hoists []string
 }
 
@@ -360,9 +370,14 @@ pub struct JsEnv {
     pub vals []JsVal
     pub consts []bool
     pub silent_ro []bool
+    pub uninit []bool
+    pub is_lex []bool
     pub ht []int
     pub is_fn_scope bool
+    pub is_strict bool
     pub with_obj int
+    pub live_env []int
+    pub live_key []string
 }
 
 pub struct JsCanvasBuf {
@@ -451,6 +466,10 @@ pub struct JsFrame {
     pub delegate_iter JsVal
     pub await_ret_mode int   // 0=normal await, 1=async for..of next, 2=yield* next
     pub delegate_mode int    // 0=next, 1=return, 2=throw
+    pub req_modes []int
+    pub req_vals []JsVal
+    pub req_pids []int
+    pub req_busy bool
 }
 
 pub struct JsTimerArgs {
@@ -458,12 +477,85 @@ pub struct JsTimerArgs {
 }
 
 pub struct JsMicrotask {
-    pub kind int
+    pub kind int             // 0=fn, 1=promise reaction, 2=thenable resolve, 3=mutation obs flush, 4=finalization cleanup
     pub np int
     pub cb JsVal
     pub arg JsVal
+    pub arg2 JsVal
     pub is_rej bool
     pub is_fin bool
+}
+
+pub struct JsMutObsTarget {
+    pub nid int
+    pub child_list bool
+    pub attributes bool
+    pub character_data bool
+    pub subtree bool
+    pub attr_old_value bool
+    pub char_old_value bool
+    pub attr_filter []string
+}
+
+pub struct JsMutObs {
+    pub oid int
+    pub cb JsVal
+    pub targets []JsMutObsTarget
+    pub pending_recs []int
+    pub scheduled bool
+}
+
+pub struct JsInterObs {
+    pub oid int
+    pub cb JsVal
+    pub root_nid int
+    pub rm_t f64
+    pub rm_r f64
+    pub rm_b f64
+    pub rm_l f64
+    pub thresholds []f64
+    pub targets []int
+    pub last_ratios []f64
+    pub last_inter []bool
+    pub last_buckets []int
+    pub pending_entries []int
+    pub ever_disconnected bool
+}
+
+pub struct JsResizeObs {
+    pub oid int
+    pub cb JsVal
+    pub targets []int
+    pub last_w []f64
+    pub last_h []f64
+    pub initialized []bool
+}
+
+pub struct JsAsyncFetch {
+    pub id int
+    pub kind int             // 0=fetch, 1=xhr
+    pub promise_oid int
+    pub xhr_oid int
+    pub signal_oid int
+    pub url string
+    pub method string
+    pub creds string
+    pub resp_type string
+    pub done bool
+    pub aborted bool
+    pub ev_ch chan string
+}
+
+pub struct JsEventSource {
+    pub js_oid int
+    pub url string
+    pub with_credentials bool
+    pub ready_state int
+    pub last_event_id string
+    pub retry_ms int
+    pub closed bool
+    pub ev_ch chan string
+    pub abort_ch chan string
 }
 
 pub struct JsCsParsedRule {
@@ -656,6 +748,46 @@ pub struct JsVm {
     pub pending_scroll_y int
     pub dpr f64
     pub pending_form_sub string
+    pub perf_origin_ns i64
+    pub perf_origin_epoch_ms f64
+    pub perf_last_ms f64
+    pub raf_last_ts f64
+    pub timer_ids []int
+    pub next_timer_id int
+    pub raf_ids []int
+    pub next_raf_id int
+    pub unhandled_rejs []int
+    pub checking_unhandled bool
+    pub mod_envs []int
+    pub mod_promises []int
+    pub mod_meta_oids []int
+    pub mod_bind_envs []int
+    pub mod_bind_keys []string
+    pub mod_route_urls []string
+    pub mod_route_bodies []string
+    pub mut_obs []JsMutObs
+    pub inter_obs []JsInterObs
+    pub resize_obs []JsResizeObs
+    pub async_fetches []JsAsyncFetch
+    pub next_fetch_id int
+    pub event_sources []JsEventSource
+    pub vp_w int
+    pub vp_h int
+    pub obj_free []int
+    pub arr_free []int
+    pub func_free []int
+    pub frame_free []int
+    pub buf_free []int
+    pub ta_free []int
+    pub proxy_free []int
+    pub regex_free []int
+    pub blob_free []int
+    pub gc_allocs int
+    pub gc_threshold int
+    pub gc_collections int
+    pub gc_reclaimed int
+    pub gc_in_progress bool
+    pub step_budget_grace int
 }
 
 fn jv_undef() JsVal { << JsVal{kind: JS_UNDEF, b: false, n: 0.0, s: "", extra: "", id: 0, aux: 0} }
@@ -1476,11 +1608,117 @@ fn js_ta_write(vm $&JsVm, tid int, idx int, v &JsVal) bool {
     << js_buf_write_val(vm, bid, k, off, v, true)
 }
 
-fn js_make_ab_obj_bytes_ex(vm $&JsVm, data []u8, resizable bool, max_len int) JsVal {
+fn js_new_buf(vm $&JsVm, data []u8) int {
+    vm.gc_allocs += 1
+    while vm.buf_free.len > 0 {
+        fid := vm.buf_free[vm.buf_free.len - 1]
+        vm.buf_free = vm.buf_free[0 : vm.buf_free.len - 1]
+        if fid >= 0 && fid < vm.bufs.len {
+            vm.bufs[fid].data = data
+            << fid
+        }
+    }
     nb := vm.bufs.len
+    vm.bufs.push(JsBuf{data: data})
+    << nb
+}
+
+fn js_new_typed_arr(vm $&JsVm, tk int, bid int, ab_oid int, byte_offset int, ln int, es int) int {
+    vm.gc_allocs += 1
+    while vm.ta_free.len > 0 {
+        fid := vm.ta_free[vm.ta_free.len - 1]
+        vm.ta_free = vm.ta_free[0 : vm.ta_free.len - 1]
+        if fid >= 0 && fid < vm.typed_arrs.len {
+            vm.typed_arrs[fid] = JsTypedArr{kind: tk, buf_id: bid, ab_oid: ab_oid, byte_offset: byte_offset, length: ln, elem_size: es}
+            << fid
+        }
+    }
+    tid := vm.typed_arrs.len
+    vm.typed_arrs.push(JsTypedArr{kind: tk, buf_id: bid, ab_oid: ab_oid, byte_offset: byte_offset, length: ln, elem_size: es})
+    << tid
+}
+
+fn js_new_blob_slot(vm $&JsVm, data string, ctype string) int {
+    vm.gc_allocs += 1
+    while vm.blob_free.len > 0 {
+        fid := vm.blob_free[vm.blob_free.len - 1]
+        vm.blob_free = vm.blob_free[0 : vm.blob_free.len - 1]
+        if fid >= 0 && fid < vm.blobs.len && fid < vm.blob_types.len {
+            vm.blobs[fid] = data
+            vm.blob_types[fid] = ctype
+            << fid
+        }
+    }
+    bid := vm.blobs.len
+    vm.blobs.push(data)
+    vm.blob_types.push(ctype)
+    << bid
+}
+
+fn js_new_proxy_slot(vm $&JsVm, target JsVal, handler JsVal) int {
+    vm.gc_allocs += 1
+    while vm.proxy_free.len > 0 {
+        fid := vm.proxy_free[vm.proxy_free.len - 1]
+        vm.proxy_free = vm.proxy_free[0 : vm.proxy_free.len - 1]
+        if fid >= 0 && fid < vm.proxies.len {
+            vm.proxies[fid] = JsProxy{target: target, handler: handler, revoked: false}
+            << fid
+        }
+    }
+    pid := vm.proxies.len
+    vm.proxies.push(JsProxy{target: target, handler: handler, revoked: false})
+    << pid
+}
+
+fn js_new_regex_slot(vm $&JsVm, pat string, flags string, std_idx int) int {
+    vm.gc_allocs += 1
+    while vm.regex_free.len > 0 {
+        fid := vm.regex_free[vm.regex_free.len - 1]
+        vm.regex_free = vm.regex_free[0 : vm.regex_free.len - 1]
+        if fid >= 0 && fid < vm.regexes.len {
+            vm.regexes[fid] = JsRegexObj{pattern: pat, flags: flags, last_index: 0, std_idx: std_idx}
+            << fid
+        }
+    }
+    rid := vm.regexes.len
+    vm.regexes.push(JsRegexObj{pattern: pat, flags: flags, last_index: 0, std_idx: std_idx})
+    << rid
+}
+
+fn js_new_func_slot(vm $&JsVm, f JsFunc) int {
+    vm.gc_allocs += 1
+    while vm.func_free.len > 0 {
+        fid := vm.func_free[vm.func_free.len - 1]
+        vm.func_free = vm.func_free[0 : vm.func_free.len - 1]
+        if fid >= 0 && fid < vm.funcs.len {
+            vm.funcs[fid] = f
+            << fid
+        }
+    }
+    fid := vm.funcs.len
+    vm.funcs.push(f)
+    << fid
+}
+
+fn js_new_frame_slot(vm $&JsVm, fr JsFrame) int {
+    vm.gc_allocs += 1
+    while vm.frame_free.len > 0 {
+        fid := vm.frame_free[vm.frame_free.len - 1]
+        vm.frame_free = vm.frame_free[0 : vm.frame_free.len - 1]
+        if fid >= 0 && fid < vm.frames.len {
+            vm.frames[fid] = fr
+            << fid
+        }
+    }
+    fid := vm.frames.len
+    vm.frames.push(fr)
+    << fid
+}
+
+fn js_make_ab_obj_bytes_ex(vm $&JsVm, data []u8, resizable bool, max_len int) JsVal {
     blen := data.len
     mlen := hcore.aq_max_i(blen, max_len)
-    vm.bufs.push(JsBuf{data: data})
+    nb := js_new_buf(vm, data)
     ab_o := js_new_obj(vm, -1)
     js_obj_set(vm, ab_o, "__ctor", jv_str("ArrayBuffer"))
     js_obj_set(vm, ab_o, "__buf_id", jv_num(f64(nb)))
@@ -1510,9 +1748,8 @@ fn js_make_ab_obj_zero(vm $&JsVm, blen int) JsVal {
 fn js_make_ta_alloc(vm $&JsVm, tk int, ln int) JsVal {
     es := js_ta_elem_size(tk)
     abv := js_make_ab_obj_zero(vm, ln * es)
-    bid := vm.bufs.len - 1
-    tid := vm.typed_arrs.len
-    vm.typed_arrs.push(JsTypedArr{kind: tk, buf_id: bid, ab_oid: abv.id, byte_offset: 0, length: ln, elem_size: es})
+    bid := int(js_obj_get(vm, abv.id, &"__buf_id").n)
+    tid := js_new_typed_arr(vm, tk, bid, abv.id, 0, ln, es)
     << jv_typed_arr(tid, tk)
 }
 
@@ -1957,6 +2194,15 @@ fn js_env_ht_insert(e $&JsEnv, idx int) {
 }
 
 fn js_new_obj(vm $&JsVm, proto int) int {
+    vm.gc_allocs += 1
+    while vm.obj_free.len > 0 {
+        fid := vm.obj_free[vm.obj_free.len - 1]
+        vm.obj_free = vm.obj_free[0 : vm.obj_free.len - 1]
+        if fid >= 0 && fid < vm.objs.len {
+            vm.objs[fid] = JsObj{keys: []string{}, vals: []JsVal{}, pflags: []int{}, ht: []int{}, has_accessors: false, proto: proto, seal_level: 0, proxy_id: -1, cs_nid: -1}
+            << fid
+        }
+    }
     id := vm.objs.len
     vm.objs.push(JsObj{keys: []string{}, vals: []JsVal{}, pflags: []int{}, ht: []int{}, has_accessors: false, proto: proto, seal_level: 0, proxy_id: -1, cs_nid: -1})
     << id
@@ -2045,6 +2291,15 @@ fn js_arr_val_ht_insert(a $&JsArr, idx int) {
 }
 
 fn js_new_arr(vm $&JsVm, items []JsVal) int {
+    vm.gc_allocs += 1
+    while vm.arr_free.len > 0 {
+        fid := vm.arr_free[vm.arr_free.len - 1]
+        vm.arr_free = vm.arr_free[0 : vm.arr_free.len - 1]
+        if fid >= 0 && fid < vm.arrs.len {
+            vm.arrs[fid] = JsArr{items: items, props_obj: -1, virt_len: -1, re_input_id: -1, val_ht: []int{}}
+            << fid
+        }
+    }
     id := vm.arrs.len
     vm.arrs.push(JsArr{items: items, props_obj: -1, virt_len: -1, re_input_id: -1, val_ht: []int{}})
     << id
@@ -2065,6 +2320,7 @@ fn js_intern_re_input(vm $&JsVm, txt &string) int {
 }
 
 fn js_new_env_ex(vm $&JsVm, parent int, is_fn bool, with_oid int) int {
+    p_strict := parent >= 0 && parent < vm.envs.len && vm.envs[parent].is_strict
     if vm.env_free_len > 0 {
         vm.env_free_len -= 1
         id := vm.env_free[vm.env_free_len]
@@ -2074,14 +2330,24 @@ fn js_new_env_ex(vm $&JsVm, parent int, is_fn bool, with_oid int) int {
             vm.envs[id].vals = []JsVal{}
             vm.envs[id].consts = []bool{}
             vm.envs[id].silent_ro = []bool{}
+            vm.envs[id].uninit = []bool{}
+            vm.envs[id].is_lex = []bool{}
             vm.envs[id].ht = []int{}
             vm.envs[id].is_fn_scope = is_fn
+            vm.envs[id].is_strict = p_strict
             vm.envs[id].with_obj = with_oid
+            vm.envs[id].live_env = []int{}
+            vm.envs[id].live_key = []string{}
             << id
         }
     }
     id := vm.envs.len
-    vm.envs.push(JsEnv{parent: parent, keys: []string{}, vals: []JsVal{}, consts: []bool{}, silent_ro: []bool{}, ht: []int{}, is_fn_scope: is_fn, with_obj: with_oid})
+    vm.envs.push(JsEnv{
+        parent: parent, keys: []string{}, vals: []JsVal{},
+        consts: []bool{}, silent_ro: []bool{}, uninit: []bool{}, is_lex: []bool{},
+        ht: []int{}, is_fn_scope: is_fn, is_strict: p_strict, with_obj: with_oid,
+        live_env: []int{}, live_key: []string{}
+    })
     << id
 }
 
@@ -2104,9 +2370,14 @@ fn js_env_recycle(vm $&JsVm, eid int) {
     vm.envs[eid].vals = []JsVal{}
     vm.envs[eid].consts = []bool{}
     vm.envs[eid].silent_ro = []bool{}
+    vm.envs[eid].uninit = []bool{}
+    vm.envs[eid].is_lex = []bool{}
     vm.envs[eid].ht = []int{}
     vm.envs[eid].is_fn_scope = false
+    vm.envs[eid].is_strict = false
     vm.envs[eid].with_obj = -1
+    vm.envs[eid].live_env = []int{}
+    vm.envs[eid].live_key = []string{}
     if vm.env_free_len < vm.env_free.len {
         vm.env_free[vm.env_free_len] = eid
     } else {
@@ -2665,7 +2936,7 @@ fn js_delete_prop(vm $&JsVm, obj JsVal, pk &string) bool {
         if pk.len > 0 && js_is_digit((*pk)[0] & 255) {
             idx := hcore.aq_parse_int(pk)
             if idx >= 0 && idx < vm.arrs[obj.id].items.len {
-                vm.arrs[obj.id].items[idx] = jv_undef()
+                vm.arrs[obj.id].items[idx] = JsVal{kind: JS_UNDEF, b: false, n: 0.0, s: "", extra: "__hole", id: -1, aux: 0}
             }
             << true
         }
@@ -2803,8 +3074,49 @@ fn js_is_internal_key(k &string) bool {
     << js_is_internal_non_sym_key(k) || js_is_sym_key(k)
 }
 
+fn js_compact_timers(vm $&JsVm) {
+    $fns := []JsVal{}
+    $dels := []f64{}
+    $cans := []bool{}
+    $ints := []f64{}
+    $args := []JsTimerArgs{}
+    $ids := []int{}
+    for i in 0:vm.timer_fns.len {
+        if i < vm.timer_canceled.len && !vm.timer_canceled[i] {
+            fns.push(jv_clone(&vm.timer_fns[i]))
+            $dv := 0.0
+            if i < vm.timer_delays.len { dv = vm.timer_delays[i] }
+            dels.push(dv)
+            cans.push(false)
+            $iv := 0.0
+            if i < vm.timer_intervals.len { iv = vm.timer_intervals[i] }
+            ints.push(iv)
+            if i < vm.timer_args.len {
+                $ta_c := []JsVal{}
+                for ai in 0:vm.timer_args[i].items.len { ta_c.push(jv_clone(&vm.timer_args[i].items[ai])) }
+                args.push(JsTimerArgs{items: ta_c})
+            } else {
+                args.push(JsTimerArgs{items: []JsVal{}})
+            }
+            $tid := i + 1
+            if i < vm.timer_ids.len { tid = vm.timer_ids[i] }
+            ids.push(tid)
+        }
+    }
+    vm.timer_fns = fns
+    vm.timer_delays = dels
+    vm.timer_canceled = cans
+    vm.timer_intervals = ints
+    vm.timer_args = args
+    vm.timer_ids = ids
+}
+
 fn js_push_timer_args(vm $&JsVm, f JsVal, fire_at f64, interval f64, targs []JsVal) int {
-    tid := vm.timer_fns.len
+    if vm.timer_fns.len >= 32 {
+        js_compact_timers(vm)
+    }
+    tid := vm.next_timer_id
+    vm.next_timer_id += 1
     vm.timer_fns.push(jv_clone(&f))
     vm.timer_delays.push(fire_at)
     vm.timer_canceled.push(false)
@@ -2812,11 +3124,22 @@ fn js_push_timer_args(vm $&JsVm, f JsVal, fire_at f64, interval f64, targs []JsV
     $ca := []JsVal{}
     for i in 0:targs.len { ca.push(jv_clone(&targs[i])) }
     vm.timer_args.push(JsTimerArgs{items: ca})
-    << tid + 1
+    vm.timer_ids.push(tid)
+    << tid
 }
 
 fn js_push_timer(vm $&JsVm, f JsVal, fire_at f64, interval f64) int {
     << js_push_timer_args(vm, f, fire_at, interval, []JsVal{})
+}
+
+fn js_env_is_strict(vm &JsVm, eid int) bool {
+    $cur := eid
+    for g in 0:512 {
+        if cur < 0 || cur >= vm.envs.len { << false }
+        if vm.envs[cur].is_strict { << true }
+        cur = vm.envs[cur].parent
+    }
+    << false
 }
 
 fn js_env_define_ex(vm $&JsVm, eid int, key string, val JsVal, is_const bool) {
@@ -2831,6 +3154,12 @@ fn js_env_define_ex(vm $&JsVm, eid int, key string, val JsVal, is_const bool) {
         if ei < vm.envs[eid].silent_ro.len {
             vm.envs[eid].silent_ro[ei] = false
         }
+        if ei < vm.envs[eid].uninit.len {
+            vm.envs[eid].uninit[ei] = false
+        }
+        if ei < vm.envs[eid].live_env.len {
+            vm.envs[eid].live_env[ei] = -1
+        }
         <<
     }
     new_idx := vm.envs[eid].keys.len
@@ -2841,6 +3170,79 @@ fn js_env_define_ex(vm $&JsVm, eid int, key string, val JsVal, is_const bool) {
         vm.envs[eid].consts.push(true)
     }
     js_env_ht_insert($&vm.envs[eid], new_idx)
+}
+
+fn js_env_define_tdz(vm $&JsVm, eid int, key string, is_const bool) bool {
+    if eid < 0 || eid >= vm.envs.len { << true }
+    ei := js_env_find_idx(&vm.envs[eid], &key)
+    if ei >= 0 {
+        is_lex_slot := ei < vm.envs[eid].is_lex.len && vm.envs[eid].is_lex[ei]
+        if eid != vm.global_env || is_lex_slot {
+            _ := js_throw_error(vm, "SyntaxError", "Identifier '" + key + "' has already been declared")
+            << false
+        }
+        vm.envs[eid].vals[ei] = jv_undef()
+        while vm.envs[eid].consts.len <= ei { vm.envs[eid].consts.push(false) }
+        vm.envs[eid].consts[ei] = is_const
+        while vm.envs[eid].uninit.len <= ei { vm.envs[eid].uninit.push(false) }
+        vm.envs[eid].uninit[ei] = true
+        while vm.envs[eid].is_lex.len <= ei { vm.envs[eid].is_lex.push(false) }
+        vm.envs[eid].is_lex[ei] = true
+        << true
+    }
+    new_idx := vm.envs[eid].keys.len
+    vm.envs[eid].keys.push(key)
+    vm.envs[eid].vals.push(jv_undef())
+    while vm.envs[eid].consts.len < new_idx { vm.envs[eid].consts.push(false) }
+    vm.envs[eid].consts.push(is_const)
+    while vm.envs[eid].uninit.len < new_idx { vm.envs[eid].uninit.push(false) }
+    vm.envs[eid].uninit.push(true)
+    while vm.envs[eid].is_lex.len < new_idx { vm.envs[eid].is_lex.push(false) }
+    vm.envs[eid].is_lex.push(true)
+    js_env_ht_insert($&vm.envs[eid], new_idx)
+    << true
+}
+
+fn js_env_init_lex(vm $&JsVm, eid int, key string, val JsVal, is_const bool) {
+    if eid < 0 || eid >= vm.envs.len { << }
+    ei := js_env_find_idx(&vm.envs[eid], &key)
+    if ei >= 0 {
+        vm.envs[eid].vals[ei] = val
+        while vm.envs[eid].consts.len <= ei { vm.envs[eid].consts.push(false) }
+        vm.envs[eid].consts[ei] = is_const
+        if ei < vm.envs[eid].silent_ro.len { vm.envs[eid].silent_ro[ei] = false }
+        while vm.envs[eid].uninit.len <= ei { vm.envs[eid].uninit.push(false) }
+        vm.envs[eid].uninit[ei] = false
+        while vm.envs[eid].is_lex.len <= ei { vm.envs[eid].is_lex.push(false) }
+        vm.envs[eid].is_lex[ei] = true
+        if ei < vm.envs[eid].live_env.len { vm.envs[eid].live_env[ei] = -1 }
+        <<
+    }
+    new_idx := vm.envs[eid].keys.len
+    js_env_define_ex(vm, eid, key, val, is_const)
+    if new_idx < vm.envs[eid].keys.len {
+        while vm.envs[eid].is_lex.len <= new_idx { vm.envs[eid].is_lex.push(false) }
+        vm.envs[eid].is_lex[new_idx] = true
+    }
+}
+
+fn js_env_define_live(vm $&JsVm, eid int, loc_key string, target_env int, target_key string) {
+    if eid < 0 || eid >= vm.envs.len { << }
+    $ei := js_env_find_idx(&vm.envs[eid], &loc_key)
+    if ei < 0 {
+        ei = vm.envs[eid].keys.len
+        vm.envs[eid].keys.push(loc_key)
+        vm.envs[eid].vals.push(jv_undef())
+        js_env_ht_insert($&vm.envs[eid], ei)
+    }
+    while vm.envs[eid].consts.len <= ei { vm.envs[eid].consts.push(false) }
+    vm.envs[eid].consts[ei] = true
+    while vm.envs[eid].is_lex.len <= ei { vm.envs[eid].is_lex.push(false) }
+    vm.envs[eid].is_lex[ei] = true
+    while vm.envs[eid].live_env.len <= ei { vm.envs[eid].live_env.push(-1) }
+    vm.envs[eid].live_env[ei] = target_env
+    while vm.envs[eid].live_key.len <= ei { vm.envs[eid].live_key.push("") }
+    vm.envs[eid].live_key[ei] = target_key
 }
 
 fn js_env_define_silent_ro(vm $&JsVm, eid int, key string, val JsVal) {
@@ -2899,16 +3301,27 @@ fn js_env_define_var_init(vm $&JsVm, eid int, key string) {
 
 fn js_env_set(vm $&JsVm, eid int, key string, val JsVal) {
     $cur := eid
-    for g in 0:64 {
+    for g in 0:512 {
         if cur < 0 || cur >= vm.envs.len { <- }
         woid := vm.envs[cur].with_obj
         if woid >= 0 && woid < vm.objs.len && js_obj_has(vm, woid, &key) {
-            js_set_prop(vm, jv_obj(woid), key, val)
+            _ := js_set_prop_checked(vm, jv_obj(woid), key, val)
             <<
         }
         i := js_env_find_idx(&vm.envs[cur], &key)
         if i >= 0 {
+            if i < vm.envs[cur].live_env.len && vm.envs[cur].live_env[i] >= 0 {
+                _ := js_throw_error(vm, "TypeError", "Assignment to constant variable.")
+                <<
+            }
+            if i < vm.envs[cur].uninit.len && vm.envs[cur].uninit[i] {
+                _ := js_throw_error(vm, "ReferenceError", "Cannot access '" + key + "' before initialization")
+                <<
+            }
             if i < vm.envs[cur].silent_ro.len && vm.envs[cur].silent_ro[i] {
+                if js_env_is_strict(vm, eid) {
+                    _ := js_throw_error(vm, "TypeError", "Assignment to constant variable.")
+                }
                 <<
             }
             if i < vm.envs[cur].consts.len && vm.envs[cur].consts[i] {
@@ -2923,31 +3336,76 @@ fn js_env_set(vm $&JsVm, eid int, key string, val JsVal) {
         }
         cur = vm.envs[cur].parent
     }
+    if vm.window_obj >= 0 && js_obj_has(vm, vm.window_obj, &key) {
+        _ := js_set_prop_checked(vm, jv_obj(vm.window_obj), key, val)
+        <<
+    }
+    if js_env_is_strict(vm, eid) {
+        _ := js_throw_error(vm, "ReferenceError", key + " is not defined")
+        <<
+    }
     if vm.window_obj >= 0 {
         js_obj_set(vm, vm.window_obj, key + "", jv_clone(&val))
     }
     js_env_define(vm, vm.global_env, key, val)
 }
 
-fn js_env_get(vm $&JsVm, eid int, key &string) JsVal {
+fn js_env_read_slot(vm $&JsVm, eid int, idx int, disp_key &string) JsVal {
+    $ce := eid
+    $ci := idx
+    for _ in 0:16 {
+        if ce < 0 || ce >= vm.envs.len || ci < 0 || ci >= vm.envs[ce].vals.len { << jv_undef() }
+        if ci < vm.envs[ce].live_env.len && vm.envs[ce].live_env[ci] >= 0 && ci < vm.envs[ce].live_key.len {
+            te := vm.envs[ce].live_env[ci]
+            tk := vm.envs[ce].live_key[ci] + ""
+            if te < 0 || te >= vm.envs.len { << jv_undef() }
+            ti := js_env_find_idx(&vm.envs[te], &tk)
+            if ti < 0 {
+                _ := js_throw_error(vm, "ReferenceError", "Cannot access '" + *disp_key + "' before initialization")
+                << jv_undef()
+            }
+            ce = te
+            ci = ti
+            ->
+        }
+        if ci < vm.envs[ce].uninit.len && vm.envs[ce].uninit[ci] {
+            _ := js_throw_error(vm, "ReferenceError", "Cannot access '" + *disp_key + "' before initialization")
+            << jv_undef()
+        }
+        << jv_clone(&vm.envs[ce].vals[ci])
+    }
+    << jv_undef()
+}
+
+fn js_env_get_checked(vm $&JsVm, eid int, key &string, throw_missing bool, out_with_oid $&int) JsVal {
+    *out_with_oid = -1
+    kh := hcore.br_fnv1a_hash(key)
     $cur := eid
-    for g in 0:64 {
+    for g in 0:512 {
         if cur < 0 || cur >= vm.envs.len { <- }
         woid := vm.envs[cur].with_obj
         if woid >= 0 && woid < vm.objs.len && js_obj_has(vm, woid, key) {
-            << js_get_prop(vm, jv_obj(woid), key)
+            *out_with_oid = woid
+            << jv_undef()
         }
-        e := &vm.envs[cur]
-        i := js_env_find_idx(e, key)
-        if i >= 0 { << e.vals[i] }
-        cur = e.parent
+        i := js_ht_find_h(&vm.envs[cur].keys, &vm.envs[cur].ht, key, kh)
+        if i >= 0 { << js_env_read_slot(vm, cur, i, key) }
+        cur = vm.envs[cur].parent
     }
-    // Fallback to window properties
-    if vm.window_obj >= 0 {
-        w_v := js_obj_get(vm, vm.window_obj, key)
-        if w_v.kind != JS_UNDEF { << w_v }
+    if vm.window_obj >= 0 && js_obj_has(vm, vm.window_obj, key) {
+        << jv_clone(&js_obj_get(vm, vm.window_obj, key))
+    }
+    if throw_missing {
+        _ := js_throw_error(vm, "ReferenceError", *key + " is not defined")
     }
     << jv_undef()
+}
+
+fn js_env_get(vm $&JsVm, eid int, key &string) JsVal {
+    $wo := -1
+    rv := js_env_get_checked(vm, eid, key, false, $&wo)
+    if wo >= 0 { << js_get_prop(vm, jv_obj(wo), key) }
+    << rv
 }
 
 fn js_ast_sym_hash(vm &JsVm, ast_idx int, nid int, key &string) int {
@@ -2958,26 +3416,26 @@ fn js_ast_sym_hash(vm &JsVm, ast_idx int, nid int, key &string) int {
     << hcore.br_fnv1a_hash(key)
 }
 
-fn js_env_get_ast_ident(vm &JsVm, ast_idx int, nid int, eid int, out_with_oid $&int) JsVal {
+fn js_env_get_ast_ident(vm $&JsVm, ast_idx int, nid int, eid int, out_with_oid $&int) JsVal {
     *out_with_oid = -1
     key := &vm.asts[ast_idx].nodes[nid].text
     kh := js_ast_sym_hash(vm, ast_idx, nid, key)
     $cur := eid
-    for g in 0:64 {
+    for g in 0:512 {
         if cur < 0 || cur >= vm.envs.len { <- }
-        e := &vm.envs[cur]
-        if e.with_obj >= 0 && e.with_obj < vm.objs.len && js_obj_has(vm, e.with_obj, key) {
-            *out_with_oid = e.with_obj
+        woid := vm.envs[cur].with_obj
+        if woid >= 0 && woid < vm.objs.len && js_obj_has(vm, woid, key) {
+            *out_with_oid = woid
             << jv_undef()
         }
-        i := js_ht_find_h(&e.keys, &e.ht, key, kh)
-        if i >= 0 { << jv_clone(&e.vals[i]) }
-        cur = e.parent
+        i := js_ht_find_h(&vm.envs[cur].keys, &vm.envs[cur].ht, key, kh)
+        if i >= 0 { << js_env_read_slot(vm, cur, i, key) }
+        cur = vm.envs[cur].parent
     }
-    if vm.window_obj >= 0 {
-        w_v := js_obj_get(vm, vm.window_obj, key)
-        if w_v.kind != JS_UNDEF { << jv_clone(&w_v) }
+    if vm.window_obj >= 0 && js_obj_has(vm, vm.window_obj, key) {
+        << jv_clone(&js_obj_get(vm, vm.window_obj, key))
     }
+    _ := js_throw_error(vm, "ReferenceError", *key + " is not defined")
     << jv_undef()
 }
 
@@ -2985,7 +3443,7 @@ fn js_env_find_mutable_slot(vm &JsVm, ast_idx int, nid int, eid int, out_env $&i
     key := &vm.asts[ast_idx].nodes[nid].text
     kh := js_ast_sym_hash(vm, ast_idx, nid, key)
     $cur := eid
-    for g in 0:64 {
+    for g in 0:512 {
         if cur < 0 || cur >= vm.envs.len { << false }
         e := &vm.envs[cur]
         if e.with_obj >= 0 { << false }
@@ -2994,6 +3452,8 @@ fn js_env_find_mutable_slot(vm &JsVm, ast_idx int, nid int, eid int, out_env $&i
             if cur == vm.global_env { << false }
             if i < e.silent_ro.len && e.silent_ro[i] { << false }
             if i < e.consts.len && e.consts[i] { << false }
+            if i < e.uninit.len && e.uninit[i] { << false }
+            if i < e.live_env.len && e.live_env[i] >= 0 { << false }
             *out_env = cur
             *out_idx = i
             << true
@@ -3007,10 +3467,10 @@ fn js_get_prop_ast_ro(vm &JsVm, ast_idx int, nid int, obj_id int, found $&bool) 
     *found = false
     if obj_id < 0 || obj_id >= vm.objs.len || vm.objs[obj_id].proxy_id >= 0 { << jv_undef() }
     key := &vm.asts[ast_idx].nodes[nid].text
-    if (key.len > 2 && ((*key)[0] & 255) == 1 && ((*key)[1] & 255) == 35) || *key == "size" { << jv_undef() }
+    if (key.len > 2 && ((*key)[0] & 255) == 1 && ((*key)[1] & 255) == 35) || *key == "size" || *key == "__proto__" { << jv_undef() }
     kh := js_ast_sym_hash(vm, ast_idx, nid, key)
     $cur := obj_id
-    for g in 0:16 {
+    for g in 0:64 {
         if cur == -2 || cur >= vm.objs.len { <- }
         if cur == -1 {
             cur = vm.obj_proto_obj

@@ -743,12 +743,65 @@ fn js_call_native_fn_fast(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal, h
     << jv_undef()
 }
 
+pub fn js_perf_now_ms(vm $&JsVm) f64 {
+    $ms := f64(now_ns() - vm.perf_origin_ns) / 1000000.0
+    if ms < vm.perf_last_ms { ms = vm.perf_last_ms }
+    vm.perf_last_ms = ms
+    << ms
+}
+
+pub fn js_compact_raf(vm $&JsVm) {
+    $n_fns := []JsVal{}
+    $n_can := []bool{}
+    $n_ids := []int{}
+    for i in 0:vm.raf_fns.len {
+        can := i < vm.raf_canceled.len && vm.raf_canceled[i]
+        if !can {
+            n_fns.push(jv_clone(&vm.raf_fns[i]))
+            n_can.push(false)
+            $rid := i + 1
+            if i < vm.raf_ids.len { rid = vm.raf_ids[i] }
+            n_ids.push(rid)
+        }
+    }
+    vm.raf_fns = n_fns
+    vm.raf_canceled = n_can
+    vm.raf_ids = n_ids
+}
+
+fn js_dispatch_rejection_ev(vm $&JsVm, ev_type string, pid int, reason &JsVal) {
+    if vm.window_obj < 0 || vm.window_obj >= vm.objs.len { << }
+    ev_oid := js_new_obj(vm, -1)
+    js_obj_set(vm, ev_oid, "__ctor", jv_str("PromiseRejectionEvent"))
+    js_obj_set(vm, ev_oid, "type", jv_str(ev_type + ""))
+    js_obj_set(vm, ev_oid, "promise", jv_obj(pid))
+    js_obj_set(vm, ev_oid, "reason", jv_clone(reason))
+    js_obj_set(vm, ev_oid, "bubbles", jv_bool(false))
+    js_obj_set(vm, ev_oid, "cancelable", jv_bool(ev_type == "unhandledrejection"))
+    js_obj_set(vm, ev_oid, "defaultPrevented", jv_bool(false))
+    js_obj_set(vm, ev_oid, "target", jv_obj(vm.window_obj))
+    js_obj_set(vm, ev_oid, "currentTarget", jv_obj(vm.window_obj))
+    js_obj_set(vm, ev_oid, "preventDefault", jv_native("ev.preventDefault", ev_oid))
+    _ := js_et_dispatch(vm, vm.window_obj, jv_obj(ev_oid))
+    on_k := "on" + ev_type
+    dom0 := js_obj_get(vm, vm.window_obj, &on_k)
+    if js_is_callable_vm(vm, &dom0) {
+        _ := js_call_val(vm, jv_clone(&dom0), jv_obj(vm.window_obj), &[jv_obj(ev_oid)])
+        if vm.sig == JS_SIG_THROW {
+            vm.sig = JS_SIG_NONE
+            vm.sig_val = jv_undef()
+        }
+    }
+}
+
 fn js_make_promise(vm $&JsVm) int {
     p := js_new_obj(vm, -1)
     cbs := js_new_arr(vm, []JsVal{})
     js_obj_set(vm, p, "__ctor", jv_str("Promise"))
     js_obj_set(vm, p, "__state", jv_num(0.0))
     js_obj_set(vm, p, "__rej", jv_bool(false))
+    js_obj_set(vm, p, "__handled", jv_bool(false))
+    js_obj_set(vm, p, "__unhandled_emitted", jv_bool(false))
     js_obj_set(vm, p, "__val", jv_undef())
     js_obj_set(vm, p, "__err", jv_undef())
     js_obj_set(vm, p, "__cbs", jv_arr(cbs))
@@ -868,6 +921,7 @@ fn js_ce_upgrade_subtree(vm $&JsVm, root_nid int, reg_id int, want_tag &string, 
 }
 
 fn js_promise_attach(vm $&JsVm, src_p int, np int, on_ful JsVal, on_rej JsVal) {
+    js_obj_set(vm, src_p, "__handled", jv_bool(true))
     cbs_v := js_obj_get(vm, src_p, &"__cbs")
     if cbs_v.kind == JS_ARR && cbs_v.id >= 0 && cbs_v.id < vm.arrs.len {
         rec := js_new_obj(vm, -1)
@@ -880,6 +934,7 @@ fn js_promise_attach(vm $&JsVm, src_p int, np int, on_ful JsVal, on_rej JsVal) {
 }
 
 fn js_promise_attach_finally(vm $&JsVm, src_p int, np int, on_fin JsVal) {
+    js_obj_set(vm, src_p, "__handled", jv_bool(true))
     cbs_v := js_obj_get(vm, src_p, &"__cbs")
     if cbs_v.kind == JS_ARR && cbs_v.id >= 0 && cbs_v.id < vm.arrs.len {
         rec := js_new_obj(vm, -1)
@@ -891,17 +946,29 @@ fn js_promise_attach_finally(vm $&JsVm, src_p int, np int, on_fin JsVal) {
     }
 }
 
+fn js_promise_mark_handled(vm $&JsVm, pid int) {
+    if pid < 0 || pid >= vm.objs.len { << }
+    was_handled := js_obj_get(vm, pid, &"__handled").b
+    emitted := js_obj_get(vm, pid, &"__unhandled_emitted").b
+    js_obj_set(vm, pid, "__handled", jv_bool(true))
+    if !was_handled && emitted && int(js_obj_get(vm, pid, &"__state").n) == 2 {
+        err_v := jv_clone(&js_obj_get(vm, pid, &"__err"))
+        js_dispatch_rejection_ev(vm, "rejectionhandled", pid, &err_v)
+    }
+}
+
 fn js_promise_then(vm $&JsVm, pid int, on_ful JsVal, on_rej JsVal) JsVal {
     st := int(js_obj_get(vm, pid, &"__state").n)
+    js_promise_mark_handled(vm, pid)
     np := js_make_promise(vm)
     if st == 0 {
         js_promise_attach(vm, pid, np, jv_clone(&on_ful), jv_clone(&on_rej))
     } else if st == 2 {
         err_v := jv_clone(&js_obj_get(vm, pid, &"__err"))
-        js_enqueue_microtask(vm, JsMicrotask{kind: 1, np: np, cb: jv_clone(&on_rej), arg: err_v, is_rej: true, is_fin: false})
+        js_enqueue_microtask(vm, JsMicrotask{kind: 1, np: np, cb: jv_clone(&on_rej), arg: err_v, arg2: jv_undef(), is_rej: true, is_fin: false})
     } else {
         val_v := jv_clone(&js_obj_get(vm, pid, &"__val"))
-        js_enqueue_microtask(vm, JsMicrotask{kind: 1, np: np, cb: jv_clone(&on_ful), arg: val_v, is_rej: false, is_fin: false})
+        js_enqueue_microtask(vm, JsMicrotask{kind: 1, np: np, cb: jv_clone(&on_ful), arg: val_v, arg2: jv_undef(), is_rej: false, is_fin: false})
     }
     << jv_obj(np)
 }
@@ -912,43 +979,91 @@ fn js_enqueue_microtask(vm $&JsVm, mt JsMicrotask) {
 }
 
 pub fn js_drain_microtasks(vm $&JsVm) {
-    if vm.microtask_head >= vm.microtasks.len { << }
+    if vm.microtask_head >= vm.microtasks.len && (vm.unhandled_rejs.len == 0 || vm.checking_unhandled) { << }
     $count := 0
     $cum_steps := 0
     deadline_ns := now_ns() + 2 * time.second()
-    while vm.microtask_head < vm.microtasks.len && count < 4096 && cum_steps < 400000 && now_ns() < deadline_ns {
-        idx := vm.microtask_head
-        mt_kind := vm.microtasks[idx].kind
-        mt_np := vm.microtasks[idx].np
-        mt_cb := jv_clone(&vm.microtasks[idx].cb)
-        mt_arg := jv_clone(&vm.microtasks[idx].arg)
-        mt_rej := vm.microtasks[idx].is_rej
-        mt_fin := vm.microtasks[idx].is_fin
-        vm.microtask_head += 1
-        count += 1
-        prev_sig := vm.sig
-        prev_sval := jv_clone(&vm.sig_val)
-        vm.sig = JS_SIG_NONE
-        vm.sig_val = jv_undef()
-        vm.steps = 0
-        vm.depth = 0
-        vm.eval_depth = 0
-        if mt_kind == 0 {
-            _ := js_call_val(vm, jv_clone(&mt_cb), jv_obj(vm.window_obj), &[]JsVal{})
-        } else {
-            js_promise_run_cb(vm, mt_np, jv_clone(&mt_cb), jv_clone(&mt_arg), mt_rej, mt_fin)
+    while true {
+        while vm.microtask_head < vm.microtasks.len && count < 4096 && cum_steps < 4000000 && now_ns() < deadline_ns {
+            idx := vm.microtask_head
+            mt_kind := vm.microtasks[idx].kind
+            mt_np := vm.microtasks[idx].np
+            mt_cb := jv_clone(&vm.microtasks[idx].cb)
+            mt_arg := jv_clone(&vm.microtasks[idx].arg)
+            mt_rej := vm.microtasks[idx].is_rej
+            mt_fin := vm.microtasks[idx].is_fin
+            vm.microtask_head += 1
+            count += 1
+            prev_sig := vm.sig
+            prev_sval := jv_clone(&vm.sig_val)
+            vm.sig = JS_SIG_NONE
+            vm.sig_val = jv_undef()
+            vm.steps = 0
+            vm.step_budget_grace = 0
+            vm.depth = 0
+            vm.eval_depth = 0
+            if mt_kind == 0 {
+                _ := js_call_val(vm, jv_clone(&mt_cb), jv_obj(vm.window_obj), &[]JsVal{})
+            } else if mt_kind == 2 {
+                lo := js_new_obj(vm, -1)
+                js_obj_set(vm, lo, "__pid", jv_num(f64(mt_np)))
+                js_obj_set(vm, lo, "__called", jv_bool(false))
+                _ := js_call_val(vm, jv_clone(&mt_cb), jv_clone(&mt_arg), &[jv_native("prom.resolve_latch", lo), jv_native("prom.reject_latch", lo)])
+                if vm.sig == JS_SIG_THROW && !js_obj_get(vm, lo, &"__called").b {
+                    thrown := jv_clone(&vm.sig_val)
+                    vm.sig = JS_SIG_NONE
+                    vm.sig_val = jv_undef()
+                    js_obj_set(vm, lo, "__called", jv_bool(true))
+                    js_promise_settle(vm, mt_np, true, thrown)
+                }
+            } else if mt_kind == 3 {
+                js_flush_mutation_observer(vm, mt_np)
+            } else if mt_kind == 4 {
+                _ := js_call_val(vm, jv_clone(&mt_cb), jv_undef(), &[jv_clone(&mt_arg)])
+            } else {
+                js_promise_run_cb(vm, mt_np, jv_clone(&mt_cb), jv_clone(&mt_arg), mt_rej, mt_fin)
+            }
+            cum_steps += vm.steps
+            if vm.sig == JS_SIG_THROW && vm.last_err.len == 0 {
+                vm.last_err = js_to_str(vm, &vm.sig_val)
+            }
+            vm.sig = prev_sig
+            vm.sig_val = prev_sval
         }
-        cum_steps += vm.steps
-        if vm.sig == JS_SIG_THROW && vm.last_err.len == 0 {
-            vm.last_err = js_to_str(vm, &vm.sig_val)
+        if count >= 4096 || now_ns() >= deadline_ns {
+            vm.microtasks = []JsMicrotask{}
+            vm.microtask_head = 0
+            <-
         }
-        vm.sig = prev_sig
-        vm.sig_val = prev_sval
-    }
-    if vm.microtask_head >= vm.microtasks.len || count >= 4096 || cum_steps >= 400000 || now_ns() >= deadline_ns {
+        if vm.microtask_head < vm.microtasks.len && cum_steps >= 4000000 {
+            $rem := []JsMicrotask{}
+            for ri in vm.microtask_head:vm.microtasks.len {
+                rem.push(vm.microtasks[ri])
+            }
+            vm.microtasks = rem
+            vm.microtask_head = 0
+            <-
+        }
         vm.microtasks = []JsMicrotask{}
         vm.microtask_head = 0
+        if vm.checking_unhandled || vm.unhandled_rejs.len == 0 { <- }
+        vm.checking_unhandled = true
+        $rejs := []int{}
+        for ri in 0:vm.unhandled_rejs.len { rejs.push(vm.unhandled_rejs[ri]) }
+        vm.unhandled_rejs = []int{}
+        for ri in 0:rejs.len {
+            rpid := rejs[ri]
+            if rpid >= 0 && rpid < vm.objs.len && int(js_obj_get(vm, rpid, &"__state").n) == 2 &&
+               !js_obj_get(vm, rpid, &"__handled").b && !js_obj_get(vm, rpid, &"__unhandled_emitted").b {
+                js_obj_set(vm, rpid, "__unhandled_emitted", jv_bool(true))
+                ev := jv_clone(&js_obj_get(vm, rpid, &"__err"))
+                js_dispatch_rejection_ev(vm, "unhandledrejection", rpid, &ev)
+            }
+        }
+        vm.checking_unhandled = false
+        if vm.microtask_head >= vm.microtasks.len && vm.unhandled_rejs.len == 0 { <- }
     }
+    js_gc_maybe(vm)
 }
 
 fn js_promise_run_cb(vm $&JsVm, np int, fn_val JsVal, arg JsVal, is_rej bool, is_fin bool) {
@@ -1039,13 +1154,7 @@ fn js_promise_settle(vm $&JsVm, pid int, is_rej bool, val JsVal) {
             <<
         }
         if js_is_callable_vm(vm, &tfn) {
-            _ := js_call_val(vm, tfn, jv_clone(&val), &[jv_native("prom.resolve_cb", pid), jv_native("prom.reject_cb", pid)])
-            if vm.sig == JS_SIG_THROW {
-                thrown := jv_clone(&vm.sig_val)
-                vm.sig = JS_SIG_NONE
-                vm.sig_val = jv_undef()
-                js_promise_settle(vm, pid, true, thrown)
-            }
+            js_enqueue_microtask(vm, JsMicrotask{kind: 2, np: pid, cb: tfn, arg: jv_clone(&val), arg2: jv_undef(), is_rej: false, is_fin: false})
             <<
         }
     }
@@ -1057,11 +1166,13 @@ fn js_promise_settle(vm $&JsVm, pid int, is_rej bool, val JsVal) {
         js_obj_set(vm, pid, "__val", jv_clone(&val))
     }
     cbs_v := js_obj_get(vm, pid, &"__cbs")
+    $had_cbs := false
     if cbs_v.kind == JS_ARR && cbs_v.id >= 0 && cbs_v.id < vm.arrs.len {
         aid := cbs_v.id
         $recs := []JsVal{}
         for ci in 0:vm.arrs[aid].items.len { recs.push(jv_clone(&vm.arrs[aid].items[ci])) }
         vm.arrs[aid].items = []JsVal{}
+        if recs.len > 0 { had_cbs = true }
         for ci in 0:recs.len {
             if recs[ci].kind == JS_OBJ {
                 rec_o := recs[ci].id
@@ -1069,9 +1180,12 @@ fn js_promise_settle(vm $&JsVm, pid int, is_rej bool, val JsVal) {
                 is_fin := js_obj_get(vm, rec_o, &"__fin").b
                 cb := hcore.aq_sel_s(is_fin, "__on_ful", hcore.aq_sel_s(is_rej, "__on_rej", "__on_ful"))
                 cb_val := js_obj_get(vm, rec_o, &cb)
-                js_enqueue_microtask(vm, JsMicrotask{kind: 1, np: np, cb: jv_clone(&cb_val), arg: jv_clone(&val), is_rej: is_rej, is_fin: is_fin})
+                js_enqueue_microtask(vm, JsMicrotask{kind: 1, np: np, cb: jv_clone(&cb_val), arg: jv_clone(&val), arg2: jv_undef(), is_rej: is_rej, is_fin: is_fin})
             }
         }
+    }
+    if is_rej && !had_cbs && !js_obj_get(vm, pid, &"__handled").b {
+        vm.unhandled_rejs.push(pid)
     }
 }
 
@@ -1815,8 +1929,8 @@ fn js_structured_clone_ex(vm $&JsVm, v &JsVal, depth int, so $&[]int, do $&[]int
             }
         }
         abv := js_make_ab_obj_bytes(vm, nd)
-        ntid := vm.typed_arrs.len
-        vm.typed_arrs.push(JsTypedArr{kind: tk, buf_id: nb, ab_oid: abv.id, byte_offset: 0, length: ln, elem_size: es})
+        nb_id := int(js_obj_get(vm, abv.id, &"__buf_id").n)
+        ntid := js_new_typed_arr(vm, tk, nb_id, abv.id, 0, ln, es)
         << jv_typed_arr(ntid, tk)
     }
     if v.kind == JS_ARR && v.id >= 0 && v.id < vm.arrs.len {
@@ -2169,35 +2283,7 @@ fn js_compute_validity(vm &JsVm, nid int, out_flags $&[]bool, out_msg $&string) 
 }
 
 fn js_notify_mutation(vm $&JsVm, target_nid int, mut_type string, attr_name string) {
-    if vm.mut_obs_oids.len == 0 || vm.depth >= js_max_depth() { << }
-    $recs := []int{}
-    $obs_list := []int{}
-    $fns_list := []JsVal{}
-    for i in 0:vm.mut_obs_nids.len {
-        obs_target := vm.mut_obs_nids[i]
-        if obs_target >= 0 && (obs_target == target_nid || hdom.js_dom_contains(&vm.dom, obs_target, target_nid)) {
-            rec := js_new_obj(vm, -1)
-            js_obj_set(vm, rec, "type", jv_str(mut_type + ""))
-            js_obj_set(vm, rec, "target", jv_dom(target_nid))
-            if attr_name.len > 0 { js_obj_set(vm, rec, "attributeName", jv_str(attr_name + "")) }
-            else { js_obj_set(vm, rec, "attributeName", jv_null()) }
-            oid := vm.mut_obs_oids[i]
-            rq := js_obj_get(vm, oid, &"__recs")
-            if rq.kind == JS_ARR && rq.id >= 0 && rq.id < vm.arrs.len {
-                rqa := rq.id
-                vm.arrs[rqa].items.push(jv_obj(rec))
-            }
-            recs.push(rec)
-            obs_list.push(oid)
-            fns_list.push(jv_clone(&vm.mut_obs_fns[i]))
-        }
-    }
-    for i in 0:fns_list.len {
-        if fns_list[i].kind == JS_FUNC || fns_list[i].kind == JS_NATIVE {
-            arr_r := js_new_arr(vm, [jv_obj(recs[i])])
-            _ := js_call_val(vm, jv_clone(&fns_list[i]), jv_obj(obs_list[i]), &[jv_arr(arr_r), jv_obj(obs_list[i])])
-        }
-    }
+    js_notify_mutation_ex(vm, target_nid, mut_type, attr_name, []int{}, []int{}, "")
 }
 
 fn js_dom_arg_nid(vm $&JsVm, v &JsVal) int {
@@ -2687,6 +2773,41 @@ fn js_call_native_core(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal, hand
     nm := &fn_v.s
     aux := fn_v.aux
     *handled = true
+    if *nm == "mod.live_get" {
+        if aux >= 0 && aux < vm.mod_bind_envs.len && aux < vm.mod_bind_keys.len {
+            te := vm.mod_bind_envs[aux]
+            tk := vm.mod_bind_keys[aux] + ""
+            if te >= 0 && te < vm.envs.len {
+                ti := js_env_find_idx(&vm.envs[te], &tk)
+                if ti >= 0 { << js_env_read_slot(vm, te, ti, &tk) }
+            }
+        }
+        << jv_undef()
+    }
+    if *nm == "mod.meta_resolve" {
+        $spec := ""
+        if args.len >= 1 { spec = js_to_str(vm, &args[0]) }
+        $base_u := vm.url + ""
+        if aux >= 0 && aux < vm.objs.len {
+            uv := js_obj_get(vm, aux, &"url")
+            if uv.kind == JS_STR && uv.s.len > 0 { base_u = uv.s + "" }
+        }
+        << jv_str(hcore.br_resolve_url(&base_u, &spec))
+    }
+    if *nm == "mod.tla_ful" || *nm == "mod.tla_rej" {
+        if aux >= 0 && aux < vm.objs.len {
+            p := int(js_obj_get(vm, aux, &"__p").n)
+            moid := int(js_obj_get(vm, aux, &"__mod_oid").n)
+            if *nm == "mod.tla_ful" {
+                js_promise_settle(vm, p, false, jv_obj(moid))
+            } else {
+                $ev := jv_undef()
+                if args.len >= 1 { ev = jv_clone(&args[0]) }
+                js_promise_settle(vm, p, true, ev)
+            }
+        }
+        << jv_undef()
+    }
     if *nm == "async.resume_ful" || *nm == "async.resume_rej" {
         is_rej := *nm == "async.resume_rej"
         $arg := jv_undef()
@@ -2712,8 +2833,12 @@ fn js_call_native_core(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal, hand
         if args.len >= 1 { arg = jv_clone(&args[0]) }
         p := js_make_promise(vm)
         if aux >= 0 && aux < vm.frames.len {
-            vm.frames[aux].promise_id = p
-            _ := js_frame_step(vm, aux, mode, jv_clone(&arg))
+            vm.frames[aux].req_modes.push(mode)
+            vm.frames[aux].req_vals.push(jv_clone(&arg))
+            vm.frames[aux].req_pids.push(p)
+            if !vm.frames[aux].req_busy {
+                js_agen_dequeue_next(vm, aux)
+            }
         } else {
             ro := js_new_obj(vm, -1)
             js_obj_set(vm, ro, "value", jv_undef())
@@ -2723,11 +2848,30 @@ fn js_call_native_core(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal, hand
         << jv_obj(p)
     }
     if *nm == "clearTimeout" {
-        tid := js_arg_int(args, 0, 0) - 1
-        if tid >= 0 && tid < vm.timer_canceled.len { vm.timer_canceled[tid] = true }
-        if tid >= 0 && tid < vm.timer_intervals.len { vm.timer_intervals[tid] = 0.0 }
-        if tid >= 0 && tid < vm.timer_fns.len { vm.timer_fns[tid] = jv_undef() }
-        if tid >= 0 && tid < vm.timer_args.len { vm.timer_args[tid].items = []JsVal{} }
+        raw_tid := js_arg_int(args, 0, 0)
+        if raw_tid > 0 {
+            $ti := -1
+            for k in 0:vm.timer_ids.len {
+                if vm.timer_ids[k] == raw_tid {
+                    ti = k
+                    <-
+                }
+            }
+            if ti < 0 && raw_tid - 1 >= vm.timer_ids.len && raw_tid - 1 < vm.timer_canceled.len {
+                ti = raw_tid - 1
+            }
+            if ti >= 0 && ti < vm.timer_canceled.len {
+                vm.timer_canceled[ti] = true
+                if ti < vm.timer_intervals.len { vm.timer_intervals[ti] = 0.0 }
+                if ti < vm.timer_fns.len { vm.timer_fns[ti] = jv_undef() }
+                if ti < vm.timer_args.len { vm.timer_args[ti].items = []JsVal{} }
+                $can_cnt := 0
+                for ci in 0:vm.timer_canceled.len {
+                    if vm.timer_canceled[ci] { can_cnt += 1 }
+                }
+                if can_cnt > 16 { js_compact_timers(vm) }
+            }
+        }
         << jv_undef()
     }
     if *nm == "ev.preventDefault" {
@@ -2815,6 +2959,26 @@ fn js_call_native_core(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal, hand
     }
     if *nm == "win.print" {
         vm.pending_print = true
+        << jv_undef()
+    }
+    if *nm == "prom.resolve_latch" {
+        if aux >= 0 && aux < vm.objs.len && !js_obj_get(vm, aux, &"__called").b {
+            js_obj_set(vm, aux, "__called", jv_bool(true))
+            pid := int(js_obj_get(vm, aux, &"__pid").n)
+            $rv := jv_undef()
+            if args.len >= 1 { rv = jv_clone(&args[0]) }
+            js_promise_settle(vm, pid, false, rv)
+        }
+        << jv_undef()
+    }
+    if *nm == "prom.reject_latch" {
+        if aux >= 0 && aux < vm.objs.len && !js_obj_get(vm, aux, &"__called").b {
+            js_obj_set(vm, aux, "__called", jv_bool(true))
+            pid := int(js_obj_get(vm, aux, &"__pid").n)
+            $ev := jv_undef()
+            if args.len >= 1 { ev = jv_clone(&args[0]) }
+            js_promise_settle(vm, pid, true, ev)
+        }
         << jv_undef()
     }
     if *nm == "prom.resolve_cb" {
@@ -2937,23 +3101,13 @@ fn js_call_native_core(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal, hand
         << js_promise_then(vm, aux, on_ful, on_rej)
     }
     if *nm == "prom.catch" {
-        st := int(js_obj_get(vm, aux, &"__state").n)
         $on_rej := jv_undef()
         if args.len >= 1 { on_rej = jv_clone(&args[0]) }
-        np := js_make_promise(vm)
-        if st == 0 {
-            js_promise_attach(vm, aux, np, jv_undef(), jv_clone(&on_rej))
-        } else if st == 2 {
-            err_v := jv_clone(&js_obj_get(vm, aux, &"__err"))
-            js_enqueue_microtask(vm, JsMicrotask{kind: 1, np: np, cb: jv_clone(&on_rej), arg: err_v, is_rej: true, is_fin: false})
-        } else {
-            val_v := jv_clone(&js_obj_get(vm, aux, &"__val"))
-            js_enqueue_microtask(vm, JsMicrotask{kind: 1, np: np, cb: jv_undef(), arg: val_v, is_rej: false, is_fin: false})
-        }
-        << jv_obj(np)
+        << js_promise_then(vm, aux, jv_undef(), on_rej)
     }
     if *nm == "prom.finally" {
         st := int(js_obj_get(vm, aux, &"__state").n)
+        js_promise_mark_handled(vm, aux)
         $on_fin := jv_undef()
         if args.len >= 1 { on_fin = jv_clone(&args[0]) }
         np := js_make_promise(vm)
@@ -2961,10 +3115,10 @@ fn js_call_native_core(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal, hand
             js_promise_attach_finally(vm, aux, np, jv_clone(&on_fin))
         } else if st == 2 {
             err_v := jv_clone(&js_obj_get(vm, aux, &"__err"))
-            js_enqueue_microtask(vm, JsMicrotask{kind: 1, np: np, cb: jv_clone(&on_fin), arg: err_v, is_rej: true, is_fin: true})
+            js_enqueue_microtask(vm, JsMicrotask{kind: 1, np: np, cb: jv_clone(&on_fin), arg: err_v, arg2: jv_undef(), is_rej: true, is_fin: true})
         } else {
             val_v := jv_clone(&js_obj_get(vm, aux, &"__val"))
-            js_enqueue_microtask(vm, JsMicrotask{kind: 1, np: np, cb: jv_clone(&on_fin), arg: val_v, is_rej: false, is_fin: true})
+            js_enqueue_microtask(vm, JsMicrotask{kind: 1, np: np, cb: jv_clone(&on_fin), arg: val_v, arg2: jv_undef(), is_rej: false, is_fin: true})
         }
         << jv_obj(np)
     }
@@ -2988,14 +3142,13 @@ fn js_call_native_core(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal, hand
             if args.len >= 2 && args[1].kind != JS_UNDEF {
                 delay = js_to_num(&args[1])
                 if delay != delay || delay < 0.0 { delay = 0.0 }
+                if delay > 2147483647.0 { delay = 2147483647.0 }
             }
-            if delay <= 30000.0 {
-                $targs := []JsVal{}
-                for ai in 2:args.len { targs.push(jv_clone(&args[ai])) }
-                fire_at := vm.timer_now_ms + math.max(0.0, delay)
-                tid := js_push_timer_args(vm, jv_clone(&args[0]), fire_at, 0.0, targs)
-                if tid > 0 { << jv_num(f64(tid)) }
-            }
+            $targs := []JsVal{}
+            for ai in 2:args.len { targs.push(jv_clone(&args[ai])) }
+            fire_at := vm.timer_now_ms + delay
+            tid := js_push_timer_args(vm, jv_clone(&args[0]), fire_at, 0.0, targs)
+            if tid > 0 { << jv_num(f64(tid)) }
         }
         << jv_num(0.0)
     }

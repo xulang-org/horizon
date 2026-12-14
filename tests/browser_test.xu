@@ -4144,6 +4144,12 @@ fn suite_html_css_js_completeness(fails $&int) {
 
     $vm_l := hjs.js_vm_new("http://127.0.0.1:8080/", &"<!DOCTYPE html><html><body></body></html>", false)
     _ := hjs.js_eval_script($&vm_l, &"var fRej = false; fetch('http://127.0.0.1:59999/').catch(e => { fRej = (e instanceof TypeError); });")
+    for _ in 0:60 {
+        _ := hjs.js_async_net_tick($&vm_l)
+        _ := hjs.js_drain_timers_budget($&vm_l, 16.0, 16)
+        if vm_l.async_fetches.len == 0 { <- }
+        time.sleep(5 * time.millisecond())
+    }
     f_rej_ok := hjs.js_eval_script($&vm_l, &"fRej;")
 
     // Verify br_init_page_js skips <script nomodule> while running classic <script>
@@ -12520,7 +12526,12 @@ fn suite_m16_security_net_cookies_and_encoding(fails $&int) {
         "});\n" +
         "fetch('data:text/plain;base64,SGVsbG8=').then(function(r) { return r.text(); }).then(function(t) { pRes.dataTxt = t; });\n"
     _ := hjs.js_eval_script($&vm_p, &patch_js)
-    _ := hjs.js_drain_timers_budget($&vm_p, 150.0, 64)
+    for _ in 0:60 {
+        _ := hjs.js_async_net_tick($&vm_p)
+        _ := hjs.js_drain_timers_budget($&vm_p, 16.0, 16)
+        if vm_p.async_fetches.len == 0 { <- }
+        time.sleep(5 * time.millisecond())
+    }
     srv_req := <-done_p
     p_res_ok := hjs.js_to_str(&vm_p, &hjs.js_eval_script($&vm_p, &"(pRes.st === 200 && pRes.txt === 'patched-ok' && pRes.pubH === 'visible' && pRes.secH === 'NONE' && pRes.dataTxt === 'Hello') ? 'OK' : JSON.stringify(pRes)"))
     t_check("m16.http_framing_patch_cache_and_h2",
@@ -12794,7 +12805,7 @@ fn suite_m17_html5_forms_dom_and_events(fails $&int) {
     cb4_chk := wv4.eval_js(&"String(document.getElementById('cb4').checked)") == "true"
     ok_g4 := dcl_ok && r4_ok && inl_prev && inl_hit == "1" && ku_val == "KeyK" && sc50 && cb4_clk && cb4_chk
     if !ok_g4 {
-        println("  [m17.g4] dcl=" + hcore.aq_sel_s(dcl_ok, "1", "0") + " r4=" + r4_s + " inl=" + hcore.aq_sel_s(inl_prev, "1", "0") + ":" + inl_hit + " ku=" + ku_val + " sc=" + hcore.aq_sel_s(sc50, "1", "0") + " cb=" + hcore.aq_sel_s(cb4_clk && cb4_chk, "1", "0"))
+        println("  [m17.g4] dcl=" + hcore.aq_sel_s(dcl_ok, "1", "0") + " r4=" + r4_s + " inl=" + hcore.aq_sel_s(inl_prev, "1", "0") + ":" + inl_hit + " ku=" + ku_val + " sc=" + hcore.aq_sel_s(sc50, "1", "0") + " cb=" + hcore.aq_sel_s(cb4_clk && cb4_chk, "1", "0") + " err=" + wv4.last_err)
     }
     t_check("m17.dom_apis_geometry_scroll_and_events", ok_g4, fails)
     wv4.close()
@@ -13495,6 +13506,360 @@ fn suite_m19_layout_paint_and_compositing(fails $&int) {
     t_check("m19.zero_relayout_inner_scroll", ok9, fails)
 }
 
+fn t_m20_wait_async(vm $&hjs.JsVm, max_polls int) {
+    for _ in 0:max_polls {
+        _ := hjs.js_async_net_tick(vm)
+        _ := hjs.js_es_tick(vm)
+        _ := hjs.js_observers_tick(vm)
+        hjs.js_drain_microtasks(vm)
+        _ := hjs.js_drain_timers_budget(vm, 16.0, 16)
+        if vm.async_fetches.len == 0 {
+            $es_open := false
+            for ei in 0:vm.event_sources.len {
+                if !vm.event_sources[ei].closed { es_open = true }
+            }
+            if !es_open { <- }
+        }
+        time.sleep(5 * time.millisecond())
+    }
+}
+
+fn t_m20_srv_write(cm $&net.Conn, data string) {
+    _ := cm.write(data) >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+fn t_m20_http_srv(ln net.Listener, count int, done_ch chan string) {
+    $lmut := ln
+    for _ in 0:count {
+        c := lmut.accept() >>> (err) {
+            _ := err
+            <-
+        }
+        $cm := c
+        _ := cm.set_deadline(now_ns() + 5 * time.second()) >>> (err) { _ := err }
+        $req := ""
+        for _ in 0:16 {
+            ch := cm.read(4096) >>> (err) {
+                _ := err
+                <-
+            }
+            if ch.len <= 0 { <- }
+            req.push_str(ch)
+            if hcore.br_index_of(&req, "\r\n\r\n", 0) >= 0 { <- }
+        }
+        if hcore.br_index_of(&req, "/slow", 0) >= 0 {
+            time.sleep(45 * time.millisecond())
+            body := "{\"ok\":true,\"val\":77}"
+            resp := "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: application/json\r\nContent-Length: " + str(body.len) + "\r\nConnection: close\r\n\r\n" + body
+            t_m20_srv_write($&cm, resp)
+        } else if hcore.br_index_of(&req, "/abort", 0) >= 0 {
+            time.sleep(120 * time.millisecond())
+            body := "too-late"
+            resp := "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: text/plain\r\nContent-Length: " + str(body.len) + "\r\nConnection: close\r\n\r\n" + body
+            t_m20_srv_write($&cm, resp)
+        } else if hcore.br_index_of(&req, "/doc", 0) >= 0 {
+            body := "<html><body><h2 id=\"t\">HelloDoc</h2></body></html>"
+            resp := "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: text/html\r\nContent-Length: " + str(body.len) + "\r\nConnection: close\r\n\r\n" + body
+            t_m20_srv_write($&cm, resp)
+        } else if hcore.br_index_of(&req, "/bin", 0) >= 0 {
+            body := "ABCD"
+            resp := "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: application/octet-stream\r\nContent-Length: 4\r\nConnection: close\r\n\r\n" + body
+            t_m20_srv_write($&cm, resp)
+        } else if hcore.br_index_of(&req, "/sse", 0) >= 0 {
+            hdr := "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n" +
+                ": comment\n" +
+                "retry: 60\n" +
+                "id: 42\n" +
+                "data: hello\n" +
+                "data: world\n\n" +
+                "event: ping\n" +
+                "data: pong-1\n\n"
+            t_m20_srv_write($&cm, hdr)
+            time.sleep(30 * time.millisecond())
+        } else {
+            body := "hello-txt"
+            resp := "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: text/plain\r\nContent-Length: " + str(body.len) + "\r\nConnection: close\r\n\r\n" + body
+            t_m20_srv_write($&cm, resp)
+        }
+        t_ws_srv_close_conn($&cm)
+    }
+    t_ws_srv_close_listener($&lmut)
+    done_ch <- "done"
+}
+
+fn suite_m20_js_esm_async_observers_gc(fails $&int) {
+    println("=== Suite M20: JS semantics, ESM, clocks/timers/Promises, async net/SSE/observers, GC ===")
+
+    // 1. Strict mode, TDZ, ReferenceError vs typeof, null/undef TypeError, >100k loops, RangeError budget
+    $vm1 := hjs.js_vm_new("https://m20.test/", &"", false)
+    s1 := "var out = {};\n" +
+        "try { (function(){ 'use strict'; var o = {}; Object.defineProperty(o, 'x', { value: 1, writable: false }); o.x = 2; })(); out.ro = false; } catch (e) { out.ro = (e instanceof TypeError); }\n" +
+        "try { (function(){ 'use strict'; var v = 1; delete v; })(); out.del = false; } catch (e) { out.del = (e.name === 'SyntaxError' || e instanceof TypeError); }\n" +
+        "try { (function(){ var x = tdzVar; let tdzVar = 1; })(); out.tdz = false; } catch (e) { out.tdz = (e instanceof ReferenceError); }\n" +
+        "try { missingIdent + 1; out.ref = false; } catch (e) { out.ref = (e instanceof ReferenceError); }\n" +
+        "out.typeofMissing = (typeof totallyMissingIdent === 'undefined');\n" +
+        "try { null.foo; out.nullRd = false; } catch (e) { out.nullRd = (e instanceof TypeError); }\n" +
+        "try { undefined.bar = 1; out.undefWr = false; } catch (e) { out.undefWr = (e instanceof TypeError); }\n" +
+        "var sum = 0; for (var i = 0; i < 120000; i++) { sum += 1; }\n" +
+        "out.bigLoop = (sum === 120000);\n" +
+        "try { (function(){ while (true) {} })(); out.inf = false; } catch (e) { out.inf = (e instanceof RangeError); }\n" +
+        "(out.ro && out.del && out.tdz && out.ref && out.typeofMissing && out.nullRd && out.undefWr && out.bigLoop && out.inf) ? 'OK' : JSON.stringify(out);"
+    r1 := hjs.js_to_str(&vm1, &hjs.js_eval_script($&vm1, &s1))
+    // Verify VM remains responsive after RangeError budget trip
+    r1_post := hjs.js_to_str(&vm1, &hjs.js_eval_script($&vm1, &"1 + 2;"))
+    if r1 != "OK" || r1_post != "3" {
+        println("  [m20.1] r1=" + r1 + " post=" + r1_post + " err=" + vm1.last_err)
+    }
+    t_check("m20.js_semantics_strict_tdz_errors_budget", r1 == "OK" && r1_post == "3", fails)
+    hjs.js_vm_release($&vm1)
+
+    // 2. ESM live bindings, re-exports, export *, import.meta.url & resolve()
+    $vm2 := hjs.js_vm_new("https://m20.test/app/index.html", &"", false)
+    vm2.mod_route_urls = [
+        "https://m20.test/app/counter.mjs",
+        "https://m20.test/app/reexp.mjs",
+        "https://m20.test/app/all_src.mjs"
+    ]
+    vm2.mod_route_bodies = [
+        "export let count = 1;\nexport function inc() { count += 1; return count; }\nexport default 'cntr';",
+        "export { count as c, inc } from './counter.mjs';\nexport const metaUrl = import.meta.url;\nexport const relResolved = import.meta.resolve('./leaf.mjs');",
+        "export const starA = 10;\nexport const starB = 20;\nexport * from './counter.mjs';"
+    ]
+    mod_main := "import { count, inc } from './counter.mjs';\n" +
+        "import { c, metaUrl, relResolved } from './reexp.mjs';\n" +
+        "import * as allNs from './all_src.mjs';\n" +
+        "const before = count;\n" +
+        "inc();\n" +
+        "const after = count;\n" +
+        "const afterReexp = c;\n" +
+        "const afterNs = allNs.count;\n" +
+        "window.__m20_esm = (before === 1 && after === 2 && afterReexp === 2 && afterNs === 2 && metaUrl === 'https://m20.test/app/reexp.mjs' && relResolved === 'https://m20.test/app/leaf.mjs' && allNs.starA === 10 && allNs.starB === 20) ? 'OK' : JSON.stringify({before,after,afterReexp,afterNs,metaUrl,relResolved});"
+    _ := hjs.js_eval_module_ast($&vm2, hjs.js_parse(&mod_main), "https://m20.test/app/main.mjs")
+    r2 := hjs.js_to_str(&vm2, &hjs.js_eval_script($&vm2, &"window.__m20_esm || ''"))
+    t_check("m20.esm_live_bindings_reexports_meta", r2 == "OK", fails)
+    hjs.js_vm_release($&vm2)
+
+    // 3. Dynamic import() and Top-Level await
+    $vm3 := hjs.js_vm_new("https://m20.test/app/index.html", &"", false)
+    vm3.mod_route_urls = [
+        "https://m20.test/app/tla.mjs",
+        "https://m20.test/app/dep_tla.mjs"
+    ]
+    vm3.mod_route_bodies = [
+        "const v = await Promise.resolve(21);\nexport const doubled = v * 2;\nexport default 'tla-ok';",
+        "import { doubled } from './tla.mjs';\nwindow.__depTla = doubled + 8;"
+    ]
+    dyn_src := "window.__dynOk = ''; window.__missErr = false;\n" +
+        "import('./tla.mjs').then(m => { window.__dynOk = m.default + ':' + m.doubled; });\n" +
+        "import('./missing.mjs').catch(() => { window.__missErr = true; });"
+    _ := hjs.js_eval_script($&vm3, &dyn_src)
+    _ := hjs.js_eval_module_ast($&vm3, hjs.js_parse(&"import './dep_tla.mjs';"), "https://m20.test/app/entry.mjs")
+    hjs.js_drain_microtasks($&vm3)
+    r3 := hjs.js_to_str(&vm3, &hjs.js_eval_script($&vm3, &"(window.__dynOk === 'tla-ok:42' && window.__missErr && window.__depTla === 50) ? 'OK' : JSON.stringify({d:window.__dynOk,m:window.__missErr,t:window.__depTla})"))
+    if r3 != "OK" {
+        println("  [m20.3] r3=" + r3 + " err=" + vm3.last_err)
+    }
+    t_check("m20.esm_dynamic_import_and_tla", r3 == "OK", fails)
+    hjs.js_vm_release($&vm3)
+
+    // 4. Monotonic clocks, >30s timers + ID stability + compaction, monotonic rAF
+    $vm4 := hjs.js_vm_new("https://m20.test/", &"", false)
+    s4 := "var t0 = performance.now();\n" +
+        "var acc = 0; for (var k = 0; k < 2000; k++) acc += k;\n" +
+        "var t1 = performance.now();\n" +
+        "window.__longFired = false; window.__canceledFired = false;\n" +
+        "setTimeout(function() { window.__longFired = true; }, 45000);\n" +
+        "var keepId = setTimeout(function() { window.__keepFired = true; }, 50);\n" +
+        "for (var i = 0; i < 24; i++) { var cid = setTimeout(function(){ window.__canceledFired = true; }, 10); clearTimeout(cid); }\n" +
+        "clearTimeout(0);\n" +
+        "window.__rafTs = [];\n" +
+        "var r1 = requestAnimationFrame(function(ts1) { window.__rafTs.push(ts1); requestAnimationFrame(function(ts2) { window.__rafTs.push(ts2); }); });\n" +
+        "var r2 = requestAnimationFrame(function() { window.__rafBad = true; });\n" +
+        "cancelAnimationFrame(r2);\n" +
+        "(t0 >= 0 && t1 >= t0 && r2 > r1 && keepId > 0) ? 'OK' : JSON.stringify({t0,t1,r1,r2,keepId});"
+    r4a := hjs.js_to_str(&vm4, &hjs.js_eval_script($&vm4, &s4))
+    _ := hjs.js_drain_timers_budget($&vm4, 100.0, 64)
+    hjs.js_tick_raf($&vm4, 4)
+    _ := hjs.js_drain_timers_budget($&vm4, 50000.0, 64)
+    r4b := hjs.js_to_str(&vm4, &hjs.js_eval_script($&vm4, &"(window.__longFired && window.__keepFired && !window.__canceledFired && !window.__rafBad && window.__rafTs.length === 2 && window.__rafTs[1] > window.__rafTs[0]) ? 'OK' : JSON.stringify({lf:window.__longFired,kf:window.__keepFired,cf:window.__canceledFired,rb:window.__rafBad,rt:window.__rafTs})"))
+    t_check("m20.clocks_timers_raf_compaction", r4a == "OK" && r4b == "OK" && vm4.timer_fns.len < 25, fails)
+    hjs.js_vm_release($&vm4)
+
+    // 5. Promise.resolve(p)===p, one-shot latch, async thenables, unhandledrejection/rejectionhandled, async generator FIFO
+    $vm5 := hjs.js_vm_new("https://m20.test/", &"", false)
+    s5 := "var baseP = new Promise(function(res, rej) { res(10); res(20); rej(new Error('late')); });\n" +
+        "window.__idSame = (Promise.resolve(baseP) === baseP);\n" +
+        "window.__latchVal = 0; baseP.then(function(v) { window.__latchVal = v; });\n" +
+        "var thenable = { then: function(resolve) { queueMicrotask(function() { resolve(99); }); } };\n" +
+        "window.__combOut = ''; Promise.all([baseP, thenable]).then(function(a) { window.__combOut = a.join(','); });\n" +
+        "window.__unh = ''; window.__han = '';\n" +
+        "window.addEventListener('unhandledrejection', function(e) { window.__unh = String(e.reason && e.reason.message || e.reason); });\n" +
+        "window.addEventListener('rejectionhandled', function(e) { window.__han = String(e.reason && e.reason.message || e.reason); });\n" +
+        "var badP = Promise.reject(new Error('unh-boom'));\n" +
+        "window.__badP = badP;\n" +
+        "async function* agSeq() { var x = await Promise.resolve(1); yield x; var y = await Promise.resolve(2); yield y; return 3; }\n" +
+        "var it = agSeq(); window.__agLog = [];\n" +
+        "it.next().then(function(r) { window.__agLog.push(r.value + ':' + r.done); });\n" +
+        "it.next().then(function(r) { window.__agLog.push(r.value + ':' + r.done); });\n" +
+        "it.next().then(function(r) { window.__agLog.push(r.value + ':' + r.done); });\n"
+    _ := hjs.js_eval_script($&vm5, &s5)
+    hjs.js_drain_microtasks($&vm5)
+    _ := hjs.js_eval_script($&vm5, &"window.__badP.catch(function(){});")
+    hjs.js_drain_microtasks($&vm5)
+    r5 := hjs.js_to_str(&vm5, &hjs.js_eval_script($&vm5, &"(window.__idSame && window.__latchVal === 10 && window.__combOut === '10,99' && window.__unh.indexOf('unh-boom') >= 0 && window.__han.indexOf('unh-boom') >= 0 && window.__agLog.join(',') === '1:false,2:false,3:true') ? 'OK' : JSON.stringify({id:window.__idSame,lv:window.__latchVal,co:window.__combOut,unh:window.__unh,han:window.__han,ag:window.__agLog})"))
+    t_check("m20.promises_microtasks_rejections_agen_fifo", r5 == "OK", fails)
+    hjs.js_vm_release($&vm5)
+
+    // 6. Non-blocking fetch() + AbortController
+    ln6 := net.listen_on("tcp", "127.0.0.1:0") >>> (err) {
+        _ := err
+        t_check("m20.async_fetch_nonblocking_and_abort", false, fails)
+        <<
+    }
+    addr6 := ln6.addr()
+    done6 := chan string{cap: 1}
+    xu t_m20_http_srv(ln6, 2, done6)
+    $vm6 := hjs.js_vm_new("http://127.0.0.1/", &"", false)
+    s6 := "window.__fRes = ''; window.__abErr = '';\n" +
+        "var ac = new AbortController();\n" +
+        "var t0 = Date.now();\n" +
+        "fetch('http://" + addr6 + "/slow').then(r => r.json()).then(j => { window.__fRes = String(j.ok) + ':' + j.val; });\n" +
+        "fetch('http://" + addr6 + "/abort', { signal: ac.signal }).catch(e => { window.__abErr = e.name || 'ERR'; });\n" +
+        "var dt = Date.now() - t0;\n" +
+        "ac.abort();\n" +
+        "(dt < 35 && window.async_pending === undefined && window.__fRes === '') ? 'ASYNC_OK' : ('BLOCKED:' + dt + ':' + window.__fRes);"
+    r6_sync := hjs.js_to_str(&vm6, &hjs.js_eval_script($&vm6, &s6))
+    has_active := vm6.async_fetches.len >= 1
+    t_m20_wait_async($&vm6, 60)
+    _ := <-done6
+    r6_done := hjs.js_to_str(&vm6, &hjs.js_eval_script($&vm6, &"(window.__fRes === 'true:77' && window.__abErr === 'AbortError') ? 'OK' : JSON.stringify({f:window.__fRes,a:window.__abErr})"))
+    t_check("m20.async_fetch_nonblocking_and_abort", r6_sync == "ASYNC_OK" && has_active && r6_done == "OK", fails)
+    hjs.js_vm_release($&vm6)
+
+    // 7. Async XMLHttpRequest (text/json/arraybuffer/blob/document/abort + honest network failure)
+    ln7 := net.listen_on("tcp", "127.0.0.1:0") >>> (err) {
+        _ := err
+        t_check("m20.async_xhr_response_types_and_honest_error", false, fails)
+        <<
+    }
+    addr7 := ln7.addr()
+    done7 := chan string{cap: 1}
+    xu t_m20_http_srv(ln7, 5, done7)
+    $vm7 := hjs.js_vm_new("http://127.0.0.1/", &"", false)
+    s7 := "window.__xr = { txt: '', jsonVal: 0, ab: '', bl: '', doc: '', abEv: false, errEv: false };\n" +
+        "var x1 = new XMLHttpRequest(); x1.open('GET', 'http://" + addr7 + "/txt'); x1.onload = function(){ window.__xr.txt = x1.responseText; }; x1.send();\n" +
+        "var x2 = new XMLHttpRequest(); x2.responseType = 'json'; x2.open('GET', 'http://" + addr7 + "/slow'); x2.onload = function(){ window.__xr.jsonVal = x2.response && x2.response.val || 0; }; x2.send();\n" +
+        "var x3 = new XMLHttpRequest(); x3.responseType = 'arraybuffer'; x3.open('GET', 'http://" + addr7 + "/bin'); x3.onload = function(){ var u = new Uint8Array(x3.response); window.__xr.ab = u.length + ':' + u[0] + ':' + u[3]; }; x3.send();\n" +
+        "var x4 = new XMLHttpRequest(); x4.responseType = 'blob'; x4.open('GET', 'http://" + addr7 + "/bin'); x4.onload = function(){ x4.response.text().then(t => { window.__xr.bl = x4.response.size + ':' + t; }); }; x4.send();\n" +
+        "var x5 = new XMLHttpRequest(); x5.responseType = 'document'; x5.open('GET', 'http://" + addr7 + "/doc'); x5.onload = function(){ window.__xr.doc = x5.response.getElementById('t').textContent; }; x5.send();\n" +
+        "var x6 = new XMLHttpRequest(); x6.open('GET', 'http://127.0.0.1:59997/'); x6.onerror = function(){ if (x6.status === 0) window.__xr.errEv = true; }; x6.send();\n" +
+        "var x7 = new XMLHttpRequest(); x7.open('GET', 'http://127.0.0.1:59996/'); x7.onabort = function(){ window.__xr.abEv = (x7.readyState === 0); }; x7.send(); x7.abort();"
+    _ := hjs.js_eval_script($&vm7, &s7)
+    t_m20_wait_async($&vm7, 80)
+    _ := <-done7
+    r7 := hjs.js_to_str(&vm7, &hjs.js_eval_script($&vm7, &"(window.__xr.txt === 'hello-txt' && window.__xr.jsonVal === 77 && window.__xr.ab === '4:65:68' && window.__xr.bl === '4:ABCD' && window.__xr.doc === 'HelloDoc' && window.__xr.errEv && window.__xr.abEv) ? 'OK' : JSON.stringify(window.__xr)"))
+    if r7 != "OK" {
+        println("  [m20.7] r7=" + r7 + " err=" + vm7.last_err)
+    }
+    t_check("m20.async_xhr_response_types_and_honest_error", r7 == "OK", fails)
+    hjs.js_vm_release($&vm7)
+
+    // 8. Real SSE EventSource against local HTTP server
+    ln8 := net.listen_on("tcp", "127.0.0.1:0") >>> (err) {
+        _ := err
+        t_check("m20.real_eventsource_sse", false, fails)
+        <<
+    }
+    addr8 := ln8.addr()
+    done8 := chan string{cap: 1}
+    xu t_m20_http_srv(ln8, 1, done8)
+    $vm8 := hjs.js_vm_new("http://127.0.0.1/", &"", false)
+    s8 := "window.__es = { opened: false, msg: '', id: '', ping: '', rs: -1 };\n" +
+        "var es = new EventSource('http://" + addr8 + "/sse');\n" +
+        "es.onopen = function() { window.__es.opened = (es.readyState === 1); };\n" +
+        "es.onmessage = function(e) { window.__es.msg = e.data; window.__es.id = e.lastEventId; };\n" +
+        "es.addEventListener('ping', function(e) { window.__es.ping = e.data; es.close(); window.__es.rs = es.readyState; });"
+    _ := hjs.js_eval_script($&vm8, &s8)
+    t_m20_wait_async($&vm8, 80)
+    _ := <-done8
+    r8 := hjs.js_to_str(&vm8, &hjs.js_eval_script($&vm8, &"(window.__es.opened && window.__es.msg === 'hello\\nworld' && window.__es.id === '42' && window.__es.ping === 'pong-1' && window.__es.rs === 2) ? 'OK' : JSON.stringify(window.__es)"))
+    t_check("m20.real_eventsource_sse", r8 == "OK", fails)
+    hjs.js_vm_release($&vm8)
+
+    // 9. Real MutationObserver, IntersectionObserver & ResizeObserver
+    $wvo_cfg := hengine.engine_config_default()
+    wvo_cfg.viewport_w = 400
+    wvo_cfg.viewport_h = 200
+    $wvo := hengine.webview_new(wvo_cfg)
+    obs_html := "<!doctype html><html><body style='margin:0'>" +
+        "<div id='top-spacer' style='height:260px;background:#fff'></div>" +
+        "<div id='target' style='width:120px;height:60px;background:#eef'></div>" +
+        "<div id='mo-host' data-a='init'><span id='mo-sub'>x</span></div>" +
+        "</body></html>"
+    wvo.load_html("https://m20obs.test/", &obs_html)
+    wvo.layout()
+    s9 := "window.__moLog = []; window.__moSync = true;\n" +
+        "var host = document.getElementById('mo-host');\n" +
+        "var mo = new MutationObserver(function(recs) { for (var i = 0; i < recs.length; i++) { var r = recs[i]; window.__moLog.push(r.type + ':' + (r.attributeName||'') + ':' + (r.oldValue||'') + ':' + r.addedNodes.length); } });\n" +
+        "mo.observe(host, { childList: true, attributes: true, subtree: true, attributeFilter: ['data-a'], attributeOldValue: true });\n" +
+        "host.setAttribute('data-ignored', 'nope');\n" +
+        "host.setAttribute('data-a', 'next');\n" +
+        "var sp = document.createElement('b'); document.getElementById('mo-sub').appendChild(sp);\n" +
+        "window.__moSync = (window.__moLog.length === 0);\n" +
+        "var tgt = document.getElementById('target');\n" +
+        "window.__ioEvents = [];\n" +
+        "var io = new IntersectionObserver(function(es) { window.__ioEvents.push(es[0].isIntersecting + ':' + (es[0].intersectionRatio >= 0.5 ? 'hi' : 'lo')); }, { threshold: [0, 0.5] });\n" +
+        "io.observe(tgt);\n" +
+        "window.__roSizes = [];\n" +
+        "var ro = new ResizeObserver(function(es) { window.__roSizes.push(es[0].contentRect.width + 'x' + es[0].contentRect.height); });\n" +
+        "ro.observe(tgt);"
+    _ := wvo.eval_js(&s9)
+    hjs.js_drain_microtasks($&wvo.js_vm)
+    // Scroll down to reveal target box into viewport (top=260..320, viewport=0..200 -> scroll_y=120 => visible 140..200 => 100%)
+    wvo.content_h = 800
+    wvo.scroll_to(120)
+    // Trigger ResizeObserver update via layout rect update + tick
+    tgt_nid9 := hdom.js_dom_get_by_id(&wvo.js_vm.dom, &"target")
+    hjs.js_set_dom_rect($&wvo.js_vm, tgt_nid9, 0, 260, 180, 90)
+    _ := hjs.js_observers_tick($&wvo.js_vm)
+    r9 := wvo.eval_js(&"(window.__moSync && window.__moLog.join('|') === 'attributes:data-a:init:0|childList:::1' && window.__ioEvents[0] === 'false:lo' && window.__ioEvents[window.__ioEvents.length - 1] === 'true:hi' && window.__roSizes.length >= 2 && window.__roSizes[window.__roSizes.length - 1] === '180x90') ? 'OK' : JSON.stringify({ms:window.__moSync,mo:window.__moLog,io:window.__ioEvents,ro:window.__roSizes})")
+    if r9 != "OK" {
+        println("  [m20.9] r9=" + r9 + " err=" + wvo.last_err)
+    }
+    t_check("m20.real_mutation_intersection_resize_observers", r9 == "OK", fails)
+    wvo.close()
+
+    // 10. Mark-and-Sweep GC, free-list reuse, WeakRef, WeakMap ephemeron & FinalizationRegistry
+    $vm10 := hjs.js_vm_new("https://m20.test/", &"", false)
+    s10a := "window.__kept = { tag: 'root', arr: [1, 2, 3] };\n" +
+        "window.__wm = new WeakMap(); window.__finalLog = [];\n" +
+        "window.__fr = new FinalizationRegistry(function(held) { window.__finalLog.push(held); });\n" +
+        "var kLive = { k: 1 }; window.__wm.set(kLive, { val: 'live-val' }); window.__liveKey = kLive;\n" +
+        "function mkDead() {\n" +
+        "  var kDead = { k: 2 }; var cycA = {}; var cycB = { a: cycA }; cycA.b = cycB;\n" +
+        "  window.__wm.set(kDead, cycA);\n" +
+        "  window.__wrDead = new WeakRef(kDead);\n" +
+        "  window.__fr.register(kDead, 'cleaned-dead');\n" +
+        "  for (var i = 0; i < 6000; i++) { var t = { idx: i, arr: [i] }; }\n" +
+        "}\n" +
+        "mkDead();"
+    _ := hjs.js_eval_script($&vm10, &s10a)
+    objs_before := vm10.objs.len
+    _ := hjs.js_gc_collect($&vm10)
+    hjs.js_drain_microtasks($&vm10)
+    _ := hjs.js_eval_script($&vm10, &"for (var j = 0; j < 2000; j++) { var r = { j: j }; }")
+    objs_after_reuse := vm10.objs.len
+    r10 := hjs.js_to_str(&vm10, &hjs.js_eval_script($&vm10, &"(window.__kept.tag === 'root' && window.__wm.get(window.__liveKey).val === 'live-val' && window.__wrDead.deref() === undefined && window.__finalLog.join(',') === 'cleaned-dead') ? 'OK' : JSON.stringify({k:window.__kept,lv:window.__wm.get(window.__liveKey),wr:window.__wrDead.deref(),fl:window.__finalLog})"))
+    if r10 != "OK" || vm10.gc_reclaimed < 4000 || vm10.gc_collections < 1 || objs_after_reuse > objs_before + 64 {
+        println("  [m20.10] r10=" + r10 + " rec=" + str(vm10.gc_reclaimed) + " cols=" + str(vm10.gc_collections) + " before=" + str(objs_before) + " after=" + str(objs_after_reuse) + " err=" + vm10.last_err)
+    }
+    t_check("m20.mark_sweep_gc_and_weak_ephemerons", r10 == "OK" && vm10.gc_reclaimed >= 4000 && vm10.gc_collections >= 1 && objs_after_reuse <= objs_before + 64, fails)
+    hjs.js_vm_release($&vm10)
+}
+
 fn main() int {
     $fails := 0
     suite_security_and_cookies($&fails)
@@ -13585,6 +13950,7 @@ fn main() int {
     suite_m17_html5_forms_dom_and_events($&fails)
     suite_m18_css_cascade_units_media_and_supports($&fails)
     suite_m19_layout_paint_and_compositing($&fails)
+    suite_m20_js_esm_async_observers_gc($&fails)
     println("Total failed assertions: " + str(fails))
     if fails > 0 { << 1 }
     << 0

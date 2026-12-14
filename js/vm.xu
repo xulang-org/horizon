@@ -10,6 +10,7 @@ hstyle #"github.com/xulang-org/horizon/style"
 #math
 #regexp
 #strings
+#time
 #ui/font
 
 pub fn js_vm_bare() JsVm {
@@ -31,6 +32,7 @@ pub fn js_vm_bare() JsVm {
         hist_urls: []string{}, hist_states: []JsVal{}, hist_idx: 0,
         dom_ready_fns: []int{}, load_fns: []int{}, scripts_ran: 0,
         sig: JS_SIG_NONE, sig_val: jv_undef(), steps: 0, depth: 0, eval_depth: 0, last_err: "",
+        step_budget_grace: 0,
         pending_nav: "", pending_clip: "", pending_alert: "", pending_open_url: "", pending_print: false, clip_text: "", dialog_logs: []string{}, ev_prevented: false, ev_stopped: false, loc_obj: -1,
         dom_exp_nids: []int{}, dom_exp_oids: []int{},
         timer_fns: []JsVal{}, timer_delays: []f64{}, timer_canceled: []bool{}, timer_now_ms: 0.0,
@@ -110,7 +112,46 @@ pub fn js_vm_bare() JsVm {
         pending_scroll_x: 0,
         pending_scroll_y: 0,
         dpr: 1.0,
-        pending_form_sub: ""
+        pending_form_sub: "",
+        perf_origin_ns: i64(0),
+        perf_origin_epoch_ms: 1700000000000.0,
+        perf_last_ms: 0.0,
+        raf_last_ts: 0.0,
+        timer_ids: []int{},
+        next_timer_id: 1,
+        raf_ids: []int{},
+        next_raf_id: 1,
+        unhandled_rejs: []int{},
+        checking_unhandled: false,
+        mod_envs: []int{},
+        mod_promises: []int{},
+        mod_meta_oids: []int{},
+        mod_bind_envs: []int{},
+        mod_bind_keys: []string{},
+        mod_route_urls: []string{},
+        mod_route_bodies: []string{},
+        mut_obs: []JsMutObs{},
+        inter_obs: []JsInterObs{},
+        resize_obs: []JsResizeObs{},
+        async_fetches: []JsAsyncFetch{},
+        next_fetch_id: 1,
+        event_sources: []JsEventSource{},
+        vp_w: 1280,
+        vp_h: 800,
+        obj_free: []int{},
+        arr_free: []int{},
+        func_free: []int{},
+        frame_free: []int{},
+        buf_free: []int{},
+        ta_free: []int{},
+        proxy_free: []int{},
+        regex_free: []int{},
+        blob_free: []int{},
+        gc_allocs: 0,
+        gc_threshold: 4096,
+        gc_collections: 0,
+        gc_reclaimed: 0,
+        gc_in_progress: false
     }
 }
 
@@ -153,6 +194,7 @@ pub fn js_vm_new_ex(url string, html &string, page_dark bool, is_private bool) J
         hist_urls: [url + ""], hist_states: [jv_null()], hist_idx: 0,
         dom_ready_fns: []int{}, load_fns: []int{}, scripts_ran: 0,
         sig: JS_SIG_NONE, sig_val: jv_undef(), steps: 0, depth: 0, eval_depth: 0, last_err: "",
+        step_budget_grace: 0,
         pending_nav: "", pending_clip: "", pending_alert: "", pending_open_url: "", pending_print: false, clip_text: "", dialog_logs: []string{}, ev_prevented: false, ev_stopped: false, loc_obj: -1,
         dom_exp_nids: []int{}, dom_exp_oids: []int{},
         timer_fns: []JsVal{}, timer_delays: []f64{}, timer_canceled: []bool{}, timer_now_ms: 0.0,
@@ -235,7 +277,46 @@ pub fn js_vm_new_ex(url string, html &string, page_dark bool, is_private bool) J
         pending_scroll_x: 0,
         pending_scroll_y: 0,
         dpr: 1.0,
-        pending_form_sub: ""
+        pending_form_sub: "",
+        perf_origin_ns: i64(now_ns()),
+        perf_origin_epoch_ms: f64(time.now() / 1000000),
+        perf_last_ms: 0.0,
+        raf_last_ts: 0.0,
+        timer_ids: []int{},
+        next_timer_id: 1,
+        raf_ids: []int{},
+        next_raf_id: 1,
+        unhandled_rejs: []int{},
+        checking_unhandled: false,
+        mod_envs: []int{},
+        mod_promises: []int{},
+        mod_meta_oids: []int{},
+        mod_bind_envs: []int{},
+        mod_bind_keys: []string{},
+        mod_route_urls: []string{},
+        mod_route_bodies: []string{},
+        mut_obs: []JsMutObs{},
+        inter_obs: []JsInterObs{},
+        resize_obs: []JsResizeObs{},
+        async_fetches: []JsAsyncFetch{},
+        next_fetch_id: 1,
+        event_sources: []JsEventSource{},
+        vp_w: 1280,
+        vp_h: 800,
+        obj_free: []int{},
+        arr_free: []int{},
+        func_free: []int{},
+        frame_free: []int{},
+        buf_free: []int{},
+        ta_free: []int{},
+        proxy_free: []int{},
+        regex_free: []int{},
+        blob_free: []int{},
+        gc_allocs: 0,
+        gc_threshold: 4096,
+        gc_collections: 0,
+        gc_reclaimed: 0,
+        gc_in_progress: false
     }
     $uh_i := 0
     while uh_i < url.len {
@@ -532,7 +613,7 @@ pub fn js_vm_new_ex(url string, html &string, page_dark bool, is_private bool) J
     // Performance & Crypto & Screen
     perf := js_new_obj($&vm, -1)
     js_obj_set($&vm, perf, "now", jv_native("performance.now", 0))
-    js_obj_set($&vm, perf, "timeOrigin", jv_num(1700000000000.0))
+    js_obj_set($&vm, perf, "timeOrigin", jv_num(vm.perf_origin_epoch_ms))
 
     subtle := js_new_obj($&vm, -1)
     js_obj_set($&vm, subtle, "digest", jv_native("crypto.subtle.digest", 0))
@@ -1016,7 +1097,8 @@ pub fn js_vm_clone(src &JsVm) JsVm {
             super_proto: f.super_proto, super_ctor: f.super_ctor, static_obj: f.static_obj,
             field_specs: fsp, field_inits: fin, class_id: f.class_id,
             meta_ready: f.meta_ready, is_strict: f.is_strict, uses_args: f.uses_args,
-            uses_new_target: f.uses_new_target, uses_this: f.uses_this, var_hoists: fvh
+            uses_new_target: f.uses_new_target, uses_this: f.uses_this,
+            is_class_ctor: f.is_class_ctor, var_hoists: fvh
         })
     }
     $envs_c := []JsEnv{}
@@ -1030,9 +1112,21 @@ pub fn js_vm_clone(src &JsVm) JsVm {
         for ci in 0:e.consts.len { cs.push(e.consts[ci]) }
         $srs := []bool{}
         for sri in 0:e.silent_ro.len { srs.push(e.silent_ro[sri]) }
+        $uis := []bool{}
+        for uii in 0:e.uninit.len { uis.push(e.uninit[uii]) }
+        $ils := []bool{}
+        for ili in 0:e.is_lex.len { ils.push(e.is_lex[ili]) }
         $eht := []int{}
         for hti in 0:e.ht.len { eht.push(e.ht[hti]) }
-        envs_c.push(JsEnv{parent: e.parent, keys: ks, vals: vs, consts: cs, silent_ro: srs, ht: eht, is_fn_scope: e.is_fn_scope, with_obj: e.with_obj})
+        $les := []int{}
+        for lei in 0:e.live_env.len { les.push(e.live_env[lei]) }
+        $lks := []string{}
+        for lki in 0:e.live_key.len { lks.push(e.live_key[lki] + "") }
+        envs_c.push(JsEnv{
+            parent: e.parent, keys: ks, vals: vs, consts: cs, silent_ro: srs,
+            uninit: uis, is_lex: ils, ht: eht, is_fn_scope: e.is_fn_scope,
+            is_strict: e.is_strict, with_obj: e.with_obj, live_env: les, live_key: lks
+        })
     }
     $clogs := []string{}
     for i in 0:src.console_logs.len { clogs.push(src.console_logs[i] + "") }
@@ -1214,7 +1308,8 @@ pub fn js_vm_clone(src &JsVm) JsVm {
             iter_stk: is_c, pend_stk: ps_c,
             state: fr.state, promise_id: fr.promise_id, has_delegate: fr.has_delegate,
             delegate_iter: jv_clone(&fr.delegate_iter), await_ret_mode: fr.await_ret_mode,
-            delegate_mode: fr.delegate_mode
+            delegate_mode: fr.delegate_mode,
+            req_modes: []int{}, req_vals: []JsVal{}, req_pids: []int{}, req_busy: false
         })
     }
     $px_c := []JsProxy{}
@@ -1299,6 +1394,7 @@ pub fn js_vm_clone(src &JsVm) JsVm {
         hist_urls: hu_c, hist_states: hs_c, hist_idx: src.hist_idx,
         dom_ready_fns: drf, load_fns: lf, scripts_ran: src.scripts_ran,
         sig: src.sig, sig_val: jv_clone(&src.sig_val), steps: src.steps, depth: src.depth, eval_depth: src.eval_depth,
+        step_budget_grace: src.step_budget_grace,
         last_err: src.last_err + "", pending_nav: src.pending_nav + "", pending_clip: src.pending_clip + "",
         pending_alert: src.pending_alert + "", pending_open_url: src.pending_open_url + "",
         pending_print: src.pending_print, clip_text: src.clip_text + "", dialog_logs: []string{},
@@ -1381,7 +1477,46 @@ pub fn js_vm_clone(src &JsVm) JsVm {
         pending_scroll_x: 0,
         pending_scroll_y: 0,
         dpr: src.dpr,
-        pending_form_sub: ""
+        pending_form_sub: "",
+        perf_origin_ns: i64(now_ns()),
+        perf_origin_epoch_ms: src.perf_origin_epoch_ms,
+        perf_last_ms: src.perf_last_ms,
+        raf_last_ts: src.raf_last_ts,
+        timer_ids: []int{},
+        next_timer_id: src.next_timer_id,
+        raf_ids: []int{},
+        next_raf_id: src.next_raf_id,
+        unhandled_rejs: []int{},
+        checking_unhandled: false,
+        mod_envs: []int{},
+        mod_promises: []int{},
+        mod_meta_oids: []int{},
+        mod_bind_envs: []int{},
+        mod_bind_keys: []string{},
+        mod_route_urls: []string{},
+        mod_route_bodies: []string{},
+        mut_obs: []JsMutObs{},
+        inter_obs: []JsInterObs{},
+        resize_obs: []JsResizeObs{},
+        async_fetches: []JsAsyncFetch{},
+        next_fetch_id: 1,
+        event_sources: []JsEventSource{},
+        vp_w: src.vp_w,
+        vp_h: src.vp_h,
+        obj_free: []int{},
+        arr_free: []int{},
+        func_free: []int{},
+        frame_free: []int{},
+        buf_free: []int{},
+        ta_free: []int{},
+        proxy_free: []int{},
+        regex_free: []int{},
+        blob_free: []int{},
+        gc_allocs: 0,
+        gc_threshold: src.gc_threshold,
+        gc_collections: 0,
+        gc_reclaimed: 0,
+        gc_in_progress: false
     }
 }
 
@@ -2718,8 +2853,18 @@ fn js_get_prop_recv_impl(vm $&JsVm, obj JsVal, key &string, receiver JsVal) JsVa
                 }
             }
         }
+        if *key == "__proto__" && obj.id >= 0 && obj.id < vm.objs.len {
+            pr0 := vm.objs[obj.id].proto
+            if pr0 == -1 {
+                if vm.obj_proto_obj >= 0 { << jv_obj(vm.obj_proto_obj) }
+                << jv_null()
+            }
+            if pr0 != -2 && pr0 >= 0 && pr0 < vm.objs.len {
+                << jv_obj(pr0)
+            }
+        }
         $cur := obj.id
-        for g in 0:16 {
+        for g in 0:64 {
             if cur == -2 || cur >= vm.objs.len { <- }
             if cur == -1 {
                 cur = vm.obj_proto_obj
@@ -2761,7 +2906,7 @@ fn js_get_prop_recv_impl(vm $&JsVm, obj JsVal, key &string, receiver JsVal) JsVa
                 << jv_native("Object", 0)
             }
             $ccur := obj.id
-            for cg in 0:16 {
+            for cg in 0:64 {
                 if ccur == -2 || ccur >= vm.objs.len { <- }
                 if ccur == -1 || ccur == vm.obj_proto_obj {
                     << jv_native("Object", 0)
@@ -3970,6 +4115,9 @@ fn js_get_prop_recv_impl(vm $&JsVm, obj JsVal, key &string, receiver JsVal) JsVa
         if *key == "sheet" && vm.dom.nodes[nid].tag == "style" {
             << jv_obj(js_get_or_create_style_sheet(vm, nid))
         }
+        if *key == "rel" && (vm.dom.nodes[nid].tag == "a" || vm.dom.nodes[nid].tag == "area" || vm.dom.nodes[nid].tag == "link") {
+            << jv_str(hdom.js_dom_get_attr(&vm.dom, nid, "rel"))
+        }
         if *key == "relList" && (vm.dom.nodes[nid].tag == "a" || vm.dom.nodes[nid].tag == "area" || vm.dom.nodes[nid].tag == "link") {
             rl_o := js_new_obj(vm, -1)
             rel_v := hdom.js_dom_get_attr(&vm.dom, nid, "rel")
@@ -4337,8 +4485,29 @@ fn js_set_prop_recv(vm $&JsVm, obj JsVal, key string, val JsVal, receiver JsVal)
             }
             << js_set_prop_recv(vm, tgt, rkey, val, receiver)
         }
+        if rkey == "__proto__" && obj.id >= 0 && obj.id < vm.objs.len {
+            if vm.objs[obj.id].seal_level >= 1 { << false }
+            if val.kind == JS_NULL {
+                vm.objs[obj.id].proto = -2
+                << true
+            }
+            if val.kind == JS_OBJ && val.id >= 0 && val.id < vm.objs.len {
+                $pcur := val.id
+                for _ in 0:64 {
+                    if pcur == obj.id {
+                        _ := js_throw_error(vm, "TypeError", "Cyclic __proto__ value")
+                        << false
+                    }
+                    if pcur < 0 || pcur >= vm.objs.len { <- }
+                    pcur = vm.objs[pcur].proto
+                }
+                vm.objs[obj.id].proto = val.id
+                << true
+            }
+            << true
+        }
         $cur := obj.id
-        for g in 0:16 {
+        for g in 0:64 {
             if cur < 0 || cur >= vm.objs.len { <- }
             if vm.objs[cur].has_accessors {
                 skey := "__set_" + rkey
@@ -4551,10 +4720,11 @@ fn js_set_prop_recv(vm $&JsVm, obj JsVal, key string, val JsVal, receiver JsVal)
         }
         if key == "nodeValue" || (key == "data" && (vm.dom.nodes[nid].is_text || vm.dom.nodes[nid].tag == "#comment")) {
             if vm.dom.nodes[nid].is_text || vm.dom.nodes[nid].tag == "#comment" {
+                old_cd := vm.dom.nodes[nid].text + ""
                 vm.dom.nodes[nid].text = js_to_str(vm, &val)
                 hdom.js_dom_bump_style_ver_if_needed($&vm.dom, nid)
                 vm.dom.dirty = true
-                js_notify_mutation(vm, nid, "characterData", "")
+                js_notify_mutation_ex(vm, nid, "characterData", "", []int{}, []int{}, old_cd)
                 par_s := vm.dom.nodes[nid].parent
                 if par_s >= 0 && par_s < vm.dom.nodes.len && vm.dom.nodes[par_s].tag == "style" {
                     js_sync_style_sheet(vm, par_s)
@@ -4834,6 +5004,11 @@ fn js_set_prop_recv(vm $&JsVm, obj JsVal, key string, val JsVal, receiver JsVal)
     << false
 }
 
+fn js_set_prop_checked(vm $&JsVm, obj JsVal, key string, val JsVal) bool {
+    recv := jv_clone(&obj)
+    << js_set_prop_recv(vm, obj, key, val, recv)
+}
+
 fn js_set_prop(vm $&JsVm, obj JsVal, key string, val JsVal) {
     recv := jv_clone(&obj)
     _ := js_set_prop_recv(vm, obj, key, val, recv)
@@ -4886,6 +5061,8 @@ pub fn br_sync_vm_imgs_out(vm $&JsVm, img_cache $&[]himg.AqImgCacheEntry) {
 }
 
 pub fn js_vm_release(vm $&JsVm) {
+    js_async_net_close_all(vm)
+    js_es_close_all(vm)
     js_rtc_close_all(vm)
     js_ws_close_all(vm)
     for i in 0:vm.wasm_insts.len {
@@ -5015,6 +5192,31 @@ pub fn js_vm_release(vm $&JsVm) {
     vm.pending_scroll_y = 0
     vm.dpr = 1.0
     vm.pending_form_sub = ""
+    vm.timer_ids = []int{}
+    vm.raf_ids = []int{}
+    vm.unhandled_rejs = []int{}
+    vm.mod_envs = []int{}
+    vm.mod_promises = []int{}
+    vm.mod_meta_oids = []int{}
+    vm.mod_bind_envs = []int{}
+    vm.mod_bind_keys = []string{}
+    vm.mod_route_urls = []string{}
+    vm.mod_route_bodies = []string{}
+    vm.mut_obs = []JsMutObs{}
+    vm.inter_obs = []JsInterObs{}
+    vm.resize_obs = []JsResizeObs{}
+    vm.async_fetches = []JsAsyncFetch{}
+    vm.event_sources = []JsEventSource{}
+    vm.obj_free = []int{}
+    vm.arr_free = []int{}
+    vm.func_free = []int{}
+    vm.frame_free = []int{}
+    vm.buf_free = []int{}
+    vm.ta_free = []int{}
+    vm.proxy_free = []int{}
+    vm.regex_free = []int{}
+    vm.blob_free = []int{}
+    vm.gc_in_progress = false
 }
 
 fn js_ls_set_kv(vm $&JsVm, k &string, v &string) bool {

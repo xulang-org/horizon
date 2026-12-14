@@ -2047,7 +2047,7 @@ fn js_call_native_dom_a(vm $&JsVm, meth string, aux int, args &[]JsVal, handled 
             cid := hdom.js_dom_append_child($&vm.dom, aux, args[0].id)
             if old_p >= 0 && old_i >= 0 { js_ranges_on_remove(vm, old_p, cid, old_i) }
             js_ranges_on_insert(vm, aux, ins_i)
-            js_notify_mutation(vm, aux, "childList", "")
+            js_notify_mutation_ex(vm, aux, "childList", "", [cid], []int{}, "")
             if vm.dom.nodes[aux].tag == "style" { js_sync_style_sheet(vm, aux) }
             js_maybe_run_dynamic_script(vm, aux, cid)
             js_schedule_subdocs_in_subtree(vm, cid)
@@ -2072,7 +2072,7 @@ fn js_call_native_dom_a(vm $&JsVm, meth string, aux int, args &[]JsVal, handled 
             rid := hdom.js_dom_insert_before($&vm.dom, aux, args[0].id, ref_id)
             if old_p >= 0 && old_i >= 0 { js_ranges_on_remove(vm, old_p, rid, old_i) }
             js_ranges_on_insert(vm, aux, ins_i)
-            js_notify_mutation(vm, aux, "childList", "")
+            js_notify_mutation_ex(vm, aux, "childList", "", [rid], []int{}, "")
             if vm.dom.nodes[aux].tag == "style" { js_sync_style_sheet(vm, aux) }
             js_maybe_run_dynamic_script(vm, aux, rid)
             js_schedule_subdocs_in_subtree(vm, rid)
@@ -2087,7 +2087,7 @@ fn js_call_native_dom_a(vm $&JsVm, meth string, aux int, args &[]JsVal, handled 
             js_ni_pre_remove(vm, ch_id)
             rid := hdom.js_dom_remove_child($&vm.dom, aux, ch_id)
             if old_i >= 0 { js_ranges_on_remove(vm, aux, ch_id, old_i) }
-            js_notify_mutation(vm, aux, "childList", "")
+            js_notify_mutation_ex(vm, aux, "childList", "", []int{}, [rid], "")
             if vm.dom.nodes[aux].tag == "style" { js_sync_style_sheet(vm, aux) }
             << jv_dom(rid)
         }
@@ -2202,8 +2202,9 @@ fn js_call_native_dom_a(vm $&JsVm, meth string, aux int, args &[]JsVal, handled 
         if meth == "setAttribute" && args.len >= 2 {
             ak := js_to_str(vm, &args[0])
             av := js_to_str(vm, &args[1])
+            old_av := hcore.aq_sel_s(hdom.js_dom_has_attr(&vm.dom, aux, ak + ""), hdom.js_dom_get_attr(&vm.dom, aux, ak + ""), "")
             hdom.js_dom_set_attr($&vm.dom, aux, ak + "", av)
-            js_notify_mutation(vm, aux, "attributes", ak)
+            js_notify_mutation_ex(vm, aux, "attributes", ak + "", []int{}, []int{}, old_av)
             << jv_undef()
         }
         if meth == "hasAttribute" && args.len >= 1 {
@@ -2212,18 +2213,20 @@ fn js_call_native_dom_a(vm $&JsVm, meth string, aux int, args &[]JsVal, handled 
         }
         if meth == "removeAttribute" && args.len >= 1 {
             ak := js_to_str(vm, &args[0])
+            old_av := hcore.aq_sel_s(hdom.js_dom_has_attr(&vm.dom, aux, ak + ""), hdom.js_dom_get_attr(&vm.dom, aux, ak + ""), "")
             hdom.js_dom_remove_attr($&vm.dom, aux, ak + "")
-            js_notify_mutation(vm, aux, "attributes", ak)
+            js_notify_mutation_ex(vm, aux, "attributes", ak + "", []int{}, []int{}, old_av)
             << jv_undef()
         }
         if meth == "toggleAttribute" && args.len >= 1 {
             ak := js_to_str(vm, &args[0])
             has_now := hdom.js_dom_has_attr(&vm.dom, aux, ak + "")
+            old_av := hcore.aq_sel_s(has_now, hdom.js_dom_get_attr(&vm.dom, aux, ak + ""), "")
             $want := !has_now
             if args.len >= 2 { want = js_to_bool(&args[1]) }
             if want { hdom.js_dom_set_attr($&vm.dom, aux, ak + "", "") }
             else { hdom.js_dom_remove_attr($&vm.dom, aux, ak + "") }
-            js_notify_mutation(vm, aux, "attributes", ak)
+            js_notify_mutation_ex(vm, aux, "attributes", ak + "", []int{}, []int{}, old_av)
             << jv_bool(want)
         }
         if meth == "getAttributeNames" {
@@ -3697,7 +3700,7 @@ fn js_call_native_web_env(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&bool)
 
     // Performance, Crypto & Timers
     if *nm == "performance.now" {
-        << jv_num(f64(vm.steps) * 0.01 + 1.0)
+        << jv_num(js_perf_now_ms(vm))
     }
     if *nm == "crypto.getRandomValues" {
         if args.len < 1 {
@@ -3761,22 +3764,31 @@ fn js_call_native_web_env(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&bool)
     }
     if *nm == "requestAnimationFrame" {
         if args.len >= 1 && (args[0].kind == JS_FUNC || args[0].kind == JS_NATIVE) {
+            rid := vm.next_raf_id
+            vm.next_raf_id += 1
             vm.raf_fns.push(jv_clone(&args[0]))
             vm.raf_canceled.push(false)
-            << jv_num(f64(vm.raf_fns.len))
+            vm.raf_ids.push(rid)
+            << jv_num(f64(rid))
         }
         << jv_num(0.0)
     }
     if *nm == "cancelAnimationFrame" {
-        rid := js_arg_int(args, 0, 0) - 1
-        if rid >= 0 && rid < vm.raf_canceled.len {
-            vm.raf_canceled[rid] = true
+        raw_id := js_arg_int(args, 0, 0)
+        if raw_id > 0 {
+            for i in 0:vm.raf_ids.len {
+                if vm.raf_ids[i] == raw_id && i < vm.raf_canceled.len {
+                    vm.raf_canceled[i] = true
+                    if i < vm.raf_fns.len { vm.raf_fns[i] = jv_undef() }
+                    <-
+                }
+            }
         }
         << jv_undef()
     }
     if *nm == "queueMicrotask" {
         if args.len >= 1 && (args[0].kind == JS_FUNC || args[0].kind == JS_NATIVE) {
-            js_enqueue_microtask(vm, JsMicrotask{kind: 0, np: -1, cb: jv_clone(&args[0]), arg: jv_undef(), is_rej: false, is_fin: false})
+            js_enqueue_microtask(vm, JsMicrotask{kind: 0, np: -1, cb: jv_clone(&args[0]), arg: jv_undef(), arg2: jv_undef(), is_rej: false, is_fin: false})
         }
         << jv_undef()
     }
@@ -3785,15 +3797,15 @@ fn js_call_native_web_env(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&bool)
             $delay := 16.0
             if args.len >= 2 && args[1].kind != JS_UNDEF {
                 d_raw := js_to_num(&args[1])
-                if d_raw == d_raw { delay = math.max(1.0, d_raw) }
+                if d_raw != d_raw || d_raw < 1.0 { delay = 1.0 }
+                else if d_raw > 2147483647.0 { delay = 2147483647.0 }
+                else { delay = d_raw }
             }
-            if delay <= 30000.0 {
-                $targs := []JsVal{}
-                for ai in 2:args.len { targs.push(jv_clone(&args[ai])) }
-                fire_at := vm.timer_now_ms + delay
-                tid := js_push_timer_args(vm, jv_clone(&args[0]), fire_at, delay, targs)
-                if tid > 0 { << jv_num(f64(tid)) }
-            }
+            $targs := []JsVal{}
+            for ai in 2:args.len { targs.push(jv_clone(&args[ai])) }
+            fire_at := vm.timer_now_ms + delay
+            tid := js_push_timer_args(vm, jv_clone(&args[0]), fire_at, delay, targs)
+            if tid > 0 { << jv_num(f64(tid)) }
         }
         << jv_num(0.0)
     }
@@ -3815,9 +3827,8 @@ fn js_call_native_web_env(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&bool)
         data.reserve(s.len)
         for i in 0:s.len { data.push(u8(s[i] & 255)) }
         abv := js_make_ab_obj_bytes(vm, data)
-        bid := vm.bufs.len - 1
-        tid := vm.typed_arrs.len
-        vm.typed_arrs.push(JsTypedArr{kind: TA_U8, buf_id: bid, ab_oid: abv.id, byte_offset: 0, length: s.len, elem_size: 1})
+        bid := int(js_obj_get(vm, abv.id, &"__buf_id").n)
+        tid := js_new_typed_arr(vm, TA_U8, bid, abv.id, 0, s.len, 1)
         << jv_typed_arr(tid, TA_U8)
     }
     if *nm == "TextDecoder" {
@@ -3925,84 +3936,73 @@ fn js_call_native_web_env(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&bool)
 
     // Observers, WebSocket, Worker
     if *nm == "Observer" {
+        if aux == 0 && args.len >= 1 && js_is_callable_vm(vm, &args[0]) {
+            << jv_obj(js_mo_construct(vm, jv_clone(&args[0])))
+        }
+        if aux == 1 && args.len >= 1 && js_is_callable_vm(vm, &args[0]) {
+            $opts_io := jv_undef()
+            if args.len >= 2 { opts_io = jv_clone(&args[1]) }
+            << jv_obj(js_io_construct(vm, jv_clone(&args[0]), &opts_io))
+        }
+        if aux == 2 && args.len >= 1 && js_is_callable_vm(vm, &args[0]) {
+            << jv_obj(js_ro_construct(vm, jv_clone(&args[0])))
+        }
         ob := js_new_obj(vm, -1)
         js_obj_set(vm, ob, "__recs", jv_arr(js_new_arr(vm, []JsVal{})))
-        if aux == 0 && args.len >= 1 && (args[0].kind == JS_FUNC || args[0].kind == JS_NATIVE) {
-            vm.mut_obs_oids.push(ob)
-            vm.mut_obs_nids.push(-1)
-            vm.mut_obs_fns.push(jv_clone(&args[0]))
-            js_obj_set(vm, ob, "observe", jv_native("mo.observe", ob))
-            js_obj_set(vm, ob, "disconnect", jv_native("mo.disconnect", ob))
-            js_obj_set(vm, ob, "takeRecords", jv_native("mo.takeRecords", ob))
-        } else if aux == 1 && args.len >= 1 && (args[0].kind == JS_FUNC || args[0].kind == JS_NATIVE) {
-            js_obj_set(vm, ob, "__cb", jv_clone(&args[0]))
-            js_obj_set(vm, ob, "__disc", jv_bool(false))
-            js_obj_set(vm, ob, "observe", jv_native("io.observe", ob))
-            js_obj_set(vm, ob, "disconnect", jv_native("io.disconnect", ob))
-            js_obj_set(vm, ob, "takeRecords", jv_native("obs.take", 0))
-        } else {
-            js_obj_set(vm, ob, "observe", jv_native("noop", 0))
-            js_obj_set(vm, ob, "disconnect", jv_native("noop", 0))
-            js_obj_set(vm, ob, "takeRecords", jv_native("obs.take", 0))
-        }
+        js_obj_set(vm, ob, "observe", jv_native("noop", 0))
+        js_obj_set(vm, ob, "disconnect", jv_native("noop", 0))
+        js_obj_set(vm, ob, "takeRecords", jv_native("obs.take", 0))
         js_obj_set(vm, ob, "unobserve", jv_native("noop", 0))
         << jv_obj(ob)
     }
-    if *nm == "mo.observe" && args.len >= 1 && args[0].kind == JS_DOM {
-        for i in 0:vm.mut_obs_oids.len {
-            if vm.mut_obs_oids[i] == aux { vm.mut_obs_nids[i] = args[0].id }
+    if *nm == "mo.observe" {
+        if args.len >= 2 && args[0].kind == JS_DOM {
+            js_mo_observe(vm, aux, args[0].id, &args[1])
+        } else {
+            << js_throw_error(vm, "TypeError", "MutationObserver.observe requires target Node and options")
         }
         << jv_undef()
     }
     if *nm == "mo.disconnect" {
-        for i in 0:vm.mut_obs_oids.len {
-            if vm.mut_obs_oids[i] == aux { vm.mut_obs_nids[i] = -1 }
-        }
+        js_mo_disconnect(vm, aux)
         << jv_undef()
     }
     if *nm == "mo.takeRecords" {
-        rv := js_obj_get(vm, aux, &"__recs")
-        js_obj_set(vm, aux, "__recs", jv_arr(js_new_arr(vm, []JsVal{})))
-        if rv.kind == JS_ARR { << rv }
-        << jv_arr(js_new_arr(vm, []JsVal{}))
-    }
-    if *nm == "io.disconnect" {
-        js_obj_set(vm, aux, "__disc", jv_bool(true))
-        << jv_undef()
+        << js_mo_take_records(vm, aux)
     }
     if *nm == "io.observe" {
-        if args.len >= 1 {
-            disc := js_obj_get(vm, aux, &"__disc")
-            if disc.kind == JS_BOOL && disc.b {
-                << jv_undef()
-            }
-            cb := js_obj_get(vm, aux, &"__cb")
-            if (cb.kind == JS_FUNC || cb.kind == JS_NATIVE) && vm.depth < js_max_depth() {
-                rect := js_new_obj(vm, -1)
-                js_obj_set(vm, rect, "x", jv_num(0.0))
-                js_obj_set(vm, rect, "y", jv_num(0.0))
-                js_obj_set(vm, rect, "width", jv_num(1024.0))
-                js_obj_set(vm, rect, "height", jv_num(200.0))
-                js_obj_set(vm, rect, "top", jv_num(0.0))
-                js_obj_set(vm, rect, "left", jv_num(0.0))
-                js_obj_set(vm, rect, "bottom", jv_num(200.0))
-                js_obj_set(vm, rect, "right", jv_num(1024.0))
-                ent := js_new_obj(vm, -1)
-                js_obj_set(vm, ent, "target", jv_clone(&args[0]))
-                js_obj_set(vm, ent, "isIntersecting", jv_bool(true))
-                js_obj_set(vm, ent, "intersectionRatio", jv_num(1.0))
-                js_obj_set(vm, ent, "isVisible", jv_bool(true))
-                js_obj_set(vm, ent, "time", jv_num(0.0))
-                js_obj_set(vm, ent, "boundingClientRect", jv_obj(rect))
-                js_obj_set(vm, ent, "intersectionRect", jv_obj(rect))
-                js_obj_set(vm, ent, "rootBounds", jv_obj(rect))
-                arr_e := js_new_arr(vm, [jv_obj(ent)])
-                _ := js_call_val(vm, jv_clone(&cb), jv_obj(aux), &[jv_arr(arr_e), jv_obj(aux)])
-                if vm.sig == JS_SIG_THROW {
-                    vm.sig = JS_SIG_NONE
-                }
-            }
+        if args.len >= 1 && args[0].kind == JS_DOM {
+            js_io_observe(vm, aux, args[0].id)
         }
+        << jv_undef()
+    }
+    if *nm == "io.unobserve" {
+        if args.len >= 1 && args[0].kind == JS_DOM {
+            js_io_unobserve(vm, aux, args[0].id)
+        }
+        << jv_undef()
+    }
+    if *nm == "io.disconnect" {
+        js_io_disconnect(vm, aux)
+        << jv_undef()
+    }
+    if *nm == "io.takeRecords" {
+        << js_io_take_records(vm, aux)
+    }
+    if *nm == "ro.observe" {
+        if args.len >= 1 && args[0].kind == JS_DOM {
+            js_ro_observe(vm, aux, args[0].id)
+        }
+        << jv_undef()
+    }
+    if *nm == "ro.unobserve" {
+        if args.len >= 1 && args[0].kind == JS_DOM {
+            js_ro_unobserve(vm, aux, args[0].id)
+        }
+        << jv_undef()
+    }
+    if *nm == "ro.disconnect" {
+        js_ro_disconnect(vm, aux)
         << jv_undef()
     }
     if *nm == "obs.take" { << jv_arr(js_new_arr(vm, []JsVal{})) }
@@ -4016,14 +4016,16 @@ fn js_call_native_web_env(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&bool)
         << js_ws_close(vm, aux, args)
     }
     if *nm == "EventSource" {
-        es := js_new_obj(vm, -1)
-        js_et_init(vm, es)
-        js_obj_set(vm, es, "readyState", jv_num(0.0))
-        js_obj_set(vm, es, "close", jv_native("noop", 0))
-        js_obj_set(vm, es, "addEventListener", jv_native("et.add", es))
-        js_obj_set(vm, es, "removeEventListener", jv_native("et.remove", es))
-        js_obj_set(vm, es, "dispatchEvent", jv_native("et.dispatch", es))
-        << jv_obj(es)
+        raw_es_u := js_arg_str(vm, args, 0, "")
+        $es_wc := false
+        if args.len >= 2 && args[1].kind == JS_OBJ {
+            es_wc = js_obj_get(vm, args[1].id, &"withCredentials").b
+        }
+        << jv_obj(js_es_open(vm, raw_es_u, es_wc))
+    }
+    if *nm == "es.close" {
+        js_es_close(vm, aux)
+        << jv_undef()
     }
     if *nm == "Worker" {
         $wurl := ""
@@ -4298,22 +4300,38 @@ fn js_call_native_fetch_buf(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
     }
     if *nm == "Promise" || *nm == "Promise.resolve" || *nm == "Promise.reject" ||
        *nm == "Promise.all" || *nm == "Promise.race" || *nm == "Promise.allSettled" || *nm == "Promise.any" {
-        p := js_make_promise(vm)
-        if *nm == "Promise" && args.len >= 1 && (args[0].kind == JS_FUNC || args[0].kind == JS_NATIVE) {
-            res_cb := jv_native("prom.resolve_cb", p)
-            rej_cb := jv_native("prom.reject_cb", p)
+        if *nm == "Promise.resolve" {
+            if args.len >= 1 && args[0].kind == JS_OBJ && args[0].id >= 0 && args[0].id < vm.objs.len && js_obj_get(vm, args[0].id, &"__ctor").s == "Promise" {
+                << jv_clone(&args[0])
+            }
+            p_res := js_make_promise(vm)
+            $rv := jv_undef()
+            if args.len >= 1 { rv = jv_clone(&args[0]) }
+            js_promise_settle(vm, p_res, false, rv)
+            << jv_obj(p_res)
+        }
+        if *nm == "Promise" {
+            if args.len == 0 || !js_is_callable_vm(vm, &args[0]) {
+                << js_throw_error(vm, "TypeError", "Promise resolver is not a function")
+            }
+            p := js_make_promise(vm)
+            lo := js_new_obj(vm, -1)
+            js_obj_set(vm, lo, "__pid", jv_num(f64(p)))
+            js_obj_set(vm, lo, "__called", jv_bool(false))
+            res_cb := jv_native("prom.resolve_latch", lo)
+            rej_cb := jv_native("prom.reject_latch", lo)
             _ := js_call_val(vm, args[0], jv_undef(), &[res_cb, rej_cb])
-            if vm.sig == JS_SIG_THROW {
+            if vm.sig == JS_SIG_THROW && !js_obj_get(vm, lo, &"__called").b {
                 thrown := jv_clone(&vm.sig_val)
                 vm.sig = JS_SIG_NONE
                 vm.sig_val = jv_undef()
+                js_obj_set(vm, lo, "__called", jv_bool(true))
                 js_promise_settle(vm, p, true, thrown)
             }
-        } else if *nm == "Promise.resolve" {
-            $rv := jv_undef()
-            if args.len >= 1 { rv = jv_clone(&args[0]) }
-            js_promise_settle(vm, p, false, rv)
-        } else if *nm == "Promise.reject" {
+            << jv_obj(p)
+        }
+        p := js_make_promise(vm)
+        if *nm == "Promise.reject" {
             $ev := jv_undef()
             if args.len >= 1 { ev = jv_clone(&args[0]) }
             js_promise_settle(vm, p, true, ev)
@@ -4354,19 +4372,19 @@ fn js_call_native_fetch_buf(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
             js_obj_set(vm, agg, "__mode", jv_str(mode))
             for pi in 0:n {
                 uv := jv_clone(&citems[pi])
-                if uv.kind == JS_OBJ && js_obj_get(vm, uv.id, &"__ctor").s == "Promise" {
-                    slot := js_new_obj(vm, -1)
-                    js_obj_set(vm, slot, "__agg", jv_num(f64(agg)))
-                    js_obj_set(vm, slot, "__idx", jv_num(f64(pi)))
-                    on_f := jv_native("prom.agg_ful", slot)
-                    on_r := jv_native("prom.agg_rej", slot)
-                    _ := js_call_native(vm, &jv_native("prom.then", uv.id), jv_clone(&uv), &[on_f, on_r])
+                $rp := -1
+                if uv.kind == JS_OBJ && uv.id >= 0 && uv.id < vm.objs.len && js_obj_get(vm, uv.id, &"__ctor").s == "Promise" {
+                    rp = uv.id
                 } else {
-                    slot := js_new_obj(vm, -1)
-                    js_obj_set(vm, slot, "__agg", jv_num(f64(agg)))
-                    js_obj_set(vm, slot, "__idx", jv_num(f64(pi)))
-                    _ := js_call_native(vm, &jv_native("prom.agg_ful", slot), jv_undef(), &[jv_clone(&uv)])
+                    rp = js_make_promise(vm)
+                    js_promise_settle(vm, rp, false, jv_clone(&uv))
                 }
+                slot := js_new_obj(vm, -1)
+                js_obj_set(vm, slot, "__agg", jv_num(f64(agg)))
+                js_obj_set(vm, slot, "__idx", jv_num(f64(pi)))
+                on_f := jv_native("prom.agg_ful", slot)
+                on_r := jv_native("prom.agg_rej", slot)
+                _ := js_promise_then(vm, rp, on_f, on_r)
             }
         }
         << jv_obj(p)
@@ -4416,10 +4434,8 @@ fn js_call_native_fetch_buf(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
             ct_v := js_call_native(vm, &jv_native("hdrs.get", hv.id), jv_clone(&hv), &[jv_str("content-type")])
             if ct_v.kind == JS_STR { ctype = ct_v.s + "" }
         }
-        bid := vm.blobs.len
+        bid := js_new_blob_slot(vm, raw_b + "", ctype + "")
         bsize := raw_b.len
-        vm.blobs.push(raw_b)
-        vm.blob_types.push(ctype + "")
         bo := js_new_obj(vm, -1)
         js_obj_set(vm, bo, "__ctor", jv_str("Blob"))
         js_obj_set(vm, bo, "__bid", jv_num(f64(bid)))
@@ -4543,6 +4559,7 @@ fn js_call_native_fetch_buf(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
         $lazy_wasm_u := ""
         $sig_aborted := false
         $sig_reason := jv_undef()
+        $sig_oid := -1
         if args.len >= 1 && args[0].kind == JS_OBJ && args[0].id >= 0 && args[0].id < vm.objs.len && js_obj_get(vm, args[0].id, &"__ctor").s == "Request" {
             roid := args[0].id
             rm_v := js_obj_get(vm, roid, &"method")
@@ -4554,9 +4571,12 @@ fn js_call_native_fetch_buf(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
             rc_v := js_obj_get(vm, roid, &"credentials")
             if rc_v.kind == JS_STR && rc_v.s.len > 0 { f_creds = hcore.br_to_lower_ascii(&rc_v.s) }
             rs_v := js_obj_get(vm, roid, &"signal")
-            if rs_v.kind == JS_OBJ && js_obj_get(vm, rs_v.id, &"aborted").b {
-                sig_aborted = true
-                sig_reason = js_obj_get(vm, rs_v.id, &"reason")
+            if rs_v.kind == JS_OBJ {
+                sig_oid = rs_v.id
+                if js_obj_get(vm, rs_v.id, &"aborted").b {
+                    sig_aborted = true
+                    sig_reason = js_obj_get(vm, rs_v.id, &"reason")
+                }
             }
             ru_v := js_obj_get(vm, roid, &"url")
             if ru_v.kind == JS_STR { f_url = ru_v.s + "" }
@@ -4579,9 +4599,12 @@ fn js_call_native_fetch_buf(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
                 if cl == "omit" || cl == "include" || cl == "same-origin" { f_creds = cl }
             }
             s_v := js_obj_get(vm, args[1].id, &"signal")
-            if s_v.kind == JS_OBJ && js_obj_get(vm, s_v.id, &"aborted").b {
-                sig_aborted = true
-                sig_reason = js_obj_get(vm, s_v.id, &"reason")
+            if s_v.kind == JS_OBJ {
+                sig_oid = s_v.id
+                if js_obj_get(vm, s_v.id, &"aborted").b {
+                    sig_aborted = true
+                    sig_reason = js_obj_get(vm, s_v.id, &"reason")
+                }
             }
             $body_is_fd := false
             b_v := js_obj_get(vm, args[1].id, &"body")
@@ -4701,36 +4724,7 @@ fn js_call_native_fetch_buf(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
                         f_body = ""
                         lazy_wasm_u = res_u + ""
                     } else {
-                        $cur_ck := ""
-                        if f_creds != "omit" {
-                            cur_ck = js_merge_cookie_headers(&vm.req_cookie_hdr, &vm.doc_cookie)
-                        }
-                        cur_pu := vm.url + ""
-                        $new_cks := []string{}
-                        f_body = hnet.br_js_http_request_ex(f_method, &res_u, &f_req_body, &f_req_hdrs, &cur_ck, &cur_pu, true, $&new_cks, $&vm.pending_net_logs, $&f_resp_hdrs, $&f_status)
-                        if f_status > 0 && f_creds == "include" && !hcore.br_same_origin(&vm.url, &res_u) && !hcore.br_is_privileged_url(&vm.url) {
-                            $has_acao_c := false
-                            acao_c := strings.trim_space(&hnet.br_http_hdr_lookup(&f_resp_hdrs, &"access-control-allow-origin", $&has_acao_c))
-                            $has_acac := false
-                            acac := hcore.br_to_lower_ascii(&strings.trim_space(&hnet.br_http_hdr_lookup(&f_resp_hdrs, &"access-control-allow-credentials", $&has_acac)))
-                            if !has_acao_c || acao_c == "*" || !has_acac || acac != "true" {
-                                p_cf := js_make_promise(vm)
-                                js_promise_settle(vm, p_cf, true, js_make_error(vm, "TypeError", "Failed to fetch: CORS credentials not allowed"))
-                                << jv_obj(p_cf)
-                            }
-                        }
-                        for nci in 0:new_cks.len {
-                            if vm.pending_http_cookies.len < 128 { vm.pending_http_cookies.push(new_cks[nci] + "") }
-                            vm.req_cookie_hdr = js_apply_doc_cookie_ex(&vm.req_cookie_hdr, &new_cks[nci], true)
-                            if !js_cookie_has_flag(&new_cks[nci], "httponly") {
-                                vm.doc_cookie = js_apply_doc_cookie(&vm.doc_cookie, &new_cks[nci])
-                            }
-                        }
-                        if f_status == 0 {
-                            p_fail := js_make_promise(vm)
-                            js_promise_settle(vm, p_fail, true, js_make_error(vm, "TypeError", "Failed to fetch"))
-                            << jv_obj(p_fail)
-                        }
+                        << jv_obj(js_async_net_start_fetch(vm, res_u + "", f_method, f_req_body, f_req_hdrs, f_creds, sig_oid))
                     }
                 }
             }
@@ -4744,8 +4738,9 @@ fn js_call_native_fetch_buf(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
 
     // TypedArrays, ArrayBuffer, Map, Set, Symbol, Misc Web Constructors
     if *nm == "ArrayBuffer" {
+        max_ab := hcore.aq_sel_i(xu_target_os() == 6, 4194304, 67108864)
         blen := js_arg_int(args, 0, 0)
-        if blen < 0 || blen > 4194304 { << js_throw_error(vm, "RangeError", "Invalid array buffer length") }
+        if blen < 0 || blen > max_ab { << js_throw_error(vm, "RangeError", "Invalid array buffer length") }
         $resiz := false
         $mlen := blen
         if args.len >= 2 && args[1].kind == JS_OBJ {
@@ -4753,7 +4748,7 @@ fn js_call_native_fetch_buf(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
             if vm.sig != JS_SIG_NONE { << jv_undef() }
             if mv.kind != JS_UNDEF {
                 mlen = int(js_to_num(&mv))
-                if mlen < blen || mlen > 4194304 {
+                if mlen < blen || mlen > max_ab {
                     << js_throw_error(vm, "RangeError", "Invalid maxByteLength for ArrayBuffer")
                 }
                 resiz = true
@@ -4765,8 +4760,9 @@ fn js_call_native_fetch_buf(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
         << js_make_ab_obj_bytes_ex(vm, data, resiz, mlen)
     }
     if *nm == "SharedArrayBuffer" {
+        max_ab := hcore.aq_sel_i(xu_target_os() == 6, 4194304, 67108864)
         blen := js_arg_int(args, 0, 0)
-        if blen < 0 || blen > 4194304 { << js_throw_error(vm, "RangeError", "Invalid SharedArrayBuffer length") }
+        if blen < 0 || blen > max_ab { << js_throw_error(vm, "RangeError", "Invalid SharedArrayBuffer length") }
         $growable := false
         $mlen := blen
         if args.len >= 2 && args[1].kind == JS_OBJ {
@@ -4774,7 +4770,7 @@ fn js_call_native_fetch_buf(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
             if vm.sig != JS_SIG_NONE { << jv_undef() }
             if mv.kind != JS_UNDEF {
                 mlen = int(js_to_num(&mv))
-                if mlen < blen || mlen > 4194304 {
+                if mlen < blen || mlen > max_ab {
                     << js_throw_error(vm, "RangeError", "Invalid maxByteLength for SharedArrayBuffer")
                 }
                 growable = true
@@ -4783,8 +4779,7 @@ fn js_call_native_fetch_buf(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
         $data := []u8{}
         data.reserve(blen)
         for i in 0:blen { data.push(u8(0)) }
-        nb := vm.bufs.len
-        vm.bufs.push(JsBuf{data: data})
+        nb := js_new_buf(vm, data)
         sab := js_new_obj(vm, -1)
         js_obj_set(vm, sab, "__ctor", jv_str("SharedArrayBuffer"))
         js_obj_set(vm, sab, "__buf_id", jv_num(f64(nb)))
@@ -4856,9 +4851,8 @@ fn js_call_native_fetch_buf(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
             else { nd.push(u8(0)) }
         }
         if *nm == "sab.slice" {
-            nb := vm.bufs.len
             nsz := nd.len
-            vm.bufs.push(JsBuf{data: nd})
+            nb := js_new_buf(vm, nd)
             nsab := js_new_obj(vm, -1)
             js_obj_set(vm, nsab, "__ctor", jv_str("SharedArrayBuffer"))
             js_obj_set(vm, nsab, "__buf_id", jv_num(f64(nb)))
@@ -4949,8 +4943,7 @@ fn js_call_native_fetch_buf(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
             if ln < 0 || bo + ln * es > ab_len {
                 << js_throw_error(vm, "RangeError", "Invalid typed array length")
             }
-            tid := vm.typed_arrs.len
-            vm.typed_arrs.push(JsTypedArr{kind: tk, buf_id: bid, ab_oid: ab_oid, byte_offset: bo, length: ln, elem_size: es})
+            tid := js_new_typed_arr(vm, tk, bid, ab_oid, bo, ln, es)
             << jv_typed_arr(tid, tk)
         }
         citems := js_collect_iterable(vm, jv_clone(&args[0]))
@@ -4982,9 +4975,8 @@ fn js_call_native_fetch_buf(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
         if vm.sig != JS_SIG_NONE { << jv_undef() }
         n := raw.len
         abv := js_make_ab_obj_bytes(vm, raw)
-        bid := vm.bufs.len - 1
-        tid := vm.typed_arrs.len
-        vm.typed_arrs.push(JsTypedArr{kind: TA_U8, buf_id: bid, ab_oid: abv.id, byte_offset: 0, length: n, elem_size: 1})
+        bid := int(js_obj_get(vm, abv.id, &"__buf_id").n)
+        tid := js_new_typed_arr(vm, TA_U8, bid, abv.id, 0, n, 1)
         << jv_typed_arr(tid, TA_U8)
     }
     if *nm == "ta.from" {
@@ -5032,8 +5024,7 @@ fn js_call_native_fetch_buf(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
             if s1 < 0 { s1 = hcore.aq_max_i(0, ln + s1) }
             s0 = hcore.aq_clamp_i(s0, 0, ln)
             s1 = hcore.aq_clamp_i(s1, s0, ln)
-            ntid := vm.typed_arrs.len
-            vm.typed_arrs.push(JsTypedArr{kind: tk, buf_id: bid, ab_oid: ab_oid, byte_offset: bo + s0 * es, length: s1 - s0, elem_size: es})
+            ntid := js_new_typed_arr(vm, tk, bid, ab_oid, bo + s0 * es, s1 - s0, es)
             << jv_typed_arr(ntid, tk)
         }
         if meth == "slice" {
@@ -6318,10 +6309,8 @@ fn js_call_native_web_ctors(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
                 tv := js_obj_get(vm, args[opt_idx].id, &"type")
                 if tv.kind == JS_STR { btype = tv.s + "" }
             }
-            bid := vm.blobs.len
             bsize := raw_b.len
-            vm.blobs.push(raw_b)
-            vm.blob_types.push(btype + "")
+            bid := js_new_blob_slot(vm, raw_b, btype + "")
             js_obj_set(vm, eo, "__bid", jv_num(f64(bid)))
             js_obj_set(vm, eo, "size", jv_num(f64(bsize)))
             js_obj_set(vm, eo, "type", jv_str(btype))
@@ -6371,8 +6360,9 @@ fn js_call_native_web_ctors(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
             js_obj_set(vm, eo, "setRequestHeader", jv_native("xhr.setRequestHeader", eo))
             js_obj_set(vm, eo, "getResponseHeader", jv_native("xhr.getResponseHeader", eo))
             js_obj_set(vm, eo, "getAllResponseHeaders", jv_native("xhr.getAllResponseHeaders", eo))
-            js_obj_set(vm, eo, "abort", jv_native("noop", 0))
+            js_obj_set(vm, eo, "abort", jv_native("xhr.abort", eo))
             js_obj_set(vm, eo, "withCredentials", jv_bool(false))
+            js_obj_set(vm, eo, "__async", jv_bool(true))
             js_obj_set(vm, eo, "upload", jv_obj(js_new_obj(vm, -1)))
         }
         << jv_obj(eo)
@@ -6487,9 +6477,7 @@ fn js_call_native_web_ctors(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
             s1 = hcore.aq_clamp_i(s1, s0, n)
             sub_s := raw[s0:s1]
             ct_s := js_arg_str(vm, args, 2, btype)
-            nbid := vm.blobs.len
-            vm.blobs.push(sub_s + "")
-            vm.blob_types.push(ct_s + "")
+            nbid := js_new_blob_slot(vm, sub_s + "", ct_s + "")
             bo := js_new_obj(vm, -1)
             js_obj_set(vm, bo, "__ctor", jv_str("Blob"))
             js_obj_set(vm, bo, "__bid", jv_num(f64(nbid)))
@@ -6590,108 +6578,34 @@ fn js_call_native_web_ctors(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
             }
         }
         if args.len >= 2 { xhr_url = js_to_str(vm, &args[1]) }
+        $is_async := true
+        if args.len >= 3 { is_async = js_to_bool(&args[2]) }
         js_obj_set(vm, aux, "__method", jv_str(xhr_meth))
         js_obj_set(vm, aux, "__url", jv_str(xhr_url))
+        js_obj_set(vm, aux, "__async", jv_bool(is_async))
         js_obj_set(vm, aux, "__req_hdrs", jv_str(""))
         js_obj_set(vm, aux, "__resp_hdrs", jv_str(""))
         js_obj_set(vm, aux, "readyState", jv_num(1.0))
+        << jv_undef()
+    }
+    if *nm == "xhr.abort" {
+        js_async_net_abort_xhr(vm, aux)
         << jv_undef()
     }
     if *nm == "xhr.send" {
         xm_v := js_obj_get(vm, aux, &"__method")
         xu_v := js_obj_get(vm, aux, &"__url")
         xh_v := js_obj_get(vm, aux, &"__req_hdrs")
+        xa_v := js_obj_get(vm, aux, &"__async")
         xm_s := hcore.aq_sel_s(xm_v.kind == JS_STR && xm_v.s.len > 0, xm_v.s + "", "GET")
         xu_s := hcore.aq_sel_s(xu_v.kind == JS_STR, xu_v.s + "", "")
         xh_s := hcore.aq_sel_s(xh_v.kind == JS_STR, xh_v.s + "", "")
+        is_async := hcore.aq_sel_i(xa_v.kind == JS_BOOL, hcore.aq_sel_i(xa_v.b, 1, 0), 1) == 1
         $xbody := ""
         if args.len >= 1 && args[0].kind != JS_UNDEF && args[0].kind != JS_NULL {
             xbody = js_to_str(vm, &args[0])
         }
-        rt := js_obj_get(vm, aux, &"responseType")
-        rt_s := js_to_str(vm, &rt)
-        hs := hcore.br_http_scheme()
-        hss := hcore.br_https_scheme()
-        $res_xu := ""
-        if xu_s.len > 0 && !hcore.aq_starts_with(&xu_s, "about:") { res_xu = hcore.br_resolve_url(&vm.url, &xu_s) }
-        is_real_xhr := (rt_s.len == 0 || rt_s == "text" || rt_s == "json") && res_xu.len > 0 && hcore.br_is_allowed_target_url(&vm.url, &res_xu) && (hcore.aq_starts_with(&res_xu, hs + "") || hcore.aq_starts_with(&res_xu, hss + "") || hcore.aq_starts_with(&res_xu, "file://"))
-        if res_xu.len > 0 && (!hcore.br_is_allowed_target_url(&vm.url, &res_xu) || !js_vm_csp_allows_url(vm, "connect-src", &res_xu)) {
-            js_obj_set(vm, aux, "readyState", jv_num(4.0))
-            js_obj_set(vm, aux, "status", jv_num(hcore.aq_sel_f(!hcore.br_is_allowed_target_url(&vm.url, &res_xu), 403.0, 0.0)))
-            js_obj_set(vm, aux, "responseText", jv_str(""))
-            js_obj_set(vm, aux, "response", jv_str(""))
-        } else if is_real_xhr {
-            $x_st := 0
-            $x_rh := ""
-            cur_ck := js_merge_cookie_headers(&vm.req_cookie_hdr, &vm.doc_cookie)
-            cur_pu := vm.url + ""
-            $new_cks := []string{}
-            resp_txt := hnet.br_js_http_request_ex(xm_s, &res_xu, &xbody, &xh_s, &cur_ck, &cur_pu, true, $&new_cks, $&vm.pending_net_logs, $&x_rh, $&x_st)
-            js_obj_set(vm, aux, "__resp_hdrs", jv_str(x_rh))
-            for nci in 0:new_cks.len {
-                if vm.pending_http_cookies.len < 128 { vm.pending_http_cookies.push(new_cks[nci] + "") }
-                vm.req_cookie_hdr = js_apply_doc_cookie_ex(&vm.req_cookie_hdr, &new_cks[nci], true)
-                if !js_cookie_has_flag(&new_cks[nci], "httponly") {
-                    vm.doc_cookie = js_apply_doc_cookie(&vm.doc_cookie, &new_cks[nci])
-                }
-            }
-            js_obj_set(vm, aux, "readyState", jv_num(4.0))
-            js_obj_set(vm, aux, "status", jv_num(f64(x_st)))
-            js_obj_set(vm, aux, "responseText", jv_str(resp_txt + ""))
-            if rt_s == "json" {
-                $jp := 0
-                js_obj_set(vm, aux, "response", js_json_parse_val(vm, &resp_txt, $&jp, 0))
-            } else {
-                js_obj_set(vm, aux, "response", jv_str(resp_txt))
-            }
-        } else {
-            js_obj_set(vm, aux, "readyState", jv_num(4.0))
-            js_obj_set(vm, aux, "status", jv_num(200.0))
-            js_obj_set(vm, aux, "responseText", jv_str("<!DOCTYPE html><p>ok</p>"))
-            if rt_s == "document" {
-                doc_r := js_new_obj(vm, -1)
-                js_obj_set(vm, doc_r, "title", jv_str("&&<"))
-                js_obj_set(vm, doc_r, "nodeType", jv_num(9.0))
-                js_obj_set(vm, aux, "response", jv_obj(doc_r))
-                js_obj_set(vm, aux, "responseXML", jv_obj(doc_r))
-            } else if rt_s == "arraybuffer" {
-                ab := js_new_obj(vm, -1)
-                js_obj_set(vm, ab, "__ctor", jv_str("ArrayBuffer"))
-                js_obj_set(vm, ab, "byteLength", jv_num(16.0))
-                js_obj_set(vm, aux, "response", jv_obj(ab))
-            } else if rt_s == "blob" {
-                bl := js_new_obj(vm, -1)
-                js_obj_set(vm, bl, "__ctor", jv_str("Blob"))
-                js_obj_set(vm, bl, "size", jv_num(16.0))
-                js_obj_set(vm, aux, "response", jv_obj(bl))
-            } else {
-                js_obj_set(vm, aux, "response", jv_str("<!DOCTYPE html><p>ok</p>"))
-            }
-        }
-        cb := js_obj_get(vm, aux, &"onreadystatechange")
-        if cb.kind == JS_FUNC || cb.kind == JS_NATIVE {
-            _ := js_call_val(vm, jv_clone(&cb), jv_obj(aux), &[]JsVal{})
-        }
-        ev_rs := js_new_obj(vm, -1)
-        js_obj_set(vm, ev_rs, "__ctor", jv_str("Event"))
-        js_obj_set(vm, ev_rs, "type", jv_str("readystatechange"))
-        _ := js_et_dispatch(vm, aux, jv_obj(ev_rs))
-        st_v := int(js_obj_get(vm, aux, &"status").n)
-        if is_real_xhr && st_v == 0 {
-            ev_err := js_new_obj(vm, -1)
-            js_obj_set(vm, ev_err, "__ctor", jv_str("Event"))
-            js_obj_set(vm, ev_err, "type", jv_str("error"))
-            _ := js_et_dispatch(vm, aux, jv_obj(ev_err))
-        } else {
-            ol := js_obj_get(vm, aux, &"onload")
-            if ol.kind == JS_FUNC || ol.kind == JS_NATIVE {
-                _ := js_call_val(vm, jv_clone(&ol), jv_obj(aux), &[]JsVal{})
-            }
-            ev_ld := js_new_obj(vm, -1)
-            js_obj_set(vm, ev_ld, "__ctor", jv_str("Event"))
-            js_obj_set(vm, ev_ld, "type", jv_str("load"))
-            _ := js_et_dispatch(vm, aux, jv_obj(ev_ld))
-        }
+        js_async_net_start_xhr(vm, aux, xm_s, xu_s, xbody, xh_s, is_async)
         << jv_undef()
     }
     if *nm == "MessageChannel" {
@@ -6743,7 +6657,7 @@ fn js_call_native_web_ctors(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
         slot := js_new_obj(vm, -1)
         js_obj_set(vm, slot, "__peer", jv_num(f64(aux)))
         js_obj_set(vm, slot, "__ev", jv_obj(me))
-        js_enqueue_microtask(vm, JsMicrotask{kind: 0, np: -1, cb: jv_native("mp.deliver", slot), arg: jv_undef(), is_rej: false, is_fin: false})
+        js_enqueue_microtask(vm, JsMicrotask{kind: 0, np: -1, cb: jv_native("mp.deliver", slot), arg: jv_undef(), arg2: jv_undef(), is_rej: false, is_fin: false})
         << jv_undef()
     }
     if *nm == "mp.deliver" {
@@ -7372,9 +7286,7 @@ fn js_call_native_media_idb_et(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&
     }
     if *nm == "ms.addSourceBuffer" {
         mime := hcore.aq_sel_s(args.len >= 1, js_to_str(vm, &args[0]), "")
-        bid := vm.blobs.len
-        vm.blobs.push("")
-        vm.blob_types.push(mime + "")
+        bid := js_new_blob_slot(vm, "", mime + "")
         sb := js_new_obj(vm, -1)
         js_et_init(vm, sb)
         js_obj_set(vm, sb, "__ctor", jv_str("SourceBuffer"))
@@ -7555,6 +7467,7 @@ fn js_call_native_media_idb_et(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&
                 _ := js_call_val(vm, jv_clone(&oa), jv_obj(aux), &[jv_obj(ab_ev)])
             }
             _ := js_et_dispatch(vm, aux, jv_obj(ab_ev))
+            js_async_net_abort_signal(vm, aux, jv_clone(&reason))
         }
         << jv_undef()
     }
@@ -8462,8 +8375,7 @@ fn js_call_native_range_intl(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&bo
         if args.len < 2 || !js_is_obj_like(&args[0]) || args[1].kind != JS_OBJ {
             << js_throw_error(vm, "TypeError", "Cannot create proxy with a non-object as target or handler")
         }
-        pid := vm.proxies.len
-        vm.proxies.push(JsProxy{target: jv_clone(&args[0]), handler: jv_clone(&args[1]), revoked: false})
+        pid := js_new_proxy_slot(vm, jv_clone(&args[0]), jv_clone(&args[1]))
         po := js_new_obj(vm, -1)
         vm.objs[po].proxy_id = pid
         if *nm == "Proxy.revocable" {

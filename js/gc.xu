@@ -1,0 +1,783 @@
+@"github.com/xulang-org/horizon/js"
+
+hcore #"github.com/xulang-org/horizon/core"
+
+// === Lightweight Safepoint Mark-and-Sweep GC (with Ephemerons & FinalizationRegistry) ===
+
+struct JsGcState {
+    mark_obj []bool
+    mark_arr []bool
+    mark_env []bool
+    mark_func []bool
+    mark_frame []bool
+    mark_buf []bool
+    mark_ta []bool
+    mark_proxy []bool
+    mark_regex []bool
+    mark_blob []bool
+    wl_obj []int
+    wl_arr []int
+    wl_env []int
+    wl_func []int
+    wl_frame []int
+    live_wms []int
+    live_wss []int
+    live_wrs []int
+    live_fregs []int
+}
+
+fn js_gc_state_new(vm &JsVm) JsGcState {
+    $mo := []bool{}
+    $ma := []bool{}
+    $me := []bool{}
+    $mfn := []bool{}
+    $mfr := []bool{}
+    $mb := []bool{}
+    $mt := []bool{}
+    $mp := []bool{}
+    $mr := []bool{}
+    $mbl := []bool{}
+    mo.reserve(vm.objs.len)
+    for _ in 0:vm.objs.len { mo.push(false) }
+    ma.reserve(vm.arrs.len)
+    for _ in 0:vm.arrs.len { ma.push(false) }
+    me.reserve(vm.envs.len)
+    for _ in 0:vm.envs.len { me.push(false) }
+    mfn.reserve(vm.funcs.len)
+    for _ in 0:vm.funcs.len { mfn.push(false) }
+    mfr.reserve(vm.frames.len)
+    for _ in 0:vm.frames.len { mfr.push(false) }
+    mb.reserve(vm.bufs.len)
+    for _ in 0:vm.bufs.len { mb.push(false) }
+    mt.reserve(vm.typed_arrs.len)
+    for _ in 0:vm.typed_arrs.len { mt.push(false) }
+    mp.reserve(vm.proxies.len)
+    for _ in 0:vm.proxies.len { mp.push(false) }
+    mr.reserve(vm.regexes.len)
+    for _ in 0:vm.regexes.len { mr.push(false) }
+    mbl.reserve(vm.blobs.len)
+    for _ in 0:vm.blobs.len { mbl.push(false) }
+    << JsGcState{
+        mark_obj: mo, mark_arr: ma, mark_env: me, mark_func: mfn, mark_frame: mfr,
+        mark_buf: mb, mark_ta: mt, mark_proxy: mp, mark_regex: mr, mark_blob: mbl,
+        wl_obj: []int{}, wl_arr: []int{}, wl_env: []int{}, wl_func: []int{}, wl_frame: []int{},
+        live_wms: []int{}, live_wss: []int{}, live_wrs: []int{}, live_fregs: []int{}
+    }
+}
+
+fn js_gc_mark_obj(st $&JsGcState, id int) {
+    if id >= 0 && id < st.mark_obj.len && !st.mark_obj[id] {
+        st.mark_obj[id] = true
+        st.wl_obj.push(id)
+    }
+}
+
+fn js_gc_mark_arr(st $&JsGcState, id int) {
+    if id >= 0 && id < st.mark_arr.len && !st.mark_arr[id] {
+        st.mark_arr[id] = true
+        st.wl_arr.push(id)
+    }
+}
+
+fn js_gc_mark_env(st $&JsGcState, id int) {
+    if id >= 0 && id < st.mark_env.len && !st.mark_env[id] {
+        st.mark_env[id] = true
+        st.wl_env.push(id)
+    }
+}
+
+fn js_gc_mark_func(st $&JsGcState, id int) {
+    if id >= 0 && id < st.mark_func.len && !st.mark_func[id] {
+        st.mark_func[id] = true
+        st.wl_func.push(id)
+    }
+}
+
+fn js_gc_mark_frame(st $&JsGcState, id int) {
+    if id >= 0 && id < st.mark_frame.len && !st.mark_frame[id] {
+        st.mark_frame[id] = true
+        st.wl_frame.push(id)
+    }
+}
+
+fn js_gc_mark_buf(st $&JsGcState, id int) {
+    if id >= 0 && id < st.mark_buf.len { st.mark_buf[id] = true }
+}
+
+fn js_gc_mark_ta(st $&JsGcState, vm &JsVm, id int) {
+    if id >= 0 && id < st.mark_ta.len && id < vm.typed_arrs.len && !st.mark_ta[id] {
+        st.mark_ta[id] = true
+        js_gc_mark_buf(st, vm.typed_arrs[id].buf_id)
+        js_gc_mark_obj(st, vm.typed_arrs[id].ab_oid)
+    }
+}
+
+fn js_gc_mark_proxy(st $&JsGcState, id int) {
+    if id >= 0 && id < st.mark_proxy.len { st.mark_proxy[id] = true }
+}
+
+fn js_gc_mark_regex(st $&JsGcState, id int) {
+    if id >= 0 && id < st.mark_regex.len { st.mark_regex[id] = true }
+}
+
+fn js_gc_mark_blob(st $&JsGcState, id int) {
+    if id >= 0 && id < st.mark_blob.len { st.mark_blob[id] = true }
+}
+
+fn js_gc_native_aux_is_obj(nm &string) bool {
+    if hcore.aq_starts_with(nm, "dom.") || hcore.aq_starts_with(nm, "cl.") ||
+       hcore.aq_starts_with(nm, "rl.") || hcore.aq_starts_with(nm, "sty.") ||
+       hcore.aq_starts_with(nm, "ws.") || hcore.aq_starts_with(nm, "es.") ||
+       hcore.aq_starts_with(nm, "mo.") || hcore.aq_starts_with(nm, "io.") ||
+       hcore.aq_starts_with(nm, "ro.") || hcore.aq_starts_with(nm, "ctx2d.") ||
+       hcore.aq_starts_with(nm, "canvas.") || hcore.aq_starts_with(nm, "audio.") ||
+       hcore.aq_starts_with(nm, "str.") ||
+       hcore.aq_starts_with(nm, "arr.") || hcore.aq_starts_with(nm, "num.") ||
+       hcore.aq_starts_with(nm, "atomics.") || hcore.aq_starts_with(nm, "Math.") ||
+       hcore.aq_starts_with(nm, "Object.") || hcore.aq_starts_with(nm, "Array.") ||
+       hcore.aq_starts_with(nm, "Reflect.") || hcore.aq_starts_with(nm, "JSON.") ||
+       hcore.aq_starts_with(nm, "Number.") || hcore.aq_starts_with(nm, "String.") ||
+       hcore.aq_starts_with(nm, "Symbol.") || hcore.aq_starts_with(nm, "BigInt.") ||
+       hcore.aq_starts_with(nm, "Intl.") || hcore.aq_starts_with(nm, "Date.") ||
+       hcore.aq_starts_with(nm, "Promise.") || hcore.aq_starts_with(nm, "Error.") ||
+       hcore.aq_starts_with(nm, "crypto.") || hcore.aq_starts_with(nm, "performance.") ||
+       hcore.aq_starts_with(nm, "win.") || hcore.aq_starts_with(nm, "loc.") ||
+       hcore.aq_starts_with(nm, "clip.") || hcore.aq_starts_with(nm, "console.") ||
+       hcore.aq_starts_with(nm, "ls.") || hcore.aq_starts_with(nm, "ss.") ||
+       hcore.aq_starts_with(nm, "hist.") || hcore.aq_starts_with(nm, "wasm.") ||
+       hcore.aq_starts_with(nm, "fonts.") || *nm == "noop" || *nm == "obs.take" {
+        << false
+    }
+    if *nm == "ArrayBuffer.isView" || *nm == "AbortSignal.abort" || *nm == "MediaSource.isTypeSupported" ||
+       *nm == "URL.createObjectURL" || *nm == "URL.revokeObjectURL" || *nm == "URL.canParse" ||
+       *nm == "Response.json" || *nm == "Response.error" || *nm == "Response.redirect" ||
+       *nm == "Request.new" || *nm == "u8.fromBase64" || *nm == "u8.fromHex" ||
+       *nm == "ta.from" || *nm == "ta.of" {
+        << false
+    }
+    << true
+}
+
+fn js_gc_mark_val(st $&JsGcState, vm &JsVm, v &JsVal) {
+    if v.kind == JS_OBJ {
+        js_gc_mark_obj(st, v.id)
+    } else if v.kind == JS_ARR {
+        js_gc_mark_arr(st, v.id)
+    } else if v.kind == JS_FUNC {
+        js_gc_mark_func(st, v.id)
+    } else if v.kind == JS_TYPED_ARR {
+        js_gc_mark_ta(st, vm, v.id)
+    } else if v.kind == JS_REGEX {
+        js_gc_mark_regex(st, v.id)
+    } else if v.kind == JS_NATIVE {
+        if hcore.aq_starts_with(&v.s, "gen.") || hcore.aq_starts_with(&v.s, "agen.") || hcore.aq_starts_with(&v.s, "coro.") || hcore.aq_starts_with(&v.s, "async.resume_") {
+            js_gc_mark_frame(st, v.aux)
+        } else if v.s == "mod.live_get" {
+            if v.aux >= 0 && v.aux < vm.mod_bind_envs.len {
+                js_gc_mark_env(st, vm.mod_bind_envs[v.aux])
+            }
+        } else if hcore.aq_starts_with(&v.s, "blob.") {
+            js_gc_mark_blob(st, v.aux)
+        } else if v.s == "proxy.revoke" {
+            js_gc_mark_proxy(st, v.aux)
+        } else if hcore.aq_starts_with(&v.s, "ta.") && v.s != "ta.from" && v.s != "ta.of" {
+            js_gc_mark_ta(st, vm, v.aux)
+        } else if v.aux >= 0 && js_gc_native_aux_is_obj(&v.s) {
+            js_gc_mark_obj(st, v.aux)
+        }
+    }
+}
+
+fn js_gc_drain(st $&JsGcState, vm &JsVm) {
+    while st.wl_obj.len > 0 || st.wl_arr.len > 0 || st.wl_env.len > 0 || st.wl_func.len > 0 || st.wl_frame.len > 0 {
+        while st.wl_obj.len > 0 {
+            oid := st.wl_obj[st.wl_obj.len - 1]
+            st.wl_obj = st.wl_obj[0 : st.wl_obj.len - 1]
+            if oid < 0 || oid >= vm.objs.len { -> }
+            o := &vm.objs[oid]
+            if o.proto >= 0 { js_gc_mark_obj(st, o.proto) }
+            if o.proxy_id >= 0 && o.proxy_id < vm.proxies.len {
+                pr_id := o.proxy_id
+                js_gc_mark_proxy(st, pr_id)
+                js_gc_mark_val(st, vm, &vm.proxies[pr_id].target)
+                js_gc_mark_val(st, vm, &vm.proxies[pr_id].handler)
+            }
+            $ctor := ""
+            ci := js_obj_find_idx(o, &"__ctor")
+            if ci >= 0 && o.vals[ci].kind == JS_STR { ctor = o.vals[ci].s }
+            if ctor == "WeakMap" || ctor == "WeakSet" {
+                if ctor == "WeakMap" { st.live_wms.push(oid) }
+                else { st.live_wss.push(oid) }
+                for i in 0:o.keys.len {
+                    k := &o.keys[i]
+                    if *k == "__keys" || *k == "__vals" {
+                        if o.vals[i].kind == JS_ARR && o.vals[i].id >= 0 && o.vals[i].id < st.mark_arr.len {
+                            st.mark_arr[o.vals[i].id] = true
+                        }
+                    } else {
+                        js_gc_mark_val(st, vm, &o.vals[i])
+                    }
+                }
+            } else if ctor == "WeakRef" {
+                st.live_wrs.push(oid)
+                for i in 0:o.keys.len {
+                    if o.keys[i] != "__target" {
+                        js_gc_mark_val(st, vm, &o.vals[i])
+                    }
+                }
+            } else if ctor == "FinalizationRegistry" {
+                st.live_fregs.push(oid)
+                for i in 0:o.keys.len {
+                    k := &o.keys[i]
+                    if *k == "__targets" || *k == "__tokens" {
+                        if o.vals[i].kind == JS_ARR && o.vals[i].id >= 0 && o.vals[i].id < st.mark_arr.len {
+                            st.mark_arr[o.vals[i].id] = true
+                        }
+                    } else {
+                        js_gc_mark_val(st, vm, &o.vals[i])
+                    }
+                }
+            } else {
+                for i in 0:o.vals.len {
+                    k := &o.keys[i]
+                    v := &o.vals[i]
+                    if *k == "__buf_id" && v.kind == JS_NUM {
+                        js_gc_mark_buf(st, int(v.n))
+                    } else if *k == "__bid" && v.kind == JS_NUM {
+                        js_gc_mark_blob(st, int(v.n))
+                    } else if *k == "__fid" && v.kind == JS_NUM {
+                        js_gc_mark_frame(st, int(v.n))
+                    } else if *k == "__res" && v.kind == JS_NUM {
+                        js_gc_mark_arr(st, int(v.n))
+                    } else if v.kind == JS_NUM && (*k == "__np" || *k == "__p" || *k == "__mod_oid" || *k == "__agg" || *k == "__peer" || *k == "__rs" || *k == "__ms_oid" || *k == "__sheet_oid" || *k == "__url_oid") {
+                        js_gc_mark_obj(st, int(v.n))
+                    } else if v.kind == JS_NUM && *k == "__pid" && ctor != "RTCPeerConnection" && ctor != "RTCDataChannel" && ctor != "RTCRtpSender" && ctor != "RTCRtpReceiver" && ctor != "RTCRtpTransceiver" {
+                        js_gc_mark_obj(st, int(v.n))
+                    }
+                    js_gc_mark_val(st, vm, v)
+                }
+            }
+        }
+        while st.wl_arr.len > 0 {
+            aid := st.wl_arr[st.wl_arr.len - 1]
+            st.wl_arr = st.wl_arr[0 : st.wl_arr.len - 1]
+            if aid < 0 || aid >= vm.arrs.len { -> }
+            a := &vm.arrs[aid]
+            for i in 0:a.items.len {
+                js_gc_mark_val(st, vm, &a.items[i])
+            }
+        }
+        while st.wl_env.len > 0 {
+            eid := st.wl_env[st.wl_env.len - 1]
+            st.wl_env = st.wl_env[0 : st.wl_env.len - 1]
+            if eid < 0 || eid >= vm.envs.len { -> }
+            e := &vm.envs[eid]
+            if e.parent >= 0 { js_gc_mark_env(st, e.parent) }
+            if e.with_obj >= 0 { js_gc_mark_obj(st, e.with_obj) }
+            for i in 0:e.vals.len {
+                js_gc_mark_val(st, vm, &e.vals[i])
+            }
+            for i in 0:e.live_env.len {
+                if e.live_env[i] >= 0 { js_gc_mark_env(st, e.live_env[i]) }
+            }
+        }
+        while st.wl_func.len > 0 {
+            fid := st.wl_func[st.wl_func.len - 1]
+            st.wl_func = st.wl_func[0 : st.wl_func.len - 1]
+            if fid < 0 || fid >= vm.funcs.len { -> }
+            f := &vm.funcs[fid]
+            js_gc_mark_env(st, f.env_id)
+            js_gc_mark_obj(st, f.proto_obj)
+            js_gc_mark_obj(st, f.static_obj)
+            js_gc_mark_obj(st, f.super_proto)
+            js_gc_mark_func(st, f.super_ctor)
+        }
+        while st.wl_frame.len > 0 {
+            fid := st.wl_frame[st.wl_frame.len - 1]
+            st.wl_frame = st.wl_frame[0 : st.wl_frame.len - 1]
+            if fid < 0 || fid >= vm.frames.len { -> }
+            fr := &vm.frames[fid]
+            js_gc_mark_func(st, fr.fn_id)
+            js_gc_mark_obj(st, fr.promise_id)
+            for i in 0:fr.env_stk.len { js_gc_mark_env(st, fr.env_stk[i]) }
+            for i in 0:fr.val_stk.len { js_gc_mark_val(st, vm, &fr.val_stk[i]) }
+            for i in 0:fr.iter_stk.len { js_gc_mark_val(st, vm, &fr.iter_stk[i]) }
+            for i in 0:fr.pend_stk.len { js_gc_mark_val(st, vm, &fr.pend_stk[i].val) }
+            js_gc_mark_val(st, vm, &fr.delegate_iter)
+            for i in 0:fr.req_vals.len { js_gc_mark_val(st, vm, &fr.req_vals[i]) }
+            for i in 0:fr.req_pids.len { js_gc_mark_obj(st, fr.req_pids[i]) }
+        }
+    }
+}
+
+fn js_gc_is_val_live(st &JsGcState, v &JsVal) bool {
+    if v.kind == JS_OBJ {
+        << v.id >= 0 && v.id < st.mark_obj.len && st.mark_obj[v.id]
+    }
+    if v.kind == JS_ARR {
+        << v.id >= 0 && v.id < st.mark_arr.len && st.mark_arr[v.id]
+    }
+    if v.kind == JS_FUNC {
+        << v.id >= 0 && v.id < st.mark_func.len && st.mark_func[v.id]
+    }
+    if v.kind == JS_TYPED_ARR {
+        << v.id >= 0 && v.id < st.mark_ta.len && st.mark_ta[v.id]
+    }
+    if v.kind == JS_REGEX {
+        << v.id >= 0 && v.id < st.mark_regex.len && st.mark_regex[v.id]
+    }
+    << true
+}
+
+pub fn js_gc_collect_with_root(vm $&JsVm, extra_root &JsVal) int {
+    if vm.gc_in_progress { << 0 }
+    vm.gc_in_progress = true
+    $st := js_gc_state_new(vm)
+
+    js_gc_mark_val($&st, vm, extra_root)
+    js_gc_mark_env($&st, vm.global_env)
+    js_gc_mark_obj($&st, vm.window_obj)
+    js_gc_mark_obj($&st, vm.doc_obj)
+    js_gc_mark_obj($&st, vm.loc_obj)
+    js_gc_mark_obj($&st, vm.hist_obj)
+    js_gc_mark_obj($&st, vm.ls_obj)
+
+    js_gc_mark_obj($&st, vm.arr_ctor_obj)
+    js_gc_mark_obj($&st, vm.arr_proto_obj)
+    js_gc_mark_obj($&st, vm.obj_ctor_obj)
+    js_gc_mark_obj($&st, vm.obj_proto_obj)
+    js_gc_mark_obj($&st, vm.err_proto_obj)
+    js_gc_mark_obj($&st, vm.str_proto_obj)
+    js_gc_mark_obj($&st, vm.fn_proto_obj)
+    js_gc_mark_obj($&st, vm.date_proto_obj)
+    js_gc_mark_obj($&st, vm.iter_proto_obj)
+    js_gc_mark_obj($&st, vm.type_err_proto)
+    js_gc_mark_obj($&st, vm.ref_err_proto)
+    js_gc_mark_obj($&st, vm.rng_err_proto)
+    js_gc_mark_obj($&st, vm.syn_err_proto)
+    js_gc_mark_obj($&st, vm.uri_err_proto)
+    js_gc_mark_obj($&st, vm.eval_err_proto)
+    js_gc_mark_obj($&st, vm.agg_err_proto)
+
+    js_gc_mark_val($&st, vm, &vm.sig_val)
+    js_gc_mark_val($&st, vm, &vm.new_target)
+    for i in 0:vm.hist_states.len { js_gc_mark_val($&st, vm, &vm.hist_states[i]) }
+
+    for i in 0:vm.dom_exp_oids.len { js_gc_mark_obj($&st, vm.dom_exp_oids[i]) }
+    for i in 0:vm.dom_ready_fns.len { js_gc_mark_func($&st, vm.dom_ready_fns[i]) }
+    for i in 0:vm.load_fns.len { js_gc_mark_func($&st, vm.load_fns[i]) }
+    for i in 0:vm.dom_ev_cbs.len { js_gc_mark_val($&st, vm, &vm.dom_ev_cbs[i]) }
+    for ni in 0:vm.dom.nodes.len {
+        for ei in 0:vm.dom.nodes[ni].ev_fns.len {
+            efid := vm.dom.nodes[ni].ev_fns[ei]
+            if efid >= 0 && efid < vm.funcs.len { js_gc_mark_func($&st, efid) }
+            if efid >= 0 && efid < vm.dom_ev_cbs.len { js_gc_mark_val($&st, vm, &vm.dom_ev_cbs[efid]) }
+        }
+    }
+    for i in 0:vm.node_iterators.len { js_gc_mark_obj($&st, vm.node_iterators[i]) }
+    for i in 0:vm.live_ranges.len { js_gc_mark_obj($&st, vm.live_ranges[i]) }
+
+    for i in 0:vm.timer_fns.len { js_gc_mark_val($&st, vm, &vm.timer_fns[i]) }
+    for i in 0:vm.timer_args.len {
+        for ai in 0:vm.timer_args[i].items.len {
+            js_gc_mark_val($&st, vm, &vm.timer_args[i].items[ai])
+        }
+    }
+    for i in 0:vm.raf_fns.len { js_gc_mark_val($&st, vm, &vm.raf_fns[i]) }
+    for i in vm.microtask_head:vm.microtasks.len {
+        mt := &vm.microtasks[i]
+        js_gc_mark_val($&st, vm, &mt.cb)
+        js_gc_mark_val($&st, vm, &mt.arg)
+        js_gc_mark_val($&st, vm, &mt.arg2)
+        if mt.kind == 1 || mt.kind == 2 { js_gc_mark_obj($&st, mt.np) }
+    }
+    for i in 0:vm.unhandled_rejs.len { js_gc_mark_obj($&st, vm.unhandled_rejs[i]) }
+
+    js_gc_mark_obj($&st, vm.cur_mod_export_oid)
+    for i in 0:vm.mod_exports.len { js_gc_mark_obj($&st, vm.mod_exports[i]) }
+    for i in 0:vm.mod_envs.len { js_gc_mark_env($&st, vm.mod_envs[i]) }
+    for i in 0:vm.mod_promises.len { js_gc_mark_obj($&st, vm.mod_promises[i]) }
+    for i in 0:vm.mod_meta_oids.len { js_gc_mark_obj($&st, vm.mod_meta_oids[i]) }
+    for i in 0:vm.mod_bind_envs.len { js_gc_mark_env($&st, vm.mod_bind_envs[i]) }
+
+    for i in 0:vm.mut_obs_oids.len { js_gc_mark_obj($&st, vm.mut_obs_oids[i]) }
+    for i in 0:vm.mut_obs_fns.len { js_gc_mark_val($&st, vm, &vm.mut_obs_fns[i]) }
+    for i in 0:vm.mut_obs.len {
+        js_gc_mark_obj($&st, vm.mut_obs[i].oid)
+        js_gc_mark_val($&st, vm, &vm.mut_obs[i].cb)
+        for ri in 0:vm.mut_obs[i].pending_recs.len {
+            js_gc_mark_obj($&st, vm.mut_obs[i].pending_recs[ri])
+        }
+    }
+    for i in 0:vm.inter_obs.len {
+        js_gc_mark_obj($&st, vm.inter_obs[i].oid)
+        js_gc_mark_val($&st, vm, &vm.inter_obs[i].cb)
+        for ri in 0:vm.inter_obs[i].pending_entries.len {
+            js_gc_mark_obj($&st, vm.inter_obs[i].pending_entries[ri])
+        }
+    }
+    for i in 0:vm.resize_obs.len {
+        js_gc_mark_obj($&st, vm.resize_obs[i].oid)
+        js_gc_mark_val($&st, vm, &vm.resize_obs[i].cb)
+    }
+
+    for i in 0:vm.async_fetches.len {
+        if !vm.async_fetches[i].done {
+            js_gc_mark_obj($&st, vm.async_fetches[i].promise_oid)
+            js_gc_mark_obj($&st, vm.async_fetches[i].xhr_oid)
+            js_gc_mark_obj($&st, vm.async_fetches[i].signal_oid)
+        }
+    }
+    for i in 0:vm.event_sources.len {
+        if !vm.event_sources[i].closed { js_gc_mark_obj($&st, vm.event_sources[i].js_oid) }
+    }
+    for i in 0:vm.websockets.len {
+        if !vm.websockets[i].closed { js_gc_mark_obj($&st, vm.websockets[i].js_oid) }
+    }
+    for i in 0:vm.media_streams.len { js_gc_mark_obj($&st, vm.media_streams[i].js_oid) }
+    for i in 0:vm.media_tracks.len { js_gc_mark_obj($&st, vm.media_tracks[i].js_oid) }
+    for i in 0:vm.rtc_peers.len {
+        js_gc_mark_obj($&st, vm.rtc_peers[i].js_oid)
+        for ci in 0:vm.rtc_peers[i].channels.len {
+            js_gc_mark_obj($&st, vm.rtc_peers[i].channels[ci].js_oid)
+        }
+        for ti in 0:vm.rtc_peers[i].transceivers.len {
+            js_gc_mark_obj($&st, vm.rtc_peers[i].transceivers[ti].js_oid)
+            js_gc_mark_obj($&st, vm.rtc_peers[i].transceivers[ti].sender_oid)
+            js_gc_mark_obj($&st, vm.rtc_peers[i].transceivers[ti].receiver_oid)
+        }
+    }
+    for i in 0:vm.frames.len {
+        if vm.frames[i].state != 3 { js_gc_mark_frame($&st, i) }
+    }
+
+    js_gc_drain($&st, vm)
+
+    // Ephemeron fixpoint for reachable WeakMaps
+    $prog := true
+    while prog {
+        prog = false
+        for wi in 0:st.live_wms.len {
+            oid := st.live_wms[wi]
+            kv := js_obj_get(vm, oid, &"__keys")
+            vv := js_obj_get(vm, oid, &"__vals")
+            if kv.kind == JS_ARR && vv.kind == JS_ARR && kv.id >= 0 && kv.id < vm.arrs.len && vv.id >= 0 && vv.id < vm.arrs.len {
+                ka := kv.id
+                va := vv.id
+                lim := hcore.aq_min_i(vm.arrs[ka].items.len, vm.arrs[va].items.len)
+                for ei in 0:lim {
+                    if js_gc_is_val_live(&st, &vm.arrs[ka].items[ei]) && !js_gc_is_val_live(&st, &vm.arrs[va].items[ei]) {
+                        js_gc_mark_val($&st, vm, &vm.arrs[va].items[ei])
+                        prog = true
+                    }
+                }
+            }
+        }
+        if prog { js_gc_drain($&st, vm) }
+    }
+
+    // Prune dead keys from WeakMap / WeakSet
+    for wi in 0:st.live_wms.len {
+        oid := st.live_wms[wi]
+        kv := js_obj_get(vm, oid, &"__keys")
+        vv := js_obj_get(vm, oid, &"__vals")
+        if kv.kind == JS_ARR && vv.kind == JS_ARR && kv.id >= 0 && kv.id < vm.arrs.len && vv.id >= 0 && vv.id < vm.arrs.len {
+            ka := kv.id
+            va := vv.id
+            lim := hcore.aq_min_i(vm.arrs[ka].items.len, vm.arrs[va].items.len)
+            $nk := []JsVal{}
+            $nv := []JsVal{}
+            for ei in 0:lim {
+                if js_gc_is_val_live(&st, &vm.arrs[ka].items[ei]) {
+                    nk.push(jv_clone(&vm.arrs[ka].items[ei]))
+                    nv.push(jv_clone(&vm.arrs[va].items[ei]))
+                }
+            }
+            vm.arrs[ka].items = nk
+            vm.arrs[va].items = nv
+        }
+    }
+    for si in 0:st.live_wss.len {
+        oid := st.live_wss[si]
+        kv := js_obj_get(vm, oid, &"__keys")
+        vv := js_obj_get(vm, oid, &"__vals")
+        if kv.kind == JS_ARR && kv.id >= 0 && kv.id < vm.arrs.len {
+            ka := kv.id
+            $nk := []JsVal{}
+            $nlen := 0
+            for ei in 0:vm.arrs[ka].items.len {
+                if js_gc_is_val_live(&st, &vm.arrs[ka].items[ei]) {
+                    nk.push(jv_clone(&vm.arrs[ka].items[ei]))
+                    nlen += 1
+                }
+            }
+            vm.arrs[ka].items = nk
+            v_aid := hcore.aq_sel_i(vv.kind == JS_ARR, vv.id, -1)
+            if v_aid >= 0 && v_aid < vm.arrs.len {
+                vm.arrs[v_aid].items = []JsVal{}
+                for _ in 0:nlen { vm.arrs[v_aid].items.push(jv_bool(true)) }
+            }
+        }
+    }
+
+    // Clear dead WeakRefs
+    for ri in 0:st.live_wrs.len {
+        oid := st.live_wrs[ri]
+        tv := js_obj_get(vm, oid, &"__target")
+        if tv.kind != JS_UNDEF && !js_gc_is_val_live(&st, &tv) {
+            js_obj_set(vm, oid, "__target", jv_undef())
+        }
+    }
+
+    // Trigger FinalizationRegistry callbacks for collected targets
+    for fi in 0:st.live_fregs.len {
+        oid := st.live_fregs[fi]
+        cb := js_obj_get(vm, oid, &"__cb")
+        ts := js_obj_get(vm, oid, &"__targets")
+        hs := js_obj_get(vm, oid, &"__held")
+        tks := js_obj_get(vm, oid, &"__tokens")
+        if ts.kind == JS_ARR && hs.kind == JS_ARR && tks.kind == JS_ARR &&
+           ts.id >= 0 && ts.id < vm.arrs.len && hs.id >= 0 && hs.id < vm.arrs.len && tks.id >= 0 && tks.id < vm.arrs.len {
+            ta := ts.id
+            ha := hs.id
+            ka := tks.id
+            lim := hcore.aq_min_i(vm.arrs[ta].items.len, hcore.aq_min_i(vm.arrs[ha].items.len, vm.arrs[ka].items.len))
+            $nt := []JsVal{}
+            $nh := []JsVal{}
+            $nk := []JsVal{}
+            for ei in 0:lim {
+                if js_gc_is_val_live(&st, &vm.arrs[ta].items[ei]) {
+                    nt.push(jv_clone(&vm.arrs[ta].items[ei]))
+                    nh.push(jv_clone(&vm.arrs[ha].items[ei]))
+                    nk.push(jv_clone(&vm.arrs[ka].items[ei]))
+                } else if js_is_callable_vm(vm, &cb) {
+                    js_enqueue_microtask(vm, JsMicrotask{
+                        kind: 4, np: 0, cb: jv_clone(&cb),
+                        arg: jv_clone(&vm.arrs[ha].items[ei]), arg2: jv_undef(),
+                        is_rej: false, is_fin: false
+                    })
+                }
+            }
+            vm.arrs[ta].items = nt
+            vm.arrs[ha].items = nh
+            vm.arrs[ka].items = nk
+        }
+    }
+
+    // Build double-free-safe already-free bitsets before sweep
+    $af_obj := []bool{}
+    af_obj.reserve(vm.objs.len)
+    for _ in 0:vm.objs.len { af_obj.push(false) }
+    for i in 0:vm.obj_free.len {
+        fi := vm.obj_free[i]
+        if fi >= 0 && fi < af_obj.len { af_obj[fi] = true }
+    }
+
+    $af_arr := []bool{}
+    af_arr.reserve(vm.arrs.len)
+    for _ in 0:vm.arrs.len { af_arr.push(false) }
+    for i in 0:vm.arr_free.len {
+        fi := vm.arr_free[i]
+        if fi >= 0 && fi < af_arr.len { af_arr[fi] = true }
+    }
+
+    $af_env := []bool{}
+    af_env.reserve(vm.envs.len)
+    for _ in 0:vm.envs.len { af_env.push(false) }
+    for i in 0:hcore.aq_min_i(vm.env_free_len, vm.env_free.len) {
+        fi := vm.env_free[i]
+        if fi >= 0 && fi < af_env.len { af_env[fi] = true }
+    }
+
+    $af_func := []bool{}
+    af_func.reserve(vm.funcs.len)
+    for _ in 0:vm.funcs.len { af_func.push(false) }
+    for i in 0:vm.func_free.len {
+        fi := vm.func_free[i]
+        if fi >= 0 && fi < af_func.len { af_func[fi] = true }
+    }
+
+    $af_frame := []bool{}
+    af_frame.reserve(vm.frames.len)
+    for _ in 0:vm.frames.len { af_frame.push(false) }
+    for i in 0:vm.frame_free.len {
+        fi := vm.frame_free[i]
+        if fi >= 0 && fi < af_frame.len { af_frame[fi] = true }
+    }
+
+    $af_buf := []bool{}
+    af_buf.reserve(vm.bufs.len)
+    for _ in 0:vm.bufs.len { af_buf.push(false) }
+    for i in 0:vm.buf_free.len {
+        fi := vm.buf_free[i]
+        if fi >= 0 && fi < af_buf.len { af_buf[fi] = true }
+    }
+
+    $af_ta := []bool{}
+    af_ta.reserve(vm.typed_arrs.len)
+    for _ in 0:vm.typed_arrs.len { af_ta.push(false) }
+    for i in 0:vm.ta_free.len {
+        fi := vm.ta_free[i]
+        if fi >= 0 && fi < af_ta.len { af_ta[fi] = true }
+    }
+
+    $af_proxy := []bool{}
+    af_proxy.reserve(vm.proxies.len)
+    for _ in 0:vm.proxies.len { af_proxy.push(false) }
+    for i in 0:vm.proxy_free.len {
+        fi := vm.proxy_free[i]
+        if fi >= 0 && fi < af_proxy.len { af_proxy[fi] = true }
+    }
+
+    $af_regex := []bool{}
+    af_regex.reserve(vm.regexes.len)
+    for _ in 0:vm.regexes.len { af_regex.push(false) }
+    for i in 0:vm.regex_free.len {
+        fi := vm.regex_free[i]
+        if fi >= 0 && fi < af_regex.len { af_regex[fi] = true }
+    }
+
+    $af_blob := []bool{}
+    af_blob.reserve(vm.blobs.len)
+    for _ in 0:vm.blobs.len { af_blob.push(false) }
+    for i in 0:vm.blob_free.len {
+        fi := vm.blob_free[i]
+        if fi >= 0 && fi < af_blob.len { af_blob[fi] = true }
+    }
+
+    $reclaimed := 0
+    $live_cnt := 0
+
+    for i in 0:vm.objs.len {
+        if st.mark_obj[i] {
+            live_cnt += 1
+        } else if !af_obj[i] {
+            vm.objs[i] = JsObj{
+                proto: -1, keys: []string{}, vals: []JsVal{}, pflags: []int{}, ht: []int{},
+                has_accessors: false, seal_level: 0, cs_nid: -1, proxy_id: -1
+            }
+            vm.obj_free.push(i)
+            reclaimed += 1
+        }
+    }
+    for i in 0:vm.arrs.len {
+        if st.mark_arr[i] {
+            live_cnt += 1
+        } else if !af_arr[i] {
+            vm.arrs[i].items = []JsVal{}
+            vm.arr_free.push(i)
+            reclaimed += 1
+        }
+    }
+    for i in 1:vm.envs.len {
+        if st.mark_env[i] {
+            live_cnt += 1
+        } else if !af_env[i] {
+            js_env_recycle(vm, i)
+            reclaimed += 1
+        }
+    }
+    for i in 0:vm.funcs.len {
+        if st.mark_func[i] {
+            live_cnt += 1
+        } else if !af_func[i] {
+            vm.funcs[i] = JsFunc{
+                name: "", ast_idx: -1, body_node: -1, env_id: -1,
+                params: []string{}, param_defaults: []int{}, proto_obj: -1,
+                is_async: false, is_arrow: false, is_gen: false,
+                super_proto: -1, super_ctor: -1, static_obj: -1,
+                field_specs: []string{}, field_inits: []int{}, class_id: 0,
+                meta_ready: false, is_strict: false, uses_args: false,
+                uses_new_target: false, uses_this: false, is_class_ctor: false, var_hoists: []string{}
+            }
+            vm.func_free.push(i)
+            reclaimed += 1
+        }
+    }
+    for i in 0:vm.frames.len {
+        if st.mark_frame[i] {
+            live_cnt += 1
+        } else if !af_frame[i] {
+            vm.frames[i] = JsFrame{
+                ast_idx: -1, fn_id: -1, is_async: false, is_gen: false,
+                ops: []JsGenOp{}, pc: 0, env_stk: []int{}, val_stk: []JsVal{},
+                try_stk: []JsTryRec{}, iter_stk: []JsVal{}, pend_stk: []JsPendRec{},
+                state: 3, promise_id: -1, has_delegate: false, delegate_iter: jv_undef(),
+                await_ret_mode: 0, delegate_mode: 0,
+                req_modes: []int{}, req_vals: []JsVal{}, req_pids: []int{}, req_busy: false
+            }
+            vm.frame_free.push(i)
+            reclaimed += 1
+        }
+    }
+    for i in 0:vm.bufs.len {
+        if st.mark_buf[i] {
+            live_cnt += 1
+        } else if !af_buf[i] {
+            vm.bufs[i].data = []u8{}
+            vm.buf_free.push(i)
+            reclaimed += 1
+        }
+    }
+    for i in 0:vm.typed_arrs.len {
+        if st.mark_ta[i] {
+            live_cnt += 1
+        } else if !af_ta[i] {
+            vm.typed_arrs[i] = JsTypedArr{kind: 0, buf_id: -1, ab_oid: -1, byte_offset: 0, length: 0, elem_size: 1}
+            vm.ta_free.push(i)
+            reclaimed += 1
+        }
+    }
+    for i in 0:vm.proxies.len {
+        if st.mark_proxy[i] {
+            live_cnt += 1
+        } else if !af_proxy[i] {
+            vm.proxies[i] = JsProxy{target: jv_undef(), handler: jv_undef(), revoked: true}
+            vm.proxy_free.push(i)
+            reclaimed += 1
+        }
+    }
+    for i in 0:vm.regexes.len {
+        if st.mark_regex[i] {
+            live_cnt += 1
+        } else if !af_regex[i] {
+            vm.regexes[i] = JsRegexObj{pattern: "", flags: "", last_index: 0, std_idx: -1}
+            vm.regex_free.push(i)
+            reclaimed += 1
+        }
+    }
+    for i in 0:vm.blobs.len {
+        if st.mark_blob[i] {
+            live_cnt += 1
+        } else if !af_blob[i] {
+            vm.blobs[i] = ""
+            if i < vm.blob_types.len { vm.blob_types[i] = "" }
+            vm.blob_free.push(i)
+            reclaimed += 1
+        }
+    }
+
+    vm.gc_collections += 1
+    vm.gc_reclaimed += reclaimed
+    vm.gc_allocs = 0
+    vm.gc_threshold = hcore.aq_clamp_i(live_cnt * 2, 4096, 65536)
+    vm.gc_in_progress = false
+    << reclaimed
+}
+
+pub fn js_gc_collect(vm $&JsVm) int {
+    empty_r := jv_undef()
+    << js_gc_collect_with_root(vm, &empty_r)
+}
+
+pub fn js_gc_maybe_root(vm $&JsVm, extra_root &JsVal) {
+    if vm.gc_allocs >= vm.gc_threshold && !vm.gc_in_progress && vm.depth == 0 && vm.eval_depth == 0 {
+        _ := js_gc_collect_with_root(vm, extra_root)
+    }
+}
+
+pub fn js_gc_maybe(vm $&JsVm) {
+    if vm.gc_allocs >= vm.gc_threshold && !vm.gc_in_progress && vm.depth == 0 && vm.eval_depth == 0 {
+        _ := js_gc_collect(vm)
+    }
+}
