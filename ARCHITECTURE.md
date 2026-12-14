@@ -34,7 +34,7 @@ Packages strictly depend downward with zero cycles and zero external sibling che
 - **Capabilities (`platform/caps.xu`)**: `platform_caps()` exposes OS identity (`PLAT_MACOS`, `PLAT_LINUX`, `PLAT_WINDOWS`, `PLAT_XUOS`), window control side, HiDPI support, Wasm AArch64 baseline JIT availability, keyboard modifier label (`platform_mod_label()` -> `Cmd` vs `Ctrl`), stack warming (`platform_warm_desktop_stack()`), and asset discovery (`platform_find_asset()` with `HORIZON_ASSETS`, executable-relative `assets/`, and OS system TTF fallbacks).
 - **Native Paths (`platform/paths.xu`)**: `platform_resolve_data_dir`, `platform_resolve_cache_dir`, and `platform_resolve_downloads_dir` map persistent state (bookmarks, history, prefs, session, downloads, `horizon_ls.txt`, `cookies.tsv`) to native OS directories (`~/Library/...` on macOS, XDG dirs on Linux, `%LOCALAPPDATA%` / `%APPDATA%` / `%USERPROFILE%\Downloads` on Windows, `/tmp` on XUOS), with runtime override via `--profile-dir` / `HORIZON_PROFILE_DIR`. All persistent browser and engine writes use `atomic_write_file`.
 - **Desktop & OS Backends**:
-  - `platform/desktop.xu`: `#window` + `#audio/stream` + SDL3 dynamic symbol lookup across macOS (`libSDL3.dylib`), multi-distro Linux (`libSDL3.so.0` / Debian/Fedora/Arch paths), and Windows (`SDL3.dll`).
+  - `platform/desktop.xu`: `#window` + `#audio/stream` pure-Xu OS desktop integration (macOS AppKit/Metal, Linux X11/Vulkan, Windows Win32/D3D12) with zero external SDL3 dependency.
   - `platform/cancel.xu`: Crash-safe `atomic_write_file` (`.tmp` write + atomic rename on hosted systems) and cancellation polling.
 
 ## 3. Networking, Security & Resilience (`net/`, `core/`, `js/`, `wasm/`)

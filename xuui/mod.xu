@@ -1,0 +1,806 @@
+@"github.com/xulang-org/horizon/xuui"
+
+hcore #"github.com/xulang-org/horizon/core"
+hplat #"github.com/xulang-org/horizon/platform"
+hdom #"github.com/xulang-org/horizon/dom"
+hjs #"github.com/xulang-org/horizon/js"
+hnet #"github.com/xulang-org/horizon/net"
+hengine #"github.com/xulang-org/horizon/engine"
+#strings
+#strconv
+#ui
+#ui/webview
+#ui/widgets
+
+// Official Horizon WebView backend adapter for Xu's `#ui/webview` and `#ui/widgets.Screen`.
+// Runs an in-process actor loop over `webview.BackendCommand` channels, keeps global
+// state out of `#ui`, bridges `window.__XU__.invoke`/`listen` to `window.horizon.postMessage`,
+// and renders straight sRGB RGBA8 frames into Screen's Canvas pipeline.
+
+const XU_BRIDGE_DOC_START = "window.__XU__=window.__XU__||{};(function(X){var P=new Map(),L=new Map(),seq=1;X._reply=function(id,ok,val){var p=P.get(id);if(!p)return;P.delete(id);if(ok)p.res(val);else p.rej(new Error(String(val||'native invoke failed')));};X._deliver=function(name,payload){var cb=L.get(String(name));if(typeof cb==='function'){try{cb(payload);}catch(e){console.log(String(e));}}};X.listen=function(name,cb){if(typeof cb!=='function')throw new TypeError('listener must be a function');var k=String(name);L.set(k,cb);return function(){if(L.get(k)===cb)L.delete(k);};};X.invoke=function(name,payload){var id=seq++;return new Promise(function(res,rej){P.set(id,{res:res,rej:rej});if(window.horizon&&typeof window.horizon.postMessage==='function'){window.horizon.postMessage('__xu_invoke',String(id)+'\\n'+String(name==null?'':name)+'\\n'+String(payload==null?'':payload));}else{P.delete(id);rej(new Error('horizon host bridge unavailable'));}});};window.invoke=X.invoke;window.listen=X.listen;window.__XU_EMIT__=X._deliver;})(window.__XU__);"
+
+pub struct HostConfig {
+    pub include_cjk_icons bool
+    pub profile_dir string
+    pub is_private bool
+    pub dark_mode bool
+    pub enable_js bool
+    pub enable_net bool
+    pub enable_host_bridge bool
+    pub user_agent string
+}
+
+pub fn default_config() HostConfig {
+    << HostConfig{
+        include_cjk_icons: true,
+        profile_dir: "",
+        is_private: false,
+        dark_mode: false,
+        enable_js: true,
+        enable_net: true,
+        enable_host_bridge: true,
+        user_agent: ""
+    }
+}
+
+pub struct Host {
+    pub backend webview.Backend
+}
+
+pub fn start() Host {
+    << start_with_config(default_config())
+}
+
+pub fn start_with_config(cfg HostConfig) Host {
+    cmd_ch := chan webview.BackendCommand{cap: 64}
+    xu horizon_host_loop(cmd_ch, cfg)
+    << Host{backend: webview.channel_backend("horizon", cmd_ch)}
+}
+
+pub fn (h &Host) backend_clone() webview.Backend {
+    << h.backend.clone()
+}
+
+pub fn (h &Host) close() int {
+    << h.backend.shutdown() >>> (err) {
+        _ := err
+        << 0
+    }
+}
+
+// Install Horizon as the default WebView backend on `screen`.
+pub fn install(screen $&widgets.Screen, host &Host) int {
+    b := host.backend.clone()
+    << screen.set_webview_backend(&b) >>>
+}
+
+// Start a Horizon host and attach it to `screen` in one call.
+pub fn attach_screen(screen $&widgets.Screen, cfg HostConfig) Host {
+    h := start_with_config(cfg)
+    _ := install(screen, &h) >>> (err) {
+        _ := err
+        << h
+    }
+    << h
+}
+
+struct HorizonSlot {
+    id int
+    open bool
+    wv hengine.WebView
+    raster_w int
+    raster_h int
+    frame_rev int
+    dirty bool
+    loaded bool
+    failed bool
+    invokes []webview.BackendInvoke
+    next_invoke_id int
+}
+
+fn hz_find_slot(slots &[]HorizonSlot, handle int) int {
+    for i in 0:slots.len {
+        if slots[i].open && slots[i].id == handle { << i }
+    }
+    << -1
+}
+
+fn hz_sync_focus(slot $&HorizonSlot) {
+    dom_foc := slot.wv.js_vm.dom.focus_nid
+    if dom_foc != slot.wv.focused_nid {
+        slot.wv.focused_nid = dom_foc
+        slot.wv.layout_dirty = true
+    }
+}
+
+fn hz_drain_slot_messages(slot $&HorizonSlot) {
+    wv_ref := $&slot.wv
+    msgs := wv_ref.drain_host_messages()
+    for i in 0:msgs.len {
+        m := &msgs[i]
+        if m.channel != "__xu_invoke" { -> }
+        nl1 := hcore.br_index_of(&m.payload, "\n", 0)
+        $req_id := 0
+        $name := ""
+        $payload := ""
+        if nl1 >= 0 {
+            id_s := m.payload[0:nl1]
+            req_id = hcore.aq_parse_int(&id_s)
+            rest := m.payload[nl1 + 1 : m.payload.len]
+            nl2 := hcore.br_index_of(&rest, "\n", 0)
+            if nl2 >= 0 {
+                name = rest[0:nl2]
+                payload = rest[nl2 + 1 : rest.len]
+            } else {
+                name = rest + ""
+            }
+        }
+        if req_id <= 0 {
+            req_id = slot.next_invoke_id
+            slot.next_invoke_id += 1
+        }
+        slot.invokes.push(webview.BackendInvoke{
+            id: req_id,
+            name: name,
+            payload: payload,
+            origin: m.origin + ""
+        })
+    }
+}
+
+fn hz_parse_mods(cmd &webview.BackendCommand) int {
+    if cmd.text1.len > 0 {
+        n := strconv.atoi(&cmd.text1) >>> (err) {
+            _ := err
+            << 0
+        }
+        << n
+    }
+    if cmd.flag { << ui.MOD_SHIFT }
+    << 0
+}
+
+fn hz_map_ui_mods(mods int) int {
+    $out := 0
+    if (mods & ui.MOD_SHIFT) != 0 { out = out | hcore.AQ_MOD_SHIFT }
+    if (mods & ui.MOD_CONTROL) != 0 { out = out | hcore.AQ_MOD_CTRL }
+    if (mods & ui.MOD_ALT) != 0 { out = out | hcore.AQ_MOD_ALT }
+    if (mods & ui.MOD_META) != 0 { out = out | hcore.AQ_MOD_CMD }
+    << out
+}
+
+fn hz_map_ui_key(key int, mods int) string {
+    if key == ui.KEY_ESCAPE { << "Escape" }
+    if key == ui.KEY_TAB { << "Tab" }
+    if key == ui.KEY_ENTER || key == 10 || key == 13 { << "Enter" }
+    if key == ui.KEY_BACKSPACE { << "Backspace" }
+    if key == ui.KEY_DELETE { << "Delete" }
+    if key == ui.KEY_LEFT { << "ArrowLeft" }
+    if key == ui.KEY_RIGHT { << "ArrowRight" }
+    if key == ui.KEY_UP { << "ArrowUp" }
+    if key == ui.KEY_DOWN { << "ArrowDown" }
+    if key == ui.KEY_HOME { << "Home" }
+    if key == ui.KEY_END { << "End" }
+    if key == ui.KEY_PAGE_UP { << "PageUp" }
+    if key == ui.KEY_PAGE_DOWN { << "PageDown" }
+    if key == 32 { << " " }
+    shift := (mods & ui.MOD_SHIFT) != 0
+    if key >= 65 && key <= 90 {
+        if shift { << string_from_byte(key) }
+        << string_from_byte(key + 32)
+    }
+    if key >= 33 && key <= 126 {
+        << string_from_byte(key)
+    }
+    << ""
+}
+
+fn hz_utf8_pop_last(s &string) string {
+    if s.len == 0 { << "" }
+    $cut := s.len - 1
+    while cut > 0 && (((*s)[cut] & 0xC0) == 0x80) {
+        cut -= 1
+    }
+    << (*s)[0:cut]
+}
+
+fn hz_is_form_input(wv &hengine.WebView, nid int) bool {
+    if nid < 0 || nid >= wv.js_vm.dom.nodes.len { << false }
+    tag := hcore.br_to_lower_ascii(&wv.js_vm.dom.nodes[nid].tag)
+    if tag == "textarea" { << true }
+    if tag == "input" {
+        ty := hcore.br_to_lower_ascii(&hdom.js_dom_get_attr(&wv.js_vm.dom, nid, "type"))
+        << ty != "checkbox" && ty != "radio" && ty != "button" && ty != "submit" && ty != "reset" && ty != "file"
+    }
+    << false
+}
+
+fn hz_edit_focused_text(wv $&hengine.WebView, insert_utf8 string, backspace bool) bool {
+    nid := wv.focused_nid
+    if nid < 0 || nid >= wv.js_vm.dom.nodes.len { << false }
+    if hz_is_form_input(wv, nid) {
+        tag := hcore.br_to_lower_ascii(&wv.js_vm.dom.nodes[nid].tag)
+        cur := hdom.js_dom_get_ctrl_value(&wv.js_vm.dom, nid)
+        $next := cur + ""
+        if backspace {
+            if cur.len == 0 { << false }
+            next = hz_utf8_pop_last(&cur)
+        } else if insert_utf8.len > 0 {
+            next = cur + insert_utf8
+        } else {
+            << false
+        }
+        if tag == "textarea" {
+            vm_p := $&wv.js_vm
+            hdom.js_dom_set_text($&vm_p.dom, nid, next + "")
+        }
+        hjs.js_dispatch_input($&wv.js_vm, nid, next)
+        _ := hjs.js_drain_timers_budget($&wv.js_vm, 16.0, 16)
+        hjs.js_tick_raf($&wv.js_vm, 2)
+        if wv.js_vm.dom.dirty {
+            wv.dom_html = hdom.js_dom_serialize(&wv.js_vm.dom)
+            wv.js_vm.dom.dirty = false
+        }
+        wv.layout_dirty = true
+        wv.layout()
+        << true
+    }
+    if insert_utf8.len > 0 && hdom.js_dom_is_editable(&wv.js_vm.dom, nid) {
+        $changed := false
+        $i := 0
+        // Feed UTF-8 sequence or ASCII keys for contenteditable nodes.
+        if hjs.js_edit_contenteditable_key($&wv.js_vm, nid, insert_utf8 + "") {
+            changed = true
+        }
+        if changed {
+            if wv.js_vm.dom.dirty {
+                wv.dom_html = hdom.js_dom_serialize(&wv.js_vm.dom)
+                wv.js_vm.dom.dirty = false
+            }
+            wv.layout_dirty = true
+            wv.layout()
+        }
+        << changed
+    }
+    << false
+}
+
+fn hz_map_cursor(aq_cur int, has_href bool) int {
+    if aq_cur == hcore.AQ_CUR_TEXT { << ui.CURSOR_TEXT }
+    if aq_cur == hcore.AQ_CUR_POINTER || has_href { << ui.CURSOR_HAND }
+    if aq_cur == hcore.AQ_CUR_CROSSHAIR { << ui.CURSOR_CROSSHAIR }
+    if aq_cur == hcore.AQ_CUR_EW_RESIZE { << ui.CURSOR_RESIZE_HORIZONTAL }
+    if aq_cur == hcore.AQ_CUR_NS_RESIZE { << ui.CURSOR_RESIZE_VERTICAL }
+    << ui.CURSOR_DEFAULT
+}
+
+fn hz_raster_to_rgba8(raster $&hplat.SwRaster, buf $&string) string {
+    sw := raster.width
+    sh := raster.height
+    if sw <= 0 || sh <= 0 { << "" }
+    need := sw * sh * 4
+    if buf.len != need {
+        sp := " "
+        *buf = strings.repeat(&sp, need)
+    }
+    src := raster.pix_ptr()
+    unsafe {
+        desc := buf as *raw u64
+        dp_base := usize(*desc)
+        $sp_u := src as usize
+        $dp_u := dp_base
+        end_sp := sp_u + usize(need)
+        while sp_u < end_sp {
+            px := *(sp_u as *raw u32)
+            // Horizon SwRaster stores 0xAARRGGBB; XUUI Draw expects little-endian RGBA8 (0xAABBGGRR).
+            *(dp_u as *raw u32) = u32(0xFF000000) | ((px & u32(0x00FF0000)) >> u32(16)) | (px & u32(0x0000FF00)) | ((px & u32(0x000000FF)) << u32(16))
+            sp_u += usize(4)
+            dp_u += usize(4)
+        }
+    }
+    << *buf + ""
+}
+
+fn hz_build_state(slot &HorizonSlot) webview.BackendState {
+    $st := webview.empty_state()
+    st.url = slot.wv.url + ""
+    st.title = slot.wv.title + ""
+    st.loading = false
+    st.loaded = slot.loaded
+    st.failed = slot.failed
+    $prog := 0.0
+    if slot.loaded { prog = 1.0 }
+    st.progress = prog
+    st.error_text = slot.wv.last_err + ""
+    st.can_go_back = slot.wv.can_go_back()
+    st.can_go_forward = slot.wv.can_go_forward()
+    fnid := slot.wv.focused_nid
+    if fnid >= 0 && fnid < slot.wv.js_vm.dom.nodes.len && (hz_is_form_input(&slot.wv, fnid) || hdom.js_dom_is_editable(&slot.wv.js_vm.dom, fnid)) {
+        st.ime_active = true
+        st.ime_value = hdom.js_dom_get_ctrl_value(&slot.wv.js_vm.dom, fnid)
+        for bi in 0:slot.wv.boxes.len {
+            bx := &slot.wv.boxes[bi]
+            if bx.dom_nid == fnid {
+                st.ime_x = bx.x
+                st.ime_y = bx.y - slot.wv.scroll_y
+                st.ime_w = bx.w
+                st.ime_h = bx.h
+                <-
+            }
+        }
+    }
+    << st
+}
+
+fn hz_inject_css_into(wv $&hengine.WebView, css string) bool {
+    if css.len == 0 { << false }
+    wv.add_user_style("*", css + "")
+    $parent := wv.js_vm.dom.head_id
+    if parent < 0 { parent = wv.js_vm.dom.body_id }
+    if parent < 0 { parent = wv.js_vm.dom.html_id }
+    if parent >= 0 {
+        st_id := hdom.js_dom_create_elem($&wv.js_vm.dom, "style")
+        tx_id := hdom.js_dom_create_text($&wv.js_vm.dom, css + "")
+        _ := hdom.js_dom_append_child($&wv.js_vm.dom, st_id, tx_id)
+        _ := hdom.js_dom_append_child($&wv.js_vm.dom, parent, st_id)
+        wv.js_vm.dom.dirty = true
+        wv.layout_dirty = true
+        wv.layout()
+    }
+    << true
+}
+
+fn hz_parse_zoom_factor(z_str &string) f64 {
+    << strconv.parse_float(z_str) >>> (err) {
+        _ := err
+        << 1.0
+    }
+}
+
+fn hz_run_command(slot $&HorizonSlot, line string) bool {
+    if line == "reload" {
+        wv_ref := $&slot.wv
+        _ := wv_ref.reload()
+        wv_ref.layout()
+        slot.loaded = wv_ref.status_code < 400
+        slot.failed = wv_ref.status_code >= 400
+        slot.dirty = true
+        << true
+    }
+    if line == "back" {
+        wv_ref := $&slot.wv
+        if wv_ref.go_back() {
+            wv_ref.layout()
+            slot.dirty = true
+            << true
+        }
+        << false
+    }
+    if line == "forward" {
+        wv_ref := $&slot.wv
+        if wv_ref.go_forward() {
+            wv_ref.layout()
+            slot.dirty = true
+            << true
+        }
+        << false
+    }
+    if line == "stop" || line == "clear_cache" {
+        if line == "clear_cache" {
+            hnet.br_http_cache_clear($&slot.wv.http_cache)
+        }
+        << true
+    }
+    if line == "clear_cookies" {
+        wv_ref := $&slot.wv
+        wv_ref.clear_cookies()
+        << true
+    }
+    if line == "recover" {
+        wv_ref := $&slot.wv
+        _ := wv_ref.recover()
+        slot.failed = false
+        slot.dirty = true
+        << true
+    }
+    if hcore.aq_starts_with(&line, "zoom\t") {
+        z_str := line[5:line.len]
+        f := hz_parse_zoom_factor(&z_str)
+        pct := int(f * 100.0 + 0.5)
+        wv_ref := $&slot.wv
+        wv_ref.set_zoom(pct)
+        wv_ref.layout()
+        slot.dirty = true
+        << true
+    }
+    if hcore.aq_starts_with(&line, "dark\t") {
+        dark := line == "dark\t1" || line == "dark\ttrue"
+        wv_ref := $&slot.wv
+        wv_ref.set_dark_mode(dark)
+        wv_ref.layout()
+        slot.dirty = true
+        << true
+    }
+    if hcore.aq_starts_with(&line, "bgcolor\t") {
+        hex := line[8:line.len]
+        if hex.len > 0 {
+            _ := hz_inject_css_into($&slot.wv, "html,body{background:" + hex + " !important;}")
+            slot.dirty = true
+        }
+        << true
+    }
+    if hcore.aq_starts_with(&line, "inject_css\t") {
+        css := line[11:line.len]
+        if hz_inject_css_into($&slot.wv, css) {
+            slot.dirty = true
+        }
+        << true
+    }
+    << false
+}
+
+fn hz_ensure_fonts(fonts $&hengine.EngineFonts, fonts_loaded $&bool, include_cjk bool) bool {
+    if *fonts_loaded { << true }
+    if !hengine.engine_fonts_load_into(fonts, include_cjk) { << false }
+    hengine.engine_fonts_bind_svg(fonts)
+    *fonts_loaded = true
+    << true
+}
+
+fn horizon_host_loop(cmd_ch chan webview.BackendCommand, cfg HostConfig) {
+    $fonts := hengine.engine_fonts_empty() >>> (err) {
+        _ := err
+        <<
+    }
+    $fonts_loaded := false
+    $slots := []HorizonSlot{}
+    $rasters := []hplat.SwRaster{}
+    $rgba_bufs := []string{}
+    $next_handle := 1
+
+    while true {
+        cmd := <-cmd_ch
+        if cmd.op == webview.OP_SHUTDOWN {
+            for i in 0:slots.len {
+                if slots[i].open {
+                    wv_c := $&slots[i].wv
+                    wv_c.close()
+                    slots[i].open = false
+                }
+            }
+            cmd.reply <- webview.ok_reply(0)
+            <-
+        }
+        if cmd.op == webview.OP_CREATE {
+            $ecfg := hengine.engine_config_default()
+            if cmd.cfg.width >= 64 { ecfg.viewport_w = cmd.cfg.width }
+            if cmd.cfg.height >= 64 { ecfg.viewport_h = cmd.cfg.height }
+            if cmd.cfg.dpr >= 1 && cmd.cfg.dpr <= 2 { ecfg.dpr = cmd.cfg.dpr }
+            ecfg.dark_mode = cmd.cfg.dark_mode || cfg.dark_mode
+            ecfg.enable_js = cmd.cfg.enable_js && cfg.enable_js
+            ecfg.enable_net = cmd.cfg.enable_net && cfg.enable_net
+            ecfg.enable_host_bridge = cfg.enable_host_bridge
+            ecfg.is_private = cfg.is_private
+            if cmd.cfg.user_agent.len > 0 { ecfg.user_agent = cmd.cfg.user_agent + "" }
+            else if cfg.user_agent.len > 0 { ecfg.user_agent = cfg.user_agent + "" }
+
+            has_hb := ecfg.enable_host_bridge
+            rw := hcore.aq_max_i(64, ecfg.viewport_w) * ecfg.dpr
+            rh := hcore.aq_max_i(64, ecfg.viewport_h) * ecfg.dpr
+            $wv := hengine.webview_new(ecfg)
+            if has_hb {
+                wv.add_user_script("*", XU_BRIDGE_DOC_START, hengine.ENG_RUN_DOC_START)
+            }
+            hid := next_handle
+            next_handle += 1
+            slots.push(HorizonSlot{
+                id: hid,
+                open: true,
+                wv: wv,
+                raster_w: rw,
+                raster_h: rh,
+                frame_rev: 0,
+                dirty: true,
+                loaded: false,
+                failed: false,
+                invokes: []webview.BackendInvoke{},
+                next_invoke_id: 1
+            })
+            rasters.push(hplat.sw_raster_new(rw, rh))
+            rgba_bufs.push("")
+            cmd.reply <- webview.ok_reply(hid)
+            ->
+        }
+        si := hz_find_slot(&slots, cmd.handle)
+        if si < 0 {
+            if cmd.op == webview.OP_DESTROY {
+                cmd.reply <- webview.ok_reply(0)
+            } else {
+                cmd.reply <- webview.err_reply("horizon: unknown or closed webview handle")
+            }
+            ->
+        }
+        $slot := $&slots[si]
+
+        if cmd.op == webview.OP_DESTROY {
+            wv_ref := $&slot.wv
+            wv_ref.close()
+            slot.open = false
+            slot.invokes = []webview.BackendInvoke{}
+            rgba_bufs[si] = ""
+            cmd.reply <- webview.ok_reply(0)
+            ->
+        }
+        if cmd.op == webview.OP_LOAD_HTML {
+            $base_u := webview.app_scheme_url()
+            if cmd.text1.len > 0 { base_u = cmd.text1 + "" }
+            _ := hz_ensure_fonts($&fonts, $&fonts_loaded, cfg.include_cjk_icons)
+            slot.invokes = []webview.BackendInvoke{}
+            wv_ref := $&slot.wv
+            wv_ref.load_html(base_u, &cmd.text2)
+            _ := wv_ref.tick(1)
+            wv_ref.layout()
+            hz_sync_focus(slot)
+            hz_drain_slot_messages(slot)
+            slot.loaded = true
+            slot.failed = false
+            slot.dirty = true
+            cmd.reply <- webview.ok_reply(0)
+            ->
+        }
+        if cmd.op == webview.OP_LOAD_URL {
+            _ := hz_ensure_fonts($&fonts, $&fonts_loaded, cfg.include_cjk_icons)
+            slot.invokes = []webview.BackendInvoke{}
+            wv_ref := $&slot.wv
+            ok := wv_ref.navigate(cmd.text1 + "")
+            _ := wv_ref.tick(1)
+            wv_ref.layout()
+            err_s_raw := wv_ref.last_err + ""
+            hz_sync_focus(slot)
+            hz_drain_slot_messages(slot)
+            slot.loaded = ok
+            slot.failed = !ok
+            slot.dirty = true
+            if !ok {
+                $err_s := err_s_raw
+                if err_s.len == 0 { err_s = "horizon: navigation failed" }
+                cmd.reply <- webview.err_reply(err_s)
+            } else {
+                cmd.reply <- webview.ok_reply(0)
+            }
+            ->
+        }
+        if cmd.op == webview.OP_COMMAND {
+            changed := hz_run_command(slot, cmd.text1 + "")
+            hz_drain_slot_messages(slot)
+            cmd.reply <- webview.ok_reply(hcore.aq_sel_i(changed, 1, 0))
+            ->
+        }
+        if cmd.op == webview.OP_REGISTER_ROUTE {
+            wv_ref := $&slot.wv
+            wv_ref.register_route(cmd.text1 + "", cmd.text2 + "", cmd.text3 + "")
+            cmd.reply <- webview.ok_reply(0)
+            ->
+        }
+        if cmd.op == webview.OP_EVAL_JS {
+            wv_ref := $&slot.wv
+            out := wv_ref.eval_js(&cmd.text1)
+            _ := wv_ref.tick(1)
+            wv_ref.layout()
+            hz_sync_focus(slot)
+            hz_drain_slot_messages(slot)
+            slot.dirty = true
+            $rep := webview.ok_reply(0)
+            rep.text = out
+            cmd.reply <- rep
+            ->
+        }
+        if cmd.op == webview.OP_EMIT {
+            name_q := hengine.eng_js_quote(&cmd.text1)
+            val_q := hengine.eng_js_quote(&cmd.text2)
+            js_code := "if(window.__XU__&&window.__XU__._deliver){window.__XU__._deliver(\"" + name_q + "\",\"" + val_q + "\");}"
+            wv_ref := $&slot.wv
+            _ := wv_ref.eval_js(&js_code)
+            _ := wv_ref.tick(1)
+            wv_ref.layout()
+            hz_drain_slot_messages(slot)
+            slot.dirty = true
+            cmd.reply <- webview.ok_reply(0)
+            ->
+        }
+        if cmd.op == webview.OP_DRAIN_INVOKES {
+            hz_drain_slot_messages(slot)
+            $rep := webview.ok_reply(slot.invokes.len)
+            rep.invokes = webview.clone_invokes(&slot.invokes)
+            slot.invokes = []webview.BackendInvoke{}
+            cmd.reply <- rep
+            ->
+        }
+        if cmd.op == webview.OP_REPLY_INVOKE {
+            val_q := hengine.eng_js_quote(&cmd.text1)
+            ok_s := hcore.aq_sel_s(cmd.flag, "true", "false")
+            js_code := "if(window.__XU__&&window.__XU__._reply){window.__XU__._reply(" + str(cmd.a) + "," + ok_s + ",\"" + val_q + "\");}"
+            wv_ref := $&slot.wv
+            _ := wv_ref.eval_js(&js_code)
+            _ := wv_ref.tick(1)
+            wv_ref.layout()
+            hz_drain_slot_messages(slot)
+            slot.dirty = true
+            cmd.reply <- webview.ok_reply(0)
+            ->
+        }
+        if cmd.op == webview.OP_RESIZE {
+            nw := hcore.aq_max_i(64, cmd.a)
+            nh := hcore.aq_max_i(64, cmd.b)
+            ndpr := hcore.aq_clamp_i(cmd.c, 1, 2)
+            wv_ref := $&slot.wv
+            if nw != wv_ref.cfg.viewport_w || nh != wv_ref.cfg.viewport_h || ndpr != wv_ref.cfg.dpr {
+                wv_ref.resize(nw, nh, ndpr)
+                wv_ref.layout()
+                slot.dirty = true
+            }
+            cmd.reply <- webview.ok_reply(0)
+            ->
+        }
+        if cmd.op == webview.OP_SET_DARK_MODE {
+            wv_ref := $&slot.wv
+            wv_ref.set_dark_mode(cmd.flag)
+            wv_ref.layout()
+            slot.dirty = true
+            cmd.reply <- webview.ok_reply(0)
+            ->
+        }
+        if cmd.op == webview.OP_SET_ZOOM {
+            wv_ref := $&slot.wv
+            wv_ref.set_zoom(cmd.a)
+            wv_ref.layout()
+            slot.dirty = true
+            cmd.reply <- webview.ok_reply(0)
+            ->
+        }
+        if cmd.op == webview.OP_SEND_MOUSE {
+            ui_mods := hz_parse_mods(&cmd)
+            hz_mods := hz_map_ui_mods(ui_mods)
+            wv_ref := $&slot.wv
+            res := wv_ref.send_mouse(cmd.a, cmd.b, cmd.c, cmd.d, hz_mods)
+            _ := wv_ref.tick(1)
+            wv_ref.layout()
+            dirty_layout := wv_ref.layout_dirty
+            hz_drain_slot_messages(slot)
+            if res || dirty_layout { slot.dirty = true }
+            cmd.reply <- webview.ok_reply(hcore.aq_sel_i(res, 1, 0))
+            ->
+        }
+        if cmd.op == webview.OP_SEND_WHEEL {
+            wv_ref := $&slot.wv
+            res := wv_ref.send_wheel(cmd.a, cmd.b, cmd.c, cmd.d)
+            if res { slot.dirty = true }
+            cmd.reply <- webview.ok_reply(hcore.aq_sel_i(res, 1, 0))
+            ->
+        }
+        if cmd.op == webview.OP_SEND_KEY {
+            kname := hz_map_ui_key(cmd.a, cmd.b)
+            hz_mods := hz_map_ui_mods(cmd.b)
+            $res := false
+            if kname.len > 0 {
+                wv_ref := $&slot.wv
+                if cmd.flag {
+                    res = wv_ref.send_key(kname, hz_mods)
+                    if (cmd.b & (ui.MOD_CONTROL | ui.MOD_ALT | ui.MOD_META)) == 0 {
+                        if cmd.a == ui.KEY_BACKSPACE {
+                            if hz_edit_focused_text(wv_ref, "", true) { res = true }
+                        } else if cmd.a == 32 || (cmd.a >= 33 && cmd.a <= 126) {
+                            if hz_edit_focused_text(wv_ref, kname, false) { res = true }
+                        }
+                    }
+                } else {
+                    res = wv_ref.send_key_up(kname, hz_mods)
+                }
+            }
+            wv_ref2 := $&slot.wv
+            _ := wv_ref2.tick(1)
+            wv_ref2.layout()
+            hz_drain_slot_messages(slot)
+            if res { slot.dirty = true }
+            cmd.reply <- webview.ok_reply(hcore.aq_sel_i(res, 1, 0))
+            ->
+        }
+        if cmd.op == webview.OP_SEND_TEXT {
+            wv_ref := $&slot.wv
+            res := hz_edit_focused_text(wv_ref, cmd.text1 + "", false)
+            _ := wv_ref.tick(1)
+            hz_drain_slot_messages(slot)
+            if res { slot.dirty = true }
+            cmd.reply <- webview.ok_reply(hcore.aq_sel_i(res, 1, 0))
+            ->
+        }
+        if cmd.op == webview.OP_SEND_TOUCH {
+            wv_ref := $&slot.wv
+            res := wv_ref.send_touch(cmd.a, cmd.b, cmd.c, cmd.d)
+            _ := wv_ref.tick(1)
+            wv_ref.layout()
+            hz_drain_slot_messages(slot)
+            if res { slot.dirty = true }
+            cmd.reply <- webview.ok_reply(hcore.aq_sel_i(res, 1, 0))
+            ->
+        }
+        if cmd.op == webview.OP_TICK {
+            wv_ref := $&slot.wv
+            t_changed := wv_ref.tick(cmd.a)
+            has_anim := wv_ref.motions.len > 0
+            hz_sync_focus(slot)
+            hz_drain_slot_messages(slot)
+            if t_changed || has_anim { slot.dirty = true }
+            cmd.reply <- webview.ok_reply(hcore.aq_sel_i(t_changed || has_anim, 1, 0))
+            ->
+        }
+        if cmd.op == webview.OP_RENDER_RGBA {
+            rw_log := hcore.aq_max_i(64, cmd.a)
+            rh_log := hcore.aq_max_i(64, cmd.b)
+            ndpr := hcore.aq_clamp_i(cmd.c, 1, 2)
+            wv_ref := $&slot.wv
+            if rw_log != wv_ref.cfg.viewport_w || rh_log != wv_ref.cfg.viewport_h || ndpr != wv_ref.cfg.dpr {
+                wv_ref.resize(rw_log, rh_log, ndpr)
+                wv_ref.layout()
+                slot.dirty = true
+            }
+            pw := rw_log * ndpr
+            ph := rh_log * ndpr
+            if !slot.dirty && slot.frame_rev > 0 && slot.raster_w == pw && slot.raster_h == ph {
+                $rep_idle := webview.ok_reply(0)
+                rep_idle.frame = webview.BackendFrame{
+                    width: pw,
+                    height: ph,
+                    stride: pw * 4,
+                    rgba: "",
+                    changed: false,
+                    revision: slot.frame_rev
+                }
+                cmd.reply <- rep_idle
+                ->
+            }
+            _ := hz_ensure_fonts($&fonts, $&fonts_loaded, cfg.include_cjk_icons)
+            if slot.raster_w != pw || slot.raster_h != ph {
+                rasters[si] = hplat.sw_raster_new(pw, ph)
+                slot.raster_w = pw
+                slot.raster_h = ph
+                rgba_bufs[si] = ""
+            }
+            wv_render := $&slot.wv
+            if fonts_loaded {
+                _ := wv_render.sync_webfonts($&fonts.fstack)
+            }
+            wv_render.render_to_raster($&rasters[si], &fonts.fstack, $&fonts.fatlas, &fonts.mfstack, $&fonts.matlas)
+            rgba_bytes := hz_raster_to_rgba8($&rasters[si], $&rgba_bufs[si])
+            slot.frame_rev += 1
+            slot.dirty = false
+            $rep_f := webview.ok_reply(1)
+            rep_f.frame = webview.BackendFrame{
+                width: pw,
+                height: ph,
+                stride: pw * 4,
+                rgba: rgba_bytes,
+                changed: true,
+                revision: slot.frame_rev
+            }
+            cmd.reply <- rep_f
+            ->
+        }
+        if cmd.op == webview.OP_STATE {
+            st := hz_build_state(slot)
+            $rep_s := webview.ok_reply(0)
+            rep_s.state = st
+            cmd.reply <- rep_s
+            ->
+        }
+        if cmd.op == webview.OP_CURSOR {
+            wv_ref := $&slot.wv
+            wv_ref.layout()
+            res := hengine.eng_hit_test_display_list(&wv_ref.boxes, &wv_ref.bars, &wv_ref.imgs, &wv_ref.lines, &wv_ref.motion_frames, wv_ref.scroll_y, cmd.a, cmd.b + wv_ref.scroll_y, false)
+            cur := hz_map_cursor(res.cursor_kind, res.href.len > 0)
+            cmd.reply <- webview.ok_reply(cur)
+            ->
+        }
+        cmd.reply <- webview.err_reply("horizon: unsupported backend opcode")
+    }
+}

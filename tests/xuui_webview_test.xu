@@ -1,0 +1,252 @@
+@main
+
+#ui
+#ui/webview
+#ui/widgets
+hxuui #"github.com/xulang-org/horizon/xuui"
+
+fn check(cond bool, label string) int {
+    if !cond {
+        println("FAIL: " + label)
+        << 1
+    }
+    << 0
+}
+
+fn test_doc() string {
+    << "<!doctype html><html><head><meta charset='utf-8'><title>Horizon XUUI Test</title>" +
+       "<style>html,body{margin:0;padding:0;background:#ff2040;color:#ffffff;}</style></head><body>" +
+       "<input id='name' value='hi' style='display:block;width:240px;height:40px;'>" +
+       "<a href='#next'>Next</a>" +
+       "<div id='out'>init</div>" +
+       "<div id='note'>none</div>" +
+       "<script>" +
+       "window.__XU__.listen('notice', function(p){ document.getElementById('note').textContent = 'got:' + p; });" +
+       "window.__XU__.invoke('echo', 'hello').then(function(v){ document.getElementById('out').textContent = v; });" +
+       "</script></body></html>"
+}
+
+fn run_suite() int {
+    $fails := 0
+
+    $cfg := hxuui.default_config()
+    cfg.include_cjk_icons = false
+    cfg.enable_net = false
+    host := hxuui.start_with_config(cfg)
+
+    $screen := widgets.hostless_screen(800.0, 600.0) >>> (err) {
+        println("FAIL hostless_screen: " + err.msg())
+        _ := host.close()
+        << 1
+    }
+    _ := hxuui.install($&screen, &host) >>> (err) {
+        println("FAIL install: " + err.msg())
+        _ := host.close()
+        << 1
+    }
+    fails += check(screen.webview_backend_name() == "horizon", "backend name is horizon")
+
+    wid := screen.webview() >>> (err) {
+        println("FAIL screen.webview(): " + err.msg())
+        _ := host.close()
+        << 1
+    }
+    fails += check(screen.webview_is_embedded(wid), "webview is embedded")
+    _ := screen.place(wid, 16.0, 16.0, 322.0, 204.0) >>> (err) {
+        println("FAIL place: " + err.msg())
+        _ := host.close()
+        << 1
+    }
+    _ := screen.webview_register_route(wid, "xu://app/style.css", "text/css", "body{color:#fff;}") >>> (err) {
+        println("FAIL register_route: " + err.msg())
+        _ := host.close()
+        << 1
+    }
+    _ := screen.load_web_html(wid, test_doc()) >>> (err) {
+        println("FAIL load_web_html: " + err.msg())
+        _ := host.close()
+        << 1
+    }
+
+    st := screen.webview_state(wid) >>> (err) {
+        println("FAIL state: " + err.msg())
+        _ := host.close()
+        << 1
+    }
+    fails += check(st.loaded && !st.failed && st.title == "Horizon XUUI Test", "loaded title matches")
+
+    // 1. Verify window.__XU__.invoke Promise bridge
+    invokes := screen.webview_drain_invokes(wid) >>> (err) {
+        println("FAIL drain_invokes: " + err.msg())
+        _ := host.close()
+        << 1
+    }
+    fails += check(invokes.len == 1 && invokes[0].name == "echo" && invokes[0].payload == "hello", "invoke captured")
+    if invokes.len > 0 {
+        _ := screen.webview_reply_invoke(wid, invokes[0].id, true, "world") >>> (err) {
+            println("FAIL reply_invoke: " + err.msg())
+            _ := host.close()
+            << 1
+        }
+    }
+    out_txt := screen.webview_eval(wid, "document.getElementById('out').textContent") >>> (err) {
+        println("FAIL eval out: " + err.msg())
+        _ := host.close()
+        << 1
+    }
+    fails += check(out_txt == "world", "Promise resolved to 'world', got: " + out_txt)
+
+    // 2. Verify window.__XU__.listen + emit
+    _ := screen.webview_emit(wid, "notice", "ping") >>> (err) {
+        println("FAIL emit: " + err.msg())
+        _ := host.close()
+        << 1
+    }
+    note_txt := screen.webview_eval(wid, "document.getElementById('note').textContent") >>> (err) {
+        println("FAIL eval note: " + err.msg())
+        _ := host.close()
+        << 1
+    }
+    fails += check(note_txt == "got:ping", "listener updated DOM: " + note_txt)
+
+    // 3. Verify straight RGBA8 rendering, color byte order (not BGRA), and idle cache hit
+    wv := screen.webview_open(wid) >>> (err) {
+        println("FAIL webview_open: " + err.msg())
+        _ := host.close()
+        << 1
+    }
+    f1 := wv.render_rgba(320, 200, 1) >>> (err) {
+        println("FAIL render_rgba 1: " + err.msg())
+        _ := host.close()
+        << 1
+    }
+    fails += check(f1.width == 320 && f1.height == 200 && f1.rgba.len == 320 * 200 * 4 && f1.changed, "render_rgba first frame")
+    px_off := (190 * 320 + 310) * 4
+    if f1.rgba.len >= px_off + 4 {
+        r0 := f1.rgba[px_off] & 255
+        g0 := f1.rgba[px_off + 1] & 255
+        b0 := f1.rgba[px_off + 2] & 255
+        a0 := f1.rgba[px_off + 3] & 255
+        fails += check(r0 > 240 && g0 < 48 && b0 < 80 && a0 == 255, "RGBA8 red pixel order ok")
+    }
+    f2 := wv.render_rgba(320, 200, 1) >>> (err) {
+        println("FAIL render_rgba 2: " + err.msg())
+        _ := host.close()
+        << 1
+    }
+    fails += check(!f2.changed && f2.rgba.len == 0 && f2.revision == f1.revision, "idle cache hit skips unchanged frame")
+
+    // 4. Verify commands + pointer/wheel/key/text input
+    _ := screen.webview_command(wid, "zoom\t1.25") >>> (err) {
+        println("FAIL zoom cmd: " + err.msg())
+        _ := host.close()
+        << 1
+    }
+    _ := screen.webview_command(wid, "dark\t1") >>> (err) {
+        println("FAIL dark cmd: " + err.msg())
+        _ := host.close()
+        << 1
+    }
+    _ := screen.webview_command(wid, "reload") >>> (err) {
+        println("FAIL reload cmd: " + err.msg())
+        _ := host.close()
+        << 1
+    }
+    down := ui.InputEvent{
+        kind: ui.EV_POINTER_DOWN,
+        window_id: 1,
+        canvas_id: 1,
+        generation: 1,
+        x: 50.0,
+        y: 35.0,
+        dx: 0.0,
+        dy: 0.0,
+        button: ui.BUTTON_LEFT,
+        buttons: 1,
+        modifiers: 0,
+        key: 0,
+        scan: 0,
+        repeat: 0,
+        click_count: 1,
+        time_ns: 1000
+    }
+    _ := screen.handle_input(&down) >>> (err) {
+        println("FAIL focus pointer down: " + err.msg())
+        _ := host.close()
+        << 1
+    }
+    up := ui.InputEvent{
+        kind: ui.EV_POINTER_UP,
+        window_id: 1,
+        canvas_id: 1,
+        generation: 1,
+        x: 50.0,
+        y: 35.0,
+        dx: 0.0,
+        dy: 0.0,
+        button: ui.BUTTON_LEFT,
+        buttons: 0,
+        modifiers: 0,
+        key: 0,
+        scan: 0,
+        repeat: 0,
+        click_count: 1,
+        time_ns: 1200
+    }
+    _ := screen.handle_input(&up) >>> (err) {
+        println("FAIL focus pointer up: " + err.msg())
+        _ := host.close()
+        << 1
+    }
+    ime_st := screen.webview_state(wid) >>> (err) {
+        println("FAIL ime state: " + err.msg())
+        _ := host.close()
+        << 1
+    }
+    fails += check(ime_st.ime_active, "focused input activates IME geometry")
+    _ := wv.send_text("!") >>> (err) {
+        println("FAIL send_text: " + err.msg())
+        _ := host.close()
+        << 1
+    }
+    val_after := screen.webview_eval(wid, "document.getElementById('name').value") >>> (err) {
+        println("FAIL eval name value: " + err.msg())
+        _ := host.close()
+        << 1
+    }
+    fails += check(val_after == "hi!", "send_text updated input value: " + val_after)
+    _ := wv.send_wheel(40, 40, 0, 12) >>> (err) {
+        println("FAIL send_wheel: " + err.msg())
+        _ := host.close()
+        << 1
+    }
+    _ := wv.send_key(ui.KEY_DOWN, 0, true) >>> (err) {
+        println("FAIL send_key: " + err.msg())
+        _ := host.close()
+        << 1
+    }
+    xdf := screen.export_xdf() >>> (err) {
+        println("FAIL screen.export_xdf(): " + err.msg())
+        _ := host.close()
+        << 1
+    }
+    fails += check(xdf.len > 0, "screen.export_xdf() succeeds with Horizon WebView")
+
+    _ := screen.close_webview(wid) >>> (err) {
+        println("FAIL close_webview: " + err.msg())
+        _ := host.close()
+        << 1
+    }
+    screen.dispose()
+    _ := host.close()
+
+    if fails == 0 {
+        println("PASS: xuui_webview_test")
+    }
+    << fails
+}
+
+fn main() int {
+    if run_suite() != 0 { << 1 }
+    << 0
+}
