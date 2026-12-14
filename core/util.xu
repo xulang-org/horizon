@@ -189,12 +189,42 @@ fn br_css_parse_angle_deg(tok &string) f64 {
     << v
 }
 
+fn br_cbrt(x f64) f64 {
+    if x < 0.0 { << -math.pow_f64(-x, 1.0 / 3.0) }
+    << math.pow_f64(x, 1.0 / 3.0)
+}
+
+fn br_srgb_to_lin(c int) f64 {
+    x := f64(aq_clamp_i(c, 0, 255)) / 255.0
+    if x <= 0.04045 { << x / 12.92 }
+    << math.pow_f64((x + 0.055) / 1.055, 2.4)
+}
+
 fn br_lin_to_srgb(c f64) int {
     x := math.max(0.0, math.min(1.0, c))
     $s := 0.0
     if x <= 0.0031308 { s = 12.92 * x }
     else { s = 1.055 * math.pow_f64(x, 1.0 / 2.4) - 0.055 }
     << aq_clamp_i(int(s * 255.0 + 0.5), 0, 255)
+}
+
+fn br_xyz_d50_to_d65(vx f64, vy f64, vz f64, ox $&f64, oy $&f64, oz $&f64) {
+    *ox =  0.9554734527042182 * vx - 0.023098536874261423 * vy + 0.0632593086610217 * vz
+    *oy = -0.028369706963208136 * vx + 1.0099954580058226 * vy + 0.021041398966943008 * vz
+    *oz =  0.012314001688319899 * vx - 0.020507696433477912 * vy + 1.3303659366080753 * vz
+}
+
+fn br_xyz_d65_to_d50(vx f64, vy f64, vz f64, ox $&f64, oy $&f64, oz $&f64) {
+    *ox =  1.0479298208405488 * vx + 0.022946793341019088 * vy - 0.05019222954313557 * vz
+    *oy =  0.029627815688159344 * vx + 0.990434484573249 * vy - 0.01707382502938514 * vz
+    *oz = -0.009243058152591178 * vx + 0.015055144896577895 * vy + 0.7518742899580008 * vz
+}
+
+fn br_xyz_d65_to_srgb(vx f64, vy f64, vz f64) int {
+    r_lin :=  3.2409699419045213 * vx - 1.5373831775700935 * vy - 0.4986107602930033 * vz
+    g_lin := -0.9692436362808798 * vx + 1.8759675015077206 * vy + 0.04155505740717561 * vz
+    b_lin :=  0.05563007969699361 * vx - 0.20397695888897657 * vy + 1.0569715142428786 * vz
+    << (br_lin_to_srgb(r_lin) << 16) | (br_lin_to_srgb(g_lin) << 8) | br_lin_to_srgb(b_lin)
 }
 
 fn br_css_oklab_to_rgb(lum f64, a f64, b f64) int {
@@ -210,9 +240,198 @@ fn br_css_oklab_to_rgb(lum f64, a f64, b f64) int {
     << (br_lin_to_srgb(r_lin) << 16) | (br_lin_to_srgb(g_lin) << 8) | br_lin_to_srgb(b_lin)
 }
 
+fn br_rgb_to_oklab(rgb int, out_l $&f64, out_a $&f64, out_b $&f64) {
+    lr := br_srgb_to_lin((rgb >> 16) & 255)
+    lg := br_srgb_to_lin((rgb >> 8) & 255)
+    lb := br_srgb_to_lin(rgb & 255)
+    l := br_cbrt(0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb)
+    m := br_cbrt(0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb)
+    s := br_cbrt(0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb)
+    *out_l = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s
+    *out_a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s
+    *out_b = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+}
+
 fn br_css_oklch_to_rgb(lum f64, chr_v f64, h_deg f64) int {
     rad := h_deg * 0.017453292519943295
     << br_css_oklab_to_rgb(lum, chr_v * math.cos(rad), chr_v * math.sin(rad))
+}
+
+fn br_css_lab_to_rgb(l_val f64, a_val f64, b_val f64) int {
+    fy := (l_val + 16.0) / 116.0
+    fx := a_val / 500.0 + fy
+    fz := fy - b_val / 200.0
+    kappa := 24389.0 / 27.0
+    eps := 216.0 / 24389.0
+    fx3 := fx * fx * fx
+    fz3 := fz * fz * fz
+    xr := aq_sel_f(fx3 > eps, fx3, (116.0 * fx - 16.0) / kappa)
+    yr := aq_sel_f(l_val > kappa * eps, fy * fy * fy, l_val / kappa)
+    zr := aq_sel_f(fz3 > eps, fz3, (116.0 * fz - 16.0) / kappa)
+    x50 := xr * (0.3457 / 0.3585)
+    y50 := yr * 1.0
+    z50 := zr * ((1.0 - 0.3457 - 0.3585) / 0.3585)
+    $xd := 0.0
+    $yd := 0.0
+    $zd := 0.0
+    br_xyz_d50_to_d65(x50, y50, z50, $&xd, $&yd, $&zd)
+    << br_xyz_d65_to_srgb(xd, yd, zd)
+}
+
+fn br_rgb_to_lab(rgb int, out_l $&f64, out_a $&f64, out_b $&f64) {
+    lr := br_srgb_to_lin((rgb >> 16) & 255)
+    lg := br_srgb_to_lin((rgb >> 8) & 255)
+    lb := br_srgb_to_lin(rgb & 255)
+    xd := 0.4123907992659595 * lr + 0.357584339383878 * lg + 0.1804807884018343 * lb
+    yd := 0.21263900587151036 * lr + 0.715168678767756 * lg + 0.07219231536073371 * lb
+    zd := 0.01933081871559185 * lr + 0.11919477979462599 * lg + 0.9505321522496607 * lb
+    $x50 := 0.0
+    $y50 := 0.0
+    $z50 := 0.0
+    br_xyz_d65_to_d50(xd, yd, zd, $&x50, $&y50, $&z50)
+    xn := x50 / (0.3457 / 0.3585)
+    yn := y50
+    zn := z50 / ((1.0 - 0.3457 - 0.3585) / 0.3585)
+    kappa := 24389.0 / 27.0
+    eps := 216.0 / 24389.0
+    fx := aq_sel_f(xn > eps, br_cbrt(xn), (kappa * xn + 16.0) / 116.0)
+    fy := aq_sel_f(yn > eps, br_cbrt(yn), (kappa * yn + 16.0) / 116.0)
+    fz := aq_sel_f(zn > eps, br_cbrt(zn), (kappa * zn + 16.0) / 116.0)
+    *out_l = 116.0 * fy - 16.0
+    *out_a = 500.0 * (fx - fy)
+    *out_b = 200.0 * (fy - fz)
+}
+
+fn br_css_lch_to_rgb(l_val f64, c_val f64, h_deg f64) int {
+    rad := h_deg * 0.017453292519943295
+    << br_css_lab_to_rgb(l_val, c_val * math.cos(rad), c_val * math.sin(rad))
+}
+
+fn br_rgb_to_hsl(rgb int, out_h $&f64, out_s $&f64, out_l $&f64) {
+    r := f64((rgb >> 16) & 255) / 255.0
+    g := f64((rgb >> 8) & 255) / 255.0
+    b := f64(rgb & 255) / 255.0
+    mx := math.max(r, math.max(g, b))
+    mn := math.min(r, math.min(g, b))
+    l := (mx + mn) * 0.5
+    d := mx - mn
+    $h := 0.0
+    $s := 0.0
+    if d > 1.0e-9 {
+        denom := 1.0 - math.abs(2.0 * l - 1.0)
+        if denom > 1.0e-9 { s = d / denom }
+        if mx == r { h = ((g - b) / d) }
+        else if mx == g { h = ((b - r) / d) + 2.0 }
+        else { h = ((r - g) / d) + 4.0 }
+        h = h * 60.0
+        while h < 0.0 { h += 360.0 }
+        while h >= 360.0 { h -= 360.0 }
+    }
+    *out_h = h
+    *out_s = s * 100.0
+    *out_l = l * 100.0
+}
+
+fn br_css_hwb_to_rgb(h_deg f64, w_pct f64, b_pct f64) int {
+    w := math.max(0.0, math.min(1.0, w_pct / 100.0))
+    b := math.max(0.0, math.min(1.0, b_pct / 100.0))
+    wb := w + b
+    if wb >= 1.0 && wb > 0.0 {
+        g := aq_clamp_i(int((w / wb) * 255.0 + 0.5), 0, 255)
+        << (g << 16) | (g << 8) | g
+    }
+    hue := br_css_hsl_to_rgb(h_deg, 100.0, 50.0)
+    scale := 1.0 - wb
+    hr := f64((hue >> 16) & 255) / 255.0
+    hg := f64((hue >> 8) & 255) / 255.0
+    hb := f64(hue & 255) / 255.0
+    ri := aq_clamp_i(int((hr * scale + w) * 255.0 + 0.5), 0, 255)
+    gi := aq_clamp_i(int((hg * scale + w) * 255.0 + 0.5), 0, 255)
+    bi := aq_clamp_i(int((hb * scale + w) * 255.0 + 0.5), 0, 255)
+    << (ri << 16) | (gi << 8) | bi
+}
+
+fn br_srgb_transfer_inv(c f64) f64 {
+    if c < 0.0 {
+        ax := -c
+        if ax <= 0.04045 { << -ax / 12.92 }
+        << -math.pow_f64((ax + 0.055) / 1.055, 2.4)
+    }
+    if c <= 0.04045 { << c / 12.92 }
+    << math.pow_f64((c + 0.055) / 1.055, 2.4)
+}
+
+fn br_css_color_func_to_rgb(sp &string, c0 f64, c1 f64, c2 f64, out_rgb $&int) bool {
+    if *sp == "srgb" {
+        ri := aq_clamp_i(int(math.max(0.0, math.min(1.0, c0)) * 255.0 + 0.5), 0, 255)
+        gi := aq_clamp_i(int(math.max(0.0, math.min(1.0, c1)) * 255.0 + 0.5), 0, 255)
+        bi := aq_clamp_i(int(math.max(0.0, math.min(1.0, c2)) * 255.0 + 0.5), 0, 255)
+        *out_rgb = (ri << 16) | (gi << 8) | bi
+        << true
+    }
+    if *sp == "srgb-linear" {
+        *out_rgb = (br_lin_to_srgb(c0) << 16) | (br_lin_to_srgb(c1) << 8) | br_lin_to_srgb(c2)
+        << true
+    }
+    if *sp == "display-p3" {
+        lr := br_srgb_transfer_inv(c0)
+        lg := br_srgb_transfer_inv(c1)
+        lb := br_srgb_transfer_inv(c2)
+        vx := 0.4865709486482162 * lr + 0.26566769316909306 * lg + 0.1982172852343625 * lb
+        vy := 0.2289745640697488 * lr + 0.6917385218365064 * lg + 0.079286914093745 * lb
+        vz := 0.04511338185890264 * lg + 1.043944368900976 * lb
+        *out_rgb = br_xyz_d65_to_srgb(vx, vy, vz)
+        << true
+    }
+    if *sp == "a98-rgb" {
+        lr := math.pow_f64(math.max(0.0, c0), 563.0 / 256.0)
+        lg := math.pow_f64(math.max(0.0, c1), 563.0 / 256.0)
+        lb := math.pow_f64(math.max(0.0, c2), 563.0 / 256.0)
+        vx := 0.5766690429101305 * lr + 0.1855582379065463 * lg + 0.1882286462349947 * lb
+        vy := 0.29734497525053605 * lr + 0.6273635662554661 * lg + 0.07529145849399788 * lb
+        vz := 0.02703136138641234 * lr + 0.07068885253582723 * lg + 0.9913375368376388 * lb
+        *out_rgb = br_xyz_d65_to_srgb(vx, vy, vz)
+        << true
+    }
+    if *sp == "rec2020" {
+        a2 := 1.09929682680944
+        b2 := 0.018053968510807
+        lin_r := aq_sel_f(c0 < b2 * 4.5, c0 / 4.5, math.pow_f64((math.max(0.0, c0) + a2 - 1.0) / a2, 1.0 / 0.45))
+        lin_g := aq_sel_f(c1 < b2 * 4.5, c1 / 4.5, math.pow_f64((math.max(0.0, c1) + a2 - 1.0) / a2, 1.0 / 0.45))
+        lin_b := aq_sel_f(c2 < b2 * 4.5, c2 / 4.5, math.pow_f64((math.max(0.0, c2) + a2 - 1.0) / a2, 1.0 / 0.45))
+        vx := 0.6369580483012914 * lin_r + 0.14461690358620832 * lin_g + 0.1688809751641721 * lin_b
+        vy := 0.2627002120112671 * lin_r + 0.6779980715188708 * lin_g + 0.05930171646986196 * lin_b
+        vz := 0.028072693049087428 * lin_g + 1.060985057710791 * lin_b
+        *out_rgb = br_xyz_d65_to_srgb(vx, vy, vz)
+        << true
+    }
+    if *sp == "prophoto-rgb" {
+        lr := aq_sel_f(c0 <= 16.0 / 512.0, c0 / 16.0, math.pow_f64(math.max(0.0, c0), 1.8))
+        lg := aq_sel_f(c1 <= 16.0 / 512.0, c1 / 16.0, math.pow_f64(math.max(0.0, c1), 1.8))
+        lb := aq_sel_f(c2 <= 16.0 / 512.0, c2 / 16.0, math.pow_f64(math.max(0.0, c2), 1.8))
+        x50 := 0.7977604896723027 * lr + 0.13518583717574031 * lg + 0.0313493495815248 * lb
+        y50 := 0.2880711282292934 * lr + 0.7118432178101014 * lg + 0.00008565396060525902 * lb
+        z50 := 0.8251046025104601 * lb
+        $xd := 0.0
+        $yd := 0.0
+        $zd := 0.0
+        br_xyz_d50_to_d65(x50, y50, z50, $&xd, $&yd, $&zd)
+        *out_rgb = br_xyz_d65_to_srgb(xd, yd, zd)
+        << true
+    }
+    if *sp == "xyz" || *sp == "xyz-d65" {
+        *out_rgb = br_xyz_d65_to_srgb(c0, c1, c2)
+        << true
+    }
+    if *sp == "xyz-d50" {
+        $xd := 0.0
+        $yd := 0.0
+        $zd := 0.0
+        br_xyz_d50_to_d65(c0, c1, c2, $&xd, $&yd, $&zd)
+        *out_rgb = br_xyz_d65_to_srgb(xd, yd, zd)
+        << true
+    }
+    << false
 }
 
 fn br_css_hsl_to_rgb(h_deg f64, s_pct f64, l_pct f64) int {
@@ -298,140 +517,19 @@ pub fn br_parse_css_color_bg(raw &string, bg_rgb int, out_rgb $&int) bool {
         low = strings.trim_space(&sub_i)
     }
     if low.len == 0 || low == "transparent" || low == "none" || low == "inherit" || low == "initial" || low == "currentcolor" { << false }
-    if aq_starts_with(&low, "light-dark(") && aq_ends_with(&low, ")") && low.len > 12 {
-        inner := low[11 : low.len - 1]
-        parts := br_css_split_top_level_commas(&inner)
-        if parts.len >= 2 {
-            bg_lum := ((bg_rgb >> 16) & 255) * 299 + ((bg_rgb >> 8) & 255) * 587 + (bg_rgb & 255) * 114
-            picked := strings.trim_space(&aq_sel_s(bg_lum < 128000, parts[1], parts[0]))
-            << br_parse_css_color_bg(&picked, bg_rgb, out_rgb)
-        }
-        << false
+    $rgb0 := 0
+    $a0 := 255
+    if br_parse_css_rgba_core(&low, bg_rgb, $&rgb0, $&a0) {
+        if a0 <= 4 { << false }
+        if a0 >= 253 { *out_rgb = rgb0 }
+        else { *out_rgb = br_blend_rgb_alpha(rgb0, bg_rgb, f64(a0) / 255.0) }
+        << true
     }
-    if (low[0] & 255) == 35 {
-        if low.len == 7 || low.len == 9 {
-            r1 := br_hex_nibble(low[1] & 255)
-            r0 := br_hex_nibble(low[2] & 255)
-            g1 := br_hex_nibble(low[3] & 255)
-            g0 := br_hex_nibble(low[4] & 255)
-            b1 := br_hex_nibble(low[5] & 255)
-            b0 := br_hex_nibble(low[6] & 255)
-            if r1 >= 0 && r0 >= 0 && g1 >= 0 && g0 >= 0 && b1 >= 0 && b0 >= 0 {
-                rgb0 := ((r1 * 16 + r0) << 16) | ((g1 * 16 + g0) << 8) | (b1 * 16 + b0)
-                if low.len == 9 {
-                    a1 := br_hex_nibble(low[7] & 255)
-                    a0 := br_hex_nibble(low[8] & 255)
-                    if a1 >= 0 && a0 >= 0 {
-                        ai := a1 * 16 + a0
-                        if ai < 6 { << false }
-                        *out_rgb = br_blend_rgb_alpha(rgb0, bg_rgb, f64(ai) / 255.0)
-                        << true
-                    }
-                }
-                *out_rgb = rgb0
-                << true
-            }
-        } else if low.len == 4 || low.len == 5 {
-            r := br_hex_nibble(low[1] & 255)
-            g := br_hex_nibble(low[2] & 255)
-            b := br_hex_nibble(low[3] & 255)
-            if r >= 0 && g >= 0 && b >= 0 {
-                rgb0 := ((r * 17) << 16) | ((g * 17) << 8) | (b * 17)
-                if low.len == 5 {
-                    a := br_hex_nibble(low[4] & 255)
-                    if a <= 0 { << false }
-                    *out_rgb = br_blend_rgb_alpha(rgb0, bg_rgb, f64(a * 17) / 255.0)
-                    << true
-                }
-                *out_rgb = rgb0
-                << true
-            }
-        }
-    }
-    if (aq_starts_with(&low, "rgb(") || aq_starts_with(&low, "rgba(")) && aq_ends_with(&low, ")") {
-        lp := br_index_of(&low, "(", 0)
-        inner := low[lp + 1 : low.len - 1]
-        args := br_css_split_func_args(&inner)
-        if args.len >= 3 {
-            $alpha := 1.0
-            if args.len >= 4 {
-                af := br_css_parse_f64(&args[3])
-                if aq_ends_with(&args[3], "%") {
-                    if af < 2.0 { << false }
-                    alpha = af / 100.0
-                } else {
-                    if af < 0.02 { << false }
-                    alpha = af
-                }
-            }
-            $rv := br_css_parse_f64(&args[0])
-            $gv := br_css_parse_f64(&args[1])
-            $bv := br_css_parse_f64(&args[2])
-            if aq_ends_with(&args[0], "%") { rv = rv * 2.55 }
-            if aq_ends_with(&args[1], "%") { gv = gv * 2.55 }
-            if aq_ends_with(&args[2], "%") { bv = bv * 2.55 }
-            ri := aq_clamp_i(int(rv + 0.5), 0, 255)
-            gi := aq_clamp_i(int(gv + 0.5), 0, 255)
-            bi := aq_clamp_i(int(bv + 0.5), 0, 255)
-            rgb0 := (ri << 16) | (gi << 8) | bi
-            *out_rgb = br_blend_rgb_alpha(rgb0, bg_rgb, alpha)
-            << true
-        }
-    }
-    if (aq_starts_with(&low, "hsl(") || aq_starts_with(&low, "hsla(")) && aq_ends_with(&low, ")") {
-        lp := br_index_of(&low, "(", 0)
-        inner := low[lp + 1 : low.len - 1]
-        args := br_css_split_func_args(&inner)
-        if args.len >= 3 {
-            $alpha := 1.0
-            if args.len >= 4 {
-                af := br_css_parse_f64(&args[3])
-                if aq_ends_with(&args[3], "%") {
-                    if af < 2.0 { << false }
-                    alpha = af / 100.0
-                } else {
-                    if af < 0.02 { << false }
-                    alpha = af
-                }
-            }
-            hv := br_css_parse_angle_deg(&args[0])
-            sv := br_css_parse_f64(&args[1])
-            lv := br_css_parse_f64(&args[2])
-            rgb0 := br_css_hsl_to_rgb(hv, sv, lv)
-            *out_rgb = br_blend_rgb_alpha(rgb0, bg_rgb, alpha)
-            << true
-        }
-    }
-    if (aq_starts_with(&low, "oklab(") || aq_starts_with(&low, "oklch(")) && aq_ends_with(&low, ")") {
-        is_lch := aq_starts_with(&low, "oklch(")
-        inner := low[6 : low.len - 1]
-        args := br_css_split_func_args(&inner)
-        if args.len >= 3 {
-            $alpha := 1.0
-            if args.len >= 4 {
-                af := br_css_parse_f64(&args[3])
-                if aq_ends_with(&args[3], "%") { alpha = af / 100.0 } else { alpha = af }
-                if alpha < 0.02 { << false }
-            }
-            $lv := br_css_parse_f64(&args[0])
-            if aq_ends_with(&args[0], "%") { lv = lv / 100.0 }
-            $rgb0 := 0
-            if is_lch {
-                $cv := br_css_parse_f64(&args[1])
-                if aq_ends_with(&args[1], "%") { cv = cv * 0.4 / 100.0 }
-                hv := br_css_parse_angle_deg(&args[2])
-                rgb0 = br_css_oklch_to_rgb(lv, cv, hv)
-            } else {
-                $av := br_css_parse_f64(&args[1])
-                $bv := br_css_parse_f64(&args[2])
-                if aq_ends_with(&args[1], "%") { av = av * 0.4 / 100.0 }
-                if aq_ends_with(&args[2], "%") { bv = bv * 0.4 / 100.0 }
-                rgb0 = br_css_oklab_to_rgb(lv, av, bv)
-            }
-            *out_rgb = br_blend_rgb_alpha(rgb0, bg_rgb, alpha)
-            << true
-        }
-    }
+    << false
+}
+
+fn br_parse_css_named_rgb(low_in &string, out_rgb $&int) bool {
+    low := low_in + ""
     if low == "white" { *out_rgb = 0xFFFFFF
         << true }
     if low == "snow" { *out_rgb = 0xFFFAFA
@@ -716,16 +814,6 @@ pub fn br_parse_css_color_bg(raw &string, bg_rgb int, out_rgb $&int) bool {
         << true }
     if low == "dimgray" || low == "dimgrey" { *out_rgb = 0x696969
         << true }
-    if aq_starts_with(&low, "color-mix(") && aq_ends_with(&low, ")") {
-        $cm_rgb := 0
-        $cm_a := 255
-        if br_parse_color_mix_rgba(&low, bg_rgb, $&cm_rgb, $&cm_a) {
-            if cm_a <= 3 { << false }
-            if cm_a >= 253 { *out_rgb = cm_rgb }
-            else { *out_rgb = br_blend_rgb_alpha(cm_rgb, bg_rgb, f64(cm_a) / 255.0) }
-            << true
-        }
-    }
     << false
 }
 
@@ -806,6 +894,487 @@ pub fn br_css_split_top_level_ws(s &string) []string {
     << out
 }
 
+struct BrRelChanParser {
+    s string
+    pos int
+    names []string
+    vals []f64
+    ok bool
+}
+
+fn (p $&BrRelChanParser) skip_ws() {
+    while p.pos < p.s.len {
+        ch := p.s[p.pos] & 255
+        if ch != 32 && ch != 9 && ch != 10 && ch != 13 { <- }
+        p.pos += 1
+    }
+}
+
+fn (p $&BrRelChanParser) parse_factor(depth int) f64 {
+    p.skip_ws()
+    if !p.ok || p.pos >= p.s.len || depth > 12 {
+        p.ok = false
+        << 0.0
+    }
+    c := p.s[p.pos] & 255
+    if c == 40 {
+        p.pos += 1
+        v := p.parse_expr(depth + 1)
+        p.skip_ws()
+        if p.pos < p.s.len && (p.s[p.pos] & 255) == 41 { p.pos += 1 }
+        else { p.ok = false }
+        << v
+    }
+    $sign := 1.0
+    if c == 45 {
+        sign = -1.0
+        p.pos += 1
+        p.skip_ws()
+    } else if c == 43 {
+        p.pos += 1
+        p.skip_ws()
+    }
+    if p.pos < p.s.len && (p.s[p.pos] & 255) == 40 {
+        p.pos += 1
+        v := p.parse_expr(depth + 1)
+        p.skip_ws()
+        if p.pos < p.s.len && (p.s[p.pos] & 255) == 41 { p.pos += 1 }
+        else { p.ok = false }
+        << sign * v
+    }
+    s0 := p.pos
+    while p.pos < p.s.len {
+        ch := p.s[p.pos] & 255
+        if (ch >= 48 && ch <= 57) || ch == 46 || (ch >= 97 && ch <= 122) || (ch >= 65 && ch <= 90) || ch == 37 {
+            p.pos += 1
+        } else { <- }
+    }
+    if p.pos == s0 {
+        p.ok = false
+        << 0.0
+    }
+    tok := br_to_lower_ascii(&p.s[s0:p.pos])
+    if tok == "calc" && p.pos < p.s.len && (p.s[p.pos] & 255) == 40 {
+        p.pos += 1
+        v := p.parse_expr(depth + 1)
+        p.skip_ws()
+        if p.pos < p.s.len && (p.s[p.pos] & 255) == 41 { p.pos += 1 }
+        else { p.ok = false }
+        << sign * v
+    }
+    if tok == "none" { << 0.0 }
+    for ni in 0:p.names.len {
+        if p.names[ni] == tok { << sign * p.vals[ni] }
+    }
+    if aq_ends_with(&tok, "deg") && tok.len > 3 { << sign * br_css_parse_f64(&tok[0 : tok.len - 3]) }
+    if aq_ends_with(&tok, "turn") && tok.len > 4 { << sign * br_css_parse_f64(&tok[0 : tok.len - 4]) * 360.0 }
+    if aq_ends_with(&tok, "grad") && tok.len > 4 { << sign * br_css_parse_f64(&tok[0 : tok.len - 4]) * 0.9 }
+    if aq_ends_with(&tok, "rad") && tok.len > 3 { << sign * br_css_parse_f64(&tok[0 : tok.len - 3]) * 57.29577951308232 }
+    if aq_ends_with(&tok, "%") && tok.len > 1 { << sign * br_css_parse_f64(&tok[0 : tok.len - 1]) }
+    << sign * br_css_parse_f64(&tok)
+}
+
+fn (p $&BrRelChanParser) parse_term(depth int) f64 {
+    $lhs := p.parse_factor(depth)
+    while p.ok {
+        p.skip_ws()
+        if p.pos >= p.s.len { <- }
+        op := p.s[p.pos] & 255
+        if op == 42 {
+            p.pos += 1
+            lhs = lhs * p.parse_factor(depth)
+        } else if op == 47 {
+            p.pos += 1
+            rhs := p.parse_factor(depth)
+            if math.abs(rhs) < 1.0e-12 {
+                p.ok = false
+                << 0.0
+            }
+            lhs = lhs / rhs
+        } else { <- }
+    }
+    << lhs
+}
+
+fn (p $&BrRelChanParser) parse_expr(depth int) f64 {
+    $lhs := p.parse_term(depth)
+    while p.ok {
+        p.skip_ws()
+        if p.pos >= p.s.len { <- }
+        op := p.s[p.pos] & 255
+        if op == 43 {
+            p.pos += 1
+            lhs = lhs + p.parse_term(depth)
+        } else if op == 45 {
+            p.pos += 1
+            lhs = lhs - p.parse_term(depth)
+        } else { <- }
+    }
+    << lhs
+}
+
+fn br_eval_rel_chan_tok(tok &string, names &[]string, vals &[]f64, scale_pct f64, out_v $&f64) bool {
+    t := strings.trim_space(tok)
+    low := br_to_lower_ascii(&t)
+    if low.len == 0 { << false }
+    if !aq_starts_with(&low, "calc(") && scale_pct > 0.0 && aq_ends_with(&low, "%") && low.len > 1 {
+        *out_v = br_css_parse_f64(&low[0 : low.len - 1]) * scale_pct / 100.0
+        << true
+    }
+    $n_cp := []string{}
+    for si in 0:names.len { n_cp.push(names[si] + "") }
+    $v_cp := []f64{}
+    for vi in 0:vals.len { v_cp.push(vals[vi]) }
+    $rp := BrRelChanParser{s: low, pos: 0, names: n_cp, vals: v_cp, ok: true}
+    v := rp.parse_expr(0)
+    rp.skip_ws()
+    if !rp.ok || rp.pos < rp.s.len || math.is_nan(v) { << false }
+    *out_v = v
+    << true
+}
+
+fn br_split_space_or_slash_exprs(s &string, out_toks $&[]string, out_slash $&int) {
+    *out_slash = -1
+    $start := -1
+    $pd := 0
+    for i in 0:s.len {
+        c := (*s)[i] & 255
+        is_ws := c == 32 || c == 9 || c == 10 || c == 13
+        if c == 40 {
+            if start < 0 { start = i }
+            pd += 1
+        } else if c == 41 {
+            if pd > 0 { pd -= 1 }
+        } else if pd == 0 && (is_ws || c == 47 || c == 44) {
+            if start >= 0 {
+                out_toks.push((*s)[start:i])
+                start = -1
+            }
+            if c == 47 && *out_slash < 0 { *out_slash = out_toks.len }
+        } else {
+            if start < 0 { start = i }
+        }
+    }
+    if start >= 0 { out_toks.push((*s)[start:s.len]) }
+}
+
+fn br_parse_relative_color_rgba(fn_nm &string, inner &string, bg_rgb int, out_rgb $&int, out_alpha $&int) bool {
+    tr := strings.trim_space(inner)
+    if tr.len < 6 || !aq_starts_with(&tr, "from ") { << false }
+    $p := 5
+    while p < tr.len && ((tr[p] & 255) == 32 || (tr[p] & 255) == 9) { p += 1 }
+    if p >= tr.len { << false }
+    orig_start := p
+    $pd := 0
+    while p < tr.len {
+        c := tr[p] & 255
+        if c == 40 { pd += 1 }
+        else if c == 41 && pd > 0 { pd -= 1 }
+        else if pd == 0 && (c == 32 || c == 9) { <- }
+        p += 1
+    }
+    orig_tok := tr[orig_start:p]
+    $orig_rgb := 0
+    $orig_a := 255
+    if !br_parse_css_rgba_core(&orig_tok, bg_rgb, $&orig_rgb, $&orig_a) { << false }
+    orig_af := f64(orig_a) / 255.0
+    rest := strings.trim_space(&tr[p:tr.len])
+    $toks := []string{}
+    $slash_pos := -1
+    br_split_space_or_slash_exprs(&rest, $&toks, $&slash_pos)
+    $ch_end := aq_sel_i(slash_pos >= 0, slash_pos, toks.len)
+    if ch_end < 3 { << false }
+    $cnames := []string{}
+    $cvals := []f64{}
+    $s0 := 0.0
+    $s1 := 0.0
+    $s2 := 0.0
+    if *fn_nm == "rgb" || *fn_nm == "rgba" {
+        cnames = ["r", "g", "b", "alpha"]
+        cvals = [f64((orig_rgb >> 16) & 255), f64((orig_rgb >> 8) & 255), f64(orig_rgb & 255), orig_af]
+        s0 = 255.0
+        s1 = 255.0
+        s2 = 255.0
+    } else if *fn_nm == "hsl" || *fn_nm == "hsla" {
+        $oh := 0.0
+        $os := 0.0
+        $ol := 0.0
+        br_rgb_to_hsl(orig_rgb, $&oh, $&os, $&ol)
+        cnames = ["h", "s", "l", "alpha"]
+        cvals = [oh, os, ol, orig_af]
+    } else if *fn_nm == "hwb" {
+        $oh := 0.0
+        $os := 0.0
+        $ol := 0.0
+        br_rgb_to_hsl(orig_rgb, $&oh, $&os, $&ol)
+        r0 := f64((orig_rgb >> 16) & 255) / 255.0
+        g0 := f64((orig_rgb >> 8) & 255) / 255.0
+        b0 := f64(orig_rgb & 255) / 255.0
+        ow := math.min(r0, math.min(g0, b0)) * 100.0
+        ob := (1.0 - math.max(r0, math.max(g0, b0))) * 100.0
+        cnames = ["h", "w", "b", "alpha"]
+        cvals = [oh, ow, ob, orig_af]
+    } else if *fn_nm == "oklab" {
+        $ol := 0.0
+        $oa := 0.0
+        $ob := 0.0
+        br_rgb_to_oklab(orig_rgb, $&ol, $&oa, $&ob)
+        cnames = ["l", "a", "b", "alpha"]
+        cvals = [ol, oa, ob, orig_af]
+        s0 = 1.0
+        s1 = 0.4
+        s2 = 0.4
+    } else if *fn_nm == "oklch" {
+        $ol := 0.0
+        $oa := 0.0
+        $ob := 0.0
+        br_rgb_to_oklab(orig_rgb, $&ol, $&oa, $&ob)
+        oc := math.sqrt(oa * oa + ob * ob)
+        $oh := math.atan2(ob, oa) * 57.29577951308232
+        if oh < 0.0 { oh += 360.0 }
+        cnames = ["l", "c", "h", "alpha"]
+        cvals = [ol, oc, oh, orig_af]
+        s0 = 1.0
+        s1 = 0.4
+    } else if *fn_nm == "lab" {
+        $ol := 0.0
+        $oa := 0.0
+        $ob := 0.0
+        br_rgb_to_lab(orig_rgb, $&ol, $&oa, $&ob)
+        cnames = ["l", "a", "b", "alpha"]
+        cvals = [ol, oa, ob, orig_af]
+        s0 = 100.0
+        s1 = 125.0
+        s2 = 125.0
+    } else if *fn_nm == "lch" {
+        $ol := 0.0
+        $oa := 0.0
+        $ob := 0.0
+        br_rgb_to_lab(orig_rgb, $&ol, $&oa, $&ob)
+        oc := math.sqrt(oa * oa + ob * ob)
+        $oh := math.atan2(ob, oa) * 57.29577951308232
+        if oh < 0.0 { oh += 360.0 }
+        cnames = ["l", "c", "h", "alpha"]
+        cvals = [ol, oc, oh, orig_af]
+        s0 = 100.0
+        s1 = 150.0
+    } else {
+        << false
+    }
+    $v0 := 0.0
+    $v1 := 0.0
+    $v2 := 0.0
+    if !br_eval_rel_chan_tok(&toks[0], &cnames, &cvals, s0, $&v0) { << false }
+    if !br_eval_rel_chan_tok(&toks[1], &cnames, &cvals, s1, $&v1) { << false }
+    if !br_eval_rel_chan_tok(&toks[2], &cnames, &cvals, s2, $&v2) { << false }
+    $af := orig_af
+    if slash_pos >= 0 && slash_pos < toks.len {
+        if !br_eval_rel_chan_tok(&toks[slash_pos], &cnames, &cvals, 1.0, $&af) { << false }
+    }
+    *out_alpha = aq_clamp_i(int(math.max(0.0, math.min(1.0, af)) * 255.0 + 0.5), 0, 255)
+    if *fn_nm == "rgb" || *fn_nm == "rgba" {
+        *out_rgb = (aq_clamp_i(int(v0 + 0.5), 0, 255) << 16) | (aq_clamp_i(int(v1 + 0.5), 0, 255) << 8) | aq_clamp_i(int(v2 + 0.5), 0, 255)
+        << true
+    }
+    if *fn_nm == "hsl" || *fn_nm == "hsla" {
+        *out_rgb = br_css_hsl_to_rgb(v0, v1, v2)
+        << true
+    }
+    if *fn_nm == "hwb" {
+        *out_rgb = br_css_hwb_to_rgb(v0, v1, v2)
+        << true
+    }
+    if *fn_nm == "oklab" {
+        *out_rgb = br_css_oklab_to_rgb(v0, v1, v2)
+        << true
+    }
+    if *fn_nm == "oklch" {
+        *out_rgb = br_css_oklch_to_rgb(v0, v1, v2)
+        << true
+    }
+    if *fn_nm == "lab" {
+        *out_rgb = br_css_lab_to_rgb(v0, v1, v2)
+        << true
+    }
+    if *fn_nm == "lch" {
+        *out_rgb = br_css_lch_to_rgb(v0, v1, v2)
+        << true
+    }
+    << false
+}
+
+fn br_parse_css_alpha_tok(tok &string) int {
+    af := br_css_parse_f64(tok)
+    if aq_ends_with(tok, "%") { << aq_clamp_i(int(af * 2.55 + 0.5), 0, 255) }
+    << aq_clamp_i(int(af * 255.0 + 0.5), 0, 255)
+}
+
+fn br_parse_css_rgba_core(low &string, bg_rgb int, out_rgb $&int, out_alpha $&int) bool {
+    if low.len == 0 { << false }
+    if *low == "transparent" {
+        *out_rgb = 0
+        *out_alpha = 0
+        << true
+    }
+    if aq_starts_with(low, "light-dark(") && aq_ends_with(low, ")") && low.len > 12 {
+        inner := (*low)[11 : low.len - 1]
+        parts := br_css_split_top_level_commas(&inner)
+        if parts.len >= 2 {
+            bg_lum := ((bg_rgb >> 16) & 255) * 299 + ((bg_rgb >> 8) & 255) * 587 + (bg_rgb & 255) * 114
+            picked := strings.trim_space(&aq_sel_s(bg_lum < 128000, parts[1], parts[0]))
+            << br_parse_css_rgba_core(&picked, bg_rgb, out_rgb, out_alpha)
+        }
+        << false
+    }
+    if ((*low)[0] & 255) == 35 {
+        if low.len == 7 || low.len == 9 {
+            r1 := br_hex_nibble((*low)[1] & 255)
+            r0 := br_hex_nibble((*low)[2] & 255)
+            g1 := br_hex_nibble((*low)[3] & 255)
+            g0 := br_hex_nibble((*low)[4] & 255)
+            b1 := br_hex_nibble((*low)[5] & 255)
+            b0 := br_hex_nibble((*low)[6] & 255)
+            if r1 >= 0 && r0 >= 0 && g1 >= 0 && g0 >= 0 && b1 >= 0 && b0 >= 0 {
+                *out_rgb = ((r1 * 16 + r0) << 16) | ((g1 * 16 + g0) << 8) | (b1 * 16 + b0)
+                if low.len == 9 {
+                    a1 := br_hex_nibble((*low)[7] & 255)
+                    a0 := br_hex_nibble((*low)[8] & 255)
+                    if a1 < 0 || a0 < 0 { << false }
+                    *out_alpha = aq_clamp_i(a1 * 16 + a0, 0, 255)
+                } else {
+                    *out_alpha = 255
+                }
+                << true
+            }
+        } else if low.len == 4 || low.len == 5 {
+            r := br_hex_nibble((*low)[1] & 255)
+            g := br_hex_nibble((*low)[2] & 255)
+            b := br_hex_nibble((*low)[3] & 255)
+            if r >= 0 && g >= 0 && b >= 0 {
+                *out_rgb = ((r * 17) << 16) | ((g * 17) << 8) | (b * 17)
+                if low.len == 5 {
+                    a := br_hex_nibble((*low)[4] & 255)
+                    if a < 0 { << false }
+                    *out_alpha = aq_clamp_i(a * 17, 0, 255)
+                } else {
+                    *out_alpha = 255
+                }
+                << true
+            }
+        }
+        << false
+    }
+    if aq_starts_with(low, "color-mix(") && aq_ends_with(low, ")") {
+        << br_parse_color_mix_rgba(low, bg_rgb, out_rgb, out_alpha)
+    }
+    if aq_ends_with(low, ")") {
+        lp := br_index_of(low, "(", 0)
+        if lp > 0 {
+            fn_nm := (*low)[0:lp]
+            inner := (*low)[lp + 1 : low.len - 1]
+            in_t := strings.trim_space(&inner)
+            if aq_starts_with(&in_t, "from ") {
+                if br_parse_relative_color_rgba(&fn_nm, &in_t, bg_rgb, out_rgb, out_alpha) { << true }
+            }
+            if fn_nm == "rgb" || fn_nm == "rgba" {
+                args := br_css_split_func_args(&inner)
+                if args.len >= 3 {
+                    *out_alpha = aq_sel_i(args.len >= 4, 255, 255)
+                    if args.len >= 4 { *out_alpha = br_parse_css_alpha_tok(&args[3]) }
+                    $rv := br_css_parse_f64(&args[0])
+                    $gv := br_css_parse_f64(&args[1])
+                    $bv := br_css_parse_f64(&args[2])
+                    if aq_ends_with(&args[0], "%") { rv = rv * 2.55 }
+                    if aq_ends_with(&args[1], "%") { gv = gv * 2.55 }
+                    if aq_ends_with(&args[2], "%") { bv = bv * 2.55 }
+                    *out_rgb = (aq_clamp_i(int(rv + 0.5), 0, 255) << 16) | (aq_clamp_i(int(gv + 0.5), 0, 255) << 8) | aq_clamp_i(int(bv + 0.5), 0, 255)
+                    << true
+                }
+            }
+            if fn_nm == "hsl" || fn_nm == "hsla" || fn_nm == "hwb" {
+                args := br_css_split_func_args(&inner)
+                if args.len >= 3 {
+                    *out_alpha = 255
+                    if args.len >= 4 { *out_alpha = br_parse_css_alpha_tok(&args[3]) }
+                    hv := br_css_parse_angle_deg(&args[0])
+                    c1 := br_css_parse_f64(&args[1])
+                    c2 := br_css_parse_f64(&args[2])
+                    if fn_nm == "hwb" {
+                        *out_rgb = br_css_hwb_to_rgb(hv, c1, c2)
+                    } else {
+                        *out_rgb = br_css_hsl_to_rgb(hv, c1, c2)
+                    }
+                    << true
+                }
+            }
+            if fn_nm == "oklab" || fn_nm == "oklch" {
+                args := br_css_split_func_args(&inner)
+                if args.len >= 3 {
+                    *out_alpha = 255
+                    if args.len >= 4 { *out_alpha = br_parse_css_alpha_tok(&args[3]) }
+                    $lv := br_css_parse_f64(&args[0])
+                    if aq_ends_with(&args[0], "%") { lv = lv / 100.0 }
+                    if fn_nm == "oklch" {
+                        $cv := br_css_parse_f64(&args[1])
+                        if aq_ends_with(&args[1], "%") { cv = cv * 0.4 / 100.0 }
+                        *out_rgb = br_css_oklch_to_rgb(lv, cv, br_css_parse_angle_deg(&args[2]))
+                    } else {
+                        $av := br_css_parse_f64(&args[1])
+                        $bv := br_css_parse_f64(&args[2])
+                        if aq_ends_with(&args[1], "%") { av = av * 0.4 / 100.0 }
+                        if aq_ends_with(&args[2], "%") { bv = bv * 0.4 / 100.0 }
+                        *out_rgb = br_css_oklab_to_rgb(lv, av, bv)
+                    }
+                    << true
+                }
+            }
+            if fn_nm == "lab" || fn_nm == "lch" {
+                args := br_css_split_func_args(&inner)
+                if args.len >= 3 {
+                    *out_alpha = 255
+                    if args.len >= 4 { *out_alpha = br_parse_css_alpha_tok(&args[3]) }
+                    $lv := br_css_parse_f64(&args[0])
+                    if !aq_ends_with(&args[0], "%") && lv <= 1.0 && br_index_of(&args[0], ".", 0) >= 0 { lv = lv * 100.0 }
+                    if fn_nm == "lch" {
+                        $cv := br_css_parse_f64(&args[1])
+                        if aq_ends_with(&args[1], "%") { cv = cv * 1.5 }
+                        *out_rgb = br_css_lch_to_rgb(lv, cv, br_css_parse_angle_deg(&args[2]))
+                    } else {
+                        $av := br_css_parse_f64(&args[1])
+                        $bv := br_css_parse_f64(&args[2])
+                        if aq_ends_with(&args[1], "%") { av = av * 1.25 }
+                        if aq_ends_with(&args[2], "%") { bv = bv * 1.25 }
+                        *out_rgb = br_css_lab_to_rgb(lv, av, bv)
+                    }
+                    << true
+                }
+            }
+            if fn_nm == "color" {
+                args := br_css_split_func_args(&inner)
+                if args.len >= 4 {
+                    sp := args[0] + ""
+                    $c0 := br_css_parse_f64(&args[1])
+                    $c1 := br_css_parse_f64(&args[2])
+                    $c2 := br_css_parse_f64(&args[3])
+                    if aq_ends_with(&args[1], "%") { c0 = c0 / 100.0 }
+                    if aq_ends_with(&args[2], "%") { c1 = c1 / 100.0 }
+                    if aq_ends_with(&args[3], "%") { c2 = c2 / 100.0 }
+                    if br_css_color_func_to_rgb(&sp, c0, c1, c2, out_rgb) {
+                        *out_alpha = 255
+                        if args.len >= 5 { *out_alpha = br_parse_css_alpha_tok(&args[4]) }
+                        << true
+                    }
+                }
+            }
+        }
+    }
+    if br_parse_css_named_rgb(low, out_rgb) {
+        *out_alpha = 255
+        << true
+    }
+    << false
+}
+
 pub fn br_parse_css_rgba_raw(raw &string, out_rgb $&int, out_alpha $&int) bool {
     t := strings.trim_space(raw)
     $low := br_to_lower_ascii(&t)
@@ -814,113 +1383,36 @@ pub fn br_parse_css_rgba_raw(raw &string, out_rgb $&int, out_alpha $&int) bool {
         sub_i := low[0:imp]
         low = strings.trim_space(&sub_i)
     }
-    if low.len == 0 { << false }
-    if (low[0] & 255) == 35 {
-        if low.len == 9 {
-            r1 := br_hex_nibble(low[1] & 255)
-            r0 := br_hex_nibble(low[2] & 255)
-            g1 := br_hex_nibble(low[3] & 255)
-            g0 := br_hex_nibble(low[4] & 255)
-            b1 := br_hex_nibble(low[5] & 255)
-            b0 := br_hex_nibble(low[6] & 255)
-            a1 := br_hex_nibble(low[7] & 255)
-            a0 := br_hex_nibble(low[8] & 255)
-            if r1 >= 0 && r0 >= 0 && g1 >= 0 && g0 >= 0 && b1 >= 0 && b0 >= 0 && a1 >= 0 && a0 >= 0 {
-                *out_rgb = ((r1 * 16 + r0) << 16) | ((g1 * 16 + g0) << 8) | (b1 * 16 + b0)
-                *out_alpha = aq_clamp_i(a1 * 16 + a0, 0, 255)
-                << true
-            }
-        } else if low.len == 5 {
-            r := br_hex_nibble(low[1] & 255)
-            g := br_hex_nibble(low[2] & 255)
-            b := br_hex_nibble(low[3] & 255)
-            a := br_hex_nibble(low[4] & 255)
-            if r >= 0 && g >= 0 && b >= 0 && a >= 0 {
-                *out_rgb = ((r * 17) << 16) | ((g * 17) << 8) | (b * 17)
-                *out_alpha = aq_clamp_i(a * 17, 0, 255)
-                << true
-            }
-        }
-        << false
-    }
-    if (aq_starts_with(&low, "rgb(") || aq_starts_with(&low, "rgba(")) && aq_ends_with(&low, ")") {
-        lp := br_index_of(&low, "(", 0)
-        inner := low[lp + 1 : low.len - 1]
-        args := br_css_split_func_args(&inner)
-        if args.len >= 4 {
-            af := br_css_parse_f64(&args[3])
-            $ai := 255
-            if aq_ends_with(&args[3], "%") { ai = aq_clamp_i(int(af * 2.55 + 0.5), 0, 255) }
-            else { ai = aq_clamp_i(int(af * 255.0 + 0.5), 0, 255) }
-            $rv := br_css_parse_f64(&args[0])
-            $gv := br_css_parse_f64(&args[1])
-            $bv := br_css_parse_f64(&args[2])
-            if aq_ends_with(&args[0], "%") { rv = rv * 2.55 }
-            if aq_ends_with(&args[1], "%") { gv = gv * 2.55 }
-            if aq_ends_with(&args[2], "%") { bv = bv * 2.55 }
-            ri := aq_clamp_i(int(rv + 0.5), 0, 255)
-            gi := aq_clamp_i(int(gv + 0.5), 0, 255)
-            bi := aq_clamp_i(int(bv + 0.5), 0, 255)
-            *out_rgb = (ri << 16) | (gi << 8) | bi
-            *out_alpha = ai
-            << true
-        }
-    }
-    if (aq_starts_with(&low, "hsl(") || aq_starts_with(&low, "hsla(")) && aq_ends_with(&low, ")") {
-        lp := br_index_of(&low, "(", 0)
-        inner := low[lp + 1 : low.len - 1]
-        args := br_css_split_func_args(&inner)
-        if args.len >= 3 {
-            $ai := 255
-            if args.len >= 4 {
-                af := br_css_parse_f64(&args[3])
-                if aq_ends_with(&args[3], "%") { ai = aq_clamp_i(int(af * 2.55 + 0.5), 0, 255) }
-                else { ai = aq_clamp_i(int(af * 255.0 + 0.5), 0, 255) }
-            }
-            hv := br_css_parse_angle_deg(&args[0])
-            sv := br_css_parse_f64(&args[1])
-            lv := br_css_parse_f64(&args[2])
-            *out_rgb = br_css_hsl_to_rgb(hv, sv, lv)
-            *out_alpha = ai
-            << true
-        }
-    }
-    if (aq_starts_with(&low, "oklab(") || aq_starts_with(&low, "oklch(")) && aq_ends_with(&low, ")") {
-        is_lch := aq_starts_with(&low, "oklch(")
-        inner := low[6 : low.len - 1]
-        args := br_css_split_func_args(&inner)
-        if args.len >= 3 {
-            $ai := 255
-            if args.len >= 4 {
-                af := br_css_parse_f64(&args[3])
-                if aq_ends_with(&args[3], "%") { ai = aq_clamp_i(int(af * 2.55 + 0.5), 0, 255) }
-                else { ai = aq_clamp_i(int(af * 255.0 + 0.5), 0, 255) }
-            }
-            $lv := br_css_parse_f64(&args[0])
-            if aq_ends_with(&args[0], "%") { lv = lv / 100.0 }
-            if is_lch {
-                $cv := br_css_parse_f64(&args[1])
-                if aq_ends_with(&args[1], "%") { cv = cv * 0.4 / 100.0 }
-                *out_rgb = br_css_oklch_to_rgb(lv, cv, br_css_parse_angle_deg(&args[2]))
-            } else {
-                $av := br_css_parse_f64(&args[1])
-                $bv := br_css_parse_f64(&args[2])
-                if aq_ends_with(&args[1], "%") { av = av * 0.4 / 100.0 }
-                if aq_ends_with(&args[2], "%") { bv = bv * 0.4 / 100.0 }
-                *out_rgb = br_css_oklab_to_rgb(lv, av, bv)
-            }
-            *out_alpha = ai
-            << true
-        }
-    }
-    if aq_starts_with(&low, "color-mix(") && aq_ends_with(&low, ")") {
-        << br_parse_color_mix_rgba(&low, 0xFFFFFF, out_rgb, out_alpha)
-    }
-    << false
+    << br_parse_css_rgba_core(&low, 0xFFFFFF, out_rgb, out_alpha)
 }
 
-fn br_parse_color_mix_part(part &string, bg_rgb int, out_rgb $&int, out_is_trans $&bool, out_pct $&f64) bool {
-    *out_is_trans = false
+fn br_css_interp_hue(h1 f64, h2 f64, mode int, t f64) f64 {
+    $a := h1
+    $b := h2
+    while a < 0.0 { a += 360.0 }
+    while a >= 360.0 { a -= 360.0 }
+    while b < 0.0 { b += 360.0 }
+    while b >= 360.0 { b -= 360.0 }
+    $diff := b - a
+    if mode == 0 {
+        if diff > 180.0 { a += 360.0 }
+        else if diff < -180.0 { b += 360.0 }
+    } else if mode == 1 {
+        if diff > 0.0 && diff < 180.0 { a += 360.0 }
+        else if diff > -180.0 && diff <= 0.0 { b += 360.0 }
+    } else if mode == 2 {
+        if b < a { b += 360.0 }
+    } else if mode == 3 {
+        if a < b { a += 360.0 }
+    }
+    $out := a * (1.0 - t) + b * t
+    while out < 0.0 { out += 360.0 }
+    while out >= 360.0 { out -= 360.0 }
+    << out
+}
+
+fn br_parse_color_mix_part(part &string, bg_rgb int, out_rgb $&int, out_alpha $&int, out_pct $&f64) bool {
+    *out_alpha = 255
     *out_pct = -1.0
     toks := br_css_split_top_level_ws(part)
     if toks.len == 0 { << false }
@@ -930,16 +1422,13 @@ fn br_parse_color_mix_part(part &string, bg_rgb int, out_rgb $&int, out_is_trans
         if tl.len == 0 { -> }
         if aq_ends_with(&tl, "%") {
             *out_pct = br_css_parse_f64(&tl[0 : tl.len - 1])
-        } else if tl == "transparent" {
-            *out_is_trans = true
-            color_tok = "transparent"
         } else if color_tok.len == 0 {
             color_tok = toks[ti] + ""
         }
     }
-    if *out_is_trans { << true }
     if color_tok.len == 0 { << false }
-    << br_parse_css_color_bg(&color_tok, bg_rgb, out_rgb)
+    clow := br_to_lower_ascii(&color_tok)
+    << br_parse_css_rgba_core(&clow, bg_rgb, out_rgb, out_alpha)
 }
 
 pub fn br_parse_color_mix_rgba(raw &string, bg_rgb int, out_rgb $&int, out_alpha $&int) bool {
@@ -951,14 +1440,27 @@ pub fn br_parse_color_mix_rgba(raw &string, bg_rgb int, out_rgb $&int, out_alpha
     inner := t[lp + 1 : t.len - 1]
     parts := br_css_split_top_level_commas(&inner)
     if parts.len < 3 { << false }
+    // Parse color space + optional hue interpolation method from parts[0]
+    sp_toks := br_css_split_top_level_ws(&parts[0])
+    $space := "oklab"
+    $hue_mode := 0
+    for si in 0:sp_toks.len {
+        st := br_to_lower_ascii(&sp_toks[si])
+        if st == "in" || st == "hue" { -> }
+        if st == "shorter" { hue_mode = 0 }
+        else if st == "longer" { hue_mode = 1 }
+        else if st == "increasing" { hue_mode = 2 }
+        else if st == "decreasing" { hue_mode = 3 }
+        else { space = st }
+    }
     $c1 := 0
-    $tr1 := false
+    $a1_i := 255
     $p1 := -1.0
-    if !br_parse_color_mix_part(&parts[1], bg_rgb, $&c1, $&tr1, $&p1) { << false }
+    if !br_parse_color_mix_part(&parts[1], bg_rgb, $&c1, $&a1_i, $&p1) { << false }
     $c2 := 0
-    $tr2 := false
+    $a2_i := 255
     $p2 := -1.0
-    if !br_parse_color_mix_part(&parts[2], bg_rgb, $&c2, $&tr2, $&p2) { << false }
+    if !br_parse_color_mix_part(&parts[2], bg_rgb, $&c2, $&a2_i, $&p2) { << false }
     if p1 < 0.0 && p2 < 0.0 {
         p1 = 50.0
         p2 = 50.0
@@ -969,25 +1471,115 @@ pub fn br_parse_color_mix_rgba(raw &string, bg_rgb int, out_rgb $&int, out_alpha
     }
     tot := p1 + p2
     if tot <= 0.0001 { << false }
+    $alpha_mult := 1.0
+    if tot < 100.0 { alpha_mult = tot / 100.0 }
     w1 := p1 / tot
     w2 := p2 / tot
-    if tr1 && tr2 {
+    a1 := f64(a1_i) / 255.0
+    a2 := f64(a2_i) / 255.0
+    a_interp := w1 * a1 + w2 * a2
+    a_final := math.max(0.0, math.min(1.0, a_interp * alpha_mult))
+    *out_alpha = aq_clamp_i(int(a_final * 255.0 + 0.5), 0, 255)
+    if a_interp <= 1.0e-5 {
         *out_rgb = 0
         *out_alpha = 0
         << true
     }
-    if tr2 {
-        *out_rgb = c1
-        *out_alpha = aq_clamp_i(int(w1 * 255.0 + 0.5), 0, 255)
-        << true
-    }
-    if tr1 {
+    t2 := (w2 * a2) / a_interp
+    t1 := 1.0 - t2
+    if a1_i == 0 {
         *out_rgb = c2
-        *out_alpha = aq_clamp_i(int(w2 * 255.0 + 0.5), 0, 255)
         << true
     }
-    *out_rgb = br_blend_rgb_alpha(c1, c2, w1)
-    *out_alpha = 255
+    if a2_i == 0 {
+        *out_rgb = c1
+        << true
+    }
+    if space == "oklab" {
+        $l1 := 0.0
+        $ca1 := 0.0
+        $cb1 := 0.0
+        $l2 := 0.0
+        $ca2 := 0.0
+        $cb2 := 0.0
+        br_rgb_to_oklab(c1, $&l1, $&ca1, $&cb1)
+        br_rgb_to_oklab(c2, $&l2, $&ca2, $&cb2)
+        *out_rgb = br_css_oklab_to_rgb(l1 * t1 + l2 * t2, ca1 * t1 + ca2 * t2, cb1 * t1 + cb2 * t2)
+        << true
+    }
+    if space == "oklch" {
+        $l1 := 0.0
+        $ca1 := 0.0
+        $cb1 := 0.0
+        $l2 := 0.0
+        $ca2 := 0.0
+        $cb2 := 0.0
+        br_rgb_to_oklab(c1, $&l1, $&ca1, $&cb1)
+        br_rgb_to_oklab(c2, $&l2, $&ca2, $&cb2)
+        ch1 := math.sqrt(ca1 * ca1 + cb1 * cb1)
+        ch2 := math.sqrt(ca2 * ca2 + cb2 * cb2)
+        $h1 := math.atan2(cb1, ca1) * 57.29577951308232
+        $h2 := math.atan2(cb2, ca2) * 57.29577951308232
+        if ch1 < 1.0e-4 { h1 = h2 }
+        else if ch2 < 1.0e-4 { h2 = h1 }
+        *out_rgb = br_css_oklch_to_rgb(l1 * t1 + l2 * t2, ch1 * t1 + ch2 * t2, br_css_interp_hue(h1, h2, hue_mode, t2))
+        << true
+    }
+    if space == "lab" {
+        $l1 := 0.0
+        $ca1 := 0.0
+        $cb1 := 0.0
+        $l2 := 0.0
+        $ca2 := 0.0
+        $cb2 := 0.0
+        br_rgb_to_lab(c1, $&l1, $&ca1, $&cb1)
+        br_rgb_to_lab(c2, $&l2, $&ca2, $&cb2)
+        *out_rgb = br_css_lab_to_rgb(l1 * t1 + l2 * t2, ca1 * t1 + ca2 * t2, cb1 * t1 + cb2 * t2)
+        << true
+    }
+    if space == "lch" {
+        $l1 := 0.0
+        $ca1 := 0.0
+        $cb1 := 0.0
+        $l2 := 0.0
+        $ca2 := 0.0
+        $cb2 := 0.0
+        br_rgb_to_lab(c1, $&l1, $&ca1, $&cb1)
+        br_rgb_to_lab(c2, $&l2, $&ca2, $&cb2)
+        ch1 := math.sqrt(ca1 * ca1 + cb1 * cb1)
+        ch2 := math.sqrt(ca2 * ca2 + cb2 * cb2)
+        $h1 := math.atan2(cb1, ca1) * 57.29577951308232
+        $h2 := math.atan2(cb2, ca2) * 57.29577951308232
+        if ch1 < 1.0e-4 { h1 = h2 }
+        else if ch2 < 1.0e-4 { h2 = h1 }
+        *out_rgb = br_css_lch_to_rgb(l1 * t1 + l2 * t2, ch1 * t1 + ch2 * t2, br_css_interp_hue(h1, h2, hue_mode, t2))
+        << true
+    }
+    if space == "hsl" || space == "hwb" {
+        $h1 := 0.0
+        $s1 := 0.0
+        $l1 := 0.0
+        $h2 := 0.0
+        $s2 := 0.0
+        $l2 := 0.0
+        br_rgb_to_hsl(c1, $&h1, $&s1, $&l1)
+        br_rgb_to_hsl(c2, $&h2, $&s2, $&l2)
+        if s1 < 0.01 { h1 = h2 }
+        else if s2 < 0.01 { h2 = h1 }
+        *out_rgb = br_css_hsl_to_rgb(br_css_interp_hue(h1, h2, hue_mode, t2), s1 * t1 + s2 * t2, l1 * t1 + l2 * t2)
+        << true
+    }
+    if space == "srgb-linear" {
+        r1 := br_srgb_to_lin((c1 >> 16) & 255)
+        g1 := br_srgb_to_lin((c1 >> 8) & 255)
+        b1 := br_srgb_to_lin(c1 & 255)
+        r2 := br_srgb_to_lin((c2 >> 16) & 255)
+        g2 := br_srgb_to_lin((c2 >> 8) & 255)
+        b2 := br_srgb_to_lin(c2 & 255)
+        *out_rgb = (br_lin_to_srgb(r1 * t1 + r2 * t2) << 16) | (br_lin_to_srgb(g1 * t1 + g2 * t2) << 8) | br_lin_to_srgb(b1 * t1 + b2 * t2)
+        << true
+    }
+    *out_rgb = br_blend_rgb_alpha(c1, c2, t1)
     << true
 }
 

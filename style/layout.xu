@@ -195,6 +195,11 @@ pub struct BrBox {
     pub local_boxes []AqDomBox
     pub local_imgs []AqDomImg
     pub local_bars []AqDomBar
+    pub subgrid_col_w []int
+    pub subgrid_row_h []int
+    pub subgrid_cgap int
+    pub subgrid_rgap int
+    pub cq_restyle_done bool
 }
 
 pub struct BrInlineAtom {
@@ -261,6 +266,17 @@ pub struct BrLayCtx {
     pub paint_seq int
     pub kfs &[]BrKeyframeRule
     pub motions []BrMotionNode
+    pub has_cq_rules bool
+    pub has_starting_rules bool
+    pub active_cq_depth int
+    pub active_cq_names []string
+    pub active_cq_ws []int
+    pub active_cq_hs []int
+    pub active_cq_types []int
+    pub prop_names []string
+    pub prop_inh []bool
+    pub prop_syn []string
+    pub prop_init []string
 }
 
 pub fn br_font_metrics_calibrated() bool {
@@ -1030,7 +1046,158 @@ fn br_lay_blend_grad_text_rgb(r &AqCssRule) int {
     << (mr << 16) | (mg << 8) | mb
 }
 
+fn br_lay_find_prop_meta(ctx &BrLayCtx, pname &string) int {
+    for pi in 0:ctx.prop_names.len {
+        if ctx.prop_names[pi] == *pname { << pi }
+    }
+    << -1
+}
+
+fn br_lay_matches_sel_list(doc &hdom.JsDomDoc, scope_nid int, nid int, sel_list &string) bool {
+    n := sel_list.len
+    if n == 0 { << false }
+    $st := 0
+    $pd := 0
+    $bd := 0
+    $q := 0
+    for i in 0:(n + 1) {
+        $is_end := i == n
+        $hit := is_end
+        if !is_end {
+            ch := (*sel_list)[i] & 255
+            if q != 0 {
+                if ch == q && (i == 0 || ((*sel_list)[i - 1] & 255) != 92) { q = 0 }
+            } else if ch == 34 || ch == 39 {
+                q = ch
+            } else if ch == 40 {
+                pd += 1
+            } else if ch == 41 {
+                if pd > 0 { pd -= 1 }
+            } else if ch == 91 {
+                bd += 1
+            } else if ch == 93 {
+                if bd > 0 { bd -= 1 }
+            } else if ch == 44 && pd == 0 && bd == 0 {
+                hit = true
+            }
+        }
+        if hit {
+            part := strings.trim_space(&(*sel_list)[st:i])
+            if part.len > 0 {
+                if part == ":scope" {
+                    if nid == scope_nid { << true }
+                } else if hdom.js_dom_matches(doc, scope_nid, nid, &part) {
+                    << true
+                }
+            }
+            st = i + 1
+        }
+    }
+    << false
+}
+
+fn br_lay_scope_distance(doc &hdom.JsDomDoc, nid int, scope_root &string, scope_limit &string, out_root_nid $&int) int {
+    *out_root_nid = 0
+    if scope_root.len == 0 { << 1000000 }
+    $cur := nid
+    $dist := 0
+    $found_root := -1
+    $found_dist := -1
+    for _ in 0:64 {
+        if cur <= 0 || cur >= doc.nodes.len { <- }
+        if br_lay_matches_sel_list(doc, 0, cur, scope_root) {
+            found_root = cur
+            found_dist = dist
+            <-
+        }
+        cur = doc.nodes[cur].parent
+        dist += 1
+    }
+    if found_root < 0 { << -1 }
+    if scope_limit.len > 0 {
+        $p := nid
+        for _ in 0:64 {
+            if p <= 0 || p >= doc.nodes.len || p == found_root { <- }
+            if br_lay_matches_sel_list(doc, found_root, p, scope_limit) {
+                << -1
+            }
+            p = doc.nodes[p].parent
+        }
+    }
+    *out_root_nid = found_root
+    << found_dist
+}
+
+fn br_lay_cq_name_matches(names_str &string, want &string) bool {
+    if want.len == 0 { << true }
+    if names_str.len == 0 { << false }
+    toks := br_lay_split_ws_tokens(names_str)
+    for ti in 0:toks.len {
+        if toks[ti] == *want { << true }
+    }
+    << false
+}
+
+fn br_lay_matches_cq(ctx &BrLayCtx, cq_name &string, cq_cond &string) bool {
+    if cq_cond.len == 0 { << true }
+    if ctx.active_cq_depth <= 0 { << false }
+    $idx := ctx.active_cq_depth - 1
+    while idx >= 0 {
+        if br_lay_cq_name_matches(&ctx.active_cq_names[idx], cq_name) {
+            << br_eval_container_query_dims(cq_cond, ctx.dark, ctx.active_cq_ws[idx], ctx.active_cq_hs[idx])
+        }
+        idx -= 1
+    }
+    << false
+}
+
+pub fn br_lay_starting_style_rule(doc &hdom.JsDomDoc, rules &[]AqCssRule, nid int, out_matched $&bool) AqCssRule {
+    *out_matched = false
+    $res := br_empty_rule("")
+    for ri in 0:rules.len {
+        if !rules[ri].is_starting_style || rules[ri].pseudo_kind != 0 { -> }
+        if rules[ri].cq_cond.len > 0 { -> }
+        $sroot := 0
+        if rules[ri].scope_root.len > 0 {
+            sd := br_lay_scope_distance(doc, nid, &rules[ri].scope_root, &rules[ri].scope_limit, $&sroot)
+            if sd < 0 { -> }
+        }
+        if br_lay_matches_sel_list(doc, sroot, nid, &rules[ri].sel) {
+            br_merge_rule($&res, &rules[ri])
+            *out_matched = true
+        }
+    }
+    << res
+}
+
+fn br_lay_sort_scoped_cands(rules &[]AqCssRule, cands $&[]int, sdists $&[]int) {
+    n := cands.len
+    if n <= 1 { << }
+    for i in 1:n {
+        ci_val := cands[i]
+        sd_val := sdists[i]
+        sp_val := rules[ci_val].spec
+        $j := i - 1
+        while j >= 0 {
+            pj_val := cands[j]
+            if rules[pj_val].spec != sp_val || sdists[j] >= sd_val { <- }
+            cands[j + 1] = cands[j]
+            sdists[j + 1] = sdists[j]
+            j -= 1
+        }
+        cands[j + 1] = ci_val
+        sdists[j + 1] = sd_val
+    }
+}
+
 fn br_lay_reapply_with_vars(ctx &BrLayCtx, r_in &AqCssRule, tag &string, norm_cands &[]int, imp_cands &[]int, style_attr &string, vars &[]AqCssVar, vidx &BrCssVarIdx, bg_rgb int, eff_dark bool) AqCssRule {
+    $cq_w := 0
+    $cq_h := 0
+    if ctx.active_cq_depth > 0 {
+        top := ctx.active_cq_depth - 1
+        cq_w = ctx.active_cq_ws[top]
+        cq_h = ctx.active_cq_hs[top]
+    }
     $res := br_clone_rule(r_in)
     if r_in.deferred_decls.len > 0 {
         $r_rep := br_empty_rule(*tag + "")
@@ -1039,24 +1206,24 @@ fn br_lay_reapply_with_vars(ctx &BrLayCtx, r_in &AqCssRule, tag &string, norm_ca
             br_merge_rule($&r_rep, &ctx.rules[nri])
             if ctx.rules[nri].deferred_decls.len > 0 {
                 dd_n := ctx.rules[nri].deferred_decls + ""
-                br_apply_css_decls_mode_idx_scheme($&r_rep, &dd_n, vars, vidx, bg_rgb, 0, ctx.vw, ctx.vh, eff_dark)
+                br_apply_css_decls_mode_idx_scheme_cq($&r_rep, &dd_n, vars, vidx, bg_rgb, 0, ctx.vw, ctx.vh, eff_dark, cq_w, cq_h)
             }
         }
         res = r_rep
     }
     if style_attr.len > 0 {
-        br_apply_css_decls_mode_idx_scheme($&res, style_attr, vars, vidx, bg_rgb, 0, ctx.vw, ctx.vh, eff_dark)
+        br_apply_css_decls_mode_idx_scheme_cq($&res, style_attr, vars, vidx, bg_rgb, 0, ctx.vw, ctx.vh, eff_dark, cq_w, cq_h)
     }
     for ici in 0:imp_cands.len {
         iri := imp_cands[ici]
         br_merge_rule($&res, &ctx.rules[iri])
         if ctx.rules[iri].deferred_imp_decls.len > 0 {
             di_n := ctx.rules[iri].deferred_imp_decls + ""
-            br_apply_css_decls_mode_idx_scheme($&res, &di_n, vars, vidx, bg_rgb, 1, ctx.vw, ctx.vh, eff_dark)
+            br_apply_css_decls_mode_idx_scheme_cq($&res, &di_n, vars, vidx, bg_rgb, 1, ctx.vw, ctx.vh, eff_dark, cq_w, cq_h)
         }
     }
     if style_attr.len > 0 {
-        br_apply_css_decls_mode_idx_scheme($&res, style_attr, vars, vidx, bg_rgb, 1, ctx.vw, ctx.vh, eff_dark)
+        br_apply_css_decls_mode_idx_scheme_cq($&res, style_attr, vars, vidx, bg_rgb, 1, ctx.vw, ctx.vh, eff_dark, cq_w, cq_h)
     }
     << res
 }
@@ -1559,14 +1726,26 @@ fn br_lay_compute_node_style_rec(
     cands := br_lay_gather_rule_cands(ctx.rules, ctx.ridx, &cls_toks, &tag, &id_val, has_active_pseudo)
     $r := br_empty_rule(tag + "")
     $norm_cands := []int{}
+    $norm_sdists := []int{}
     $before_cands := []int{}
     $after_cands := []int{}
     $imp_cands := []int{}
+    $imp_sdists := []int{}
+    $any_scoped := false
     $last_ri := -1
     for ci in 0:cands.len {
         ri := cands[ci]
         if ri == last_ri { -> }
         last_ri = ri
+        if ctx.rules[ri].is_starting_style { -> }
+        if ctx.rules[ri].cq_cond.len > 0 && !br_lay_matches_cq(ctx, &ctx.rules[ri].cq_name, &ctx.rules[ri].cq_cond) { -> }
+        $sdist := 1000000
+        $sroot := 0
+        if ctx.rules[ri].scope_root.len > 0 {
+            sdist = br_lay_scope_distance(ctx.doc, nid, &ctx.rules[ri].scope_root, &ctx.rules[ri].scope_limit, $&sroot)
+            if sdist < 0 { -> }
+            any_scoped = true
+        }
         pk := ctx.rules[ri].pseudo_kind
         if pk == 1 {
             before_cands.push(ri)
@@ -1577,15 +1756,30 @@ fn br_lay_compute_node_style_rec(
             ->
         }
         $matched := ctx.rules[ri].key_simple
-        if !matched { matched = hdom.js_dom_matches(ctx.doc, 0, nid, &ctx.rules[ri].sel) }
+        if !matched {
+            if sroot > 0 || hcore.br_index_of(&ctx.rules[ri].sel, ":scope", 0) >= 0 {
+                matched = br_lay_matches_sel_list(ctx.doc, sroot, nid, &ctx.rules[ri].sel)
+            } else {
+                matched = hdom.js_dom_matches(ctx.doc, 0, nid, &ctx.rules[ri].sel)
+            }
+        }
         if matched {
             if ctx.rules[ri].is_imp {
                 imp_cands.push(ri)
+                imp_sdists.push(sdist)
             } else {
                 norm_cands.push(ri)
-                br_merge_rule($&r, &ctx.rules[ri])
+                norm_sdists.push(sdist)
             }
         }
+    }
+    if any_scoped {
+        br_lay_sort_scoped_cands(ctx.rules, $&norm_cands, $&norm_sdists)
+        br_lay_sort_scoped_cands(ctx.rules, $&imp_cands, $&imp_sdists)
+    }
+    for nci in 0:norm_cands.len {
+        nri := norm_cands[nci]
+        br_merge_rule($&r, &ctx.rules[nri])
     }
 
     // Inherit and extend element-scoped custom properties lazily (Copy-on-Write owner chain!)
@@ -1597,34 +1791,102 @@ fn br_lay_compute_node_style_rec(
             <-
         }
     }
+    $has_non_inh := false
+    is_non_root_elem := parent_nid >= 0 && nid != ctx.doc.html_id
+    if is_non_root_elem {
+        for pi in 0:ctx.prop_inh.len {
+            if !ctx.prop_inh[pi] {
+                has_non_inh = true
+                <-
+            }
+        }
+    }
     $parent_lv_owner := -1
     if parent_has_r { parent_lv_owner = ctx.styles[p_si].local_vars_owner }
     $eff_lv_owner := parent_lv_owner
-    if r.local_var_names.len > 0 || has_sty_v || has_imp_lv {
+    if r.local_var_names.len > 0 || has_sty_v || has_imp_lv || (has_non_inh && is_non_root_elem) {
         if parent_lv_owner >= 0 && parent_lv_owner < ctx.styles.len {
             plv_cnt := ctx.styles[parent_lv_owner].local_vars.len
             for li in 0:plv_cnt {
                 pn := ctx.styles[parent_lv_owner].local_vars[li].name + ""
-                pv := ctx.styles[parent_lv_owner].local_vars[li].val + ""
-                ctx.styles[si].local_vars.push(AqCssVar{name: pn, val: pv})
+                $skip_inh := false
+                if is_non_root_elem && ctx.prop_names.len > 0 {
+                    pmi := br_lay_find_prop_meta(ctx, &pn)
+                    if pmi >= 0 && !ctx.prop_inh[pmi] { skip_inh = true }
+                }
+                if !skip_inh {
+                    pv := ctx.styles[parent_lv_owner].local_vars[li].val + ""
+                    ctx.styles[si].local_vars.push(AqCssVar{name: pn, val: pv})
+                }
+            }
+        }
+        if is_non_root_elem && has_non_inh {
+            for pi in 0:ctx.prop_names.len {
+                if !ctx.prop_inh[pi] && ctx.prop_init[pi].len > 0 {
+                    br_css_var_set($&ctx.styles[si].local_vars, ctx.prop_names[pi] + "", ctx.prop_init[pi] + "")
+                }
             }
         }
         for li in 0:r.local_var_names.len {
-            br_css_var_set($&ctx.styles[si].local_vars, r.local_var_names[li] + "", r.local_var_vals[li] + "")
+            vn := r.local_var_names[li] + ""
+            vv := r.local_var_vals[li] + ""
+            $allow_v := true
+            if ctx.prop_names.len > 0 {
+                pmi := br_lay_find_prop_meta(ctx, &vn)
+                if pmi >= 0 && hcore.br_index_of_ci(&vv, "var(", 0) < 0 {
+                    allow_v = br_css_validate_typed_val(&ctx.prop_syn[pmi], &vv)
+                }
+            }
+            if allow_v {
+                br_css_var_set($&ctx.styles[si].local_vars, vn, vv)
+            }
         }
         if has_sty_v {
-            br_css_extract_vars_from_decls_imp(&style_attr, $&ctx.styles[si].local_vars, 0, true)
+            if ctx.prop_names.len > 0 {
+                $tmp_sv := []AqCssVar{}
+                br_css_extract_vars_from_decls_imp(&style_attr, $&tmp_sv, 0, true)
+                for ti in 0:tmp_sv.len {
+                    pmi := br_lay_find_prop_meta(ctx, &tmp_sv[ti].name)
+                    if pmi < 0 || hcore.br_index_of_ci(&tmp_sv[ti].val, "var(", 0) >= 0 || br_css_validate_typed_val(&ctx.prop_syn[pmi], &tmp_sv[ti].val) {
+                        br_css_var_set($&ctx.styles[si].local_vars, tmp_sv[ti].name + "", tmp_sv[ti].val + "")
+                    }
+                }
+            } else {
+                br_css_extract_vars_from_decls_imp(&style_attr, $&ctx.styles[si].local_vars, 0, true)
+            }
         }
         if has_imp_lv {
             for ici in 0:imp_cands.len {
                 iri := imp_cands[ici]
                 for li in 0:ctx.rules[iri].local_var_names.len {
-                    br_css_var_set($&ctx.styles[si].local_vars, ctx.rules[iri].local_var_names[li] + "", ctx.rules[iri].local_var_vals[li] + "")
+                    vn := ctx.rules[iri].local_var_names[li] + ""
+                    vv := ctx.rules[iri].local_var_vals[li] + ""
+                    $allow_v := true
+                    if ctx.prop_names.len > 0 {
+                        pmi := br_lay_find_prop_meta(ctx, &vn)
+                        if pmi >= 0 && hcore.br_index_of_ci(&vv, "var(", 0) < 0 {
+                            allow_v = br_css_validate_typed_val(&ctx.prop_syn[pmi], &vv)
+                        }
+                    }
+                    if allow_v {
+                        br_css_var_set($&ctx.styles[si].local_vars, vn, vv)
+                    }
                 }
             }
         }
         if has_sty_v {
-            br_css_extract_vars_from_decls_imp(&style_attr, $&ctx.styles[si].local_vars, 1, true)
+            if ctx.prop_names.len > 0 {
+                $tmp_svi := []AqCssVar{}
+                br_css_extract_vars_from_decls_imp(&style_attr, $&tmp_svi, 1, true)
+                for ti in 0:tmp_svi.len {
+                    pmi := br_lay_find_prop_meta(ctx, &tmp_svi[ti].name)
+                    if pmi < 0 || hcore.br_index_of_ci(&tmp_svi[ti].val, "var(", 0) >= 0 || br_css_validate_typed_val(&ctx.prop_syn[pmi], &tmp_svi[ti].val) {
+                        br_css_var_set($&ctx.styles[si].local_vars, tmp_svi[ti].name + "", tmp_svi[ti].val + "")
+                    }
+                }
+            } else {
+                br_css_extract_vars_from_decls_imp(&style_attr, $&ctx.styles[si].local_vars, 1, true)
+            }
         }
         if ctx.styles[si].local_vars.len > 0 {
             eff_lv_owner = si
@@ -1637,6 +1899,15 @@ fn br_lay_compute_node_style_rec(
     $eff_cs := hcore.aq_sel_i(r.color_scheme != 0, r.color_scheme, parent_cs)
     eff_dark := eff_cs == 2 || (eff_cs != 1 && ctx.dark)
     has_style_var := style_attr.len > 0 && (hcore.br_index_of(&style_attr, "var(", 0) >= 0 || hcore.br_index_of(&style_attr, "VAR(", 0) >= 0)
+    has_style_cq := style_attr.len > 0 && br_has_cq_unit_ci(&style_attr)
+    if has_style_cq { ctx.has_cq_rules = true }
+    $cq_w := 0
+    $cq_h := 0
+    if ctx.active_cq_depth > 0 {
+        cqt := ctx.active_cq_depth - 1
+        cq_w = ctx.active_cq_ws[cqt]
+        cq_h = ctx.active_cq_hs[cqt]
+    }
     $has_imp_def := false
     for ici in 0:imp_cands.len {
         if ctx.rules[imp_cands[ici]].deferred_imp_decls.len > 0 {
@@ -1644,7 +1915,7 @@ fn br_lay_compute_node_style_rec(
             <-
         }
     }
-    if eff_lv_owner >= 0 && (r.deferred_decls.len > 0 || r.deferred_imp_decls.len > 0 || has_style_var || has_imp_def) {
+    if eff_lv_owner >= 0 && (r.deferred_decls.len > 0 || r.deferred_imp_decls.len > 0 || has_style_var || has_style_cq || has_imp_def) {
         if !ctx.styles[eff_lv_owner].has_eff_vars {
             $eff_vars := br_lay_copy_vars(ctx.vars)
             $eff_vidx := br_var_idx_build(&eff_vars)
@@ -1657,22 +1928,22 @@ fn br_lay_compute_node_style_rec(
             ctx.styles[eff_lv_owner].has_eff_vars = true
         }
         r = br_lay_reapply_with_vars(ctx, &r, &tag, &norm_cands, &imp_cands, &style_attr, &ctx.styles[eff_lv_owner].eff_vars, &ctx.styles[eff_lv_owner].eff_vidx, bg_rgb, eff_dark)
-    } else if eff_dark != ctx.dark && (r.deferred_decls.len > 0 || r.deferred_imp_decls.len > 0 || style_attr.len > 0 || imp_cands.len > 0) {
+    } else if (eff_dark != ctx.dark || cq_w > 0 || cq_h > 0) && (r.deferred_decls.len > 0 || r.deferred_imp_decls.len > 0 || style_attr.len > 0 || imp_cands.len > 0) {
         r = br_lay_reapply_with_vars(ctx, &r, &tag, &norm_cands, &imp_cands, &style_attr, ctx.vars, &ctx.vidx, bg_rgb, eff_dark)
     } else {
         if style_attr.len > 0 {
-            br_apply_css_decls_mode_idx_scheme($&r, &style_attr, ctx.vars, &ctx.vidx, bg_rgb, 0, ctx.vw, ctx.vh, eff_dark)
+            br_apply_css_decls_mode_idx_scheme_cq($&r, &style_attr, ctx.vars, &ctx.vidx, bg_rgb, 0, ctx.vw, ctx.vh, eff_dark, cq_w, cq_h)
         }
         for ici in 0:imp_cands.len {
             iri := imp_cands[ici]
             br_merge_rule($&r, &ctx.rules[iri])
             if ctx.rules[iri].deferred_imp_decls.len > 0 {
                 di_n := ctx.rules[iri].deferred_imp_decls + ""
-                br_apply_css_decls_mode_idx_scheme($&r, &di_n, ctx.vars, &ctx.vidx, bg_rgb, 1, ctx.vw, ctx.vh, eff_dark)
+                br_apply_css_decls_mode_idx_scheme_cq($&r, &di_n, ctx.vars, &ctx.vidx, bg_rgb, 1, ctx.vw, ctx.vh, eff_dark, cq_w, cq_h)
             }
         }
         if style_attr.len > 0 {
-            br_apply_css_decls_mode_idx_scheme($&r, &style_attr, ctx.vars, &ctx.vidx, bg_rgb, 1, ctx.vw, ctx.vh, eff_dark)
+            br_apply_css_decls_mode_idx_scheme_cq($&r, &style_attr, ctx.vars, &ctx.vidx, bg_rgb, 1, ctx.vw, ctx.vh, eff_dark, cq_w, cq_h)
         }
     }
 
@@ -1949,7 +2220,9 @@ fn br_lay_new_box(ctx $&BrLayCtx, dom_nid int, parent_bid int, kind int, r AqCss
         x: 0, y: 0, w: 0, h: 0, meas_w: 0, has_meas_w: false, meas_min_w: 0, has_meas_min_w: false,
         out_of_flow: r_oof,
         local_lines: []AqDomLine{}, local_boxes: []AqDomBox{},
-        local_imgs: []AqDomImg{}, local_bars: []AqDomBar{}
+        local_imgs: []AqDomImg{}, local_bars: []AqDomBar{},
+        subgrid_col_w: []int{}, subgrid_row_h: []int{},
+        subgrid_cgap: 0, subgrid_rgap: 0, cq_restyle_done: false
     })
     << id
 }
@@ -2926,6 +3199,28 @@ fn br_lay_build_boxes_rec(
     id_attr := hdom.js_dom_get_attr(ctx.doc, nid, "id")
     $is_lk_root := false
     eff_href := br_lay_elem_href(ctx.doc, nid, parent_href, tag == "button", $&is_lk_root)
+
+    if r.display_mode == 11 {
+        child_pre_c := in_pre || tag == "pre"
+        det_closed_c := tag == "details" && !hdom.js_dom_has_attr(ctx.doc, nid, "open")
+        if has_bf {
+            bf_r := br_clone_rule(&ctx.pseudo_rules[bf_idx])
+            br_lay_append_inline_pseudo(ctx, parent_bid, &bf_r, &eff_href, child_pre_c, in_flex_or_grid)
+        }
+        for ci in 0:child_len {
+            cid := ctx.doc.nodes[nid].children[ci]
+            if det_closed_c {
+                cn := &ctx.doc.nodes[cid]
+                if cn.is_text || cn.tag != "summary" { -> }
+            }
+            br_lay_build_boxes_rec(ctx, cid, parent_bid, in_flex_or_grid, child_pre_c, &eff_href, depth + 1)
+        }
+        if has_af {
+            af_r := br_clone_rule(&ctx.pseudo_rules[af_idx])
+            br_lay_append_inline_pseudo(ctx, parent_bid, &af_r, &eff_href, child_pre_c, in_flex_or_grid)
+        }
+        <<
+    }
 
     if tag == "br" {
         if !in_flex_or_grid {
@@ -5572,8 +5867,16 @@ fn br_lay_grid_find_line(names &[]string, idxs &[]int, target &string, prefer_su
 fn br_lay_grid(ctx $&BrLayCtx, bid int, ix int, iy int, iw int, inner_def_h int) int {
     r := br_clone_rule(&ctx.boxes[bid].rule)
     kids := br_lay_copy_ints(&ctx.boxes[bid].children)
-    rgap := hcore.aq_sel_i(r.row_gap > 0, r.row_gap, r.gap)
-    cgap := hcore.aq_sel_i(r.col_gap > 0, r.col_gap, r.gap)
+    is_subgrid_c := r.grid_subgrid_cols && ctx.boxes[bid].subgrid_col_w.len > 0
+    is_subgrid_r := r.grid_subgrid_rows && ctx.boxes[bid].subgrid_row_h.len > 0
+    $rgap := hcore.aq_sel_i(r.row_gap > 0, r.row_gap, r.gap)
+    $cgap := hcore.aq_sel_i(r.col_gap > 0, r.col_gap, r.gap)
+    if is_subgrid_c && r.col_gap == 0 && r.gap == 0 {
+        cgap = ctx.boxes[bid].subgrid_cgap
+    }
+    if is_subgrid_r && r.row_gap == 0 && r.gap == 0 {
+        rgap = ctx.boxes[bid].subgrid_rgap
+    }
 
     $flow_kids := []int{}
     for ci in 0:kids.len {
@@ -5588,7 +5891,9 @@ fn br_lay_grid(ctx $&BrLayCtx, bid int, ix int, iy int, iw int, inner_def_h int)
     if r.grid_auto_flow_col && r.grid_row_kinds.len > 0 {
         flow_rows = hcore.aq_clamp_i(r.grid_row_kinds.len, 1, 24)
     }
-    if ncols < 0 {
+    if is_subgrid_c {
+        ncols = ctx.boxes[bid].subgrid_col_w.len
+    } else if ncols < 0 {
         min_col := -ncols
         denom := hcore.aq_max_i(24, min_col + cgap)
         if denom > 0 {
@@ -5625,7 +5930,14 @@ fn br_lay_grid(ctx $&BrLayCtx, bid int, ix int, iy int, iw int, inner_def_h int)
     $tv := []int{}
     $toff := []int{}
     $tmin := []int{}
-    if r.grid_track_kinds.len == ncols {
+    if is_subgrid_c {
+        for ci in 0:ncols {
+            tk.push(1)
+            tv.push(ctx.boxes[bid].subgrid_col_w[ci])
+            toff.push(0)
+            tmin.push(0)
+        }
+    } else if r.grid_track_kinds.len == ncols {
         for ci in 0:ncols {
             tk.push(r.grid_track_kinds[ci])
             tv.push(r.grid_track_vals[ci])
@@ -5655,7 +5967,10 @@ fn br_lay_grid(ctx $&BrLayCtx, bid int, ix int, iy int, iw int, inner_def_h int)
     $item_rsp := []int{}
     $item_cstart := []int{}
     $item_rstart := []int{}
-    base_rows := hcore.aq_max_i(1, r.grid_row_kinds.len)
+    $base_rows := hcore.aq_max_i(1, r.grid_row_kinds.len)
+    if is_subgrid_r && ctx.boxes[bid].subgrid_row_h.len > base_rows {
+        base_rows = ctx.boxes[bid].subgrid_row_h.len
+    }
     for fi in 0:nf {
         cid := flow_kids[fi]
         $cr := br_clone_rule(&ctx.boxes[cid].rule)
@@ -6011,7 +6326,7 @@ fn br_lay_grid(ctx $&BrLayCtx, bid int, ix int, iy int, iw int, inner_def_h int)
             fixed_used -= shrink_c
         }
     }
-    if fixed_used > iw {
+    if !is_subgrid_c && fixed_used > iw {
         gap_tot := hcore.aq_max_i(0, ncols - 1) * cgap
         $fix_sum := 0
         for ci in 0:ncols {
@@ -6082,6 +6397,42 @@ fn br_lay_grid(ctx $&BrLayCtx, bid int, ix int, iy int, iw int, inner_def_h int)
             if eff_js == 1 { item_x += hcore.aq_max_i(0, (avail_iw - item_w) / 2) }
             else if eff_js == 3 { item_x += hcore.aq_max_i(0, avail_iw - item_w) }
         }
+        if cr.grid_subgrid_cols {
+            $sg_cols := []int{}
+            for si in 0:sp {
+                if c0 + si < ncols { sg_cols.push(col_w[c0 + si]) }
+            }
+            ctx.boxes[cid].subgrid_col_w = sg_cols
+            ctx.boxes[cid].subgrid_cgap = cgap
+        }
+        if cr.grid_subgrid_rows {
+            $sg_rows := []int{}
+            for dr in 0:rsp {
+                rr := r0 + dr
+                $rh_v := 0
+                if rr < row_h.len { rh_v = row_h[rr] }
+                if rr < r.grid_row_kinds.len {
+                    rk := r.grid_row_kinds[rr]
+                    rv := r.grid_row_vals[rr]
+                    if rk == 1 && rv > rh_v { rh_v = rv }
+                    else if rk == 3 && inner_def_h > 0 {
+                        ph_r := (inner_def_h * rv) / 10000
+                        if ph_r > rh_v { rh_v = ph_r }
+                    }
+                    if rr < r.grid_row_mins.len && r.grid_row_mins[rr] > rh_v {
+                        rh_v = r.grid_row_mins[rr]
+                    }
+                } else if r.grid_auto_rows_px > rh_v {
+                    rh_v = r.grid_auto_rows_px
+                }
+                if is_subgrid_r && rr < ctx.boxes[bid].subgrid_row_h.len && ctx.boxes[bid].subgrid_row_h[rr] > rh_v {
+                    rh_v = ctx.boxes[bid].subgrid_row_h[rr]
+                }
+                sg_rows.push(rh_v)
+            }
+            ctx.boxes[cid].subgrid_row_h = sg_rows
+            ctx.boxes[cid].subgrid_rgap = rgap
+        }
         bot_y := br_lay_box(ctx, cid, item_x, iy + cr.margin_top, item_w, item_w, -1)
         ih := ctx.boxes[cid].h
         tot_h := (bot_y - iy) + cr.margin_bottom
@@ -6124,6 +6475,9 @@ fn br_lay_grid(ctx $&BrLayCtx, bid int, ix int, iy int, iw int, inner_def_h int)
             }
         } else if r.grid_auto_rows_px > 0 && r.grid_auto_rows_px > row_h[rr] {
             row_h[rr] = r.grid_auto_rows_px
+        }
+        if is_subgrid_r && rr < ctx.boxes[bid].subgrid_row_h.len && ctx.boxes[bid].subgrid_row_h[rr] > row_h[rr] {
+            row_h[rr] = ctx.boxes[bid].subgrid_row_h[rr]
         }
         if rr >= r.grid_row_kinds.len || r.grid_row_kinds[rr] != 0 {
             used_row_h += row_h[rr]
@@ -7141,6 +7495,67 @@ fn br_lay_box(ctx $&BrLayCtx, bid int, avail_x int, avail_y int, avail_w int, fo
         inner_def_h = hcore.aq_max_i(0, r.min_h - v_ins)
     }
 
+    $pushed_cq := false
+    if r.container_type > 0 && ctx.has_cq_rules && !ctx.boxes[bid].cq_restyle_done && ctx.boxes[bid].dom_nid >= 0 {
+        ctx.boxes[bid].cq_restyle_done = true
+        dom_nid := ctx.boxes[bid].dom_nid
+        cq_h_eff := hcore.aq_sel_i(r.container_type == 2 && inner_def_h >= 0, inner_def_h, -1)
+        cqd := ctx.active_cq_depth
+        cname := r.container_name + ""
+        if cqd < ctx.active_cq_names.len {
+            ctx.active_cq_names[cqd] = cname
+            ctx.active_cq_ws[cqd] = iw
+            ctx.active_cq_hs[cqd] = cq_h_eff
+            ctx.active_cq_types[cqd] = r.container_type
+        } else {
+            ctx.active_cq_names.push(cname)
+            ctx.active_cq_ws.push(iw)
+            ctx.active_cq_hs.push(cq_h_eff)
+            ctx.active_cq_types.push(r.container_type)
+        }
+        ctx.active_cq_depth = cqd + 1
+        pushed_cq = true
+        c_bg := hcore.aq_sel_i(r.has_bg, r.bg, hcore.aq_sel_i(ctx.dark, 0x09090B, 0xFAFAFA))
+        c_det_closed := ctx.boxes[bid].tag == "details" && !hdom.js_dom_has_attr(ctx.doc, dom_nid, "open")
+        d_clen := ctx.doc.nodes[dom_nid].children.len
+        for ci in 0:d_clen {
+            cnid := ctx.doc.nodes[dom_nid].children[ci]
+            if ctx.doc.nodes[cnid].is_text { -> }
+            if c_det_closed && ctx.doc.nodes[cnid].tag != "summary" { -> }
+            br_lay_compute_node_style_rec(ctx, cnid, dom_nid, c_bg, 1)
+        }
+        ctx.boxes[bid].children = []int{}
+        c_in_fg := bkind == BR_BOX_FLEX || bkind == BR_BOX_INLINE_FLEX || bkind == BR_BOX_GRID || bkind == BR_BOX_INLINE_GRID
+        c_pre := ctx.boxes[bid].is_pre || ctx.boxes[bid].tag == "pre"
+        c_href := hcore.aq_sel_s(ctx.boxes[bid].tag == "dialog", "", ctx.boxes[bid].href + "")
+        $c_si := -1
+        if dom_nid < ctx.style_map.len { c_si = ctx.style_map[dom_nid] }
+        if c_si >= 0 && c_si < ctx.styles.len && ctx.styles[c_si].before_idx >= 0 {
+            c_bfi := ctx.styles[c_si].before_idx
+            bf_r := br_clone_rule(&ctx.pseudo_rules[c_bfi])
+            br_lay_append_inline_pseudo(ctx, bid, &bf_r, &c_href, c_pre, c_in_fg)
+        }
+        for ci in 0:d_clen {
+            cnid := ctx.doc.nodes[dom_nid].children[ci]
+            if (r.overflow_hidden || r.overflow_x_hidden) && r.text_indent_hide && ctx.doc.nodes[cnid].is_text { -> }
+            if c_det_closed {
+                cn := &ctx.doc.nodes[cnid]
+                if cn.is_text || cn.tag != "summary" { -> }
+            }
+            br_lay_build_boxes_rec(ctx, cnid, bid, c_in_fg, c_pre, &c_href, 1)
+        }
+        if c_si >= 0 && c_si < ctx.styles.len && ctx.styles[c_si].after_idx >= 0 {
+            c_afi := ctx.styles[c_si].after_idx
+            af_r := br_clone_rule(&ctx.pseudo_rules[c_afi])
+            br_lay_append_inline_pseudo(ctx, bid, &af_r, &c_href, c_pre, c_in_fg)
+        }
+        if bkind == BR_BOX_BLOCK || bkind == BR_BOX_INLINE_BLOCK {
+            br_lay_wrap_block_children(ctx, bid)
+        } else if c_in_fg {
+            br_lay_wrap_flex_text_runs(ctx, bid)
+        }
+    }
+
     $content_bot := iy
     $used_iw := iw
     if bkind == BR_BOX_ANON_INLINE {
@@ -7482,6 +7897,10 @@ fn br_lay_box(ctx $&BrLayCtx, bid int, avail_x int, avail_y int, avail_w int, fo
         br_lay_shift_box_rec(ctx, bid, rel_dx, rel_dy, 0)
     }
 
+    if pushed_cq && ctx.active_cq_depth > 0 {
+        ctx.active_cq_depth -= 1
+    }
+
     // Center content vertically inside fixed-height flex/header container if single content height < inner height
     << by + h
 }
@@ -7676,15 +8095,42 @@ fn br_lay_emit_rec_ex(
             paused: r.has_anim_play && r.anim_paused,
             timing: atf
         }
+        base_p := br_anim_props_from_rule(&r, eff_a)
+        tr_specs := br_resolve_rule_transitions(&r)
+        $seed_trs := []BrActiveTransition{}
+        if has_tr_spec && bx_dom_nid >= 0 && ctx.has_starting_rules {
+            $ss_hit := false
+            ss_r := br_lay_starting_style_rule(ctx.doc, ctx.rules, bx_dom_nid, $&ss_hit)
+            if ss_hit {
+                $st_r := br_clone_rule(&r)
+                br_merge_rule($&st_r, &ss_r)
+                st_a := hcore.aq_sel_i(ss_r.has_opacity, hcore.aq_clamp_i(ss_r.opacity, 0, 255), eff_a)
+                start_p := br_anim_props_from_rule(&st_r, st_a)
+                pnames := ["opacity", "transform", "bg", "fg", "border", "shadow"]
+                for pi in 0:pnames.len {
+                    pn := &pnames[pi]
+                    ti := br_find_trans_rule(&tr_specs, pn)
+                    if ti >= 0 && tr_specs[ti].dur_ms > 0 && br_prop_changed(pn, &start_p, &base_p) {
+                        seed_trs.push(BrActiveTransition{
+                            prop: *pn + "", start_ms: -1, dur_ms: tr_specs[ti].dur_ms, delay_ms: tr_specs[ti].delay_ms,
+                            timing: br_timing_clone(&tr_specs[ti].timing),
+                            from_p: br_isolate_prop_pair(pn, &start_p, &base_p),
+                            to_p: br_isolate_prop_pair(pn, &base_p, &base_p),
+                            started: false, ended: false
+                        })
+                    }
+                }
+            }
+        }
         cur_motion_id = ctx.motions.len
         ctx.motions.push(BrMotionNode{
             id: cur_motion_id, parent_id: parent_motion_id, dom_nid: bx_dom_nid, node_key: nkey,
             bx: bx_x, by: bx_y, bw: bx_w, bh: emit_h,
             origin_x_pct: r.origin_x_pct, origin_y_pct: r.origin_y_pct,
-            base: br_anim_props_from_rule(&r, eff_a),
+            base: base_p,
             has_anim: has_kf_anim, anim: spec, anim_kf_idx: kf_i,
             anim_start_ms: 0, anim_paused_elapsed: 0,
-            trans_specs: br_resolve_rule_transitions(&r), transitions: []BrActiveTransition{}
+            trans_specs: tr_specs, transitions: seed_trs
         })
     }
     eff_motion_id := hcore.aq_sel_i(cur_motion_id >= 0, cur_motion_id, parent_motion_id)
@@ -8232,14 +8678,80 @@ fn br_layout_run_stages(
     style_map.reserve(doc.nodes.len)
     for ni in 0:doc.nodes.len { style_map.push(-1) }
 
+    $p_names := []string{}
+    $p_inh := []bool{}
+    $p_syn := []string{}
+    $p_init := []string{}
+    for vi in 0:vars.len {
+        vn := vars[vi].name + ""
+        if hcore.aq_starts_with(&vn, "__prop_meta_") && vn.len > 12 {
+            pname := vn[12:vn.len]
+            mval := vars[vi].val + ""
+            t1 := hcore.br_index_of(&mval, "\t", 0)
+            $t2 := -1
+            if t1 >= 0 { t2 = hcore.br_index_of(&mval, "\t", t1 + 1) }
+            if t1 >= 0 && t2 > t1 {
+                inh_b := mval[0:t1] != "0"
+                syn_s := mval[t1 + 1 : t2]
+                init_s := mval[t2 + 1 : mval.len]
+                $fpi := -1
+                for pi in 0:p_names.len {
+                    if p_names[pi] == pname {
+                        fpi = pi
+                        <-
+                    }
+                }
+                if fpi >= 0 {
+                    p_inh[fpi] = inh_b
+                    p_syn[fpi] = syn_s
+                    p_init[fpi] = init_s
+                } else {
+                    p_names.push(pname)
+                    p_inh.push(inh_b)
+                    p_syn.push(syn_s)
+                    p_init.push(init_s)
+                }
+            }
+        }
+    }
+    $work_vars := br_lay_copy_vars(vars)
+    if p_names.len > 0 {
+        for pi in 0:p_names.len {
+            $found_vi := -1
+            for wi in 0:work_vars.len {
+                if work_vars[wi].name == p_names[pi] {
+                    found_vi = wi
+                    <-
+                }
+            }
+            if found_vi >= 0 {
+                cur_v := work_vars[found_vi].val + ""
+                if hcore.br_index_of_ci(&cur_v, "var(", 0) < 0 && !br_css_validate_typed_val(&p_syn[pi], &cur_v) {
+                    work_vars[found_vi].val = p_init[pi] + ""
+                }
+            } else if p_init[pi].len > 0 {
+                br_css_var_set($&work_vars, p_names[pi] + "", p_init[pi] + "")
+            }
+        }
+    }
+    $has_cq_r := false
+    $has_st_r := false
+    for ri in 0:rules.len {
+        rr := &rules[ri]
+        if rr.is_starting_style { has_st_r = true }
+        if rr.cq_cond.len > 0 || rr.container_type > 0 || br_has_cq_unit_ci(&rr.deferred_decls) || br_has_cq_unit_ci(&rr.deferred_imp_decls) {
+            has_cq_r = true
+        }
+    }
+
     z_f := f64(hcore.aq_clamp_i(zoom_pct, 75, 150)) / 100.0
     eff_vh := hcore.aq_sel_i(viewport_h > 0, viewport_h, hcore.aq_sel_i(hplat.aq_fb_h() > 160, hplat.aq_fb_h() - 122, 720))
-    init_vidx := br_var_idx_build(vars)
-    root_rem := br_css_root_rem_px(vars, &init_vidx)
+    init_vidx := br_var_idx_build(&work_vars)
+    root_rem := br_css_root_rem_px(&work_vars, &init_vidx)
     $ctx := BrLayCtx{
         vw: viewport_w, vh: eff_vh, dark: dark, z_f: z_f, rem_px: root_rem,
         base_url: eff_base + "", img_cache: img_cache,
-        rules: rules, vars: vars, vidx: init_vidx, ridx: ridx, doc: doc, styles: styles, style_map: style_map, pseudo_rules: []AqCssRule{}, boxes: []BrBox{},
+        rules: rules, vars: &work_vars, vidx: init_vidx, ridx: ridx, doc: doc, styles: styles, style_map: style_map, pseudo_rules: []AqCssRule{}, boxes: []BrBox{},
         out_lines: out_lines, out_boxes: out_boxes, out_imgs: out_imgs, out_bars: out_bars,
         out_anchor_ids: out_anchor_ids, out_anchor_ys: out_anchor_ys,
         pal_fg: hcore.aq_sel_i(dark, 0xFAFAFA, 0x09090B),
@@ -8254,7 +8766,18 @@ fn br_layout_run_stages(
         layout_start_us: int(time.now() / 1000),
         kfs: kfs,
         motions: []BrMotionNode{},
-        paint_seq: 0
+        paint_seq: 0,
+        has_cq_rules: has_cq_r,
+        has_starting_rules: has_st_r,
+        active_cq_depth: 0,
+        active_cq_names: []string{},
+        active_cq_ws: []int{},
+        active_cq_hs: []int{},
+        active_cq_types: []int{},
+        prop_names: p_names,
+        prop_inh: p_inh,
+        prop_syn: p_syn,
+        prop_init: p_init
     }
 
     // Stage 2: Cascade & Computed Styles

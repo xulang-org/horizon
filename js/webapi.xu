@@ -3388,6 +3388,87 @@ fn js_call_native_web_env(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&bool)
     if *nm == "CSS.escape" {
         << jv_str(js_arg_str(vm, args, 0, ""))
     }
+    if *nm == "CSS.registerProperty" {
+        if args.len < 1 || args[0].kind != JS_OBJ || args[0].id < 0 || args[0].id >= vm.objs.len {
+            << js_throw_error(vm, "TypeError", "CSS.registerProperty requires a PropertyDefinition object")
+        }
+        doid := args[0].id
+        nv := js_obj_get(vm, doid, &"name")
+        if nv.kind != JS_STR || nv.s.len < 3 || !hcore.aq_starts_with(&nv.s, "--") {
+            << js_throw_dom_exc(vm, "SyntaxError", 12, "CSS.registerProperty: name must be a custom property (--*)")
+        }
+        pname := nv.s + ""
+        inh_v := js_obj_get(vm, doid, &"inherits")
+        if inh_v.kind != JS_BOOL {
+            << js_throw_error(vm, "TypeError", "CSS.registerProperty: inherits must be a boolean")
+        }
+        inh_b := inh_v.b
+        syn_v := js_obj_get(vm, doid, &"syntax")
+        $syn := "*"
+        if syn_v.kind == JS_STR && syn_v.s.len > 0 {
+            syn = strings.trim_space(&syn_v.s)
+        }
+        iv_v := js_obj_get(vm, doid, &"initialValue")
+        $init_val := ""
+        if iv_v.kind != JS_UNDEF {
+            init_val = strings.trim_space(&js_to_str(vm, &iv_v))
+        }
+        if syn != "*" {
+            if iv_v.kind == JS_UNDEF || !hstyle.br_css_validate_typed_val(&syn, &init_val) {
+                << js_throw_dom_exc(vm, "SyntaxError", 12, "CSS.registerProperty: invalid initialValue for syntax")
+            }
+        }
+        $rp_aid := -1
+        if aux >= 0 && aux < vm.objs.len {
+            rp_v := js_obj_get(vm, aux, &"__reg_props")
+            if rp_v.kind == JS_ARR && rp_v.id >= 0 && rp_v.id < vm.arrs.len {
+                rp_aid = rp_v.id
+            }
+        }
+        if rp_aid < 0 {
+            rp_aid = js_new_arr(vm, []JsVal{})
+            if aux >= 0 && aux < vm.objs.len { js_obj_set(vm, aux, "__reg_props", jv_arr(rp_aid)) }
+        }
+        for i in 0:vm.arrs[rp_aid].items.len {
+            it := &vm.arrs[rp_aid].items[i]
+            if it.kind == JS_OBJ && it.id >= 0 && it.id < vm.objs.len {
+                if js_obj_get(vm, it.id, &"name").s == pname {
+                    << js_throw_dom_exc(vm, "InvalidModificationError", 13, "Property already registered: " + pname)
+                }
+            }
+        }
+        rec := js_new_obj(vm, -1)
+        js_obj_set(vm, rec, "name", jv_str(pname + ""))
+        js_obj_set(vm, rec, "syntax", jv_str(syn + ""))
+        js_obj_set(vm, rec, "inherits", jv_bool(inh_b))
+        js_obj_set(vm, rec, "initialValue", jv_str(init_val + ""))
+        vm.arrs[rp_aid].items.push(jv_obj(rec))
+        $rule_css := "@property " + pname + " { syntax: \"" + syn + "\"; inherits: " + hcore.aq_sel_s(inh_b, "true", "false") + ";"
+        if init_val.len > 0 { rule_css = rule_css + " initial-value: " + init_val + ";" }
+        rule_css = rule_css + " }\n"
+        $st_nid := -1
+        for ni in 0:vm.dom.style_nids.len {
+            cand_s := vm.dom.style_nids[ni]
+            if cand_s >= 0 && cand_s < vm.dom.nodes.len && vm.dom.nodes[cand_s].tag == "style" && hdom.js_dom_get_attr(&vm.dom, cand_s, "data-horizon-reg-props") == "1" {
+                st_nid = cand_s
+                <-
+            }
+        }
+        if st_nid < 0 {
+            st_nid = hdom.js_dom_create_elem($&vm.dom, "style")
+            hdom.js_dom_set_attr($&vm.dom, st_nid, "data-horizon-reg-props", "1")
+            $host_nid := vm.dom.head_id
+            if host_nid < 0 { host_nid = vm.dom.html_id }
+            if host_nid < 0 && vm.dom.nodes.len > 0 { host_nid = 0 }
+            if host_nid >= 0 { _ := hdom.js_dom_append_child($&vm.dom, host_nid, st_nid) }
+        }
+        if st_nid >= 0 {
+            prev_t := hdom.js_dom_get_text(&vm.dom, st_nid)
+            hdom.js_dom_set_text($&vm.dom, st_nid, prev_t + rule_css)
+        }
+        vm.cs_style_ver = -1
+        << jv_undef()
+    }
     if *nm == "ss.insertRule" || *nm == "ss.deleteRule" || *nm == "ss.replaceSync" || *nm == "ss.replace" {
         if aux >= 0 && aux < vm.objs.len {
             cr_v := js_obj_get(vm, aux, &"cssRules")
