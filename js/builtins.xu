@@ -314,12 +314,18 @@ fn js_make_response_obj(
     js_obj_set(vm, resp, "url", jv_str(url + ""))
     js_obj_set(vm, resp, "headers", jv_obj(hdrs_oid))
     js_obj_set(vm, resp, "__body", jv_str(body + ""))
+    if status != 0 && status != 204 && status != 304 {
+        js_obj_set(vm, resp, "body", js_streams_make_from_bytes(vm, &body))
+    } else {
+        js_obj_set(vm, resp, "body", jv_null())
+    }
     if lazy_wasm.len > 0 {
         js_obj_set(vm, resp, "__lazy_wasm_url", jv_str(lazy_wasm + ""))
     }
     js_obj_set(vm, resp, "text", jv_native("fetch.text", resp))
     js_obj_set(vm, resp, "json", jv_native("fetch.json", resp))
     js_obj_set(vm, resp, "arrayBuffer", jv_native("fetch.arrayBuffer", resp))
+    js_obj_set(vm, resp, "bytes", jv_native("fetch.bytes", resp))
     js_obj_set(vm, resp, "blob", jv_native("fetch.blob", resp))
     js_obj_set(vm, resp, "clone", jv_native("fetch.clone", resp))
     << resp
@@ -2697,6 +2703,7 @@ fn js_make_date_obj(vm $&JsVm, ms f64) JsVal {
     js_obj_set(vm, dt, "valueOf", jv_native("date.getTime", dt))
     js_obj_set(vm, dt, "setTime", jv_native("date.setTime", dt))
     js_obj_set(vm, dt, "toISOString", jv_native("date.iso", dt))
+    js_obj_set(vm, dt, "toTemporalInstant", jv_native("date.toTemporalInstant", dt))
     js_obj_set(vm, dt, "toJSON", jv_native("date.toJSON", dt))
     js_obj_set(vm, dt, "toString", jv_native("date.toString", dt))
     js_obj_set(vm, dt, "toUTCString", jv_native("date.toUTCString", dt))
@@ -3407,6 +3414,14 @@ fn js_atomics_op(vm $&JsVm, op &string, args &[]JsVal) JsVal {
     if *op == "isLockFree" {
         sz := js_arg_int(args, 0, 0)
         << jv_bool(sz == 1 || sz == 2 || sz == 4 || sz == 8)
+    }
+    if *op == "pause" {
+        if args.len >= 1 && args[0].kind != JS_UNDEF {
+            if args[0].kind != JS_NUM || math.is_nan(args[0].n) || math.is_inf(args[0].n) || math.floor(args[0].n) != args[0].n {
+                << js_throw_error(vm, "TypeError", "Atomics.pause iteration count must be an integer")
+            }
+        }
+        << jv_undef()
     }
     if args.len < 2 || args[0].kind != JS_TYPED_ARR || args[0].id < 0 || args[0].id >= vm.typed_arrs.len {
         << js_throw_error(vm, "TypeError", "Atomics requires an integer TypedArray")
@@ -4489,17 +4504,20 @@ fn js_call_native_core(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal, hand
         if args.len == 0 { << js_throw_error(vm, "SyntaxError", "Unexpected end of JSON input") }
         s := js_to_str_vm(vm, &args[0])
         if vm.sig != JS_SIG_NONE { << jv_undef() }
+        has_rev := args.len >= 2 && js_is_callable_vm(vm, &args[1])
         $p := 0
-        parsed := js_json_parse_val_strict(vm, &s, $&p, 0)
+        res_pair := js_json_parse_val_strict_pair(vm, &s, $&p, 0, has_rev)
         if vm.sig != JS_SIG_NONE { << jv_undef() }
         js_json_skip_ws(&s, $&p)
         if p < s.len { << js_throw_error(vm, "SyntaxError", "Unexpected non-whitespace character after JSON") }
-        if args.len >= 2 && js_is_callable_vm(vm, &args[1]) {
+        if has_rev {
             root := js_new_obj(vm, -1)
-            js_obj_set(vm, root, "", parsed)
-            << js_json_revive(vm, jv_obj(root), "", &args[1], 0)
+            js_obj_set(vm, root, "", jv_clone(&res_pair.val))
+            sroot := js_new_obj(vm, -1)
+            js_obj_set(vm, sroot, "", jv_clone(&res_pair.src))
+            << js_json_revive_ex(vm, jv_obj(root), "", jv_obj(sroot), true, &args[1], 0)
         }
-        << parsed
+        << jv_clone(&res_pair.val)
     }
     if *nm == "JSON.stringify" {
         if args.len == 0 { << jv_undef() }
@@ -4547,6 +4565,37 @@ fn js_call_native_core(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal, hand
         if vm.sig != JS_SIG_NONE { << jv_undef() }
         if omit { << jv_undef() }
         << jv_str(out_s)
+    }
+    if *nm == "JSON.rawJSON" {
+        s := js_arg_str(vm, args, 0, "")
+        if vm.sig != JS_SIG_NONE { << jv_undef() }
+        if args.len == 0 || s.len == 0 {
+            << js_throw_error(vm, "SyntaxError", "JSON.rawJSON requires valid JSON primitive text")
+        }
+        c0 := s[0] & 255
+        c1 := s[s.len - 1] & 255
+        if c0 == 32 || c0 == 9 || c0 == 10 || c0 == 13 ||
+           c1 == 32 || c1 == 9 || c1 == 10 || c1 == 13 ||
+           c0 == 123 || c0 == 91 {
+            << js_throw_error(vm, "SyntaxError", "Invalid JSON.rawJSON text")
+        }
+        $p := 0
+        _ := js_json_parse_val_strict(vm, &s, $&p, 0)
+        if vm.sig != JS_SIG_NONE { << jv_undef() }
+        if p != s.len {
+            << js_throw_error(vm, "SyntaxError", "Unexpected trailing text in JSON.rawJSON")
+        }
+        ro := js_new_obj(vm, -1)
+        js_obj_set(vm, ro, "__raw_json", jv_str(s + ""))
+        js_obj_set(vm, ro, "rawJSON", jv_str(s + ""))
+        << jv_obj(ro)
+    }
+    if *nm == "JSON.isRawJSON" {
+        if args.len >= 1 && args[0].kind == JS_OBJ && args[0].id >= 0 && args[0].id < vm.objs.len {
+            rj := js_obj_get(vm, args[0].id, &"__raw_json")
+            << jv_bool(rj.kind == JS_STR)
+        }
+        << jv_bool(false)
     }
 
     // Object
@@ -5850,6 +5899,10 @@ fn js_call_native_core(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal, hand
             if is_inv { << jv_null() }
             << jv_str(js_date_format_iso(ms))
         }
+        if meth == "toTemporalInstant" {
+            if is_inv { << js_throw_error(vm, "RangeError", "Invalid time value") }
+            << js_temporal_make_instant_from_ms(vm, ms)
+        }
         if meth == "toString" {
             if is_inv { << jv_str("Invalid Date") }
             ps := js_date_parts(ms)
@@ -5978,6 +6031,32 @@ fn js_call_native_core(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal, hand
         if args.len >= 3 { js_apply_err_cause(vm, &eo, &args[2]) }
         if vm.sig != JS_SIG_NONE { << jv_undef() }
         << eo
+    }
+    if *nm == "SuppressedError" {
+        err_v := hcore.aq_sel_i(args.len >= 1, 0, -1)
+        $e_val := jv_undef()
+        if err_v == 0 { e_val = jv_clone(&args[0]) }
+        $s_val := jv_undef()
+        if args.len >= 2 { s_val = jv_clone(&args[1]) }
+        msg := js_arg_str(vm, args, 2, "")
+        << js_erm_make_suppressed(vm, e_val, s_val, msg)
+    }
+    if *nm == "DisposableStack" || *nm == "AsyncDisposableStack" || *nm == "__xjs_disp_stack" {
+        is_async := *nm == "AsyncDisposableStack" || (*nm == "__xjs_disp_stack" && args.len >= 1 && js_to_bool(&args[0]))
+        << js_erm_make_stack(vm, is_async)
+    }
+    if *nm == "__xjs_use" {
+        if args.len < 2 { << jv_undef() }
+        stk_v := args[0]
+        val_v := args[1]
+        is_async := args.len >= 3 && js_to_bool(&args[2])
+        if stk_v.kind != JS_OBJ || stk_v.id < 0 || stk_v.id >= vm.objs.len {
+            << js_throw_error(vm, "TypeError", "Invalid disposal stack")
+        }
+        << js_erm_stack_use(vm, stk_v.id, jv_clone(&val_v), is_async)
+    }
+    if hcore.aq_starts_with(nm, "ds.") {
+        << js_call_native_ds(vm, fn_v, &this_v, args)
     }
     if *nm == "err.toString" {
         en := js_get_prop(vm, jv_clone(&this_v), &"name")
@@ -6143,7 +6222,366 @@ fn js_call_native_math(vm $&JsVm, fn_v &JsVal, args &[]JsVal) JsVal {
         }
         << jv_num(m)
     }
+    if *nm == "Math.sumPrecise" {
+        if args.len == 0 { << js_throw_error(vm, "TypeError", "Math.sumPrecise requires an iterable argument") }
+        $items := []JsVal{}
+        js_push_spread_val(vm, $&items, &args[0])
+        if vm.sig != JS_SIG_NONE { << jv_undef() }
+        << js_math_sum_precise(vm, &items)
+    }
     if *nm == "Math.random" { << jv_num(js_next_rand_f64(vm)) }
+    << jv_undef()
+}
+
+fn js_math_sum_precise(vm $&JsVm, items &[]JsVal) JsVal {
+    $has_nan := false
+    $pos_inf := false
+    $neg_inf := false
+    $all_zero := true
+    $only_neg_zero := true
+    $partials := []f64{}
+    for i in 0:items.len {
+        v := &items[i]
+        if v.kind != JS_NUM {
+            << js_throw_error(vm, "TypeError", "Iterator value in Math.sumPrecise is not a number")
+        }
+        x := v.n
+        if x != x {
+            has_nan = true
+        } else if math.is_inf(x) {
+            if x > 0.0 { pos_inf = true } else { neg_inf = true }
+        } else if x == 0.0 {
+            if (1.0 / x) > 0.0 { only_neg_zero = false }
+        } else {
+            all_zero = false
+            only_neg_zero = false
+            $xx := x
+            $next_p := []f64{}
+            for pi in 0:partials.len {
+                $yy := partials[pi]
+                if math.abs(xx) < math.abs(yy) {
+                    tmp := xx
+                    xx = yy
+                    yy = tmp
+                }
+                hi := xx + yy
+                lo := yy - (hi - xx)
+                if lo != 0.0 { next_p.push(lo) }
+                xx = hi
+            }
+            if xx != 0.0 { next_p.push(xx) }
+            partials = next_p
+        }
+    }
+    if has_nan || (pos_inf && neg_inf) { << jv_num(math.nan()) }
+    if pos_inf { << jv_num(1.0 / 0.0) }
+    if neg_inf { << jv_num(-1.0 / 0.0) }
+    if items.len == 0 || (all_zero && only_neg_zero) { << jv_num(-0.0) }
+    if all_zero { << jv_num(0.0) }
+    if partials.len == 0 { << jv_num(0.0) }
+    $total := 0.0
+    for pi in 0:partials.len {
+        total = total + partials[pi]
+    }
+    << jv_num(total)
+}
+
+fn js_erm_make_suppressed(vm $&JsVm, err_v JsVal, sup_v JsVal, msg string) JsVal {
+    eo := js_make_error(vm, "SuppressedError", msg)
+    if eo.kind == JS_OBJ && eo.id >= 0 && eo.id < vm.objs.len {
+        js_obj_set(vm, eo.id, "error", jv_clone(&err_v))
+        js_obj_set(vm, eo.id, "suppressed", jv_clone(&sup_v))
+    }
+    << eo
+}
+
+fn js_erm_make_stack(vm $&JsVm, is_async bool) JsVal {
+    so := js_new_obj(vm, -1)
+    ct := hcore.aq_sel_s(is_async, "AsyncDisposableStack", "DisposableStack")
+    js_obj_set(vm, so, "__ctor", jv_str(ct))
+    js_obj_set(vm, so, "__async", jv_bool(is_async))
+    js_obj_set(vm, so, "disposed", jv_bool(false))
+    js_obj_set(vm, so, "__items", jv_arr(js_new_arr(vm, []JsVal{})))
+    js_obj_set(vm, so, "use", jv_native("ds.use", so))
+    js_obj_set(vm, so, "adopt", jv_native("ds.adopt", so))
+    js_obj_set(vm, so, "defer", jv_native("ds.defer", so))
+    js_obj_set(vm, so, "move", jv_native("ds.move", so))
+    js_obj_set(vm, so, "__disposeWith", jv_native("ds.__disposeWith", so))
+    js_obj_set(vm, so, "__disposeAsyncWith", jv_native("ds.__disposeAsyncWith", so))
+    if is_async {
+        js_obj_set(vm, so, "disposeAsync", jv_native("ds.disposeAsync", so))
+        js_obj_set(vm, so, js_sym_key(JS_SYM_ASYNC_DISPOSE), jv_native("ds.disposeAsync", so))
+    } else {
+        js_obj_set(vm, so, "dispose", jv_native("ds.dispose", so))
+        js_obj_set(vm, so, js_sym_key(JS_SYM_DISPOSE), jv_native("ds.dispose", so))
+    }
+    << jv_obj(so)
+}
+
+fn js_erm_push_entry(vm $&JsVm, so int, val JsVal, fn_v JsVal, mode int) {
+    items_v := js_obj_get(vm, so, &"__items")
+    if items_v.kind == JS_ARR && items_v.id >= 0 && items_v.id < vm.arrs.len {
+        rec := js_new_arr(vm, [jv_clone(&val), jv_clone(&fn_v), jv_num(f64(mode))])
+        vm.arrs[items_v.id].items.push(jv_arr(rec))
+    }
+}
+
+fn js_erm_stack_use(vm $&JsVm, so int, val JsVal, is_async bool) JsVal {
+    if js_obj_get(vm, so, &"disposed").b {
+        << js_throw_error(vm, "ReferenceError", "DisposableStack has already been disposed")
+    }
+    if val.kind == JS_NULL || val.kind == JS_UNDEF { << val }
+    if val.kind != JS_OBJ && val.kind != JS_FUNC && val.kind != JS_ARR {
+        << js_throw_error(vm, "TypeError", "Value is not disposable")
+    }
+    $fn_v := jv_undef()
+    if is_async {
+        ak := js_sym_key(JS_SYM_ASYNC_DISPOSE)
+        fn_v = js_get_prop(vm, jv_clone(&val), &ak)
+        if vm.sig != JS_SIG_NONE { << jv_undef() }
+    }
+    if fn_v.kind == JS_UNDEF || fn_v.kind == JS_NULL {
+        sk := js_sym_key(JS_SYM_DISPOSE)
+        fn_v = js_get_prop(vm, jv_clone(&val), &sk)
+        if vm.sig != JS_SIG_NONE { << jv_undef() }
+    }
+    if !js_is_callable_vm(vm, &fn_v) {
+        << js_throw_error(vm, "TypeError", "Object does not have a callable dispose method")
+    }
+    js_erm_push_entry(vm, so, jv_clone(&val), fn_v, 0)
+    << val
+}
+
+fn js_erm_record_err(vm $&JsVm, st_o int, err_v JsVal) {
+    if js_obj_get(vm, st_o, &"__has_err").b {
+        prev_err := js_obj_get(vm, st_o, &"__err")
+        sup := js_erm_make_suppressed(vm, jv_clone(&err_v), prev_err, "An error was suppressed during disposal")
+        js_obj_set(vm, st_o, "__err", sup)
+    } else {
+        js_obj_set(vm, st_o, "__has_err", jv_bool(true))
+        js_obj_set(vm, st_o, "__err", jv_clone(&err_v))
+    }
+}
+
+fn js_erm_sync_dispose_with(vm $&JsVm, so int, init_has_err bool, init_err JsVal) JsVal {
+    js_obj_set(vm, so, "disposed", jv_bool(true))
+    items_v := js_obj_get(vm, so, &"__items")
+    $has_err := init_has_err
+    $cur_err := init_err
+    if items_v.kind == JS_ARR && items_v.id >= 0 && items_v.id < vm.arrs.len {
+        aid := items_v.id
+        $idx := vm.arrs[aid].items.len - 1
+        while idx >= 0 {
+            entry_v := jv_clone(&vm.arrs[aid].items[idx])
+            vm.arrs[aid].items[idx] = jv_undef()
+            idx -= 1
+            if entry_v.kind == JS_ARR && entry_v.id >= 0 && entry_v.id < vm.arrs.len && vm.arrs[entry_v.id].items.len >= 3 {
+                e_id := entry_v.id
+                val_v := jv_clone(&vm.arrs[e_id].items[0])
+                fn_v := jv_clone(&vm.arrs[e_id].items[1])
+                mode := int(vm.arrs[e_id].items[2].n)
+                empty_args := []JsVal{}
+                if mode == 0 {
+                    _ := js_call_val(vm, jv_clone(&fn_v), jv_clone(&val_v), &empty_args)
+                } else if mode == 1 {
+                    _ := js_call_val(vm, jv_clone(&fn_v), jv_undef(), &[jv_clone(&val_v)])
+                } else {
+                    _ := js_call_val(vm, jv_clone(&fn_v), jv_undef(), &empty_args)
+                }
+                if vm.sig == JS_SIG_THROW {
+                    thrown := jv_clone(&vm.sig_val)
+                    vm.sig = JS_SIG_NONE
+                    vm.sig_val = jv_undef()
+                    if has_err {
+                        cur_err = js_erm_make_suppressed(vm, jv_clone(&thrown), jv_clone(&cur_err), "An error was suppressed during disposal")
+                    } else {
+                        has_err = true
+                        cur_err = jv_clone(&thrown)
+                    }
+                }
+            }
+        }
+    }
+    if has_err {
+        vm.sig = JS_SIG_THROW
+        vm.sig_val = jv_clone(&cur_err)
+    }
+    << jv_undef()
+}
+
+fn js_erm_async_pump(vm $&JsVm, st_o int) {
+    so := int(js_obj_get(vm, st_o, &"__so").n)
+    out_p := int(js_obj_get(vm, st_o, &"__out_p").n)
+    items_v := js_obj_get(vm, so, &"__items")
+    if items_v.kind == JS_ARR && items_v.id >= 0 && items_v.id < vm.arrs.len {
+        aid := items_v.id
+        while int(js_obj_get(vm, st_o, &"__cursor").n) >= 0 {
+            cur_i := int(js_obj_get(vm, st_o, &"__cursor").n)
+            js_obj_set(vm, st_o, "__cursor", jv_num(f64(cur_i - 1)))
+            if cur_i >= vm.arrs[aid].items.len { -> }
+            entry_v := jv_clone(&vm.arrs[aid].items[cur_i])
+            vm.arrs[aid].items[cur_i] = jv_undef()
+            if entry_v.kind != JS_ARR || entry_v.id < 0 || entry_v.id >= vm.arrs.len || vm.arrs[entry_v.id].items.len < 3 {
+                ->
+            }
+            e_id := entry_v.id
+            val_v := jv_clone(&vm.arrs[e_id].items[0])
+            fn_v := jv_clone(&vm.arrs[e_id].items[1])
+            mode := int(vm.arrs[e_id].items[2].n)
+            $res := jv_undef()
+            empty_args := []JsVal{}
+            if mode == 0 {
+                res = js_call_val(vm, jv_clone(&fn_v), jv_clone(&val_v), &empty_args)
+            } else if mode == 1 {
+                res = js_call_val(vm, jv_clone(&fn_v), jv_undef(), &[jv_clone(&val_v)])
+            } else {
+                res = js_call_val(vm, jv_clone(&fn_v), jv_undef(), &empty_args)
+            }
+            if vm.sig == JS_SIG_THROW {
+                thrown := jv_clone(&vm.sig_val)
+                vm.sig = JS_SIG_NONE
+                vm.sig_val = jv_undef()
+                js_erm_record_err(vm, st_o, thrown)
+                ->
+            }
+            if res.kind == JS_OBJ && res.id >= 0 && res.id < vm.objs.len {
+                if js_obj_has_own(vm, res.id, &"__state") {
+                    _ := js_promise_then(vm, res.id, jv_native("ds.asyncCont", st_o), jv_native("ds.asyncRej", st_o))
+                    <<
+                }
+                then_v := js_get_prop(vm, jv_clone(&res), &"then")
+                if vm.sig == JS_SIG_THROW {
+                    thrown := jv_clone(&vm.sig_val)
+                    vm.sig = JS_SIG_NONE
+                    vm.sig_val = jv_undef()
+                    js_erm_record_err(vm, st_o, thrown)
+                    ->
+                }
+                if js_is_callable_vm(vm, &then_v) {
+                    _ := js_call_val(vm, then_v, res, &[jv_native("ds.asyncCont", st_o), jv_native("ds.asyncRej", st_o)])
+                    if vm.sig == JS_SIG_THROW {
+                        thrown := jv_clone(&vm.sig_val)
+                        vm.sig = JS_SIG_NONE
+                        vm.sig_val = jv_undef()
+                        js_erm_record_err(vm, st_o, thrown)
+                        ->
+                    }
+                    <<
+                }
+            }
+        }
+    }
+    if js_obj_get(vm, st_o, &"__has_err").b {
+        js_promise_settle(vm, out_p, true, js_obj_get(vm, st_o, &"__err"))
+    } else {
+        js_promise_settle(vm, out_p, false, jv_undef())
+    }
+}
+
+fn js_erm_async_dispose_with(vm $&JsVm, so int, init_has_err bool, init_err JsVal) JsVal {
+    out_p := js_make_promise(vm)
+    was_disp := js_obj_get(vm, so, &"disposed").b
+    js_obj_set(vm, so, "disposed", jv_bool(true))
+    if was_disp {
+        if init_has_err {
+            js_promise_settle(vm, out_p, true, jv_clone(&init_err))
+        } else {
+            js_promise_settle(vm, out_p, false, jv_undef())
+        }
+        << jv_obj(out_p)
+    }
+    st_o := js_new_obj(vm, -1)
+    js_obj_set(vm, st_o, "__so", jv_num(f64(so)))
+    js_obj_set(vm, st_o, "__so_ref", jv_obj(so))
+    js_obj_set(vm, st_o, "__out_p", jv_num(f64(out_p)))
+    js_obj_set(vm, st_o, "__out_p_ref", jv_obj(out_p))
+    $init_cur := -1
+    iv_c := js_obj_get(vm, so, &"__items")
+    if iv_c.kind == JS_ARR && iv_c.id >= 0 && iv_c.id < vm.arrs.len {
+        init_cur = vm.arrs[iv_c.id].items.len - 1
+    }
+    js_obj_set(vm, st_o, "__cursor", jv_num(f64(init_cur)))
+    js_obj_set(vm, st_o, "__has_err", jv_bool(init_has_err))
+    js_obj_set(vm, st_o, "__err", init_err)
+    js_erm_async_pump(vm, st_o)
+    << jv_obj(out_p)
+}
+
+fn js_call_native_ds(vm $&JsVm, fn_v &JsVal, this_v &JsVal, args &[]JsVal) JsVal {
+    nm := &fn_v.s
+    if *nm == "ds.asyncCont" {
+        js_erm_async_pump(vm, fn_v.aux)
+        << jv_undef()
+    }
+    if *nm == "ds.asyncRej" {
+        err_v := hcore.aq_sel_i(args.len >= 1, 0, -1)
+        $ev := jv_undef()
+        if err_v == 0 { ev = jv_clone(&args[0]) }
+        js_erm_record_err(vm, fn_v.aux, ev)
+        js_erm_async_pump(vm, fn_v.aux)
+        << jv_undef()
+    }
+    $so := fn_v.aux
+    if so < 0 && this_v.kind == JS_OBJ { so = this_v.id }
+    if so < 0 || so >= vm.objs.len {
+        << js_throw_error(vm, "TypeError", "Invalid DisposableStack receiver")
+    }
+    if *nm == "ds.use" {
+        if args.len == 0 { << jv_undef() }
+        is_a := js_obj_get(vm, so, &"__async").b
+        << js_erm_stack_use(vm, so, jv_clone(&args[0]), is_a)
+    }
+    if *nm == "ds.adopt" {
+        if js_obj_get(vm, so, &"disposed").b {
+            << js_throw_error(vm, "ReferenceError", "DisposableStack has already been disposed")
+        }
+        if args.len < 2 || !js_is_callable_vm(vm, &args[1]) {
+            << js_throw_error(vm, "TypeError", "DisposableStack.adopt requires a callable onDispose")
+        }
+        js_erm_push_entry(vm, so, jv_clone(&args[0]), jv_clone(&args[1]), 1)
+        << jv_clone(&args[0])
+    }
+    if *nm == "ds.defer" {
+        if js_obj_get(vm, so, &"disposed").b {
+            << js_throw_error(vm, "ReferenceError", "DisposableStack has already been disposed")
+        }
+        if args.len < 1 || !js_is_callable_vm(vm, &args[0]) {
+            << js_throw_error(vm, "TypeError", "DisposableStack.defer requires a callable onDispose")
+        }
+        js_erm_push_entry(vm, so, jv_undef(), jv_clone(&args[0]), 2)
+        << jv_undef()
+    }
+    if *nm == "ds.move" {
+        if js_obj_get(vm, so, &"disposed").b {
+            << js_throw_error(vm, "ReferenceError", "DisposableStack has already been disposed")
+        }
+        is_a := js_obj_get(vm, so, &"__async").b
+        nv := js_erm_make_stack(vm, is_a)
+        old_items := js_obj_get(vm, so, &"__items")
+        js_obj_set(vm, nv.id, "__items", old_items)
+        js_obj_set(vm, so, "__items", jv_arr(js_new_arr(vm, []JsVal{})))
+        js_obj_set(vm, so, "disposed", jv_bool(true))
+        << nv
+    }
+    if *nm == "ds.dispose" {
+        if js_obj_get(vm, so, &"disposed").b { << jv_undef() }
+        << js_erm_sync_dispose_with(vm, so, false, jv_undef())
+    }
+    if *nm == "ds.__disposeWith" {
+        has_e := args.len >= 1 && js_to_bool(&args[0])
+        $ev := jv_undef()
+        if args.len >= 2 { ev = jv_clone(&args[1]) }
+        << js_erm_sync_dispose_with(vm, so, has_e, ev)
+    }
+    if *nm == "ds.disposeAsync" {
+        << js_erm_async_dispose_with(vm, so, false, jv_undef())
+    }
+    if *nm == "ds.__disposeAsyncWith" {
+        has_e := args.len >= 1 && js_to_bool(&args[0])
+        $ev := jv_undef()
+        if args.len >= 2 { ev = jv_clone(&args[1]) }
+        << js_erm_async_dispose_with(vm, so, has_e, ev)
+    }
     << jv_undef()
 }
 

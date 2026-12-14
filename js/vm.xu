@@ -50,7 +50,7 @@ pub fn js_vm_bare() JsVm {
         arr_ctor_obj: -1, arr_proto_obj: -1, obj_ctor_obj: -1, obj_proto_obj: -1,
         err_proto_obj: -1, str_proto_obj: -1, fn_proto_obj: -1, date_proto_obj: -1, iter_proto_obj: -1,
         type_err_proto: -1, ref_err_proto: -1, rng_err_proto: -1, syn_err_proto: -1,
-        uri_err_proto: -1, eval_err_proto: -1, agg_err_proto: -1,
+        uri_err_proto: -1, eval_err_proto: -1, agg_err_proto: -1, sup_err_proto: -1,
         sig_label: "", new_target: jv_undef(), next_class_id: 1, cur_class_id: 0,
         sym_descs: []string{}, sym_reg_keys: []string{}, sym_reg_ids: []int{},
         frames: []JsFrame{}, proxies: []JsProxy{},
@@ -176,7 +176,11 @@ pub fn js_vm_bare() JsVm {
         sel_obj: -1,
         sel_range_oid: -1,
         ce_reg_obj: -1,
-        open_popovers: []int{}
+        open_popovers: []int{},
+        sw_obj: -1,
+        sw_ready_prom: -1,
+        sw_regs: []JsSwRegRec{},
+        sw_bypass_fetch: false
     }
 }
 
@@ -237,12 +241,13 @@ pub fn js_vm_new_ex(url string, html &string, page_dark bool, is_private bool) J
         arr_ctor_obj: -1, arr_proto_obj: -1, obj_ctor_obj: -1, obj_proto_obj: -1,
         err_proto_obj: -1, str_proto_obj: -1, fn_proto_obj: -1, date_proto_obj: -1, iter_proto_obj: -1,
         type_err_proto: -1, ref_err_proto: -1, rng_err_proto: -1, syn_err_proto: -1,
-        uri_err_proto: -1, eval_err_proto: -1, agg_err_proto: -1,
+        uri_err_proto: -1, eval_err_proto: -1, agg_err_proto: -1, sup_err_proto: -1,
         sig_label: "", new_target: jv_undef(), next_class_id: 1, cur_class_id: 0,
         sym_descs: [
             "Symbol.iterator", "Symbol.asyncIterator", "Symbol.toStringTag", "Symbol.toPrimitive",
             "Symbol.hasInstance", "Symbol.species", "Symbol.isConcatSpreadable", "Symbol.match",
-            "Symbol.replace", "Symbol.split", "Symbol.search", "Symbol.unscopables"
+            "Symbol.replace", "Symbol.split", "Symbol.search", "Symbol.unscopables",
+            "Symbol.dispose", "Symbol.asyncDispose"
         ],
         sym_reg_keys: []string{}, sym_reg_ids: []int{}, frames: []JsFrame{}, proxies: []JsProxy{},
         regexes: []JsRegexObj{}, std_res: []regexp.Regexp{}, std_re_exprs: []string{}, re_inputs: []string{}, bufs: []JsBuf{}, typed_arrs: []JsTypedArr{},
@@ -366,7 +371,11 @@ pub fn js_vm_new_ex(url string, html &string, page_dark bool, is_private bool) J
         sel_obj: -1,
         sel_range_oid: -1,
         ce_reg_obj: -1,
-        open_popovers: []int{}
+        open_popovers: []int{},
+        sw_obj: -1,
+        sw_ready_prom: -1,
+        sw_regs: []JsSwRegRec{},
+        sw_bypass_fetch: false
     }
     vm.perf_entries.push(JsPerfEntry{
         name: url + "", entry_type: "navigation", start_time: 0.0, duration: 0.0, detail: jv_null()
@@ -434,11 +443,14 @@ pub fn js_vm_new_ex(url string, html &string, page_dark bool, is_private bool) J
     js_obj_set($&vm, mth, "sign", jv_native("Math.sign", 0))
     js_obj_set($&vm, mth, "sinh", jv_native("Math.sinh", 0))
     js_obj_set($&vm, mth, "tanh", jv_native("Math.tanh", 0))
+    js_obj_set($&vm, mth, "sumPrecise", jv_native("Math.sumPrecise", 0))
 
     // JSON
     jso := js_new_obj($&vm, -1)
     js_obj_set($&vm, jso, "parse", jv_native("JSON.parse", 0))
     js_obj_set($&vm, jso, "stringify", jv_native("JSON.stringify", 0))
+    js_obj_set($&vm, jso, "rawJSON", jv_native("JSON.rawJSON", 0))
+    js_obj_set($&vm, jso, "isRawJSON", jv_native("JSON.isRawJSON", 0))
 
     // Object + Object.prototype (must exist before ctor prototypes)
     obj_proto := js_new_obj($&vm, -2)
@@ -586,6 +598,7 @@ pub fn js_vm_new_ex(url string, html &string, page_dark bool, is_private bool) J
     js_obj_set($&vm, dp_o, "toISOString", jv_native("date.iso", 0))
     js_obj_set($&vm, dp_o, "toJSON", jv_native("date.iso", 0))
     js_obj_set($&vm, dp_o, "getTime", jv_native("date.getTime", 0))
+    js_obj_set($&vm, dp_o, "toTemporalInstant", jv_native("date.toTemporalInstant", 0))
 
     ep_o := js_new_obj($&vm, -1)
     vm.err_proto_obj = ep_o
@@ -613,6 +626,9 @@ pub fn js_vm_new_ex(url string, html &string, page_dark bool, is_private bool) J
     agp := js_new_obj($&vm, ep_o)
     vm.agg_err_proto = agp
     js_obj_set($&vm, agp, "name", jv_str("AggregateError"))
+    sep := js_new_obj($&vm, ep_o)
+    vm.sup_err_proto = sep
+    js_obj_set($&vm, sep, "name", jv_str("SuppressedError"))
     wcp := js_new_obj($&vm, ep_o)
     vm.wasm_compile_err_proto = wcp
     js_obj_set($&vm, wcp, "name", jv_str("CompileError"))
@@ -716,8 +732,7 @@ pub fn js_vm_new_ex(url string, html &string, page_dark bool, is_private bool) J
     geo := js_new_obj($&vm, -1)
     js_obj_set($&vm, geo, "getCurrentPosition", jv_native("noop", 0))
     js_obj_set($&vm, geo, "watchPosition", jv_native("noop", 0))
-    sw_obj := js_new_obj($&vm, -1)
-    js_obj_set($&vm, sw_obj, "register", jv_native("Promise.resolve", 0))
+    sw_obj := js_sw_init_container($&vm)
     mdev := js_new_obj($&vm, -1)
     js_obj_set($&vm, mdev, "getUserMedia", jv_native("mdevices.getUserMedia", 0))
     js_obj_set($&vm, mdev, "getDisplayMedia", jv_native("mdevices.getDisplayMedia", 0))
@@ -851,6 +866,12 @@ pub fn js_vm_new_ex(url string, html &string, page_dark bool, is_private bool) J
     js_bind_global($&vm, win, genv, "URIError", jv_native("URIError", 0))
     js_bind_global($&vm, win, genv, "EvalError", jv_native("EvalError", 0))
     js_bind_global($&vm, win, genv, "AggregateError", jv_native("AggregateError", 0))
+    js_bind_global($&vm, win, genv, "SuppressedError", jv_native("SuppressedError", 0))
+    js_bind_global($&vm, win, genv, "DisposableStack", jv_native("DisposableStack", 0))
+    js_bind_global($&vm, win, genv, "AsyncDisposableStack", jv_native("AsyncDisposableStack", 0))
+    js_bind_global($&vm, win, genv, "Temporal", js_temporal_init_obj($&vm))
+    js_bind_global($&vm, win, genv, "__xjs_disp_stack", jv_native("__xjs_disp_stack", 0))
+    js_bind_global($&vm, win, genv, "__xjs_use", jv_native("__xjs_use", 0))
     js_bind_global($&vm, win, genv, "Promise", jv_native("Promise", 0))
     js_bind_global($&vm, win, genv, "fetch", jv_native("fetch", 0))
     js_bind_global($&vm, win, genv, "TextEncoder", jv_native("TextEncoder", 0))
@@ -896,6 +917,7 @@ pub fn js_vm_new_ex(url string, html &string, page_dark bool, is_private bool) J
     js_obj_set($&vm, atom_o, "exchange", jv_native("atomics.exchange", 0))
     js_obj_set($&vm, atom_o, "compareExchange", jv_native("atomics.compareExchange", 0))
     js_obj_set($&vm, atom_o, "isLockFree", jv_native("atomics.isLockFree", 0))
+    js_obj_set($&vm, atom_o, "pause", jv_native("atomics.pause", 0))
     js_bind_global($&vm, win, genv, "Atomics", jv_obj(atom_o))
     js_bind_global($&vm, win, genv, "Symbol", jv_native("Symbol", 0))
     js_bind_global($&vm, win, genv, "Event", jv_native("Event", 0))
@@ -1003,8 +1025,13 @@ pub fn js_vm_new_ex(url string, html &string, page_dark bool, is_private bool) J
     js_bind_global($&vm, win, genv, "MediaStream", jv_native("MediaStream", 0))
     js_bind_global($&vm, win, genv, "MediaStreamTrack", jv_native("MediaStreamTrack", 0))
     js_bind_global($&vm, win, genv, "ReadableStream", jv_native("ReadableStream", 0))
-    js_bind_global($&vm, win, genv, "WritableStream", jv_native("Event", 0))
-    js_bind_global($&vm, win, genv, "WriteableStream", jv_native("Event", 0))
+    js_bind_global($&vm, win, genv, "WritableStream", jv_native("WritableStream", 0))
+    js_bind_global($&vm, win, genv, "WriteableStream", jv_native("WritableStream", 0))
+    js_bind_global($&vm, win, genv, "TransformStream", jv_native("TransformStream", 0))
+    js_bind_global($&vm, win, genv, "CompressionStream", jv_native("CompressionStream", 0))
+    js_bind_global($&vm, win, genv, "DecompressionStream", jv_native("DecompressionStream", 0))
+    js_bind_global($&vm, win, genv, "TextEncoderStream", jv_native("TextEncoderStream", 0))
+    js_bind_global($&vm, win, genv, "TextDecoderStream", jv_native("TextDecoderStream", 0))
     js_bind_global($&vm, win, genv, "PointerEvent", jv_native("Event", 4))
     js_bind_global($&vm, win, genv, "HTMLPictureElement", jv_native("Event", 0))
     js_bind_global($&vm, win, genv, "PaymentRequest", jv_native("Event", 0))
@@ -1534,7 +1561,7 @@ pub fn js_vm_clone(src &JsVm) JsVm {
         type_err_proto: src.type_err_proto, ref_err_proto: src.ref_err_proto,
         rng_err_proto: src.rng_err_proto, syn_err_proto: src.syn_err_proto,
         uri_err_proto: src.uri_err_proto, eval_err_proto: src.eval_err_proto,
-        agg_err_proto: src.agg_err_proto,
+        agg_err_proto: src.agg_err_proto, sup_err_proto: src.sup_err_proto,
         sig_label: src.sig_label + "", new_target: jv_clone(&src.new_target),
         next_class_id: src.next_class_id, cur_class_id: src.cur_class_id,
         sym_descs: sd_c, sym_reg_keys: srk_c, sym_reg_ids: sri_c, frames: frs_c, proxies: px_c,
@@ -1659,7 +1686,11 @@ pub fn js_vm_clone(src &JsVm) JsVm {
         sel_obj: src.sel_obj,
         sel_range_oid: src.sel_range_oid,
         ce_reg_obj: src.ce_reg_obj,
-        open_popovers: pops_c
+        open_popovers: pops_c,
+        sw_obj: src.sw_obj,
+        sw_ready_prom: src.sw_ready_prom,
+        sw_regs: []JsSwRegRec{},
+        sw_bypass_fetch: false
     }
 }
 
@@ -3410,7 +3441,7 @@ fn js_get_prop_recv_impl(vm $&JsVm, obj JsVal, key &string, receiver JsVal) JsVa
         if obj.kind == JS_NATIVE && *key == "prototype" {
             if obj.s == "Error" || obj.s == "TypeError" || obj.s == "ReferenceError" ||
                obj.s == "RangeError" || obj.s == "SyntaxError" || obj.s == "URIError" ||
-               obj.s == "EvalError" || obj.s == "AggregateError" ||
+               obj.s == "EvalError" || obj.s == "AggregateError" || obj.s == "SuppressedError" ||
                obj.s == "WebAssembly.CompileError" || obj.s == "WebAssembly.LinkError" || obj.s == "WebAssembly.RuntimeError" {
                 << jv_obj(js_err_proto_for_name(vm, &obj.s))
             }
@@ -3419,6 +3450,10 @@ fn js_get_prop_recv_impl(vm $&JsVm, obj JsVal, key &string, receiver JsVal) JsVa
             if *key == "exports" || *key == "imports" || *key == "customSections" {
                 << jv_native("WebAssembly.Module." + *key, 0)
             }
+        }
+        if obj.kind == JS_NATIVE && hcore.aq_starts_with(&obj.s, "Temporal.") {
+            tm_sp := js_temporal_handle_static_prop(&obj.s, key)
+            if tm_sp.kind != JS_UNDEF { << tm_sp }
         }
         if obj.kind == JS_NATIVE && obj.s == "Promise" {
             if *key == "resolve" || *key == "reject" || *key == "all" || *key == "race" || *key == "allSettled" || *key == "any" || *key == "withResolvers" || *key == "try" {
@@ -3499,6 +3534,8 @@ fn js_get_prop_recv_impl(vm $&JsVm, obj JsVal, key &string, receiver JsVal) JsVa
             if *key == "split" { << jv_sym(JS_SYM_SPLIT, "Symbol.split", false) }
             if *key == "search" { << jv_sym(JS_SYM_SEARCH, "Symbol.search", false) }
             if *key == "unscopables" { << jv_sym(JS_SYM_UNSCOPABLES, "Symbol.unscopables", false) }
+            if *key == "dispose" { << jv_sym(JS_SYM_DISPOSE, "Symbol.dispose", false) }
+            if *key == "asyncDispose" { << jv_sym(JS_SYM_ASYNC_DISPOSE, "Symbol.asyncDispose", false) }
         }
         if obj.kind == JS_NATIVE && obj.s == "BigInt" {
             if *key == "asIntN" { << jv_native("BigInt.asIntN", 0) }

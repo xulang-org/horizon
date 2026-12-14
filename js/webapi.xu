@@ -5164,6 +5164,11 @@ fn js_call_native_fetch_buf(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
         << jv_obj(p)
     }
     if *nm == "fetch.arrayBuffer" {
+        bs := js_obj_get(vm, aux, &"__body_stream")
+        if js_streams_is_readable(vm, &bs) {
+            js_obj_set(vm, aux, "bodyUsed", jv_bool(true))
+            << js_streams_drain_to_bytes_promise(vm, bs.id, 1, "")
+        }
         bk := "__body"
         body_v := js_obj_get(vm, aux, &bk)
         raw_s := hcore.aq_sel_s(body_v.kind == JS_STR, body_v.s + "", js_to_str(vm, &body_v))
@@ -5182,7 +5187,25 @@ fn js_call_native_fetch_buf(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
         js_promise_settle(vm, p, false, ab_v)
         << jv_obj(p)
     }
+    if *nm == "fetch.bytes" {
+        bs := js_obj_get(vm, aux, &"__body_stream")
+        if js_streams_is_readable(vm, &bs) {
+            js_obj_set(vm, aux, "bodyUsed", jv_bool(true))
+            << js_streams_drain_to_bytes_promise(vm, bs.id, 4, "")
+        }
+        bk := "__body"
+        body_v := js_obj_get(vm, aux, &bk)
+        raw_s := hcore.aq_sel_s(body_v.kind == JS_STR, body_v.s + "", js_to_str(vm, &body_v))
+        p := js_make_promise(vm)
+        js_promise_settle(vm, p, false, st_raw_str_to_u8_val(vm, &raw_s))
+        << jv_obj(p)
+    }
     if *nm == "fetch.text" {
+        bs := js_obj_get(vm, aux, &"__body_stream")
+        if js_streams_is_readable(vm, &bs) {
+            js_obj_set(vm, aux, "bodyUsed", jv_bool(true))
+            << js_streams_drain_to_bytes_promise(vm, bs.id, 0, "")
+        }
         bk := "__body"
         body_v := js_obj_get(vm, aux, &bk)
         p := js_make_promise(vm)
@@ -5190,24 +5213,34 @@ fn js_call_native_fetch_buf(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
         << jv_obj(p)
     }
     if *nm == "fetch.json" {
+        bs := js_obj_get(vm, aux, &"__body_stream")
+        if js_streams_is_readable(vm, &bs) {
+            js_obj_set(vm, aux, "bodyUsed", jv_bool(true))
+            << js_streams_drain_to_bytes_promise(vm, bs.id, 2, "")
+        }
         bk := "__body"
         body_v := js_obj_get(vm, aux, &bk)
-        bs := js_to_str(vm, &body_v)
+        bs_txt := js_to_str(vm, &body_v)
         $jp := 0
-        parsed := js_json_parse_val(vm, &bs, $&jp, 0)
+        parsed := js_json_parse_val(vm, &bs_txt, $&jp, 0)
         p := js_make_promise(vm)
         js_promise_settle(vm, p, false, parsed)
         << jv_obj(p)
     }
     if *nm == "fetch.blob" {
-        body_v := js_obj_get(vm, aux, &"__body")
-        raw_b := js_to_str(vm, &body_v)
         $ctype := ""
         hv := js_obj_get(vm, aux, &"headers")
         if hv.kind == JS_OBJ {
             ct_v := js_call_native(vm, &jv_native("hdrs.get", hv.id), jv_clone(&hv), &[jv_str("content-type")])
             if ct_v.kind == JS_STR { ctype = ct_v.s + "" }
         }
+        bs := js_obj_get(vm, aux, &"__body_stream")
+        if js_streams_is_readable(vm, &bs) {
+            js_obj_set(vm, aux, "bodyUsed", jv_bool(true))
+            << js_streams_drain_to_bytes_promise(vm, bs.id, 3, ctype)
+        }
+        body_v := js_obj_get(vm, aux, &"__body")
+        raw_b := js_to_str(vm, &body_v)
         bid := js_new_blob_slot(vm, raw_b + "", ctype + "")
         bsize := raw_b.len
         bo := js_new_obj(vm, -1)
@@ -5218,6 +5251,7 @@ fn js_call_native_fetch_buf(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
         js_obj_set(vm, bo, "text", jv_native("blob.text", bid))
         js_obj_set(vm, bo, "arrayBuffer", jv_native("blob.ab", bid))
         js_obj_set(vm, bo, "slice", jv_native("blob.slice", bid))
+        js_obj_set(vm, bo, "stream", jv_native("blob.stream", bid))
         p := js_make_promise(vm)
         js_promise_settle(vm, p, false, jv_obj(bo))
         << jv_obj(p)
@@ -5460,6 +5494,9 @@ fn js_call_native_fetch_buf(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
                     js_promise_settle(vm, p_csp, true, js_make_error(vm, "TypeError", "Refused to connect to '" + res_u + "' because it violates Content Security Policy."))
                     << jv_obj(p_csp)
                 }
+                $sw_hit := false
+                sw_prom := js_sw_try_intercept_fetch(vm, &res_u, &f_method, &f_req_body, &f_req_hdrs, $&sw_hit)
+                if sw_hit { << sw_prom }
                 if hcore.aq_starts_with(&low_ru, "data:") {
                     f_body = hnet.br_decode_data_uri_asset(&res_u)
                     f_status = 200
@@ -6706,9 +6743,15 @@ fn js_call_native_collections(vm $&JsVm, fn_v &JsVal, this_v &JsVal, args &[]JsV
     }
     if *nm == "Response" {
         $r_body := ""
+        $has_stream_b := false
         if args.len >= 1 && args[0].kind != JS_UNDEF && args[0].kind != JS_NULL {
-            if args[0].kind == JS_TYPED_ARR || (args[0].kind == JS_OBJ && args[0].id >= 0 && js_obj_get(vm, args[0].id, &"__buf_id").kind == JS_NUM) {
+            if js_streams_is_readable(vm, &args[0]) {
+                has_stream_b = true
+            } else if args[0].kind == JS_TYPED_ARR || (args[0].kind == JS_OBJ && args[0].id >= 0 && js_obj_get(vm, args[0].id, &"__buf_id").kind == JS_NUM) {
                 r_body = js_extract_wasm_bytes(vm, &args[0], 0)
+            } else if args[0].kind == JS_OBJ && args[0].id >= 0 && js_obj_get(vm, args[0].id, &"__bid").kind == JS_NUM {
+                bid_r := int(js_obj_get(vm, args[0].id, &"__bid").n)
+                if bid_r >= 0 && bid_r < vm.blobs.len { r_body = vm.blobs[bid_r] + "" }
             } else {
                 r_body = js_to_str(vm, &args[0])
             }
@@ -6735,7 +6778,12 @@ fn js_call_native_collections(vm $&JsVm, fn_v &JsVal, this_v &JsVal, args &[]JsV
         }
         if !has_st_txt { r_st_txt = js_http_status_text(r_status) }
         ho := js_make_headers_obj(vm, &r_hdrs_v, has_hdrs)
-        << jv_obj(js_make_response_obj(vm, r_body, r_status, r_st_txt, "", ho, ""))
+        roid := js_make_response_obj(vm, r_body, r_status, r_st_txt, "", ho, "")
+        if has_stream_b {
+            js_obj_set(vm, roid, "body", jv_clone(&args[0]))
+            js_obj_set(vm, roid, "__body_stream", jv_clone(&args[0]))
+        }
+        << jv_obj(roid)
     }
     if *nm == "Response.json" {
         $jbody := "null"
@@ -7071,6 +7119,8 @@ fn js_call_native_web_ctors(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
                     if it.kind == JS_OBJ && js_obj_get(vm, it.id, &"__bid").kind == JS_NUM {
                         bid_sub := int(js_obj_get(vm, it.id, &"__bid").n)
                         if bid_sub >= 0 && bid_sub < vm.blobs.len { raw_b = raw_b + vm.blobs[bid_sub] }
+                    } else if it.kind == JS_TYPED_ARR || (it.kind == JS_OBJ && it.id >= 0 && js_obj_get(vm, it.id, &"__buf_id").kind == JS_NUM) {
+                        raw_b = raw_b + js_extract_wasm_bytes(vm, &it, 0)
                     } else {
                         raw_b = raw_b + js_to_str(vm, &it)
                     }
@@ -7098,6 +7148,7 @@ fn js_call_native_web_ctors(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
             js_obj_set(vm, eo, "text", jv_native("blob.text", bid))
             js_obj_set(vm, eo, "arrayBuffer", jv_native("blob.ab", bid))
             js_obj_set(vm, eo, "slice", jv_native("blob.slice", bid))
+            js_obj_set(vm, eo, "stream", jv_native("blob.stream", bid))
         }
         if *nm == "FileReader" {
             js_obj_set(vm, eo, "readyState", jv_num(0.0))
@@ -7240,12 +7291,15 @@ fn js_call_native_web_ctors(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
         }
         << jv_undef()
     }
-    if *nm == "blob.text" || *nm == "blob.ab" || *nm == "blob.slice" {
+    if *nm == "blob.text" || *nm == "blob.ab" || *nm == "blob.slice" || *nm == "blob.stream" {
         $raw := ""
         $btype := ""
         if aux >= 0 && aux < vm.blobs.len {
             raw = vm.blobs[aux] + ""
             btype = vm.blob_types[aux] + ""
+        }
+        if *nm == "blob.stream" {
+            << js_streams_make_from_bytes(vm, &raw)
         }
         if *nm == "blob.slice" {
             n := raw.len
@@ -7266,6 +7320,7 @@ fn js_call_native_web_ctors(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
             js_obj_set(vm, bo, "text", jv_native("blob.text", nbid))
             js_obj_set(vm, bo, "arrayBuffer", jv_native("blob.ab", nbid))
             js_obj_set(vm, bo, "slice", jv_native("blob.slice", nbid))
+            js_obj_set(vm, bo, "stream", jv_native("blob.stream", nbid))
             << jv_obj(bo)
         }
         p := js_make_promise(vm)
@@ -7487,96 +7542,6 @@ fn js_call_native_web_ctors(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
             _ := js_et_dispatch(vm, peer, jv_clone(&ev_v))
         }
         << jv_undef()
-    }
-    if *nm == "ReadableStream" {
-        rs := js_new_obj(vm, -1)
-        js_obj_set(vm, rs, "__ctor", jv_str("ReadableStream"))
-        chunks_a := js_new_arr(vm, []JsVal{})
-        js_obj_set(vm, rs, "__chunks", jv_arr(chunks_a))
-        js_obj_set(vm, rs, "__closed", jv_bool(false))
-        js_obj_set(vm, rs, "locked", jv_bool(false))
-        js_obj_set(vm, rs, "getReader", jv_native("rs.getReader", rs))
-        js_obj_set(vm, rs, "cancel", jv_native("rs.cancel", rs))
-        ctrl := js_new_obj(vm, -1)
-        js_obj_set(vm, ctrl, "__rs", jv_num(f64(rs)))
-        js_obj_set(vm, ctrl, "enqueue", jv_native("rs.enqueue", rs))
-        js_obj_set(vm, ctrl, "close", jv_native("rs.close", rs))
-        js_obj_set(vm, ctrl, "error", jv_native("rs.close", rs))
-        js_obj_set(vm, rs, "__ctrl", jv_obj(ctrl))
-        if args.len >= 1 && args[0].kind == JS_OBJ {
-            src_id := args[0].id
-            pull_fn := js_obj_get(vm, src_id, &"pull")
-            if js_is_callable_vm(vm, &pull_fn) { js_obj_set(vm, rs, "__pull", jv_clone(&pull_fn)) }
-            start_fn := js_obj_get(vm, src_id, &"start")
-            if js_is_callable_vm(vm, &start_fn) {
-                _ := js_call_val(vm, jv_clone(&start_fn), jv_clone(&args[0]), &[jv_obj(ctrl)])
-            }
-        }
-        << jv_obj(rs)
-    }
-    if *nm == "rs.enqueue" {
-        if aux >= 0 && aux < vm.objs.len && !js_obj_get(vm, aux, &"__closed").b {
-            ch_v := js_obj_get(vm, aux, &"__chunks")
-            if ch_v.kind == JS_ARR && ch_v.id >= 0 && ch_v.id < vm.arrs.len && args.len >= 1 {
-                vm.arrs[ch_v.id].items.push(jv_clone(&args[0]))
-            }
-        }
-        << jv_undef()
-    }
-    if *nm == "rs.close" || *nm == "rs.cancel" {
-        if aux >= 0 && aux < vm.objs.len { js_obj_set(vm, aux, "__closed", jv_bool(true)) }
-        if *nm == "rs.cancel" {
-            p := js_make_promise(vm)
-            js_promise_settle(vm, p, false, jv_undef())
-            << jv_obj(p)
-        }
-        << jv_undef()
-    }
-    if *nm == "rs.getReader" {
-        if aux >= 0 && aux < vm.objs.len { js_obj_set(vm, aux, "locked", jv_bool(true)) }
-        rd := js_new_obj(vm, -1)
-        js_obj_set(vm, rd, "read", jv_native("rs.read", aux))
-        js_obj_set(vm, rd, "releaseLock", jv_native("rs.releaseLock", aux))
-        js_obj_set(vm, rd, "cancel", jv_native("rs.cancel", aux))
-        << jv_obj(rd)
-    }
-    if *nm == "rs.releaseLock" {
-        if aux >= 0 && aux < vm.objs.len { js_obj_set(vm, aux, "locked", jv_bool(false)) }
-        << jv_undef()
-    }
-    if *nm == "rs.read" {
-        p := js_make_promise(vm)
-        if aux >= 0 && aux < vm.objs.len {
-            ch_v := js_obj_get(vm, aux, &"__chunks")
-            if ch_v.kind == JS_ARR && ch_v.id >= 0 && ch_v.id < vm.arrs.len {
-                ch_id := ch_v.id
-                if vm.arrs[ch_id].items.len == 0 && !js_obj_get(vm, aux, &"__closed").b {
-                    pull_fn := js_obj_get(vm, aux, &"__pull")
-                    ctrl_v := js_obj_get(vm, aux, &"__ctrl")
-                    if js_is_callable_vm(vm, &pull_fn) {
-                        _ := js_call_val(vm, jv_clone(&pull_fn), jv_obj(aux), &[jv_clone(&ctrl_v)])
-                    }
-                }
-                if vm.arrs[ch_id].items.len > 0 {
-                    head_v := jv_clone(&vm.arrs[ch_id].items[0])
-                    $rest_a := []JsVal{}
-                    for ri in 1:vm.arrs[ch_id].items.len {
-                        rest_a.push(jv_clone(&vm.arrs[ch_id].items[ri]))
-                    }
-                    vm.arrs[ch_id].items = rest_a
-                    res_o := js_new_obj(vm, -1)
-                    js_obj_set(vm, res_o, "value", head_v)
-                    js_obj_set(vm, res_o, "done", jv_bool(false))
-                    js_promise_settle(vm, p, false, jv_obj(res_o))
-                    << jv_obj(p)
-                }
-            }
-        }
-        res_done := js_new_obj(vm, -1)
-        js_obj_set(vm, res_done, "value", jv_undef())
-        js_obj_set(vm, res_done, "done", jv_bool(true))
-        js_promise_settle(vm, p, false, jv_obj(res_done))
-        << jv_obj(p)
     }
 
     // WebAssembly JS API
@@ -10027,6 +9992,24 @@ fn js_call_native(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal) JsVal {
         if js_rtc_handle_native(vm, nm, fn_v.aux, args, $&rtc_out) {
             << rtc_out
         }
+    }
+    if hcore.aq_starts_with(nm, "Temporal.") || hcore.aq_starts_with(nm, "tmi.") {
+        $tm_handled := false
+        tm_out := js_temporal_handle_native(vm, nm, fn_v.aux, &this_v, args, $&tm_handled)
+        if tm_handled { << tm_out }
+    }
+    if *nm == "ReadableStream" || *nm == "WritableStream" || *nm == "TransformStream" ||
+       *nm == "CompressionStream" || *nm == "DecompressionStream" ||
+       *nm == "TextEncoderStream" || *nm == "TextDecoderStream" ||
+       hcore.aq_starts_with(nm, "rs.") || hcore.aq_starts_with(nm, "wst.") || hcore.aq_starts_with(nm, "ts.") {
+        $st_handled := false
+        st_out := js_streams_handle_native(vm, nm, fn_v.aux, &this_v, args, $&st_handled)
+        if st_handled { << st_out }
+    }
+    if hcore.aq_starts_with(nm, "sw.") {
+        $sw_handled := false
+        sw_out := js_sw_handle_native(vm, nm, fn_v.aux, &this_v, args, $&sw_handled)
+        if sw_handled { << sw_out }
     }
     core_res := js_call_native_core(vm, fn_v, jv_clone(&this_v), args, $&handled)
     if handled { << core_res }

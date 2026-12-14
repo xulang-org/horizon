@@ -1374,7 +1374,113 @@ fn jsp_parse_block_inner(p $&JsParser) int {
         if p.pos == before { p.pos += 1 }
     }
     _ := jsp_eat_punc(p, "}")
-    << jsp_add(p, JsAstNode{kind: JSN_BLOCK, text: "", extra: "", num: 0.0, flag: 0, names: []string{}, kids: kids})
+    l_kids := jsp_lower_using_stmts(p, kids)
+    << jsp_add(p, JsAstNode{kind: JSN_BLOCK, text: "", extra: "", num: 0.0, flag: 0, names: []string{}, kids: l_kids})
+}
+
+fn jsp_make_bool_node(p $&JsParser, val bool) int {
+    if val {
+        << jsp_add(p, JsAstNode{kind: JSN_BOOL, text: "", extra: "", num: 1.0, flag: 1, names: []string{}, kids: []int{}})
+    }
+    << jsp_add(p, JsAstNode{kind: JSN_BOOL, text: "", extra: "", num: 0.0, flag: 0, names: []string{}, kids: []int{}})
+}
+
+fn jsp_make_ident_node(p $&JsParser, name string) int {
+    << jsp_add(p, JsAstNode{kind: JSN_IDENT, text: name, extra: "", num: 0.0, flag: 0, names: []string{}, kids: []int{}})
+}
+
+fn jsp_lower_using_stmts(p $&JsParser, kids []int) []int {
+    $first := -1
+    $has_async := false
+    for i in 0:kids.len {
+        nid := kids[i]
+        if nid >= 0 && nid < p.ast.nodes.len && p.ast.nodes[nid].kind == JSN_VAR {
+            ex := &p.ast.nodes[nid].extra
+            if *ex == "__using__" || *ex == "__await_using__" {
+                if first < 0 { first = i }
+                if *ex == "__await_using__" { has_async = true }
+            }
+        }
+    }
+    if first < 0 { << kids }
+    $out := []int{}
+    for i in 0:first {
+        out.push(kids[i])
+    }
+    sfx := str(p.ast.nodes.len)
+    stk_n := "__xjs_stk_" + sfx
+    has_n := "__xjs_has_" + sfx
+    err_n := "__xjs_err_" + sfx
+    ce_n := "__xjs_ce_" + sfx
+
+    id_disp_fn := jsp_make_ident_node(p, "__xjs_disp_stack")
+    b_has_a := jsp_make_bool_node(p, has_async)
+    call_stk := jsp_add(p, JsAstNode{kind: JSN_CALL, text: "", extra: "", num: 0.0, flag: 0, names: []string{}, kids: [id_disp_fn, b_has_a]})
+    decl_stk := jsp_add(p, JsAstNode{kind: JSN_VAR, text: "const", extra: "", num: 0.0, flag: 1, names: [stk_n + ""], kids: [call_stk]})
+
+    b_false := jsp_make_bool_node(p, false)
+    decl_has := jsp_add(p, JsAstNode{kind: JSN_VAR, text: "let", extra: "", num: 0.0, flag: 0, names: [has_n + ""], kids: [b_false]})
+
+    u_node := jsp_add(p, JsAstNode{kind: JSN_UNDEF, text: "", extra: "", num: 0.0, flag: 0, names: []string{}, kids: []int{}})
+    decl_err := jsp_add(p, JsAstNode{kind: JSN_VAR, text: "let", extra: "", num: 0.0, flag: 0, names: [err_n + ""], kids: [u_node]})
+
+    out.push(decl_stk)
+    out.push(decl_has)
+    out.push(decl_err)
+
+    $try_kids := []int{}
+    for i in first:kids.len {
+        nid := kids[i]
+        if nid >= 0 && nid < p.ast.nodes.len && p.ast.nodes[nid].kind == JSN_VAR {
+            ex := p.ast.nodes[nid].extra + ""
+            if ex == "__using__" || ex == "__await_using__" {
+                is_decl_a := ex == "__await_using__"
+                p.ast.nodes[nid].extra = ""
+                nk := p.ast.nodes[nid].kids.len
+                for di in 0:nk {
+                    $orig_init := p.ast.nodes[nid].kids[di]
+                    if orig_init < 0 {
+                        orig_init = jsp_add(p, JsAstNode{kind: JSN_UNDEF, text: "", extra: "", num: 0.0, flag: 0, names: []string{}, kids: []int{}})
+                    }
+                    id_use := jsp_make_ident_node(p, "__xjs_use")
+                    id_stk_a := jsp_make_ident_node(p, stk_n + "")
+                    b_da := jsp_make_bool_node(p, is_decl_a)
+                    wrapped := jsp_add(p, JsAstNode{kind: JSN_CALL, text: "", extra: "", num: 0.0, flag: 0, names: []string{}, kids: [id_use, id_stk_a, orig_init, b_da]})
+                    p.ast.nodes[nid].kids[di] = wrapped
+                }
+            }
+        }
+        try_kids.push(nid)
+    }
+    tb := jsp_add(p, JsAstNode{kind: JSN_BLOCK, text: "", extra: "", num: 0.0, flag: 0, names: []string{}, kids: try_kids})
+
+    lhs_has := jsp_make_ident_node(p, has_n + "")
+    rhs_true := jsp_make_bool_node(p, true)
+    as_has := jsp_add(p, JsAstNode{kind: JSN_ASSIGN, text: "=", extra: "", num: 0.0, flag: 0, names: []string{}, kids: [lhs_has, rhs_true]})
+    st_has := jsp_add(p, JsAstNode{kind: JSN_EXPR_STMT, text: "", extra: "", num: 0.0, flag: 0, names: []string{}, kids: [as_has]})
+
+    lhs_err := jsp_make_ident_node(p, err_n + "")
+    rhs_ce := jsp_make_ident_node(p, ce_n + "")
+    as_err := jsp_add(p, JsAstNode{kind: JSN_ASSIGN, text: "=", extra: "", num: 0.0, flag: 0, names: []string{}, kids: [lhs_err, rhs_ce]})
+    st_err := jsp_add(p, JsAstNode{kind: JSN_EXPR_STMT, text: "", extra: "", num: 0.0, flag: 0, names: []string{}, kids: [as_err]})
+    cb := jsp_add(p, JsAstNode{kind: JSN_BLOCK, text: "", extra: "", num: 0.0, flag: 0, names: []string{}, kids: [st_has, st_err]})
+
+    id_stk_f := jsp_make_ident_node(p, stk_n)
+    mname := hcore.aq_sel_s(has_async, "__disposeAsyncWith", "__disposeWith")
+    mem_disp := jsp_add(p, JsAstNode{kind: JSN_MEMBER, text: mname, extra: "", num: 0.0, flag: 0, names: []string{}, kids: [id_stk_f, -1]})
+    id_has_f := jsp_make_ident_node(p, has_n)
+    id_err_f := jsp_make_ident_node(p, err_n)
+    call_disp := jsp_add(p, JsAstNode{kind: JSN_CALL, text: "", extra: "", num: 0.0, flag: 0, names: []string{}, kids: [mem_disp, id_has_f, id_err_f]})
+    $fexpr := call_disp
+    if has_async {
+        fexpr = jsp_add(p, JsAstNode{kind: JSN_AWAIT, text: "", extra: "", num: 0.0, flag: 0, names: []string{}, kids: [call_disp]})
+    }
+    fstmt := jsp_add(p, JsAstNode{kind: JSN_EXPR_STMT, text: "", extra: "", num: 0.0, flag: 0, names: []string{}, kids: [fexpr]})
+    fb := jsp_add(p, JsAstNode{kind: JSN_BLOCK, text: "", extra: "", num: 0.0, flag: 0, names: []string{}, kids: [fstmt]})
+
+    try_nd := jsp_add(p, JsAstNode{kind: JSN_TRY, text: ce_n, extra: "", num: 0.0, flag: 0, names: []string{}, kids: [tb, cb, fb, -1]})
+    out.push(try_nd)
+    << out
 }
 
 fn jsp_parse_pattern(p $&JsParser) int {
@@ -1889,6 +1995,29 @@ fn jsp_parse_stmt(p $&JsParser) int {
             p.depth -= 1
             << res
         }
+        if p.toks[p.pos].text == "using" && p.pos + 2 < p.toks.len &&
+           p.toks[p.pos + 1].kind == JST_IDENT && !p.toks[p.pos + 1].nl_before && p.toks[p.pos + 1].text != "of" &&
+           p.toks[p.pos + 2].kind == JST_PUNC && p.toks[p.pos + 2].text == "=" {
+            p.pos += 1
+            res = jsp_parse_var_decl(p, "const", true)
+            if res >= 0 && res < p.ast.nodes.len {
+                p.ast.nodes[res].extra = "__using__"
+            }
+            p.depth -= 1
+            << res
+        }
+        if p.toks[p.pos].text == "await" && p.pos + 3 < p.toks.len &&
+           p.toks[p.pos + 1].kind == JST_IDENT && p.toks[p.pos + 1].text == "using" && !p.toks[p.pos + 1].nl_before &&
+           p.toks[p.pos + 2].kind == JST_IDENT && !p.toks[p.pos + 2].nl_before && p.toks[p.pos + 2].text != "of" &&
+           p.toks[p.pos + 3].kind == JST_PUNC && p.toks[p.pos + 3].text == "=" {
+            p.pos += 2
+            res = jsp_parse_var_decl(p, "const", true)
+            if res >= 0 && res < p.ast.nodes.len {
+                p.ast.nodes[res].extra = "__await_using__"
+            }
+            p.depth -= 1
+            << res
+        }
         if p.toks[p.pos].text == "function" {
             p.pos += 1
             is_gen := jsp_eat_punc(p, "*")
@@ -1963,10 +2092,34 @@ fn jsp_parse_stmt(p $&JsParser) int {
             $is_for_in := false
             $is_of := false
             $for_kw_fl := 0
+            $using_kind := 0
             $vname := ""
             $for_pat := -1
             save_pos := p.pos
-            if jsp_is_kw(p, "var") || jsp_is_kw(p, "let") || jsp_is_kw(p, "const") {
+            fp0 := jsp_cur(p)
+            fp1 := jsp_peek(p, 1)
+            fp2 := jsp_peek(p, 2)
+            fp3 := jsp_peek(p, 3)
+            if fp0.kind == JST_IDENT && fp0.text == "using" &&
+               fp1.kind == JST_IDENT && !fp1.nl_before && fp1.text != "of" &&
+               fp2.kind == JST_IDENT && fp2.text == "of" {
+                using_kind = 1
+                for_kw_fl = 4
+                is_for_in = true
+                is_of = true
+                vname = fp1.text + ""
+                p.pos += 3
+            } else if fp0.kind == JST_IDENT && fp0.text == "await" &&
+                      fp1.kind == JST_IDENT && fp1.text == "using" && !fp1.nl_before &&
+                      fp2.kind == JST_IDENT && !fp2.nl_before && fp2.text != "of" &&
+                      fp3.kind == JST_IDENT && fp3.text == "of" {
+                using_kind = 2
+                for_kw_fl = 4
+                is_for_in = true
+                is_of = true
+                vname = fp2.text + ""
+                p.pos += 4
+            } else if jsp_is_kw(p, "var") || jsp_is_kw(p, "let") || jsp_is_kw(p, "const") {
                 fkw := jsp_cur(p).text + ""
                 if fkw == "var" { for_kw_fl = 2 }
                 else if fkw == "const" { for_kw_fl = 4 }
@@ -2015,12 +2168,22 @@ fn jsp_parse_stmt(p $&JsParser) int {
             if is_for_in {
                 iter_e := jsp_parse_expr(p)
                 _ := jsp_eat_punc(p, ")")
-                body := jsp_parse_stmt(p)
+                $body := jsp_parse_stmt(p)
+                $eff_vname := vname
+                if using_kind > 0 {
+                    tmp_u := "__xjs_fu_" + str(p.ast.nodes.len)
+                    id_tmp := jsp_make_ident_node(p, tmp_u + "")
+                    u_ex := hcore.aq_sel_s(using_kind == 2, "__await_using__", "__using__")
+                    syn_u := jsp_add(p, JsAstNode{kind: JSN_VAR, text: "const", extra: u_ex, num: 0.0, flag: 1, names: [vname], kids: [id_tmp]})
+                    l_bk := jsp_lower_using_stmts(p, [syn_u, body])
+                    body = jsp_add(p, JsAstNode{kind: JSN_BLOCK, text: "", extra: "", num: 0.0, flag: 0, names: []string{}, kids: l_bk})
+                    eff_vname = tmp_u
+                }
                 $fkids := [iter_e, body]
                 if for_pat >= 0 { fkids.push(for_pat) }
                 fi_fl := hcore.aq_sel_i(is_of, 1, 0) | for_kw_fl | hcore.aq_sel_i(is_for_await, 8, 0)
                 res = jsp_add(p, JsAstNode{
-                    kind: JSN_FOR_IN, text: vname, extra: "", num: 0.0,
+                    kind: JSN_FOR_IN, text: eff_vname, extra: "", num: 0.0,
                     flag: fi_fl, names: []string{}, kids: fkids
                 })
                 p.depth -= 1
@@ -3073,7 +3236,8 @@ fn js_parse_at_depth(src &string, init_depth int) JsAst {
         if st >= 0 { kids.push(st) }
         if p.pos == before { p.pos += 1 }
     }
-    p.ast.root = jsp_add($&p, JsAstNode{kind: JSN_PROG, text: "", extra: "", num: 0.0, flag: 0, names: []string{}, kids: kids})
+    l_prog_kids := jsp_lower_using_stmts($&p, kids)
+    p.ast.root = jsp_add($&p, JsAstNode{kind: JSN_PROG, text: "", extra: "", num: 0.0, flag: 0, names: []string{}, kids: l_prog_kids})
     p.toks = []JsTok{}
     $out := JsAst{nodes: []JsAstNode{}, text_hashes: []int{}, root: p.ast.root, err: p.ast.err + ""}
     unsafe {

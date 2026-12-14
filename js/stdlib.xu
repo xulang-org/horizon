@@ -1479,6 +1479,10 @@ fn js_json_stringify_fmt(vm &JsVm, v &JsVal, depth int, indent &string) string {
         << js_format_num(v.n)
     }
     if v.kind == JS_STR { << "\"" + js_json_escape_str(&v.s) + "\"" }
+    if v.kind == JS_OBJ && v.id >= 0 && v.id < vm.objs.len {
+        rj := js_obj_get(vm, v.id, &"__raw_json")
+        if rj.kind == JS_STR { << rj.s + "" }
+    }
     if v.kind == JS_ARR && v.id >= 0 && v.id < vm.arrs.len {
         aid := v.id
         arr := &vm.arrs[aid]
@@ -1632,106 +1636,144 @@ fn js_json_parse_str_strict(vm $&JsVm, s &string, pos $&int) string {
     << ""
 }
 
+struct JsJsonPair {
+    pub val JsVal
+    pub src JsVal
+}
+
 fn js_json_parse_val_strict(vm $&JsVm, s &string, pos $&int, depth int) JsVal {
+    r := js_json_parse_val_strict_pair(vm, s, pos, depth, false)
+    << jv_clone(&r.val)
+}
+
+fn js_json_parse_val_strict_pair(vm $&JsVm, s &string, pos $&int, depth int, track_src bool) JsJsonPair {
     js_json_skip_ws(s, pos)
     if *pos >= s.len {
-        << js_throw_error(vm, "SyntaxError", "Unexpected end of JSON input")
+        << JsJsonPair{val: js_throw_error(vm, "SyntaxError", "Unexpected end of JSON input"), src: jv_undef()}
     }
     if depth > 64 {
-        << js_throw_error(vm, "RangeError", "JSON nesting too deep")
+        << JsJsonPair{val: js_throw_error(vm, "RangeError", "JSON nesting too deep"), src: jv_undef()}
     }
+    p_start := *pos
     c := (*s)[*pos] & 255
-    if c == 34 { << jv_str(js_json_parse_str_strict(vm, s, pos)) }
+    if c == 34 {
+        sv := js_json_parse_str_strict(vm, s, pos)
+        $src_v := jv_undef()
+        if track_src && vm.sig == JS_SIG_NONE { src_v = jv_str((*s)[p_start:*pos]) }
+        << JsJsonPair{val: jv_str(sv), src: src_v}
+    }
     if c == 123 {
         *pos += 1
         oid := js_new_obj(vm, -1)
+        $src_oid := -1
+        if track_src { src_oid = js_new_obj(vm, -1) }
         js_json_skip_ws(s, pos)
         if *pos < s.len && ((*s)[*pos] & 255) == 125 {
             *pos += 1
-            << jv_obj(oid)
+            $src_v := jv_undef()
+            if track_src { src_v = jv_obj(src_oid) }
+            << JsJsonPair{val: jv_obj(oid), src: src_v}
         }
         for g in 0:8192 {
             js_json_skip_ws(s, pos)
             if *pos >= s.len || ((*s)[*pos] & 255) != 34 {
-                << js_throw_error(vm, "SyntaxError", "Expected property name or '}' in JSON")
+                << JsJsonPair{val: js_throw_error(vm, "SyntaxError", "Expected property name or '}' in JSON"), src: jv_undef()}
             }
             k := js_json_parse_str_strict(vm, s, pos)
-            if vm.sig != JS_SIG_NONE { << jv_undef() }
+            if vm.sig != JS_SIG_NONE { << JsJsonPair{val: jv_undef(), src: jv_undef()} }
             js_json_skip_ws(s, pos)
             if *pos >= s.len || ((*s)[*pos] & 255) != 58 {
-                << js_throw_error(vm, "SyntaxError", "Expected ':' after property name in JSON")
+                << JsJsonPair{val: js_throw_error(vm, "SyntaxError", "Expected ':' after property name in JSON"), src: jv_undef()}
             }
             *pos += 1
-            v := js_json_parse_val_strict(vm, s, pos, depth + 1)
-            if vm.sig != JS_SIG_NONE { << jv_undef() }
-            js_obj_set(vm, oid, k, v)
+            vp := js_json_parse_val_strict_pair(vm, s, pos, depth + 1, track_src)
+            if vm.sig != JS_SIG_NONE { << JsJsonPair{val: jv_undef(), src: jv_undef()} }
+            js_obj_set(vm, oid, k + "", jv_clone(&vp.val))
+            if track_src { js_obj_set(vm, src_oid, k, jv_clone(&vp.src)) }
             js_json_skip_ws(s, pos)
             if *pos >= s.len {
-                << js_throw_error(vm, "SyntaxError", "Unexpected end of JSON object")
+                << JsJsonPair{val: js_throw_error(vm, "SyntaxError", "Unexpected end of JSON object"), src: jv_undef()}
             }
             nx := (*s)[*pos] & 255
             if nx == 125 {
                 *pos += 1
-                << jv_obj(oid)
+                $src_v := jv_undef()
+                if track_src { src_v = jv_obj(src_oid) }
+                << JsJsonPair{val: jv_obj(oid), src: src_v}
             }
             if nx == 44 {
                 *pos += 1
                 ->
             }
-            << js_throw_error(vm, "SyntaxError", "Expected ',' or '}' in JSON object")
+            << JsJsonPair{val: js_throw_error(vm, "SyntaxError", "Expected ',' or '}' in JSON object"), src: jv_undef()}
         }
-        << js_throw_error(vm, "SyntaxError", "JSON object too large")
+        << JsJsonPair{val: js_throw_error(vm, "SyntaxError", "JSON object too large"), src: jv_undef()}
     }
     if c == 91 {
         *pos += 1
         $items := []JsVal{}
+        $src_aid := -1
+        if track_src { src_aid = js_new_arr(vm, []JsVal{}) }
         js_json_skip_ws(s, pos)
         if *pos < s.len && ((*s)[*pos] & 255) == 93 {
             *pos += 1
-            << jv_arr(js_new_arr(vm, items))
+            $src_v := jv_undef()
+            if track_src { src_v = jv_arr(src_aid) }
+            << JsJsonPair{val: jv_arr(js_new_arr(vm, items)), src: src_v}
         }
         for g in 0:8192 {
-            v := js_json_parse_val_strict(vm, s, pos, depth + 1)
-            if vm.sig != JS_SIG_NONE { << jv_undef() }
-            items.push(v)
+            vp := js_json_parse_val_strict_pair(vm, s, pos, depth + 1, track_src)
+            if vm.sig != JS_SIG_NONE { << JsJsonPair{val: jv_undef(), src: jv_undef()} }
+            items.push(jv_clone(&vp.val))
+            if track_src && src_aid >= 0 && src_aid < vm.arrs.len {
+                vm.arrs[src_aid].items.push(jv_clone(&vp.src))
+            }
             js_json_skip_ws(s, pos)
             if *pos >= s.len {
-                << js_throw_error(vm, "SyntaxError", "Unexpected end of JSON array")
+                << JsJsonPair{val: js_throw_error(vm, "SyntaxError", "Unexpected end of JSON array"), src: jv_undef()}
             }
             nx := (*s)[*pos] & 255
             if nx == 93 {
                 *pos += 1
-                << jv_arr(js_new_arr(vm, items))
+                $src_v := jv_undef()
+                if track_src { src_v = jv_arr(src_aid) }
+                << JsJsonPair{val: jv_arr(js_new_arr(vm, items)), src: src_v}
             }
             if nx == 44 {
                 *pos += 1
                 ->
             }
-            << js_throw_error(vm, "SyntaxError", "Expected ',' or ']' in JSON array")
+            << JsJsonPair{val: js_throw_error(vm, "SyntaxError", "Expected ',' or ']' in JSON array"), src: jv_undef()}
         }
-        << js_throw_error(vm, "SyntaxError", "JSON array too large")
+        << JsJsonPair{val: js_throw_error(vm, "SyntaxError", "JSON array too large"), src: jv_undef()}
     }
     if *pos + 4 <= s.len && (*s)[*pos : *pos + 4] == "true" {
         *pos += 4
-        << jv_bool(true)
+        $src_v := jv_undef()
+        if track_src { src_v = jv_str((*s)[p_start:*pos]) }
+        << JsJsonPair{val: jv_bool(true), src: src_v}
     }
     if *pos + 5 <= s.len && (*s)[*pos : *pos + 5] == "false" {
         *pos += 5
-        << jv_bool(false)
+        $src_v := jv_undef()
+        if track_src { src_v = jv_str((*s)[p_start:*pos]) }
+        << JsJsonPair{val: jv_bool(false), src: src_v}
     }
     if *pos + 4 <= s.len && (*s)[*pos : *pos + 4] == "null" {
         *pos += 4
-        << jv_null()
+        $src_v := jv_undef()
+        if track_src { src_v = jv_str((*s)[p_start:*pos]) }
+        << JsJsonPair{val: jv_null(), src: src_v}
     }
     p0 := *pos
     if ((*s)[*pos] & 255) == 45 { *pos += 1 }
     if *pos >= s.len || !js_is_digit((*s)[*pos] & 255) {
-        << js_throw_error(vm, "SyntaxError", "Unexpected token in JSON")
+        << JsJsonPair{val: js_throw_error(vm, "SyntaxError", "Unexpected token in JSON"), src: jv_undef()}
     }
     if ((*s)[*pos] & 255) == 48 {
         *pos += 1
         if *pos < s.len && js_is_digit((*s)[*pos] & 255) {
-            << js_throw_error(vm, "SyntaxError", "Leading zero in JSON number")
+            << JsJsonPair{val: js_throw_error(vm, "SyntaxError", "Leading zero in JSON number"), src: jv_undef()}
         }
     } else {
         while *pos < s.len && js_is_digit((*s)[*pos] & 255) { *pos += 1 }
@@ -1739,7 +1781,7 @@ fn js_json_parse_val_strict(vm $&JsVm, s &string, pos $&int, depth int) JsVal {
     if *pos < s.len && ((*s)[*pos] & 255) == 46 {
         *pos += 1
         if *pos >= s.len || !js_is_digit((*s)[*pos] & 255) {
-            << js_throw_error(vm, "SyntaxError", "Unterminated fraction in JSON number")
+            << JsJsonPair{val: js_throw_error(vm, "SyntaxError", "Unterminated fraction in JSON number"), src: jv_undef()}
         }
         while *pos < s.len && js_is_digit((*s)[*pos] & 255) { *pos += 1 }
     }
@@ -1747,22 +1789,32 @@ fn js_json_parse_val_strict(vm $&JsVm, s &string, pos $&int, depth int) JsVal {
         *pos += 1
         if *pos < s.len && (((*s)[*pos] & 255) == 45 || ((*s)[*pos] & 255) == 43) { *pos += 1 }
         if *pos >= s.len || !js_is_digit((*s)[*pos] & 255) {
-            << js_throw_error(vm, "SyntaxError", "Invalid exponent in JSON number")
+            << JsJsonPair{val: js_throw_error(vm, "SyntaxError", "Invalid exponent in JSON number"), src: jv_undef()}
         }
         while *pos < s.len && js_is_digit((*s)[*pos] & 255) { *pos += 1 }
     }
     ns := (*s)[p0:*pos]
-    << jv_num(js_parse_f64_str(&ns))
+    $src_v := jv_undef()
+    if track_src { src_v = jv_str((*s)[p_start:*pos]) }
+    << JsJsonPair{val: jv_num(js_parse_f64_str(&ns)), src: src_v}
 }
 
 fn js_json_revive(vm $&JsVm, holder_v JsVal, key string, reviver &JsVal, depth int) JsVal {
+    << js_json_revive_ex(vm, holder_v, key, jv_undef(), false, reviver, depth)
+}
+
+fn js_json_revive_ex(vm $&JsVm, holder_v JsVal, key string, src_holder JsVal, has_src bool, reviver &JsVal, depth int) JsVal {
     if depth > 48 { << jv_undef() }
     cur := js_get_prop(vm, jv_clone(&holder_v), &key)
     if vm.sig != JS_SIG_NONE { << jv_undef() }
+    $cur_src := jv_undef()
+    if has_src && (src_holder.kind == JS_OBJ || src_holder.kind == JS_ARR) {
+        cur_src = js_get_prop(vm, jv_clone(&src_holder), &key)
+    }
     if cur.kind == JS_ARR && cur.id >= 0 && cur.id < vm.arrs.len {
         n := vm.arrs[cur.id].items.len
         for i in 0:n {
-            nv := js_json_revive(vm, jv_clone(&cur), str(i), reviver, depth + 1)
+            nv := js_json_revive_ex(vm, jv_clone(&cur), str(i), jv_clone(&cur_src), cur_src.kind == JS_ARR, reviver, depth + 1)
             if vm.sig != JS_SIG_NONE { << jv_undef() }
             if nv.kind == JS_UNDEF { _ := js_delete_prop(vm, jv_clone(&cur), &str(i)) }
             else { js_set_prop(vm, jv_clone(&cur), str(i), jv_clone(&nv)) }
@@ -1776,13 +1828,17 @@ fn js_json_revive(vm $&JsVm, holder_v JsVal, key string, reviver &JsVal, depth i
         }
         for i in 0:ks.len {
             pk := ks[i] + ""
-            nv := js_json_revive(vm, jv_clone(&cur), pk + "", reviver, depth + 1)
+            nv := js_json_revive_ex(vm, jv_clone(&cur), pk + "", jv_clone(&cur_src), cur_src.kind == JS_OBJ, reviver, depth + 1)
             if vm.sig != JS_SIG_NONE { << jv_undef() }
             if nv.kind == JS_UNDEF { _ := js_obj_delete(vm, oid, &pk) }
             else { js_obj_set(vm, oid, pk, jv_clone(&nv)) }
         }
     }
-    << js_call_val(vm, jv_clone(reviver), holder_v, &[jv_str(key), cur])
+    ctx_oid := js_new_obj(vm, -1)
+    if cur_src.kind == JS_STR {
+        js_obj_set(vm, ctx_oid, "source", jv_clone(&cur_src))
+    }
+    << js_call_val(vm, jv_clone(reviver), holder_v, &[jv_str(key), cur, jv_obj(ctx_oid)])
 }
 
 fn js_json_has_int(stk &[]int, x int) bool {
@@ -1826,6 +1882,10 @@ fn js_json_stringify_ex(vm $&JsVm, holder JsVal, key string, raw_v JsVal, depth 
         << js_format_num(v.n)
     }
     if v.kind == JS_STR { << "\"" + js_json_escape_str(&v.s) + "\"" }
+    if v.kind == JS_OBJ && v.id >= 0 && v.id < vm.objs.len {
+        rj := js_obj_get(vm, v.id, &"__raw_json")
+        if rj.kind == JS_STR { << rj.s + "" }
+    }
     if v.kind == JS_ARR && v.id >= 0 && v.id < vm.arrs.len {
         aid := v.id
         if js_json_has_int(act_arrs, aid) {
