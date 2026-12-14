@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import platform
@@ -20,9 +21,25 @@ TARGET_BINS = {
     "macos-x64": ("horizon", "build/horizon-macos-x64"),
     "linux-x64": ("horizon", "build/horizon-linux-x64"),
     "linux-arm64": ("horizon", "build/horizon-linux-arm64"),
+    "linux-riscv64": ("horizon", "build/horizon-linux-riscv64"),
+    "linux-loongarch64": ("horizon", "build/horizon-linux-loongarch64"),
     "windows-x64": ("horizon.exe", "build/horizon-windows-x64.exe"),
+    "windows-arm64": ("horizon.exe", "build/horizon-windows-arm64.exe"),
     "xuos-x64": ("horizon.xex", "build/horizon.xex"),
     "xuos-arm64": ("horizon-arm64.xex", "build/horizon-arm64.xex"),
+}
+
+TARGET_LABELS = {
+    "macos-arm64": "macOS Apple Silicon (arm64)",
+    "macos-x64": "macOS Intel (x86_64)",
+    "linux-x64": "Linux x86_64",
+    "linux-arm64": "Linux AArch64 (arm64)",
+    "linux-riscv64": "Linux RISC-V 64 (riscv64)",
+    "linux-loongarch64": "Linux LoongArch64 (loongarch64)",
+    "windows-x64": "Windows x86_64",
+    "windows-arm64": "Windows ARM64",
+    "xuos-x64": "XUOS x86_64 (.xex)",
+    "xuos-arm64": "XUOS AArch64 (.xex)",
 }
 
 
@@ -89,12 +106,33 @@ def copy_assets(dest_assets: Path) -> None:
             shutil.copy2(p, dest_assets / item)
 
 
-def write_sha256_entry(sums_file: Path, artifact: Path) -> None:
+def read_xu_version() -> str:
+    text = (ROOT / "xu.xun").read_text(encoding="utf-8")
+    m = re.search(r"^xu:\s*!ver\s+([^\s]+)$", text, re.MULTILINE)
+    if not m:
+        raise SystemExit("Unable to read `xu: !ver ...` from xu.xun")
+    return m.group(1)
+
+
+def archive_name_for_target(version: str, target: str) -> str:
+    ext = "zip" if target.startswith("windows-") else "tar.gz"
+    return f"horizon-{version}-{target}.{ext}"
+
+
+def macos_app_archive_name(version: str, target: str) -> str:
+    return f"horizon-{version}-{target}-app.tar.gz"
+
+
+def file_sha256(artifact: Path) -> str:
     h = hashlib.sha256()
     with artifact.open("rb") as f:
         while chunk := f.read(1024 * 1024):
             h.update(chunk)
-    digest = h.hexdigest()
+    return h.hexdigest()
+
+
+def write_sha256_entry(sums_file: Path, artifact: Path) -> None:
+    digest = file_sha256(artifact)
     entries: dict[str, str] = {}
     if sums_file.is_file():
         for line in sums_file.read_text(encoding="utf-8").splitlines():
@@ -106,7 +144,7 @@ def write_sha256_entry(sums_file: Path, artifact: Path) -> None:
     sums_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def build_macos_app(out_dir: Path, version: str, bin_path: Path) -> Path:
+def build_macos_app(out_dir: Path, target: str, version: str, bin_path: Path, make_archive: bool) -> Path:
     app_dir = out_dir / "Horizon.app"
     if app_dir.exists():
         shutil.rmtree(app_dir)
@@ -149,7 +187,16 @@ def build_macos_app(out_dir: Path, version: str, bin_path: Path) -> Path:
 </plist>
 """
     (contents / "Info.plist").write_text(plist, encoding="utf-8")
+    if platform.system() == "Darwin" and shutil.which("codesign"):
+        subprocess.run(["codesign", "--force", "--sign", "-", "--deep", str(app_dir)], check=True)
     print(f"PASS: Built macOS app bundle at {app_dir}")
+    if make_archive:
+        sums_file = out_dir / "SHA256SUMS.txt"
+        arch = out_dir / macos_app_archive_name(version, target)
+        with tarfile.open(arch, "w:gz") as tf:
+            tf.add(app_dir, arcname=app_dir.name)
+        write_sha256_entry(sums_file, arch)
+        print(f"PASS: Created app bundle archive {arch} (checksum recorded in {sums_file})")
     return app_dir
 
 
@@ -203,6 +250,115 @@ def build_portable_dist(out_dir: Path, target: str, version: str, bin_path: Path
     return stage
 
 
+def assemble_release(
+    staged_dir: Path,
+    out_dir: Path,
+    tag: str,
+    commit: str,
+    receipt_path: Path | None,
+    custom_notes_path: Path | None,
+    expected_targets: list[str],
+) -> None:
+    if not staged_dir.is_dir():
+        raise SystemExit(f"Staged directory does not exist: {staged_dir}")
+    version = read_horizon_version()
+    xu_ver = read_xu_version()
+    for t in expected_targets:
+        if t not in TARGET_BINS:
+            raise SystemExit(f"Unknown target in --expected-targets: {t!r}")
+
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    discovered: dict[str, Path] = {}
+    for p in sorted(staged_dir.rglob("*")):
+        if not p.is_file() or p.is_symlink():
+            continue
+        if p.name.endswith(".tar.gz") or p.suffix == ".zip":
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", p.name):
+                raise SystemExit(f"Unsafe archive name: {p.name!r}")
+            if p.stat().st_size <= 0:
+                raise SystemExit(f"Empty archive file: {p}")
+            if p.name in discovered:
+                raise SystemExit(f"Duplicate staged archive: {p.name}")
+            discovered[p.name] = p
+
+    expected_archives: list[tuple[str, str]] = []
+    for t in expected_targets:
+        expected_archives.append((TARGET_LABELS[t], archive_name_for_target(version, t)))
+        if t.startswith("macos-"):
+            expected_archives.append((f"{TARGET_LABELS[t]} App Bundle", macos_app_archive_name(version, t)))
+
+    missing = [name for _, name in expected_archives if name not in discovered]
+    if missing:
+        raise SystemExit(f"Missing expected release archive(s): {', '.join(missing)}")
+
+    archive_paths: list[Path] = []
+    for name in sorted(discovered):
+        dst = out_dir / name
+        shutil.copy2(discovered[name], dst)
+        archive_paths.append(dst)
+
+    sums_file = out_dir / "SHA256SUMS.txt"
+    sum_lines = [f"{file_sha256(p)}  {p.name}" for p in archive_paths]
+    sums_file.write_text("\n".join(sum_lines) + "\n", encoding="utf-8")
+
+    notes_lines = [
+        f"# Horizon {tag}",
+        "",
+        f"- **Horizon version**: `{version}`",
+        f"- **Pinned Xu SDK**: `v{xu_ver}`",
+        f"- **Source commit**: `{commit}`",
+        "",
+    ]
+    if custom_notes_path is not None and custom_notes_path.is_file():
+        custom = custom_notes_path.read_text(encoding="utf-8").strip()
+        if custom:
+            notes_lines += ["## Highlights", "", custom, ""]
+
+    notes_lines += [
+        "## Platform & Architecture Artifacts",
+        "",
+        "| Platform / Architecture | Archive | SHA-256 |",
+        "| --- | --- | --- |",
+    ]
+    for label, name in expected_archives:
+        digest = file_sha256(out_dir / name)
+        notes_lines.append(f"| {label} | `{name}` | `{digest}` |")
+
+    notes_lines += [
+        "",
+        "## Checksum Verification",
+        "",
+        "```sh",
+        "shasum -a 256 -c SHA256SUMS.txt   # macOS",
+        "sha256sum -c SHA256SUMS.txt       # Linux",
+        "```",
+        "",
+    ]
+    notes_file = out_dir / "RELEASE_NOTES.md"
+    notes_file.write_text("\n".join(notes_lines), encoding="utf-8")
+
+    assets_meta: dict[str, dict[str, object]] = {}
+    for p in sorted(out_dir.iterdir()):
+        if p.name == "RELEASE_NOTES.md" or not p.is_file():
+            continue
+        assets_meta[p.name] = {"size": p.stat().st_size, "sha256": file_sha256(p)}
+
+    if receipt_path is not None:
+        receipt_path.parent.mkdir(parents=True, exist_ok=True)
+        receipt = {
+            "tag": tag,
+            "version": version,
+            "source_commit": commit,
+            "assets": assets_meta,
+        }
+        receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    print(f"PASS: Assembled {len(archive_paths)} archive(s) and SHA256SUMS.txt in {out_dir}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", default="host", help="Target name or 'host'")
@@ -210,7 +366,39 @@ def main() -> int:
     parser.add_argument("--out-dir", type=Path, default=ROOT / "build" / "dist", help="Output distribution directory")
     parser.add_argument("--macos-app", action="store_true", help="Build Horizon.app macOS bundle")
     parser.add_argument("--archive", action="store_true", help="Create .tar.gz/.zip archive and SHA256SUMS.txt")
+    parser.add_argument("--assemble", action="store_true", help="Assemble staged release archives, SHA256SUMS.txt, notes, and receipt")
+    parser.add_argument("--staged-dir", type=Path, default=None, help="Input directory containing staged release archives")
+    parser.add_argument("--tag", default=None, help="Release tag (e.g. v0.2.0)")
+    parser.add_argument("--commit", default="", help="Source commit SHA for release receipt")
+    parser.add_argument("--receipt", type=Path, default=None, help="Output path for JSON validation receipt")
+    parser.add_argument("--custom-notes", type=Path, default=None, help="Optional Markdown file with custom release highlights")
+    parser.add_argument("--expected-targets", nargs="+", default=None, help="Target list to verify during --assemble")
     args = parser.parse_args()
+
+    if args.assemble:
+        if args.staged_dir is None:
+            raise SystemExit("--assemble requires --staged-dir")
+        version = read_horizon_version()
+        tag = args.tag or f"v{version}"
+        expected: list[str] = []
+        if args.expected_targets:
+            for item in args.expected_targets:
+                for tok in item.split(","):
+                    tok = tok.strip()
+                    if tok:
+                        expected.append(tok)
+        else:
+            expected = list(TARGET_BINS.keys())
+        assemble_release(
+            staged_dir=args.staged_dir.resolve(),
+            out_dir=args.out_dir.resolve(),
+            tag=tag,
+            commit=args.commit.strip(),
+            receipt_path=args.receipt.resolve() if args.receipt else None,
+            custom_notes_path=args.custom_notes.resolve() if args.custom_notes else None,
+            expected_targets=expected,
+        )
+        return 0
 
     target = host_target() if args.target == "host" else args.target
     if target not in TARGET_BINS:
@@ -225,7 +413,7 @@ def main() -> int:
     if args.macos_app:
         if not target.startswith("macos-"):
             raise SystemExit("--macos-app requires a macos-* target")
-        build_macos_app(out_dir, version, bin_path)
+        build_macos_app(out_dir, target, version, bin_path, args.archive)
     return 0
 
 

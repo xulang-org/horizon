@@ -80,7 +80,7 @@ verify-standalone:
 		$(XU) check --target=$$t . || { rm -rf /tmp/horizon_standalone_verify; exit 1; }; \
 	done
 	@rm -rf /tmp/horizon_standalone_verify
-	@echo "PASS: standalone 6-target check clean"
+	@echo "PASS: standalone 10-target check clean"
 
 check:
 	$(XU) check --target=macos-arm64 .

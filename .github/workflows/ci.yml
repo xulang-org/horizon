@@ -45,20 +45,34 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/install_xu_sdk.py --target linux-x64 --dest "${{ runner.temp }}/xu-sdk" --github-env
 
-      - name: Cross-check all 6 targets
+      - name: Cross-check all 10 targets
         run: |
-          for target in macos-arm64 macos-x64 linux-x64 windows-x64 xuos-x64 xuos-arm64; do
+          for target in macos-arm64 macos-x64 linux-x64 linux-arm64 linux-riscv64 linux-loongarch64 windows-x64 windows-arm64 xuos-x64 xuos-arm64; do
             echo "=== check ${target} ==="
             "$XU" check --target="$target" .
           done
 
-      - name: Cross-build XUOS images (x64 & arm64)
+      - name: Cross-build & package non-runner targets (RISC-V64, LoongArch64, XUOS x64/ARM64)
         run: |
-          mkdir -p build
+          mkdir -p build build/dist
+          "$XU" build --target=linux-riscv64 . -o build/horizon-linux-riscv64
+          "$XU" build --target=linux-loongarch64 . -o build/horizon-linux-loongarch64
           "$XU" build --target=xuos-x64 . -o build/horizon.xex
           "$XU" build --target=xuos-arm64 . -o build/horizon-arm64.xex
+          python3 scripts/package.py --target linux-riscv64 --bin build/horizon-linux-riscv64 --archive
+          python3 scripts/package.py --target linux-loongarch64 --bin build/horizon-linux-loongarch64 --archive
           python3 scripts/package.py --target xuos-x64 --bin build/horizon.xex --archive
           python3 scripts/package.py --target xuos-arm64 --bin build/horizon-arm64.xex --archive
+
+      - name: Upload cross-target CI packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: horizon-ci-cross
+          path: |
+            build/dist/*.tar.gz
+            build/dist/SHA256SUMS.txt
+          retention-days: 14
+          if-no-files-found: error
 
   build-and-test:
     name: Build, Test & Package (${{ matrix.target }})
@@ -76,8 +90,14 @@ jobs:
           - target: linux-x64
             os: ubuntu-24.04
             ext: ""
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+            ext: ""
           - target: windows-x64
             os: windows-2022
+            ext: ".exe"
+          - target: windows-arm64
+            os: windows-11-arm
             ext: ".exe"
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -120,7 +140,7 @@ jobs:
       - name: Build native Horizon binary
         run: |
           mkdir -p build
-          "$XU" build . -o "build/horizon${{ matrix.ext }}"
+          "$XU" build --target="${{ matrix.target }}" . -o "build/horizon${{ matrix.ext }}"
           if [ "$(uname -s)" = "Darwin" ]; then
             codesign --force --sign - "./build/horizon"
           fi
@@ -151,3 +171,14 @@ jobs:
           else
             python3 scripts/package.py --target "${{ matrix.target }}" --bin "build/horizon${{ matrix.ext }}" --archive
           fi
+
+      - name: Upload native CI package
+        uses: actions/upload-artifact@v4
+        with:
+          name: horizon-ci-${{ matrix.target }}
+          path: |
+            build/dist/*.tar.gz
+            build/dist/*.zip
+            build/dist/SHA256SUMS.txt
+          retention-days: 14
+          if-no-files-found: error
