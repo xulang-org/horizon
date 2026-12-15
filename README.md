@@ -1,5 +1,7 @@
 # Horizon Browser & Web Engine
 
+[English](README.md) · [简体中文](README.zh-CN.md)
+
 Standalone pure-Xu web browser and embeddable WebView engine (`github.com/xulang-org/horizon`) with zero external repository dependencies and multi-platform support across **macOS** (`arm64` / `x64`), **Linux** (`x64`), **Windows** (`x64`), **XUOS** (`xuos-x64` / `xuos-arm64`), and chrome-free **Headless / Mobile / Embedded WebView** targets.
 
 ## Multi-Platform & Multi-End Matrix
