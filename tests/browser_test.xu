@@ -16267,6 +16267,7 @@ fn main() int {
     suite_m32_wasm2_and_simd128($&fails)
     suite_m33_webgl2_glsl300($&fails)
     suite_m34_webgpu_wgsl($&fails)
+    suite_m35_kernel_perf_and_webview_sandbox($&fails)
     println("Total failed assertions: " + str(fails))
     if fails > 0 { << 1 }
     << 0
@@ -17256,4 +17257,181 @@ fn suite_m34_webgpu_wgsl(fails $&int) {
         strings.contains(&sc6, "Real Engine: 26 / 26 verified  |  Compatibility Shims: 1 / 1")
     if !ok5 { println("  [m34.5 dbg] r5=" + r5.s + " sc6=" + sc6) }
     t_check("m34.webgpu_mrt_error_scopes_and_html5test_26", ok5, fails)
+}
+
+fn suite_m35_kernel_perf_and_webview_sandbox(fails $&int) {
+    println("--- Suite M35: 6-Phase Kernel Optimization & WebView Security Sandbox ---")
+
+    // Phase 1: In-parse soft-error quotas, decompression bomb guards & sandboxed WebView SSRF/file block
+    $cfg1 := hengine.engine_config_sandboxed_webview()
+    cfg1.max_dom_nodes = 24
+    cfg1.max_css_rules = 3
+    $wv1 := hengine.webview_new(cfg1)
+    $many_divs := ""
+    for i1 in 0:45 {
+        many_divs = many_divs + "<div class='r1'><span>n" + str(i1) + "</span></div>"
+    }
+    h1 := "<!doctype html><html><head><style>.r1{color:#112233}.r2{color:#223344}.r3{color:#334455}.r4{color:#445566}.r5{color:#556677}</style></head><body>" + many_divs + "</body></html>"
+    wv1.load_html("app://m35p1/index.html", &h1)
+    wv1.layout()
+    d1 := wv1.diagnostics()
+    blk_file := !wv1.navigate("file:///etc/hosts")
+    blk_priv := !hcore.br_is_allowed_target_url_sandbox(&"app://m35p1/index.html", &"ws://127.0.0.1:8080/ws", true, false)
+    blk_meta := !hcore.br_is_allowed_target_url_sandbox(&"app://m35p1/index.html", &"ws://169.254.169.254/ws", true, false)
+    ws_blk_js := "(function(){ try { var w=new WebSocket('ws://127.0.0.1:9123/'); return w.readyState===3?'closed':'open'; } catch(e) { return 'blocked'; } })()"
+    ws_res := wv1.eval_js(&ws_blk_js)
+    wv1.close()
+    bomb_ok := himg.br_img_cfg_safe(4096, 4096) && !himg.br_img_cfg_safe(8192, 4096) && !himg.br_img_cfg_safe(65536, 65536)
+    ok1 := d1.dom_nodes <= 26 && d1.soft_truncated && d1.soft_errors >= 1 && blk_priv && blk_meta && blk_file && (ws_res == "blocked" || ws_res == "closed") && bomb_ok
+    if !ok1 {
+        println("  [m35.1] nodes=" + str(d1.dom_nodes) + " trunc=" + hcore.aq_sel_s(d1.soft_truncated, "1", "0") + " ws=" + ws_res)
+    }
+    t_check("m35.phase1_soft_quotas_bomb_guards_and_sandbox", ok1, fails)
+
+    // Phase 2: Lazy dom_html_dirty serialization + 64-bit Ancestor Bloom Filter pruning
+    $wv2 := hengine.webview_new(hengine.engine_config_default())
+    h2 := "<!doctype html><html><head><style>" +
+        ".anc-root .anc-mid .anc-leaf { background-color: rgb(18, 52, 86); }" +
+        ".nonexistent-anc .anc-leaf { background-color: rgb(250, 10, 10); }" +
+        "</style></head><body><div class='anc-root'><section class='anc-mid'><div id='leaf2' class='anc-leaf' style='width:40px;height:20px'>hi</div></section></div></body></html>"
+    wv2.load_html("app://m35p2/index.html", &h2)
+    wv2.layout()
+    bloom_ready := wv2.js_vm.dom.anc_bloom.len == wv2.js_vm.dom.nodes.len && wv2.js_vm.dom.anc_bloom.len > 3
+    mut2_js := "document.getElementById('leaf2').setAttribute('data-lazy','yes'); '1'"
+    _ := wv2.eval_js(&mut2_js)
+    was_lazy_dirty := wv2.dom_html_dirty
+    ser2 := wv2.html()
+    cs2_js := "getComputedStyle(document.getElementById('leaf2')).backgroundColor"
+    cs2 := wv2.eval_js(&cs2_js)
+    wv2.close()
+    ok2 := bloom_ready && was_lazy_dirty && strings.contains(&ser2, "data-lazy=\"yes\"") && cs2 == "rgb(18, 52, 86)"
+    if !ok2 {
+        println("  [m35.2] bloom=" + hcore.aq_sel_s(bloom_ready, "1", "0") + " lazy=" + hcore.aq_sel_s(was_lazy_dirty, "1", "0") + " cs2=" + cs2)
+    }
+    t_check("m35.phase2_lazy_serialize_and_ancestor_bloom", ok2, fails)
+
+    // Phase 3: v128 SIMD byte/quote/upper scanning across 16-byte boundaries & zero-copy CR norm
+    pad64 := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    s3 := pad64 + "<div&\"Z>"
+    p_lt := hcore.br_simd_find_byte(&s3, 60, 0)
+    p_amp := hcore.br_simd_find_byte2(&s3, 38, 34, 0)
+    p_qt := hcore.br_simd_find_byte2(&s3, 38, 34, 69)
+    no_up := !hcore.br_simd_has_upper_ascii(&pad64)
+    has_up := hcore.br_simd_has_upper_ascii(&s3)
+    nc := hcore.br_to_lower_ascii(&pad64)
+    css_semi := hcore.br_simd_skip_plain_css_decl(&"background-color:#112233;width:10px", 0)
+    ok3 := p_lt == 64 && p_amp == 68 && p_qt == 69 && no_up && has_up && nc == pad64 && css_semi == 16
+    if !ok3 {
+        println("  [m35.3] lt=" + str(p_lt) + " amp=" + str(p_amp) + " qt=" + str(p_qt) + " semi=" + str(css_semi))
+    }
+    t_check("m35.phase3_v128_simd_scanners_and_zerocopy", ok3, fails)
+
+    // Phase 4: Speculative Preload Scanner (skipping comments/template/script literals/lazy imgs)
+    hss := hcore.br_https_scheme()
+    cdn_base := hss + "cdn.example/sub/"
+    orig_doc := hss + "origin.example/index.html"
+    h4 := "<html><head><base href='" + cdn_base + "'><!-- <link rel='stylesheet' href='skip.css'> -->" +
+        "<link rel='stylesheet' href='app.css'><link rel='preload' as='font' href='/f/ui.woff2'>" +
+        "<template><script src='tpl.js'></script></template>" +
+        "<script>var fake='<script src=\"fake.js\"></script>';</script>" +
+        "<script src='main.js'></script></head><body>" +
+        "<img src='hero.png'><img src='fold.png' loading='lazy'></body></html>"
+    pre4 := hnet.br_scan_preload_items_ex(&h4, &orig_doc, false, true, 32)
+    $wv4 := hengine.webview_new(hengine.engine_config_default())
+    wv4.register_route("app://m35/assets/", "text/css", ".box4 { color: rgb(1, 2, 3); }")
+    h4_live := "<!doctype html><html><head><link rel='stylesheet' href='app://m35/assets/theme.css'></head><body><div class='box4'>x</div></body></html>"
+    wv4.load_html("app://m35/page", &h4_live)
+    pre_cnt4 := wv4.diagnostics().preloaded_assets
+    wv4.close()
+    ok4 := pre4.len == 4 &&
+        pre4[0].url == hss + "cdn.example/sub/app.css" &&
+        pre4[1].url == hss + "cdn.example/f/ui.woff2" &&
+        pre4[2].url == hss + "cdn.example/sub/main.js" &&
+        pre4[3].url == hss + "cdn.example/sub/hero.png" &&
+        pre_cnt4 >= 1
+    if !ok4 {
+        println("  [m35.4] pre4.len=" + str(pre4.len) + " pre_cnt4=" + str(pre_cnt4))
+    }
+    t_check("m35.phase4_speculative_preload_scanner", ok4, fails)
+
+    // Phase 5: Batched DOM mutation queue, structured inline style & native host bridge
+    $cfg5 := hengine.engine_config_default()
+    cfg5.enable_host_bridge = true
+    $wv5 := hengine.webview_new(cfg5)
+    h5 := "<!doctype html><html><body><div id='b5' style='position:absolute;width:50px;height:30px'>init</div></body></html>"
+    wv5.load_html("app://m35p5/index.html", &h5)
+    js5 := "(function(){" +
+        "var el=document.getElementById('b5');" +
+        "el.style.left='14px';" +
+        "horizon.applyBatch([" +
+        "{op:'text',id:'b5',value:'batched_ok'}," +
+        "{op:'attr',id:'b5',name:'data-batch',value:'7'}," +
+        "{op:'style',id:'b5',name:'top',value:'28px'}" +
+        "]);" +
+        "window.horizon.postMessage('rpc','{\"ok\":true}');" +
+        "return el.getAttribute('style')+'|'+getComputedStyle(el).top+'|'+el.textContent+'|'+el.getAttribute('data-batch');" +
+        "})()"
+    r5 := wv5.eval_js(&js5)
+    d5 := wv5.diagnostics()
+    msgs5 := wv5.drain_host_messages()
+    clean_logs5 := wv5.js_vm.console_logs.len == 0
+    wv5.close()
+    ok5 := strings.contains(&r5, "28px") && strings.contains(&r5, "batched_ok|7") && d5.bridge_batched_ops >= 3 && msgs5.len == 1 && msgs5[0].channel == "rpc" && clean_logs5
+    if !ok5 {
+        println("  [m35.5] r5=" + r5 + " batched=" + str(d5.bridge_batched_ops) + " msgs=" + str(msgs5.len))
+    }
+    t_check("m35.phase5_batched_dom_bridge_and_lazy_cs", ok5, fails)
+
+    // Phase 6: Unified Spatial Display List, 256x256 Dirty-Tile Cache & GfxBatcher2D Coalescing
+    $fonts6 := hengine.engine_fonts_load(false) >>> (err) {
+        _ := err
+        t_check("m35.phase6_display_list_dirty_tiles_and_batch2d", false, fails)
+        <<
+    }
+    $cfg6 := hengine.engine_config_default()
+    cfg6.viewport_w = 512
+    cfg6.viewport_h = 512
+    cfg6.dpr = 1
+    $wv6 := hengine.webview_new(cfg6)
+    h6 := "<!doctype html><html><body style='margin:0;background:#101010'>" +
+        "<div id='tl6' style='position:absolute;left:12px;top:12px;width:48px;height:48px;background:#AA2222'></div>" +
+        "<div id='br6' style='position:absolute;left:300px;top:300px;width:60px;height:60px;background:#22AA44'></div>" +
+        "<div style='position:absolute;left:300px;top:372px;width:60px;height:60px;background:#2244AA'></div>" +
+        "</body></html>"
+    wv6.load_html("app://m35p6/index.html", &h6)
+    $ras6a := hplat.sw_raster_new(512, 512)
+    wv6.render_to_raster($&ras6a, &fonts6.fstack, $&fonts6.fatlas, &fonts6.mfstack, $&fonts6.matlas)
+    d6_1 := wv6.diagnostics()
+    coal6 := wv6.batcher2d.coalesced_prims
+
+    $ras6b := hplat.sw_raster_new(512, 512)
+    wv6.render_to_raster($&ras6b, &fonts6.fstack, $&fonts6.fatlas, &fonts6.mfstack, $&fonts6.matlas)
+    d6_2 := wv6.diagnostics()
+    px6_b_tl := t_r23_px_rgb(ras6b.pix_ptr(), 512, 24, 24)
+    px6_b_br := t_r23_px_rgb(ras6b.pix_ptr(), 512, 320, 320)
+
+    mut6_js := "document.getElementById('tl6').style.backgroundColor='#EECC11'; 'ok'"
+    _ := wv6.eval_js(&mut6_js)
+    $ras6c := hplat.sw_raster_new(512, 512)
+    wv6.render_to_raster($&ras6c, &fonts6.fstack, $&fonts6.fatlas, &fonts6.mfstack, $&fonts6.matlas)
+    d6_3 := wv6.diagnostics()
+    px6_c_tl := t_r23_px_rgb(ras6c.pix_ptr(), 512, 24, 24)
+    px6_c_br := t_r23_px_rgb(ras6c.pix_ptr(), 512, 320, 320)
+    br6_nid := hdom.js_dom_get_by_id(&wv6.js_vm.dom, &"br6")
+    hit6_br := wv6.hit_test_nid(320, 320)
+    wv6.close()
+
+    ok6 := d6_1.dirty_tiles_painted == 4 &&
+        d6_2.dirty_tiles_painted == 0 &&
+        d6_3.dirty_tiles_painted == 1 &&
+        coal6 >= 1 &&
+        d6_1.batch2d_draws >= 1 &&
+        px6_b_tl == 0xAA2222 && px6_b_br == 0x22AA44 &&
+        px6_c_tl == 0xEECC11 && px6_c_br == 0x22AA44 &&
+        br6_nid >= 0 && hit6_br == br6_nid
+    if !ok6 {
+        println("  [m35.6] tiles=" + str(d6_1.dirty_tiles_painted) + "->" + str(d6_2.dirty_tiles_painted) + "->" + str(d6_3.dirty_tiles_painted) +
+            " coal=" + str(coal6) + " c_tl=" + str(px6_c_tl) + " c_br=" + str(px6_c_br))
+    }
+    t_check("m35.phase6_display_list_dirty_tiles_and_batch2d", ok6, fails)
 }

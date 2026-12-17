@@ -17,6 +17,16 @@ himg #"github.com/xulang-org/horizon/img"
 #strings
 #time
 
+pub const BR_PRELOAD_STYLE  = 1
+pub const BR_PRELOAD_SCRIPT = 2
+pub const BR_PRELOAD_FONT   = 3
+pub const BR_PRELOAD_IMAGE  = 4
+
+pub struct BrPreloadItem {
+    pub url string
+    pub kind int
+}
+
 pub struct BrKeepAliveSlot {
     pub active bool
     pub is_tls bool
@@ -1467,13 +1477,40 @@ pub fn br_js_http_request_ex_opt(
     out_status $&int,
     use_pool bool
 ) string {
+    << br_js_http_request_ex_sandbox(
+        method, url, req_body, req_hdrs, doc_cookie, page_url,
+        enforce_cors, out_pending_cks, out_net_logs, out_resp_hdrs, out_status, use_pool,
+        false, true
+    )
+}
+
+pub fn br_js_http_request_ex_sandbox(
+    method string,
+    url &string,
+    req_body &string,
+    req_hdrs &string,
+    doc_cookie &string,
+    page_url &string,
+    enforce_cors bool,
+    out_pending_cks $&[]string,
+    out_net_logs $&[]hcore.AqNetLogEntry,
+    out_resp_hdrs $&string,
+    out_status $&int,
+    use_pool bool,
+    block_private_net bool,
+    allow_file_urls bool
+) string {
     *out_status = 0
     *out_resp_hdrs = ""
-    if !hcore.br_is_allowed_target_url(page_url, url) {
+    if !hcore.br_is_allowed_target_url_sandbox(page_url, url, block_private_net, allow_file_urls) {
         *out_status = 403
         << ""
     }
     if hcore.aq_starts_with(url, "file://") {
+        if !allow_file_urls {
+            *out_status = 403
+            << ""
+        }
         $frag_f := ""
         clean_f := hcore.br_split_frag(url, $&frag_f)
         $fp := clean_f[7 : clean_f.len]
@@ -1523,7 +1560,7 @@ pub fn br_js_http_request_ex_opt(
     $last_tls_v := false
     $hop_ck_ovr := *doc_cookie + ""
     for hop in 0:10 {
-        if !hcore.br_is_allowed_target_url(page_url, &cur_u) {
+        if !hcore.br_is_allowed_target_url_sandbox(page_url, &cur_u, block_private_net, allow_file_urls) {
             *out_status = 403
             << ""
         }
@@ -1533,8 +1570,8 @@ pub fn br_js_http_request_ex_opt(
         $path_q := "/"
         if !hcore.br_parse_net_url(&cur_u, $&is_tls, $&host, $&port, $&path_q) { <- }
         host_low := hcore.br_to_lower_ascii(&host)
-        if is_remote_pub_page && br_host_resolves_to_private(&host_low) {
-            *out_status = 0
+        if (block_private_net || is_remote_pub_page) && br_host_resolves_to_private(&host_low) {
+            *out_status = hcore.aq_sel_i(block_private_net, 403, 0)
             << ""
         }
         if hop == 0 {
@@ -2987,6 +3024,235 @@ fn br_tag_has_bool_attr(tag_body &string, attr_low &string) bool {
     << false
 }
 
+fn br_preload_first_srcset_url(srcset &string) string {
+    $i := 0
+    n := srcset.len
+    while i < n {
+        c := (*srcset)[i] & 255
+        if c != 32 && c != 9 && c != 10 && c != 13 && c != 44 { <- }
+        i += 1
+    }
+    s0 := i
+    while i < n {
+        c := (*srcset)[i] & 255
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 44 { <- }
+        i += 1
+    }
+    if i > s0 { << (*srcset)[s0:i] }
+    << ""
+}
+
+fn br_preload_find_raw_close_ci(html &string, tag_low &string, from_pos int) int {
+    n := html.len
+    tlen := tag_low.len
+    $p := from_pos
+    while p < n {
+        lt := hcore.br_simd_find_byte(html, 60, p)
+        if lt < 0 || lt + 2 + tlen >= n { << n }
+        if ((*html)[lt + 1] & 255) == 47 {
+            $ok := true
+            for ti in 0:tlen {
+                $bc := (*html)[lt + 2 + ti] & 255
+                if bc >= 65 && bc <= 90 { bc += 32 }
+                if bc != ((*tag_low)[ti] & 255) {
+                    ok = false
+                    <-
+                }
+            }
+            if ok {
+                after := lt + 2 + tlen
+                ac := (*html)[after] & 255
+                if ac == 62 { << after + 1 }
+                if ac == 32 || ac == 9 || ac == 10 || ac == 13 || ac == 12 || ac == 47 {
+                    gt := hcore.br_simd_find_byte(html, 62, after)
+                    if gt >= 0 { << gt + 1 }
+                    << n
+                }
+            }
+        }
+        p = lt + 1
+    }
+    << n
+}
+
+fn br_preload_push_uniq(list $&[]BrPreloadItem, seen $&[]string, u string, kind int) {
+    if u.len == 0 { << }
+    ul := hcore.br_to_lower_ascii(&u)
+    if hcore.aq_starts_with(&ul, "data:") || hcore.aq_starts_with(&ul, "blob:") || hcore.aq_starts_with(&ul, "javascript:") || hcore.aq_starts_with(&ul, "about:") {
+        <<
+    }
+    for i in 0:seen.len {
+        if seen[i] == u { << }
+    }
+    seen.push(u + "")
+    list.push(BrPreloadItem{url: u, kind: kind})
+}
+
+pub fn br_scan_preload_items_ex(
+    html &string,
+    base_url &string,
+    page_dark bool,
+    collect_scripts bool,
+    max_items int
+) []BrPreloadItem {
+    $eff_base := *base_url + ""
+    $base_locked := false
+    $hi_prio := []BrPreloadItem{}
+    $lo_prio := []BrPreloadItem{}
+    $seen := []string{}
+    cap := hcore.aq_sel_i(max_items > 0, max_items, 32)
+    script_tag := "scr" + "ipt"
+    $tmpl_depth := 0
+    $pos := 0
+    n := html.len
+    for _ in 0:4096 {
+        if pos >= n || (hi_prio.len + lo_prio.len) >= cap * 2 { <- }
+        lo := hcore.br_simd_find_byte(html, 60, pos)
+        if lo < 0 || lo + 2 >= n { <- }
+        // Skip HTML comments <!-- ... -->
+        if lo + 4 <= n && (*html)[lo : lo + 4] == "<!--" {
+            ce := hcore.br_index_of(html, "-->", lo + 4)
+            if ce < 0 { <- }
+            pos = ce + 3
+            ->
+        }
+        c1 := (*html)[lo + 1] & 255
+        if c1 == 33 || c1 == 63 {
+            gt_b := hcore.br_find_tag_end(html, lo)
+            if gt_b < 0 { <- }
+            pos = gt_b + 1
+            ->
+        }
+        gt := hcore.br_find_tag_end(html, lo)
+        if gt < 0 { <- }
+        pos = gt + 1
+        tag_sl := (*html)[lo + 1 : gt]
+        if tag_sl.len == 0 { -> }
+        $is_close := false
+        $ts := tag_sl
+        if (ts[0] & 255) == 47 {
+            is_close = true
+            ts = strings.trim_space(&ts[1:ts.len])
+        }
+        $ti := 0
+        while ti < ts.len {
+            tch := ts[ti] & 255
+            if tch == 32 || tch == 9 || tch == 10 || tch == 13 || tch == 12 || tch == 47 { <- }
+            ti += 1
+        }
+        if ti == 0 { -> }
+        tname := hcore.br_to_lower_ascii(&ts[0:ti])
+        if is_close {
+            if tname == "template" && tmpl_depth > 0 { tmpl_depth -= 1 }
+            ->
+        }
+        tbody := ts[ti:ts.len]
+        self_sl := hcore.aq_ends_with(&strings.trim_space(&ts), "/")
+        if tname == "template" {
+            if !self_sl { tmpl_depth += 1 }
+            ->
+        }
+        // Skip raw-text bodies (<style>, <textarea>, <xmp>, <noscript> when JS active) even inside/outside template
+        if tname == "style" || tname == "textarea" || tname == "xmp" || (tname == "noscript" && collect_scripts) {
+            pos = br_preload_find_raw_close_ci(html, &tname, pos)
+            ->
+        }
+        if tname == script_tag {
+            if tmpl_depth == 0 && collect_scripts && !br_tag_has_bool_attr(&tbody, &"nomodule") {
+                s_src := hcore.br_extract_url_attr(&tbody, "src")
+                if s_src.len > 0 && hcore.js_should_fetch_script(&s_src, &eff_base) {
+                    s_typ := hcore.br_to_lower_ascii(&strings.trim_space(&hcore.br_extract_attr(&tbody, "type")))
+                    if s_typ.len == 0 || s_typ == "text/javascript" || s_typ == "application/javascript" || s_typ == "module" {
+                        res_s := hcore.br_resolve_url(&eff_base, &s_src)
+                        is_def := br_tag_has_bool_attr(&tbody, &"defer") || br_tag_has_bool_attr(&tbody, &"async")
+                        if is_def {
+                            br_preload_push_uniq($&lo_prio, $&seen, res_s, BR_PRELOAD_SCRIPT)
+                        } else {
+                            br_preload_push_uniq($&hi_prio, $&seen, res_s, BR_PRELOAD_SCRIPT)
+                        }
+                    }
+                }
+            }
+            if !self_sl {
+                pos = br_preload_find_raw_close_ci(html, &script_tag, pos)
+            }
+            ->
+        }
+        if tmpl_depth > 0 { -> }
+        if tname == "base" && !base_locked {
+            bh := strings.trim_space(&hcore.br_extract_url_attr(&tbody, "href"))
+            if bh.len > 0 {
+                eff_base = hcore.br_resolve_url(base_url, &bh)
+                base_locked = true
+            }
+            ->
+        }
+        if tname == "link" {
+            if br_tag_has_bool_attr(&tbody, &"disabled") { -> }
+            lrel := hcore.br_to_lower_ascii(&hcore.br_extract_attr(&tbody, "rel"))
+            lhref := hcore.br_extract_url_attr(&tbody, "href")
+            if lhref.len == 0 { -> }
+            lmedia := hcore.br_to_lower_ascii(&hcore.br_extract_attr(&tbody, "media"))
+            if hcore.br_index_of(&lmedia, "print", 0) >= 0 && hcore.br_index_of(&lmedia, "screen", 0) < 0 { -> }
+            cs_dark := hcore.br_index_of(&lmedia, "prefers-color-scheme: dark", 0) >= 0 || hcore.br_index_of(&lmedia, "prefers-color-scheme:dark", 0) >= 0
+            cs_light := hcore.br_index_of(&lmedia, "prefers-color-scheme: light", 0) >= 0 || hcore.br_index_of(&lmedia, "prefers-color-scheme:light", 0) >= 0
+            if (cs_dark && !cs_light && !page_dark) || (cs_light && !cs_dark && page_dark) { -> }
+            if hcore.br_index_of(&lrel, "stylesheet", 0) >= 0 {
+                lh_low := hcore.br_to_lower_ascii(&lhref)
+                skip_alt := hcore.br_index_of(&lh_low, "high_contrast", 0) >= 0 ||
+                    hcore.br_index_of(&lh_low, "colorblind", 0) >= 0 ||
+                    hcore.br_index_of(&lh_low, "tritanopia", 0) >= 0 ||
+                    hcore.br_index_of(&lh_low, "dark_dimmed", 0) >= 0 ||
+                    (page_dark && hcore.br_index_of(&lh_low, "/light-", 0) >= 0) ||
+                    (!page_dark && hcore.br_index_of(&lh_low, "/dark-", 0) >= 0)
+                if !skip_alt {
+                    br_preload_push_uniq($&hi_prio, $&seen, hcore.br_resolve_url(&eff_base, &lhref), BR_PRELOAD_STYLE)
+                }
+            } else if hcore.br_index_of(&lrel, "modulepreload", 0) >= 0 {
+                if collect_scripts {
+                    br_preload_push_uniq($&hi_prio, $&seen, hcore.br_resolve_url(&eff_base, &lhref), BR_PRELOAD_SCRIPT)
+                }
+            } else if hcore.br_index_of(&lrel, "preload", 0) >= 0 {
+                las := hcore.br_to_lower_ascii(&strings.trim_space(&hcore.br_extract_attr(&tbody, "as")))
+                res_l := hcore.br_resolve_url(&eff_base, &lhref)
+                if las == "style" {
+                    br_preload_push_uniq($&hi_prio, $&seen, res_l, BR_PRELOAD_STYLE)
+                } else if las == "font" {
+                    br_preload_push_uniq($&hi_prio, $&seen, res_l, BR_PRELOAD_FONT)
+                } else if las == "scr" + "ipt" && collect_scripts {
+                    br_preload_push_uniq($&hi_prio, $&seen, res_l, BR_PRELOAD_SCRIPT)
+                } else if las == "image" {
+                    br_preload_push_uniq($&lo_prio, $&seen, res_l, BR_PRELOAD_IMAGE)
+                }
+            }
+            ->
+        }
+        if tname == "img" {
+            lload := hcore.br_to_lower_ascii(&strings.trim_space(&hcore.br_extract_attr(&tbody, "loading")))
+            if lload == "lazy" { -> }
+            $isrc := hcore.br_extract_url_attr(&tbody, "src")
+            if isrc.len == 0 {
+                ss := hcore.br_extract_attr(&tbody, "srcset")
+                if ss.len > 0 { isrc = br_preload_first_srcset_url(&ss) }
+            }
+            if isrc.len > 0 {
+                br_preload_push_uniq($&lo_prio, $&seen, hcore.br_resolve_url(&eff_base, &isrc), BR_PRELOAD_IMAGE)
+            }
+        }
+    }
+    $out := []BrPreloadItem{}
+    out.reserve(hcore.aq_min_i(cap, hi_prio.len + lo_prio.len))
+    for i in 0:hi_prio.len {
+        if out.len >= cap { <- }
+        out.push(BrPreloadItem{url: hi_prio[i].url + "", kind: hi_prio[i].kind})
+    }
+    for i in 0:lo_prio.len {
+        if out.len >= cap { <- }
+        out.push(BrPreloadItem{url: lo_prio[i].url + "", kind: lo_prio[i].kind})
+    }
+    << out
+}
+
 pub fn br_scan_preload_urls(
     html &string,
     base_url &string,
@@ -3263,17 +3529,40 @@ fn br_batch_fetch_worker(base_url string, block_private bool, urls []string, roo
 }
 
 pub fn br_fetch_batch_parallel(base_url &string, urls &[]string, max_workers int, out_urls $&[]string, out_bodies $&[]string) int {
-    if xu_target_os() == 6 || urls.len < 2 { << 0 }
+    << br_fetch_batch_parallel_sandbox(base_url, urls, max_workers, false, true, out_urls, out_bodies)
+}
+
+pub fn br_fetch_batch_parallel_sandbox(
+    base_url &string,
+    urls &[]string,
+    max_workers int,
+    block_private_net bool,
+    allow_file_urls bool,
+    out_urls $&[]string,
+    out_bodies $&[]string
+) int {
+    if urls.len == 0 { << 0 }
     base_host := hcore.br_host_from_url(base_url)
     is_remote_pub_page := hcore.br_is_remote_url(base_url) && !hcore.br_is_private_or_loopback_host(&base_host)
+    eff_block_priv := block_private_net || is_remote_pub_page
     $cand := []string{}
     $hosts := []string{}
     $uniq_hosts := []string{}
     for i in 0:urls.len {
         if cand.len >= 48 { <- }
         u := &urls[i]
+        if !hcore.br_is_allowed_target_url_sandbox(base_url, u, block_private_net, allow_file_urls) { -> }
+        if hcore.aq_starts_with(u, "file://") && allow_file_urls {
+            $fst := 0
+            $ferr := ""
+            fbody := br_fetch_binary_asset_for(base_url, u, $&fst, $&ferr)
+            if fst == 200 && fbody.len > 0 {
+                out_urls.push(*u + "")
+                out_bodies.push(fbody)
+            }
+            ->
+        }
         if !(hcore.aq_starts_with(u, "http://") || hcore.aq_starts_with(u, "https://")) { -> }
-        if !hcore.br_is_allowed_target_url(base_url, u) { -> }
         $dup := false
         for j in 0:cand.len {
             if cand[j] == *u {
@@ -3288,7 +3577,7 @@ pub fn br_fetch_batch_parallel(base_url &string, urls &[]string, max_workers int
         $pq := "/"
         if !hcore.br_parse_net_url(u, $&t, $&h, $&p, $&pq) { -> }
         hl := hcore.br_to_lower_ascii(&h)
-        if is_remote_pub_page && br_host_resolves_to_private(&hl) { -> }
+        if eff_block_priv && br_host_resolves_to_private(&hl) { -> }
         cand.push(*u + "")
         hosts.push(hl + "")
         $h_seen := false
@@ -3300,7 +3589,21 @@ pub fn br_fetch_batch_parallel(base_url &string, urls &[]string, max_workers int
         }
         if !h_seen { uniq_hosts.push(hl) }
     }
-    if cand.len < 2 { << 0 }
+    if cand.len == 0 { << out_urls.len }
+    if xu_target_os() == 6 || cand.len == 1 {
+        $fetched_s := out_urls.len
+        for ci in 0:cand.len {
+            $sst := 0
+            $serr := ""
+            sbody := br_fetch_binary_asset_for(base_url, &cand[ci], $&sst, $&serr)
+            if sst >= 200 && sst < 400 && sbody.len > 0 {
+                out_urls.push(cand[ci] + "")
+                out_bodies.push(sbody)
+                fetched_s += 1
+            }
+        }
+        << fetched_s
+    }
     nw := hcore.aq_min_i(hcore.aq_clamp_i(max_workers, 2, 6), cand.len)
     $has_roots := false
     $base_roots := x509.new_cert_pool()
@@ -3338,10 +3641,10 @@ pub fn br_fetch_batch_parallel(base_url &string, urls &[]string, max_workers int
             total_sent += buckets[wi].len
             $w_urls := []string{}
             for ui in 0:buckets[wi].len { w_urls.push(buckets[wi][ui] + "") }
-            xu br_batch_fetch_worker(*base_url + "", is_remote_pub_page, w_urls, base_roots.clone(), has_roots, ch)
+            xu br_batch_fetch_worker(*base_url + "", eff_block_priv, w_urls, base_roots.clone(), has_roots, ch)
         }
     }
-    $fetched := 0
+    $fetched := out_urls.len
     for _ in 0:total_sent {
         item := <-ch
         if item.body.len > 0 {

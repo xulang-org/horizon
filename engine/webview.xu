@@ -2,6 +2,7 @@
 
 hcore #"github.com/xulang-org/horizon/core"
 hplat #"github.com/xulang-org/horizon/platform"
+hgfx #"github.com/xulang-org/horizon/gfx"
 hdom #"github.com/xulang-org/horizon/dom"
 himg #"github.com/xulang-org/horizon/img"
 hmedia #"github.com/xulang-org/horizon/media"
@@ -23,6 +24,7 @@ pub struct WebView {
     pub tls_verified bool
     pub raw_html string
     pub dom_html string
+    pub dom_html_dirty bool
     pub js_vm hjs.JsVm
     pub scroll_x int
     pub scroll_y int
@@ -64,6 +66,13 @@ pub struct WebView {
     pub active_nid int
     pub meta_refresh_url string
     pub anim_ms int
+    pub preloaded_assets int
+    pub dirty_tiles_painted int
+    pub batch2d_draws int
+    pub canvas_gen int
+    pub display_list EngDisplayList
+    pub tile_cache EngTileCache
+    pub batcher2d hgfx.GfxBatcher2D
 }
 
 fn eng_norm_cfg(in_cfg EngineConfig) EngineConfig {
@@ -77,14 +86,25 @@ fn eng_norm_cfg(in_cfg EngineConfig) EngineConfig {
     if c.max_consecutive_errors <= 0 { c.max_consecutive_errors = 8 }
     if c.max_nav_redirects <= 0 { c.max_nav_redirects = 6 }
     c.max_nav_redirects = hcore.aq_clamp_i(c.max_nav_redirects, 1, 12)
+    if c.max_css_rules <= 0 { c.max_css_rules = 16384 }
+    if c.max_tree_depth <= 0 { c.max_tree_depth = 256 }
+    c.max_tree_depth = hcore.aq_clamp_i(c.max_tree_depth, 16, 256)
+    if c.max_img_cache_bytes <= 0 { c.max_img_cache_bytes = 33554432 }
+    if c.max_display_items <= 0 { c.max_display_items = 65536 }
+    if c.layout_budget_ms <= 0 { c.layout_budget_ms = 250 }
     << c
 }
 
 pub fn webview_new(in_cfg EngineConfig) WebView {
     cfg := eng_norm_cfg(in_cfg)
     cfg_dark := cfg.dark_mode
+    cfg_max_display_items := cfg.max_display_items
     blank := ""
-    vm := hjs.js_vm_new_ex("about:blank", &blank, cfg_dark, cfg.is_private)
+    $vm := hjs.js_vm_new_ex_quota("about:blank", &blank, cfg_dark, cfg.is_private, cfg.max_dom_nodes, cfg.max_tree_depth)
+    vm.block_private_net = cfg.block_private_net
+    vm.allow_file_urls = cfg.allow_file_urls
+    $css_c := hstyle.br_css_cache_new()
+    css_c.max_rules = cfg.max_css_rules
     << WebView{
         cfg: cfg,
         url: "about:blank",
@@ -95,6 +115,7 @@ pub fn webview_new(in_cfg EngineConfig) WebView {
         tls_verified: false,
         raw_html: "",
         dom_html: "",
+        dom_html_dirty: false,
         js_vm: vm,
         scroll_x: 0,
         scroll_y: 0,
@@ -110,7 +131,7 @@ pub fn webview_new(in_cfg EngineConfig) WebView {
         motion_frames: []hstyle.BrAnimFrameState{},
         node_snaps: []hstyle.BrNodeStyleSnap{},
         layout_gen: 0,
-        css_cache: hstyle.br_css_cache_new(),
+        css_cache: css_c,
         img_cache: []himg.AqImgCacheEntry{},
         cookies: []hcore.AqHttpCookie{},
         net_log: []hcore.AqNetLogEntry{},
@@ -135,7 +156,14 @@ pub fn webview_new(in_cfg EngineConfig) WebView {
         webfonts: eng_webfonts_new(),
         active_nid: -1,
         meta_refresh_url: "",
-        anim_ms: 0
+        anim_ms: 0,
+        preloaded_assets: 0,
+        dirty_tiles_painted: 0,
+        batch2d_draws: 0,
+        canvas_gen: 0,
+        display_list: eng_display_list_empty(),
+        tile_cache: eng_tile_cache_new(),
+        batcher2d: hgfx.gfx_batcher2d_new(cfg_max_display_items)
     }
 }
 
@@ -339,7 +367,9 @@ pub fn (v &WebView) health() EngineHealthState {
         consecutive_errors: v.health_st.consecutive_errors,
         total_errors: v.health_st.total_errors,
         trip_count: v.health_st.trip_count,
-        last_trip_reason: v.health_st.last_trip_reason + ""
+        last_trip_reason: v.health_st.last_trip_reason + "",
+        soft_errors: v.health_st.soft_errors,
+        soft_truncated: v.health_st.soft_truncated
     }
 }
 
@@ -351,15 +381,31 @@ pub fn (v $&WebView) recover() bool {
 }
 
 fn eng_inject_host_bridge(v $&WebView) {
-    if !v.cfg.enable_host_bridge || !v.cfg.enable_js { << }
-    shim := "var horizon = { postMessage: function(ch, data) { var c = (ch === undefined || ch === null) ? \"\" : String(ch); var d = (data === undefined || data === null) ? \"\" : String(data); console.log(\"__HORIZON_HOST__:\" + c.length + \":\" + c + \":\" + d); } }; window.horizon = horizon;"
+    if !v.cfg.enable_js || !v.cfg.enable_host_bridge { << }
+    shim := "var horizon = { postMessage: function(ch, data) { __horizon_host_post(ch, data); }, applyBatch: function(ops) { return __horizon_apply_batch(ops); }, batchMutations: function(fn) { return document.batchMutations(fn); } }; window.horizon = horizon;"
     _ := hjs.js_eval_script($&v.js_vm, &shim)
 }
 
 fn eng_collect_host_messages(v $&WebView) {
     if !v.cfg.enable_host_bridge {
+        v.js_vm.host_msg_channels = []string{}
+        v.js_vm.host_msg_payloads = []string{}
         v.host_log_cursor = v.js_vm.console_logs.len
         <<
+    }
+    qn := hcore.aq_min_i(v.js_vm.host_msg_channels.len, v.js_vm.host_msg_payloads.len)
+    if qn > 0 {
+        for qi in 0:qn {
+            if v.host_inbox.len < 256 {
+                v.host_inbox.push(EngineHostMessage{
+                    channel: v.js_vm.host_msg_channels[qi] + "",
+                    payload: v.js_vm.host_msg_payloads[qi] + "",
+                    origin: v.url + ""
+                })
+            }
+        }
+        v.js_vm.host_msg_channels = []string{}
+        v.js_vm.host_msg_payloads = []string{}
     }
     pfx := "__HORIZON_HOST__:"
     while v.host_log_cursor < v.js_vm.console_logs.len {
@@ -525,10 +571,27 @@ fn eng_run_scripts(v $&WebView, base_url &string) {
                                     hops: 0, set_ck_cnt: 0, has_auth: false, tls_verified: false
                                 })
                             }
-                        } else if v.cfg.enable_net && hcore.br_is_allowed_target_url(base_url, &res_u) {
-                            $sc_st := 0
-                            $sc_err := ""
-                            code = hnet.br_fetch_binary_asset_for(base_url, &res_u, $&sc_st, $&sc_err)
+                        } else if !hcore.br_is_allowed_target_url_sandbox(base_url, &res_u, v.cfg.block_private_net, v.cfg.allow_file_urls) {
+                            if !v.cfg.is_private {
+                                hnet.br_push_net_log($&v.net_log, hcore.AqNetLogEntry{
+                                    method: "GET", url: hnet.br_strip_url_userinfo(&res_u),
+                                    status: 403, remote_ip: "sandbox-blocked", bytes: 0,
+                                    hops: 0, set_ck_cnt: 0, has_auth: false, tls_verified: false
+                                })
+                            }
+                        } else if v.cfg.enable_net {
+                            sc_ck := "raw:" + res_u
+                            sc_hit := himg.br_cache_find(&v.img_cache, &sc_ck)
+                            if sc_hit >= 0 && v.img_cache[sc_hit].raw_body.len > 0 {
+                                code = v.img_cache[sc_hit].raw_body + ""
+                            } else {
+                                $sc_st := 0
+                                $sc_err := ""
+                                code = hnet.br_fetch_binary_asset_for(base_url, &res_u, $&sc_st, $&sc_err)
+                                if sc_st >= 200 && sc_st < 400 && code.len > 0 {
+                                    himg.br_cache_store_raw($&v.img_cache, sc_ck, code + "")
+                                }
+                            }
                         }
                     }
                 }
@@ -558,8 +621,58 @@ fn eng_run_scripts(v $&WebView, base_url &string) {
         hjs.br_sync_vm_net_logs_out($&v.js_vm, $&v.net_log)
     }
     hjs.br_sync_vm_imgs_out($&v.js_vm, $&v.img_cache)
-    eng_sync_vm_canvases($&v.js_vm, $&v.img_cache)
+    if eng_sync_vm_canvases_changed($&v.js_vm, $&v.img_cache) { v.canvas_gen += 1 }
     _ := eng_sync_vm_media($&v.js_vm, $&v.img_cache, false, !v.cfg.enable_net, v.anim_ms, &v.net_rules, &v.routes)
+}
+
+fn eng_preload_csp_dir(kind int) string {
+    if kind == hnet.BR_PRELOAD_STYLE { << "style-src" }
+    if kind == hnet.BR_PRELOAD_SCRIPT { << "script-src" }
+    if kind == hnet.BR_PRELOAD_FONT { << "font-src" }
+    << "img-src"
+}
+
+pub fn eng_preload_scan_html(v $&WebView, base_url &string, html &string) int {
+    items := hnet.br_scan_preload_items_ex(html, base_url, v.page_dark, v.cfg.enable_js, 32)
+    if items.len == 0 { << 0 }
+    $preloaded := 0
+    $fetch_urls := []string{}
+    for i in 0:items.len {
+        u := items[i].url + ""
+        if u.len == 0 { -> }
+        ck := "raw:" + u
+        if himg.br_cache_find(&v.img_cache, &ck) >= 0 { -> }
+        csp_dir := eng_preload_csp_dir(items[i].kind)
+        if !hjs.js_vm_csp_allows_url(&v.js_vm, csp_dir, &u) { -> }
+        ri := eng_match_route(&v.routes, &u)
+        if ri >= 0 {
+            himg.br_cache_store_raw($&v.img_cache, ck, v.routes[ri].body + "")
+            preloaded += 1
+            ->
+        }
+        $pol_h := ""
+        if !eng_eval_net_policy(&v.net_rules, &u, $&pol_h) { -> }
+        if !hcore.br_is_allowed_target_url_sandbox(base_url, &u, v.cfg.block_private_net, v.cfg.allow_file_urls) { -> }
+        if v.cfg.enable_net {
+            fetch_urls.push(u)
+        }
+    }
+    if fetch_urls.len > 0 && v.cfg.enable_net {
+        $out_u := []string{}
+        $out_b := []string{}
+        _ := hnet.br_fetch_batch_parallel_sandbox(
+            base_url, &fetch_urls, 4,
+            v.cfg.block_private_net, v.cfg.allow_file_urls,
+            $&out_u, $&out_b
+        )
+        for fi in 0:hcore.aq_min_i(out_u.len, out_b.len) {
+            if out_b[fi].len > 0 {
+                himg.br_cache_store_raw($&v.img_cache, "raw:" + out_u[fi], out_b[fi] + "")
+                preloaded += 1
+            }
+        }
+    }
+    << preloaded
 }
 
 fn eng_sync_subresources(v $&WebView, base_url &string) {
@@ -583,6 +696,15 @@ fn eng_sync_subresources(v $&WebView, base_url &string) {
             ri := eng_match_route(&v.routes, &res_u)
             if ri >= 0 {
                 himg.br_cache_store_raw($&v.img_cache, "raw:" + res_u, v.routes[ri].body + "")
+            } else if !hcore.br_is_allowed_target_url_sandbox(base_url, &res_u, v.cfg.block_private_net, v.cfg.allow_file_urls) {
+                himg.br_cache_store_raw($&v.img_cache, "raw:" + res_u, "")
+                if !v.cfg.is_private {
+                    hnet.br_push_net_log($&v.net_log, hcore.AqNetLogEntry{
+                        method: "GET", url: hnet.br_strip_url_userinfo(&res_u),
+                        status: 403, remote_ip: "sandbox-blocked", bytes: 0,
+                        hops: 0, set_ck_cnt: 0, has_auth: false, tls_verified: false
+                    })
+                }
             } else if hcore.br_is_remote_url(&res_u) {
                 $im_hdrs := ""
                 if !hjs.js_vm_csp_allows_url(&v.js_vm, "img-src", &res_u) || !eng_eval_net_policy(&v.net_rules, &res_u, $&im_hdrs) {
@@ -600,6 +722,7 @@ fn eng_sync_subresources(v $&WebView, base_url &string) {
             }
         }
     }
+    himg.br_cache_evict_to_max_bytes($&v.img_cache, v.cfg.max_img_cache_bytes)
 }
 
 fn eng_load_html_internal_meta(v $&WebView, base_url string, html &string, push_hist bool, ct_hdr &string, csp_hdr &string) {
@@ -625,7 +748,12 @@ fn eng_load_html_internal_meta(v $&WebView, base_url string, html &string, push_
     v.active_nid = -1
     v.anim_ms = 0
     v.page_dark = v.cfg.dark_mode
-    v.js_vm = hjs.js_vm_new_ex(base_url + "", &decoded_h, v.page_dark, v.cfg.is_private)
+    v.css_cache.max_rules = v.cfg.max_css_rules
+    v.css_cache.soft_truncated = false
+    v.preloaded_assets = 0
+    v.js_vm = hjs.js_vm_new_ex_quota(base_url + "", &decoded_h, v.page_dark, v.cfg.is_private, v.cfg.max_dom_nodes, v.cfg.max_tree_depth)
+    v.js_vm.block_private_net = v.cfg.block_private_net
+    v.js_vm.allow_file_urls = v.cfg.allow_file_urls
     vid := eng_alloc_unique_vm_id(&base_url, decoded_h.len, &v.img_cache, v.net_log.len)
     v.js_vm.vm_id = vid
     v.js_vm.dom.vm_id = vid
@@ -637,22 +765,29 @@ fn eng_load_html_internal_meta(v $&WebView, base_url string, html &string, push_
     eng_vm_inject_cookies($&v.js_vm, &base_url, &v.cookies)
     hjs.js_set_viewport_size($&v.js_vm, hcore.aq_max_i(64, v.cfg.viewport_w), hcore.aq_max_i(64, v.cfg.viewport_h))
     hjs.js_set_dpr($&v.js_vm, f64(v.cfg.dpr))
+    v.preloaded_assets = eng_preload_scan_html(v, &base_url, &decoded_h)
     eng_sync_subresources(v, &base_url)
     eng_apply_user_styles(v, &base_url)
     if v.cfg.enable_js && v.health_st.status != ENG_HEALTH_TRIPPED {
         eng_run_scripts(v, &base_url)
     } else {
-        eng_sync_vm_canvases($&v.js_vm, $&v.img_cache)
+        if eng_sync_vm_canvases_changed($&v.js_vm, $&v.img_cache) { v.canvas_gen += 1 }
         _ := eng_sync_vm_media($&v.js_vm, $&v.img_cache, false, !v.cfg.enable_net, v.anim_ms, &v.net_rules, &v.routes)
     }
+    himg.br_cache_evict_to_max_bytes($&v.img_cache, v.cfg.max_img_cache_bytes)
     v.meta_refresh_url = eng_extract_meta_refresh(&decoded_h, &base_url)
     if v.js_vm.dom.dirty || v.js_vm.scripts_ran > 0 {
-        v.dom_html = hdom.js_dom_serialize(&v.js_vm.dom)
+        v.dom_html_dirty = true
+        v.dom_html = ""
     } else {
+        v.dom_html_dirty = false
         v.dom_html = decoded_h + ""
     }
+    if v.js_vm.dom.soft_error_count > 0 || v.js_vm.dom.soft_truncated {
+        eng_health_record_soft_error($&v.health_st, v.js_vm.dom.soft_error_count, v.js_vm.dom.soft_truncated)
+    }
     v.last_err = v.js_vm.last_err + ""
-    if v.js_vm.dom.nodes.len > v.cfg.max_dom_nodes {
+    if v.js_vm.dom.nodes.len > v.cfg.max_dom_nodes + 64 {
         v.last_err = "dom_node_budget_exceeded"
         _ := eng_health_record_error($&v.health_st, &v.last_err, v.cfg.max_consecutive_errors)
     } else if v.last_err.len > 0 {
@@ -691,7 +826,7 @@ fn eng_navigate_internal(v $&WebView, raw_url string, push_hist bool, check_from
         v.last_err = "empty url"
         << false
     }
-    if check_from_script && !hcore.br_is_allowed_target_url(&v.url, &raw_url) {
+    if check_from_script && !hcore.br_is_allowed_target_url_sandbox(&v.url, &raw_url, v.cfg.block_private_net, v.cfg.allow_file_urls) {
         v.status_code = 403
         v.last_err = "blocked target url"
         << false
@@ -755,6 +890,13 @@ fn eng_navigate_internal(v $&WebView, raw_url string, push_hist bool, check_from
     }
 
     if hcore.aq_starts_with(&low_u, "file://") {
+        if !v.cfg.allow_file_urls {
+            v.status_code = 403
+            v.remote_ip = "sandbox-blocked"
+            v.tls_verified = false
+            v.last_err = "file_urls_disabled"
+            << false
+        }
         $fp := clean_u[7 : clean_u.len]
         qm := hcore.br_index_of(&fp, "?", 0)
         if qm >= 0 { fp = fp[0:qm] }
@@ -828,6 +970,20 @@ fn eng_navigate_internal(v $&WebView, raw_url string, push_hist bool, check_from
                 <-
             }
             host_low := hcore.br_to_lower_ascii(&host)
+            if v.cfg.block_private_net && (hcore.br_is_private_or_loopback_host(&host_low) || hnet.br_host_resolves_to_private(&host_low)) {
+                v.status_code = 403
+                v.remote_ip = "sandbox-blocked"
+                v.tls_verified = false
+                v.last_err = "private_network_blocked"
+                if !v.cfg.is_private {
+                    hnet.br_push_net_log($&v.net_log, hcore.AqNetLogEntry{
+                        method: "GET", url: hnet.br_strip_url_userinfo(&cur_u),
+                        status: 403, remote_ip: "sandbox-blocked", bytes: 0,
+                        hops: hops_done, set_ck_cnt: 0, has_auth: false, tls_verified: false
+                    })
+                }
+                << false
+            }
             if hop == 0 {
                 init_host = host_low + ""
                 init_tls = is_tls
@@ -904,7 +1060,14 @@ fn eng_navigate_internal(v $&WebView, raw_url string, push_hist bool, check_from
             }
             if (st == 301 || st == 302 || st == 303 || st == 307 || st == 308) && loc.len > 0 {
                 next_u := hcore.br_resolve_url(&cur_u, &loc)
-                if next_u.len == 0 || !hcore.br_is_allowed_target_url(&cur_u, &next_u) {
+                if next_u.len == 0 || !hcore.br_is_allowed_target_url_sandbox(&cur_u, &next_u, v.cfg.block_private_net, v.cfg.allow_file_urls) {
+                    if v.cfg.block_private_net || !v.cfg.allow_file_urls {
+                        v.status_code = 403
+                        v.remote_ip = "sandbox-blocked"
+                        v.tls_verified = false
+                        v.last_err = "blocked_redirect"
+                        << false
+                    }
                     last_err = "blocked_redirect"
                     <-
                 }
@@ -1013,7 +1176,7 @@ pub fn (v $&WebView) eval_js_val(code &string) hjs.JsVal {
         eng_health_record_ok($&v.health_st)
     }
     if v.js_vm.dom.dirty {
-        v.dom_html = hdom.js_dom_serialize(&v.js_vm.dom)
+        v.dom_html_dirty = true
         v.js_vm.dom.dirty = false
         v.layout_dirty = true
         eng_sync_title(v)
@@ -1042,6 +1205,9 @@ pub fn (v &WebView) page_title() string {
 }
 
 pub fn (v &WebView) html() string {
+    if v.dom_html_dirty && v.js_vm.dom.nodes.len > 0 {
+        << hdom.js_dom_serialize(&v.js_vm.dom)
+    }
     if v.dom_html.len > 0 { << v.dom_html + "" }
     << v.raw_html + ""
 }
@@ -1053,6 +1219,9 @@ pub fn (v &WebView) text_content() string {
 }
 
 pub fn (v &WebView) diagnostics() EngineDiagSnapshot {
+    soft_errs := v.health_st.soft_errors + hcore.aq_sel_i(v.css_cache.soft_truncated, 1, 0)
+    soft_tr := v.health_st.soft_truncated || v.js_vm.dom.soft_truncated || v.css_cache.soft_truncated
+    disp_cnt := hcore.aq_sel_i(v.display_list.items.len > 0, v.display_list.items.len, v.boxes.len + v.bars.len + v.imgs.len + v.lines.len)
     << EngineDiagSnapshot{
         url: v.url + "",
         title: v.title + "",
@@ -1069,7 +1238,14 @@ pub fn (v &WebView) diagnostics() EngineDiagSnapshot {
         console_count: v.js_vm.console_logs.len,
         media_count: v.js_vm.media_players.len,
         webrtc_count: v.js_vm.rtc_peers.len,
-        img_cache_bytes: himg.br_cache_total_bytes(&v.img_cache)
+        img_cache_bytes: himg.br_cache_total_bytes(&v.img_cache),
+        soft_errors: soft_errs,
+        soft_truncated: soft_tr,
+        preloaded_assets: v.preloaded_assets,
+        bridge_batched_ops: v.js_vm.bridge_batched_ops,
+        display_items: disp_cnt,
+        dirty_tiles_painted: v.dirty_tiles_painted,
+        batch2d_draws: v.batch2d_draws
     }
 }
 
@@ -1082,6 +1258,9 @@ pub fn (v &WebView) diagnostics_json() string {
     tv_s := hcore.aq_sel_s(v.tls_verified, "true", "false")
     ff_s := engine_form_factor_name(v.cfg.form_factor)
     tc_s := hcore.aq_sel_s(v.cfg.touch_enabled, "true", "false")
+    soft_errs := v.health_st.soft_errors + hcore.aq_sel_i(v.css_cache.soft_truncated, 1, 0)
+    soft_tr := hcore.aq_sel_s(v.health_st.soft_truncated || v.js_vm.dom.soft_truncated || v.css_cache.soft_truncated, "true", "false")
+    disp_cnt := hcore.aq_sel_i(v.display_list.items.len > 0, v.display_list.items.len, v.boxes.len + v.bars.len + v.imgs.len + v.lines.len)
     << "{\"url\":\"" + u_q + "\"," +
         "\"title\":\"" + t_q + "\"," +
         "\"status_code\":" + str(v.status_code) + "," +
@@ -1099,6 +1278,13 @@ pub fn (v &WebView) diagnostics_json() string {
         "\"consecutive_errors\":" + str(v.health_st.consecutive_errors) + "," +
         "\"total_errors\":" + str(v.health_st.total_errors) + "," +
         "\"trip_count\":" + str(v.health_st.trip_count) + "," +
+        "\"soft_errors\":" + str(soft_errs) + "," +
+        "\"soft_truncated\":" + soft_tr + "," +
+        "\"preloaded_assets\":" + str(v.preloaded_assets) + "," +
+        "\"bridge_batched_ops\":" + str(v.js_vm.bridge_batched_ops) + "," +
+        "\"display_items\":" + str(disp_cnt) + "," +
+        "\"dirty_tiles_painted\":" + str(v.dirty_tiles_painted) + "," +
+        "\"batch2d_draws\":" + str(v.batch2d_draws) + "," +
         "\"cache_hits\":" + str(v.http_cache.hits) + "," +
         "\"cache_misses\":" + str(v.http_cache.misses) + "," +
         "\"cache_revals\":" + str(v.http_cache.revals) + "," +
@@ -1134,7 +1320,7 @@ pub fn (v $&WebView) send_wheel(vx int, vy int, dx int, dy int) bool {
     _ := dx
     v.layout()
     if vx >= 0 && vy >= 0 && vx < v.cfg.viewport_w && vy < v.cfg.viewport_h && dy != 0 {
-        res := eng_hit_test_display_list(&v.boxes, &v.bars, &v.imgs, &v.lines, &v.motion_frames, v.scroll_y, vx, vy + v.scroll_y, false)
+        res := eng_hit_test_compiled_display_list(&v.display_list, &v.boxes, &v.bars, &v.imgs, &v.lines, &v.motion_frames, v.scroll_y, vx, vy + v.scroll_y, false)
         $cur_nid := res.dom_nid
         for _ in 0:64 {
             if cur_nid < 0 || cur_nid >= v.js_vm.dom.nodes.len { <- }
@@ -1285,7 +1471,7 @@ pub fn (v $&WebView) send_key(key string, mods int) bool {
             _ := eng_health_record_error($&v.health_st, &v.last_err, v.cfg.max_consecutive_errors)
         }
         if v.js_vm.dom.dirty {
-            v.dom_html = hdom.js_dom_serialize(&v.js_vm.dom)
+            v.dom_html_dirty = true
             v.js_vm.dom.dirty = false
             v.layout_dirty = true
             eng_sync_title(v)
@@ -1314,7 +1500,7 @@ pub fn (v $&WebView) send_key(key string, mods int) bool {
        (mods & (hcore.AQ_MOD_CTRL | hcore.AQ_MOD_CMD | hcore.AQ_MOD_ALT)) == 0 {
         if hjs.js_edit_contenteditable_key($&v.js_vm, v.focused_nid, key + "") {
             if v.js_vm.dom.dirty {
-                v.dom_html = hdom.js_dom_serialize(&v.js_vm.dom)
+                v.dom_html_dirty = true
                 v.js_vm.dom.dirty = false
                 v.layout_dirty = true
                 eng_sync_title(v)
@@ -1353,7 +1539,7 @@ pub fn (v $&WebView) send_key(key string, mods int) bool {
                 if v.cfg.enable_js && v.health_st.status != ENG_HEALTH_TRIPPED {
                     kprev = hjs.js_dispatch_click($&v.js_vm, v.focused_nid)
                     if v.js_vm.dom.dirty {
-                        v.dom_html = hdom.js_dom_serialize(&v.js_vm.dom)
+                        v.dom_html_dirty = true
                         v.js_vm.dom.dirty = false
                         v.layout_dirty = true
                         eng_sync_title(v)
@@ -1420,7 +1606,7 @@ pub fn (v $&WebView) send_key_up(key string, mods int) bool {
     res := hjs.js_dispatch_keyup_ex($&v.js_vm, nid, key, (mods & hcore.AQ_MOD_CTRL) != 0, (mods & hcore.AQ_MOD_SHIFT) != 0, (mods & hcore.AQ_MOD_ALT) != 0, (mods & hcore.AQ_MOD_CMD) != 0)
     eng_collect_host_messages(v)
     if v.js_vm.dom.dirty {
-        v.dom_html = hdom.js_dom_serialize(&v.js_vm.dom)
+        v.dom_html_dirty = true
         v.js_vm.dom.dirty = false
         v.layout_dirty = true
         eng_sync_title(v)
@@ -1475,9 +1661,9 @@ pub fn (v $&WebView) tick(dt_ms int) bool {
     if himg.br_img_cache_tick_gifs($&v.img_cache, int(time.now() / 1000000)) {
         changed = true
     }
-    eng_sync_vm_canvases($&v.js_vm, $&v.img_cache)
+    if eng_sync_vm_canvases_changed($&v.js_vm, $&v.img_cache) { v.canvas_gen += 1 }
     if v.js_vm.dom.dirty {
-        v.dom_html = hdom.js_dom_serialize(&v.js_vm.dom)
+        v.dom_html_dirty = true
         v.js_vm.dom.dirty = false
         v.layout_dirty = true
         eng_sync_title(v)
@@ -1512,7 +1698,7 @@ pub fn (v $&WebView) tick(dt_ms int) bool {
 
 pub fn (v $&WebView) layout() {
     if !v.layout_dirty { << }
-    eng_sync_vm_canvases($&v.js_vm, $&v.img_cache)
+    if eng_sync_vm_canvases_changed($&v.js_vm, $&v.img_cache) { v.canvas_gen += 1 }
     _ := eng_sync_vm_media($&v.js_vm, $&v.img_cache, false, !v.cfg.enable_net, v.anim_ms, &v.net_rules, &v.routes)
     vw := hcore.aq_max_i(64, v.cfg.viewport_w)
     vh := hcore.aq_max_i(64, v.cfg.viewport_h)
@@ -1561,6 +1747,11 @@ pub fn (v $&WebView) layout() {
     v.page_bg_rgb = out_bg
     v.content_h = hcore.aq_max_i(0, ch)
     v.layout_gen += 1
+    v.display_list = eng_build_display_list(&v.boxes, &v.bars, &v.imgs, &v.lines, v.cfg.max_display_items, v.layout_gen)
+    if v.display_list.truncated {
+        v.health_st.soft_truncated = true
+        v.health_st.soft_errors += 1
+    }
     if v.motions.len > 0 {
         $mframes := []hstyle.BrAnimFrameState{}
         $snaps := []hstyle.BrNodeStyleSnap{}
@@ -1579,14 +1770,14 @@ pub fn (v $&WebView) layout() {
 
 pub fn (v &WebView) hit_test_href(vx int, vy int) string {
     if vx < 0 || vy < 0 || vx >= v.cfg.viewport_w || vy >= v.cfg.viewport_h { << "" }
-    res := eng_hit_test_display_list(&v.boxes, &v.bars, &v.imgs, &v.lines, &v.motion_frames, v.scroll_y, vx, vy + v.scroll_y, false)
+    res := eng_hit_test_compiled_display_list(&v.display_list, &v.boxes, &v.bars, &v.imgs, &v.lines, &v.motion_frames, v.scroll_y, vx, vy + v.scroll_y, false)
     << res.href
 }
 
 pub fn (v $&WebView) hit_test_nid(vx int, vy int) int {
     v.layout()
     if vx < 0 || vy < 0 || vx >= v.cfg.viewport_w || vy >= v.cfg.viewport_h { << -1 }
-    res := eng_hit_test_display_list(&v.boxes, &v.bars, &v.imgs, &v.lines, &v.motion_frames, v.scroll_y, vx, vy + v.scroll_y, false)
+    res := eng_hit_test_compiled_display_list(&v.display_list, &v.boxes, &v.bars, &v.imgs, &v.lines, &v.motion_frames, v.scroll_y, vx, vy + v.scroll_y, false)
     << res.dom_nid
 }
 
@@ -1659,7 +1850,7 @@ pub fn (v $&WebView) click(vx int, vy int) bool {
             }
         }
         if v.js_vm.dom.dirty {
-            v.dom_html = hdom.js_dom_serialize(&v.js_vm.dom)
+            v.dom_html_dirty = true
             v.js_vm.dom.dirty = false
             v.layout_dirty = true
             eng_sync_title(v)
@@ -1891,7 +2082,7 @@ pub fn (v $&WebView) click_selector(sel &string) bool {
             eng_health_record_ok($&v.health_st)
         }
         if v.js_vm.dom.dirty {
-            v.dom_html = hdom.js_dom_serialize(&v.js_vm.dom)
+            v.dom_html_dirty = true
             v.js_vm.dom.dirty = false
             v.layout_dirty = true
             eng_sync_title(v)
@@ -1912,7 +2103,7 @@ pub fn (v $&WebView) click_selector(sel &string) bool {
             }
         }
     } else if v.js_vm.dom.dirty {
-        v.dom_html = hdom.js_dom_serialize(&v.js_vm.dom)
+        v.dom_html_dirty = true
         v.js_vm.dom.dirty = false
         v.layout_dirty = true
     }
@@ -1970,7 +2161,7 @@ pub fn (v $&WebView) fill_selector(sel &string, val &string) bool {
             eng_health_record_ok($&v.health_st)
         }
     }
-    v.dom_html = hdom.js_dom_serialize(&v.js_vm.dom)
+    v.dom_html_dirty = true
     v.js_vm.dom.dirty = false
     v.layout_dirty = true
     eng_sync_title(v)

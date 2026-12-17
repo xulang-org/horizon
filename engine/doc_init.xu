@@ -104,7 +104,17 @@ pub fn eng_expand_css_imports_vm(
             }
             if css_u.len == 0 { -> }
             ri := eng_match_route(routes, &css_u)
-            if ri < 0 && !hcore.br_is_allowed_target_url(doc_url, &css_u) { -> }
+            if ri < 0 && !hcore.br_is_allowed_target_url_sandbox(doc_url, &css_u, vm.block_private_net, vm.allow_file_urls) {
+                if !is_private {
+                    hnet.br_push_net_log(net_log, hcore.AqNetLogEntry{
+                        method: "GET", url: hnet.br_strip_url_userinfo(&css_u),
+                        status: 403, remote_ip: "sandbox-blocked", bytes: 0,
+                        hops: 0, set_ck_cnt: 0, has_auth: false, tls_verified: false
+                    })
+                }
+                himg.br_cache_store_raw(img_cache, "raw:" + css_u, "")
+                ->
+            }
             $cs_pol_hdrs := ""
             if !hjs.js_vm_csp_allows_url(vm, "style-src", &css_u) || !eng_eval_net_policy(net_rules, &css_u, $&cs_pol_hdrs) {
                 if !is_private {
@@ -254,7 +264,17 @@ pub fn eng_sync_doc_stylesheets(
             }
             if css_u.len == 0 { -> }
             ri := eng_match_route(routes, &css_u)
-            if ri < 0 && !hcore.br_is_allowed_target_url(doc_url, &css_u) { -> }
+            if ri < 0 && !hcore.br_is_allowed_target_url_sandbox(doc_url, &css_u, vm.block_private_net, vm.allow_file_urls) {
+                if !is_private {
+                    hnet.br_push_net_log(net_log, hcore.AqNetLogEntry{
+                        method: "GET", url: hnet.br_strip_url_userinfo(&css_u),
+                        status: 403, remote_ip: "sandbox-blocked", bytes: 0,
+                        hops: 0, set_ck_cnt: 0, has_auth: false, tls_verified: false
+                    })
+                }
+                himg.br_cache_store_raw(img_cache, "raw:" + css_u, "")
+                ->
+            }
             $cs_pol_hdrs := ""
             if !hjs.js_vm_csp_allows_url(vm, "style-src", &css_u) || !eng_eval_net_policy(net_rules, &css_u, $&cs_pol_hdrs) {
                 if !is_private {
@@ -343,7 +363,8 @@ pub fn eng_copy_u32_from_ptr(dst $&[]u32, src_u usize, n int) {
     }
 }
 
-pub fn eng_sync_vm_canvases(vm $&hjs.JsVm, img_cache $&[]himg.AqImgCacheEntry) {
+pub fn eng_sync_vm_canvases_changed(vm $&hjs.JsVm, img_cache $&[]himg.AqImgCacheEntry) bool {
+    $changed := false
     for i in 0:vm.canvases.len {
         cb := &vm.canvases[i]
         if !cb.dirty || cb.w <= 0 || cb.h <= 0 || cb.pixels.len < cb.w * cb.h { -> }
@@ -364,7 +385,13 @@ pub fn eng_sync_vm_canvases(vm $&hjs.JsVm, img_cache $&[]himg.AqImgCacheEntry) {
             _ := himg.br_cache_store(img_cache, ck, cb.w, cb.h, true, pix_copy)
         }
         vm.canvases[i].dirty = false
+        changed = true
     }
+    << changed
+}
+
+pub fn eng_sync_vm_canvases(vm $&hjs.JsVm, img_cache $&[]himg.AqImgCacheEntry) {
+    _ := eng_sync_vm_canvases_changed(vm, img_cache)
 }
 
 pub fn eng_sync_vm_media(
@@ -446,7 +473,7 @@ pub fn eng_sync_vm_media(
                 sub_body = routes[ri_t].body + ""
             } else if hcore.aq_starts_with(&tl, "data:") {
                 sub_body = hnet.br_decode_data_uri_asset(&tres_u)
-            } else if !offline_mode && tres_u.len > 0 && hcore.br_is_allowed_target_url(&base_u, &tres_u) {
+            } else if !offline_mode && tres_u.len > 0 && hcore.br_is_allowed_target_url_sandbox(&base_u, &tres_u, vm.block_private_net, vm.allow_file_urls) {
                 $t_hdrs := ""
                 if eng_eval_net_policy(net_rules, &tres_u, $&t_hdrs) {
                     $st_t := 0
@@ -468,7 +495,7 @@ pub fn eng_sync_vm_media(
             ri_m := eng_match_route(routes, &mres_u)
             if ri_m >= 0 {
                 m_body = routes[ri_m].body + ""
-            } else if !offline_mode && mres_u.len > 0 && hcore.br_is_allowed_target_url(&base_u, &mres_u) {
+            } else if !offline_mode && mres_u.len > 0 && hcore.br_is_allowed_target_url_sandbox(&base_u, &mres_u, vm.block_private_net, vm.allow_file_urls) {
                 $m_hdrs := ""
                 if eng_eval_net_policy(net_rules, &mres_u, $&m_hdrs) {
                     ck_m := "raw:" + mres_u
@@ -486,7 +513,7 @@ pub fn eng_sync_vm_media(
             $src_low := hcore.br_to_lower_ascii(&mres_u)
             if m_body.len > 0 && (strings.contains(&src_low, ".m3u8") || hcore.aq_starts_with(&strings.trim_space(&m_body), "#EXTM3U")) {
                 $pl := hmedia.br_media_parse_hls_playlist(&m_body, &mres_u)
-                if pl.is_master && pl.variant_url.len > 0 && !offline_mode && hcore.br_is_allowed_target_url(&base_u, &pl.variant_url) {
+                if pl.is_master && pl.variant_url.len > 0 && !offline_mode && hcore.br_is_allowed_target_url_sandbox(&base_u, &pl.variant_url, vm.block_private_net, vm.allow_file_urls) {
                     $vst := 0
                     $verr := ""
                     v_body := hnet.br_fetch_binary_asset_for(&base_u, &pl.variant_url, $&vst, $&verr)

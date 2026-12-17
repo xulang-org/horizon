@@ -1787,6 +1787,10 @@ fn br_find_next_decl_semi(s &string, start int) int {
     $esc := false
     $i := start
     while i < s.len {
+        if !esc && qc == 0 && pdep == 0 {
+            i = hcore.br_simd_skip_plain_css_decl(s, i)
+            if i >= s.len { <- }
+        }
         c := (*s)[i] & 255
         if esc {
             esc = false
@@ -7408,7 +7412,10 @@ fn br_merge_rule(dst $&AqCssRule, src &AqCssRule) {
 }
 
 fn br_strip_css_comments(css &string) string {
-    if hcore.br_index_of(css, "/*", 0) < 0 { << *css + "" }
+    if hcore.br_index_of(css, "/*", 0) < 0 {
+        if css.len == 0 { << "" }
+        << (*css)[0:css.len]
+    }
     $out := ""
     $pos := 0
     while pos < css.len {
@@ -9106,12 +9113,20 @@ fn br_emit_style_with_nesting(
     }
 }
 
-fn br_parse_css_block_rec_layers(css &string, dark bool, vw int, vh int, vars $&[]AqCssVar, vidx $&BrCssVarIdx, rules $&[]AqCssRule, kfs $&[]BrKeyframeRule, layers $&[]string, cur_layer int, cur_layer_path &string, sctx &BrRuleScopeCtx, out_hover $&bool, out_active $&bool, out_focus $&bool, depth int) {
+fn br_parse_css_block_rec_layers(css &string, dark bool, vw int, vh int, max_rules int, out_truncated $&bool, vars $&[]AqCssVar, vidx $&BrCssVarIdx, rules $&[]AqCssRule, kfs $&[]BrKeyframeRule, layers $&[]string, cur_layer int, cur_layer_path &string, sctx &BrRuleScopeCtx, out_hover $&bool, out_active $&bool, out_focus $&bool, depth int) {
     if depth > 6 { << }
+    if max_rules > 0 && rules.len >= max_rules {
+        *out_truncated = true
+        <<
+    }
     bg_rgb := hcore.aq_sel_i(dark, 0x09090B, 0xFAFAFA)
     $pos := 0
     for guard in 0:24576 {
         if pos >= css.len { <- }
+        if max_rules > 0 && rules.len >= max_rules {
+            *out_truncated = true
+            <-
+        }
         while pos < css.len {
             ch := (*css)[pos] & 255
             if ch != 32 && ch != 9 && ch != 10 && ch != 13 { <- }
@@ -9144,7 +9159,7 @@ fn br_parse_css_block_rec_layers(css &string, dark bool, vw int, vh int, vars $&
                 mq := sel_low[6:sel_low.len]
                 if br_eval_media_query_vh(&mq, dark, vw, vh) {
                     body_raw := (*css)[ob + 1 : cb]
-                    br_parse_css_block_rec_layers(&body_raw, dark, vw, vh, vars, vidx, rules, kfs, layers, cur_layer, cur_layer_path, sctx, out_hover, out_active, out_focus, depth + 1)
+                    br_parse_css_block_rec_layers(&body_raw, dark, vw, vh, max_rules, out_truncated, vars, vidx, rules, kfs, layers, cur_layer, cur_layer_path, sctx, out_hover, out_active, out_focus, depth + 1)
                 }
             } else if hcore.aq_starts_with(&sel_low, "@keyframes") || hcore.aq_starts_with(&sel_low, "@-webkit-keyframes") {
                 kf_sp := hcore.br_index_of(&sel_t, " ", 0)
@@ -9167,29 +9182,29 @@ fn br_parse_css_block_rec_layers(css &string, dark bool, vw int, vh int, vars $&
                 sq := strings.trim_space(&sq_s)
                 if br_eval_supports_cond(&sq, 0) {
                     body_raw := (*css)[ob + 1 : cb]
-                    br_parse_css_block_rec_layers(&body_raw, dark, vw, vh, vars, vidx, rules, kfs, layers, cur_layer, cur_layer_path, sctx, out_hover, out_active, out_focus, depth + 1)
+                    br_parse_css_block_rec_layers(&body_raw, dark, vw, vh, max_rules, out_truncated, vars, vidx, rules, kfs, layers, cur_layer, cur_layer_path, sctx, out_hover, out_active, out_focus, depth + 1)
                 }
             } else if hcore.aq_starts_with(&sel_low, "@layer") {
                 lnm := strings.trim_space(&sel_t[6:sel_t.len])
                 l_idx := br_layer_register_under(layers, cur_layer_path, &lnm)
                 nxt_p := layers[l_idx - 1] + ""
                 body_raw := (*css)[ob + 1 : cb]
-                br_parse_css_block_rec_layers(&body_raw, dark, vw, vh, vars, vidx, rules, kfs, layers, l_idx, &nxt_p, sctx, out_hover, out_active, out_focus, depth + 1)
+                br_parse_css_block_rec_layers(&body_raw, dark, vw, vh, max_rules, out_truncated, vars, vidx, rules, kfs, layers, l_idx, &nxt_p, sctx, out_hover, out_active, out_focus, depth + 1)
             } else if hcore.aq_starts_with(&sel_low, "@container") {
                 next_sctx := br_parse_container_header(&sel_t[10:sel_t.len], sctx)
                 body_raw := (*css)[ob + 1 : cb]
-                br_parse_css_block_rec_layers(&body_raw, dark, vw, vh, vars, vidx, rules, kfs, layers, cur_layer, cur_layer_path, &next_sctx, out_hover, out_active, out_focus, depth + 1)
+                br_parse_css_block_rec_layers(&body_raw, dark, vw, vh, max_rules, out_truncated, vars, vidx, rules, kfs, layers, cur_layer, cur_layer_path, &next_sctx, out_hover, out_active, out_focus, depth + 1)
             } else if hcore.aq_starts_with(&sel_low, "@scope") {
                 next_sctx := br_parse_scope_header(&sel_t[6:sel_t.len], sctx)
                 body_raw := (*css)[ob + 1 : cb]
-                br_parse_css_block_rec_layers(&body_raw, dark, vw, vh, vars, vidx, rules, kfs, layers, cur_layer, cur_layer_path, &next_sctx, out_hover, out_active, out_focus, depth + 1)
+                br_parse_css_block_rec_layers(&body_raw, dark, vw, vh, max_rules, out_truncated, vars, vidx, rules, kfs, layers, cur_layer, cur_layer_path, &next_sctx, out_hover, out_active, out_focus, depth + 1)
             } else if hcore.aq_starts_with(&sel_low, "@starting-style") {
                 next_sctx := BrRuleScopeCtx{
                     scope_root: sctx.scope_root + "", scope_limit: sctx.scope_limit + "",
                     cq_name: sctx.cq_name + "", cq_cond: sctx.cq_cond + "", is_starting_style: true
                 }
                 body_raw := (*css)[ob + 1 : cb]
-                br_parse_css_block_rec_layers(&body_raw, dark, vw, vh, vars, vidx, rules, kfs, layers, cur_layer, cur_layer_path, &next_sctx, out_hover, out_active, out_focus, depth + 1)
+                br_parse_css_block_rec_layers(&body_raw, dark, vw, vh, max_rules, out_truncated, vars, vidx, rules, kfs, layers, cur_layer, cur_layer_path, &next_sctx, out_hover, out_active, out_focus, depth + 1)
             }
             pos = cb + 1
             ->
@@ -9623,7 +9638,22 @@ fn br_swap_rule_at(rules $&[]AqCssRule, i int, j int) {
 }
 
 pub fn br_parse_stylesheet_kf_vh(css &string, dark bool, vw int, vh int, out_vars $&[]AqCssVar, out_kfs $&[]BrKeyframeRule, out_hover $&bool, out_active $&bool, out_focus $&bool) []AqCssRule {
-    clean := br_strip_css_comments(css)
+    $trunc := false
+    << br_parse_stylesheet_quota(css, dark, vw, vh, 16384, 2097152, out_vars, out_kfs, out_hover, out_active, out_focus, $&trunc)
+}
+
+pub fn br_parse_stylesheet_quota(css &string, dark bool, vw int, vh int, max_rules int, max_bytes int, out_vars $&[]AqCssVar, out_kfs $&[]BrKeyframeRule, out_hover $&bool, out_active $&bool, out_focus $&bool, out_truncated $&bool) []AqCssRule {
+    *out_truncated = false
+    eff_max_bytes := hcore.aq_sel_i(max_bytes > 0, max_bytes, 2097152)
+    eff_max_rules := hcore.aq_sel_i(max_rules > 0, max_rules, 16384)
+    $css_in := css
+    $clipped := ""
+    if css.len > eff_max_bytes {
+        *out_truncated = true
+        clipped = (*css)[0:eff_max_bytes]
+        css_in = &clipped
+    }
+    clean := br_strip_css_comments(css_in)
     $v_layers := []string{}
     $rv_names := []string{}
     $rv_vals := []string{}
@@ -9709,7 +9739,14 @@ pub fn br_parse_stylesheet_kf_vh(css &string, dark bool, vw int, vh int, out_var
     $layers := []string{}
     $raw_rules := []AqCssRule{}
     root_sctx := br_empty_scope_ctx()
-    br_parse_css_block_rec_layers(&clean, dark, vw, vh, out_vars, $&vidx, $&raw_rules, out_kfs, $&layers, 0, &empty_lp, &root_sctx, out_hover, out_active, out_focus, 0)
+    br_parse_css_block_rec_layers(&clean, dark, vw, vh, eff_max_rules, out_truncated, out_vars, $&vidx, $&raw_rules, out_kfs, $&layers, 0, &empty_lp, &root_sctx, out_hover, out_active, out_focus, 0)
+    if raw_rules.len > eff_max_rules {
+        *out_truncated = true
+        $trimmed_r := []AqCssRule{}
+        trimmed_r.reserve(eff_max_rules)
+        for ri in 0:eff_max_rules { trimmed_r.push(br_clone_rule(&raw_rules[ri])) }
+        raw_rules = trimmed_r
+    }
     ranks := br_layer_compute_ranks(&layers)
     rn := raw_rules.len
     for ri in 0:rn {
@@ -9832,78 +9869,123 @@ fn br_join_cells(cells &[]string) string {
     << s
 }
 
+fn br_clone_opt_str(s &string) string {
+    if s.len == 0 { << "" }
+    << *s + ""
+}
+
 fn br_clone_rule(src &AqCssRule) AqCssRule {
     $gw := []int{}
-    for wi in 0:src.grid_weights.len {
-        gw.push(src.grid_weights[wi])
-    }
     $gtk := []int{}
     $gtv := []int{}
     $gto := []int{}
     $gtm := []int{}
-    for wi in 0:src.grid_track_kinds.len {
-        gtk.push(src.grid_track_kinds[wi])
-        if wi < src.grid_track_vals.len { gtv.push(src.grid_track_vals[wi]) } else { gtv.push(0) }
-        if wi < src.grid_track_offs.len { gto.push(src.grid_track_offs[wi]) } else { gto.push(0) }
-        if wi < src.grid_track_mins.len { gtm.push(src.grid_track_mins[wi]) } else { gtm.push(0) }
-    }
     $grk := []int{}
     $grv := []int{}
     $gro := []int{}
     $grm := []int{}
-    for wi in 0:src.grid_row_kinds.len {
-        grk.push(src.grid_row_kinds[wi])
-        if wi < src.grid_row_vals.len { grv.push(src.grid_row_vals[wi]) } else { grv.push(0) }
-        if wi < src.grid_row_offs.len { gro.push(src.grid_row_offs[wi]) } else { gro.push(0) }
-        if wi < src.grid_row_mins.len { grm.push(src.grid_row_mins[wi]) } else { grm.push(0) }
-    }
     $gam := []string{}
-    for gi in 0:src.grid_areas.len { gam.push(src.grid_areas[gi] + "") }
     $gln := []string{}
     $gli := []int{}
-    for gi in 0:src.grid_col_line_names.len {
-        gln.push(src.grid_col_line_names[gi] + "")
-        gli.push(src.grid_col_line_idxs[gi])
+    // Fast-path: skip 12 cold CSS Grid slice loops when rule has no grid track/area definitions
+    if src.grid_weights.len > 0 || src.grid_track_kinds.len > 0 || src.grid_row_kinds.len > 0 || src.grid_areas.len > 0 || src.grid_col_line_names.len > 0 {
+        if src.grid_weights.len > 0 {
+            gw.reserve(src.grid_weights.len)
+            for wi in 0:src.grid_weights.len { gw.push(src.grid_weights[wi]) }
+        }
+        if src.grid_track_kinds.len > 0 {
+            n_gt := src.grid_track_kinds.len
+            gtk.reserve(n_gt)
+            gtv.reserve(n_gt)
+            gto.reserve(n_gt)
+            gtm.reserve(n_gt)
+            for wi in 0:n_gt {
+                gtk.push(src.grid_track_kinds[wi])
+                if wi < src.grid_track_vals.len { gtv.push(src.grid_track_vals[wi]) } else { gtv.push(0) }
+                if wi < src.grid_track_offs.len { gto.push(src.grid_track_offs[wi]) } else { gto.push(0) }
+                if wi < src.grid_track_mins.len { gtm.push(src.grid_track_mins[wi]) } else { gtm.push(0) }
+            }
+        }
+        if src.grid_row_kinds.len > 0 {
+            n_gr := src.grid_row_kinds.len
+            grk.reserve(n_gr)
+            grv.reserve(n_gr)
+            gro.reserve(n_gr)
+            grm.reserve(n_gr)
+            for wi in 0:n_gr {
+                grk.push(src.grid_row_kinds[wi])
+                if wi < src.grid_row_vals.len { grv.push(src.grid_row_vals[wi]) } else { grv.push(0) }
+                if wi < src.grid_row_offs.len { gro.push(src.grid_row_offs[wi]) } else { gro.push(0) }
+                if wi < src.grid_row_mins.len { grm.push(src.grid_row_mins[wi]) } else { grm.push(0) }
+            }
+        }
+        if src.grid_areas.len > 0 {
+            gam.reserve(src.grid_areas.len)
+            for gi in 0:src.grid_areas.len { gam.push(src.grid_areas[gi] + "") }
+        }
+        if src.grid_col_line_names.len > 0 {
+            gln.reserve(src.grid_col_line_names.len)
+            gli.reserve(src.grid_col_line_names.len)
+            for gi in 0:src.grid_col_line_names.len {
+                gln.push(src.grid_col_line_names[gi] + "")
+                gli.push(src.grid_col_line_idxs[gi])
+            }
+        }
     }
     $lvn := []string{}
     $lvv := []string{}
-    for li in 0:src.local_var_names.len {
-        lvn.push(src.local_var_names[li] + "")
-        lvv.push(src.local_var_vals[li] + "")
+    if src.local_var_names.len > 0 {
+        lvn.reserve(src.local_var_names.len)
+        lvv.reserve(src.local_var_names.len)
+        for li in 0:src.local_var_names.len {
+            lvn.push(src.local_var_names[li] + "")
+            lvv.push(src.local_var_vals[li] + "")
+        }
     }
     $tp := []string{}
-    for pi in 0:src.trans_props.len { tp.push(src.trans_props[pi] + "") }
     $td := []int{}
-    for di in 0:src.trans_durs.len { td.push(src.trans_durs[di]) }
     $tdl := []int{}
-    for di in 0:src.trans_delays.len { tdl.push(src.trans_delays[di]) }
     $ttf := []BrTimingFn{}
-    for ti in 0:src.trans_timings.len { ttf.push(src.trans_timings[ti]) }
     $trs := []BrTransItem{}
-    for ti in 0:src.transitions.len {
-        t := &src.transitions[ti]
-        trs.push(BrTransItem{prop: t.prop + "", dur_ms: t.dur_ms, delay_ms: t.delay_ms, timing: t.timing})
+    // Fast-path: skip 5 cold CSS Transition slice loops when rule has no transitions
+    if src.trans_props.len > 0 || src.transitions.len > 0 || src.trans_durs.len > 0 {
+        if src.trans_props.len > 0 {
+            tp.reserve(src.trans_props.len)
+            for pi in 0:src.trans_props.len { tp.push(src.trans_props[pi] + "") }
+        }
+        if src.trans_durs.len > 0 {
+            td.reserve(src.trans_durs.len)
+            for di in 0:src.trans_durs.len { td.push(src.trans_durs[di]) }
+        }
+        if src.trans_delays.len > 0 {
+            tdl.reserve(src.trans_delays.len)
+            for di in 0:src.trans_delays.len { tdl.push(src.trans_delays[di]) }
+        }
+        if src.trans_timings.len > 0 {
+            ttf.reserve(src.trans_timings.len)
+            for ti in 0:src.trans_timings.len { ttf.push(src.trans_timings[ti]) }
+        }
+        if src.transitions.len > 0 {
+            trs.reserve(src.transitions.len)
+            for ti in 0:src.transitions.len {
+                t := &src.transitions[ti]
+                trs.push(BrTransItem{prop: t.prop + "", dur_ms: t.dur_ms, delay_ms: t.delay_ms, timing: t.timing})
+            }
+        }
     }
-    $sel_c := ""
-    if src.sel.len > 0 { sel_c = src.sel + "" }
-    $ga_c := ""
-    if src.grid_area.len > 0 { ga_c = src.grid_area + "" }
-    $an_c := ""
-    if src.anim_name.len > 0 { an_c = src.anim_name + "" }
-    $ct_c := ""
-    if src.content_text.len > 0 { ct_c = src.content_text + "" }
-    $dd_c := ""
-    if src.deferred_decls.len > 0 { dd_c = src.deferred_decls + "" }
-    $di_c := ""
-    if src.deferred_imp_decls.len > 0 { di_c = src.deferred_imp_decls + "" }
-    $ks_c := ""
-    if src.key_str.len > 0 { ks_c = src.key_str + "" }
-    mi_c := src.mask_img_url + ""
+    sel_c := br_clone_opt_str(&src.sel)
+    ga_c := br_clone_opt_str(&src.grid_area)
+    an_c := br_clone_opt_str(&src.anim_name)
+    ct_c := br_clone_opt_str(&src.content_text)
+    dd_c := br_clone_opt_str(&src.deferred_decls)
+    di_c := br_clone_opt_str(&src.deferred_imp_decls)
+    ks_c := br_clone_opt_str(&src.key_str)
+    mi_c := br_clone_opt_str(&src.mask_img_url)
     << AqCssRule{
         sel: sel_c,
         fg: src.fg, fg_inherit: src.fg_inherit, has_fg: src.has_fg, fg_transparent: src.fg_transparent,
         bg: src.bg, has_bg: src.has_bg, bg_cleared: src.bg_cleared, bg_clip_padding: src.bg_clip_padding, bg_clip_text: src.bg_clip_text, bg_alpha: src.bg_alpha,
-        bg_img_url: src.bg_img_url + "", bg_img_size: src.bg_img_size, bg_repeat: src.bg_repeat, bg_no_repeat: src.bg_no_repeat, bg_fixed: src.bg_fixed, has_bg_pos: src.has_bg_pos, bg_pos_x: src.bg_pos_x, bg_pos_y: src.bg_pos_y, bg_pos_x_pct: src.bg_pos_x_pct, bg_pos_y_pct: src.bg_pos_y_pct, has_bg_pos_x_pct: src.has_bg_pos_x_pct, has_bg_pos_y_pct: src.has_bg_pos_y_pct, bg_current_color: src.bg_current_color, object_fit: src.object_fit, obj_pos_x: src.obj_pos_x, obj_pos_y: src.obj_pos_y, has_obj_pos: src.has_obj_pos, border_transparent: src.border_transparent, color_scheme: src.color_scheme, svg_fill: src.svg_fill, has_svg_fill: src.has_svg_fill, svg_stroke: src.svg_stroke, has_svg_stroke: src.has_svg_stroke,
+        bg_img_url: br_clone_opt_str(&src.bg_img_url), bg_img_size: src.bg_img_size, bg_repeat: src.bg_repeat, bg_no_repeat: src.bg_no_repeat, bg_fixed: src.bg_fixed, has_bg_pos: src.has_bg_pos, bg_pos_x: src.bg_pos_x, bg_pos_y: src.bg_pos_y, bg_pos_x_pct: src.bg_pos_x_pct, bg_pos_y_pct: src.bg_pos_y_pct, has_bg_pos_x_pct: src.has_bg_pos_x_pct, has_bg_pos_y_pct: src.has_bg_pos_y_pct, bg_current_color: src.bg_current_color, object_fit: src.object_fit, obj_pos_x: src.obj_pos_x, obj_pos_y: src.obj_pos_y, has_obj_pos: src.has_obj_pos, border_transparent: src.border_transparent, color_scheme: src.color_scheme, svg_fill: src.svg_fill, has_svg_fill: src.has_svg_fill, svg_stroke: src.svg_stroke, has_svg_stroke: src.has_svg_stroke,
         bg_grad2: src.bg_grad2, has_grad2: src.has_grad2,
         bg_grad3: src.bg_grad3, has_grad3: src.has_grad3, grad_kind: src.grad_kind, grad_angle: src.grad_angle,
         border: src.border, has_border: src.has_border, border_cleared: src.border_cleared, border_current_color: src.border_current_color, border_color_only: src.border_color_only,
@@ -9917,14 +9999,14 @@ fn br_clone_rule(src &AqCssRule) AqCssRule {
         overflow_y_scroll: src.overflow_y_scroll, overscroll_contain: src.overscroll_contain,
         pad: src.pad, has_pad: src.has_pad, has_pad_t: src.has_pad_t, has_pad_r: src.has_pad_r, has_pad_b: src.has_pad_b, has_pad_l: src.has_pad_l, pad_t: src.pad_t, pad_r: src.pad_r, pad_b: src.pad_b, pad_l: src.pad_l, pad_t_pct: src.pad_t_pct, pad_b_pct: src.pad_b_pct,
         radius: src.radius, has_radius: src.has_radius,
-        font_sz: src.font_sz, font_sz_rel: src.font_sz_rel, bold: src.bold, has_bold: src.has_bold, is_italic: src.is_italic, has_italic: src.has_italic, is_mono: src.is_mono, font_fam: src.font_fam + "",
+        font_sz: src.font_sz, font_sz_rel: src.font_sz_rel, bold: src.bold, has_bold: src.has_bold, is_italic: src.is_italic, has_italic: src.has_italic, is_mono: src.is_mono, font_fam: br_clone_opt_str(&src.font_fam),
         align: src.align, has_align: src.has_align, justify: src.justify, has_justify: src.has_justify,
         margin_top: src.margin_top, has_mt: src.has_mt, margin_bottom: src.margin_bottom, has_mb: src.has_mb,
         margin_l: src.margin_l, margin_r: src.margin_r, has_ml: src.has_ml, has_mr: src.has_mr,
         margin_auto: src.margin_auto, margin_l_auto: src.margin_l_auto, margin_r_auto: src.margin_r_auto, margin_t_auto: src.margin_t_auto, margin_b_auto: src.margin_b_auto,
-        width_px: src.width_px, width_pct: src.width_pct, width_em: src.width_em, width_expr: src.width_expr + "", has_width: src.has_width, width_cleared: src.width_cleared, v_align: src.v_align, min_w: src.min_w, min_w_pct: src.min_w_pct, min_w_expr: src.min_w_expr + "", has_min_w: src.has_min_w,
-        max_w: src.max_w, max_w_pct: src.max_w_pct, max_w_expr: src.max_w_expr + "", has_max_w: src.has_max_w,
-        height_px: src.height_px, height_pct: src.height_pct, height_expr: src.height_expr + "", has_height: src.has_height, height_cleared: src.height_cleared, min_h: src.min_h, min_h_pct: src.min_h_pct, min_h_expr: src.min_h_expr + "", max_h: src.max_h, max_h_pct: src.max_h_pct, max_h_expr: src.max_h_expr + "", has_max_h: src.has_max_h,
+        width_px: src.width_px, width_pct: src.width_pct, width_em: src.width_em, width_expr: br_clone_opt_str(&src.width_expr), has_width: src.has_width, width_cleared: src.width_cleared, v_align: src.v_align, min_w: src.min_w, min_w_pct: src.min_w_pct, min_w_expr: br_clone_opt_str(&src.min_w_expr), has_min_w: src.has_min_w,
+        max_w: src.max_w, max_w_pct: src.max_w_pct, max_w_expr: br_clone_opt_str(&src.max_w_expr), has_max_w: src.has_max_w,
+        height_px: src.height_px, height_pct: src.height_pct, height_expr: br_clone_opt_str(&src.height_expr), has_height: src.has_height, height_cleared: src.height_cleared, min_h: src.min_h, min_h_pct: src.min_h_pct, min_h_expr: br_clone_opt_str(&src.min_h_expr), max_h: src.max_h, max_h_pct: src.max_h_pct, max_h_expr: br_clone_opt_str(&src.max_h_expr), has_max_h: src.has_max_h,
         box_border_box: src.box_border_box, has_box_sizing: src.has_box_sizing, line_h_pct: src.line_h_pct, line_h_px: src.line_h_px,
         display_none: src.display_none, display_mode: src.display_mode, has_display: src.has_display, flex_dir: src.flex_dir, flex_grow: src.flex_grow, flex_shrink: src.flex_shrink, flex_wrap: src.flex_wrap,
         flex_order: src.flex_order, has_flex_order: src.has_flex_order, flex_basis_px: src.flex_basis_px, flex_basis_pct: src.flex_basis_pct, has_flex_basis: src.has_flex_basis,
@@ -9932,7 +10014,7 @@ fn br_clone_rule(src &AqCssRule) AqCssRule {
         border_collapse: src.border_collapse, has_border_collapse: src.has_border_collapse, border_spacing: src.border_spacing, has_border_spacing: src.has_border_spacing, table_layout_fixed: src.table_layout_fixed, has_table_layout: src.has_table_layout,
         grid_cols: src.grid_cols, grid_span: src.grid_span, grid_col_start: src.grid_col_start, grid_col_end: src.grid_col_end, grid_row_start: src.grid_row_start, grid_row_span: src.grid_row_span, grid_row_end: src.grid_row_end, grid_col_full: src.grid_col_full, has_grid_col: src.has_grid_col, has_grid_col_start: src.has_grid_col_start, has_grid_col_end: src.has_grid_col_end, has_grid_row: src.has_grid_row, grid_auto_fit: src.grid_auto_fit, grid_weights: gw, grid_track_kinds: gtk, grid_track_vals: gtv, grid_track_offs: gto, grid_track_mins: gtm, grid_row_kinds: grk, grid_row_vals: grv, grid_row_offs: gro, grid_row_mins: grm, grid_auto_rows_px: src.grid_auto_rows_px, grid_auto_flow_col: src.grid_auto_flow_col,
         grid_areas: gam, grid_area_cols: src.grid_area_cols, grid_area: ga_c,
-        grid_col_line_names: gln, grid_col_line_idxs: gli, grid_col_start_name: src.grid_col_start_name + "", grid_col_end_name: src.grid_col_end_name + "",
+        grid_col_line_names: gln, grid_col_line_idxs: gli, grid_col_start_name: br_clone_opt_str(&src.grid_col_start_name), grid_col_end_name: br_clone_opt_str(&src.grid_col_end_name),
         has_rad_glow: src.has_rad_glow, rad_glow_rgb: src.rad_glow_rgb, rad_glow_alpha: src.rad_glow_alpha,
         has_dot_grid: src.has_dot_grid, dot_grid_rgb: src.dot_grid_rgb, dot_grid_alpha: src.dot_grid_alpha, dot_grid_step: src.dot_grid_step,
         gap: src.gap, row_gap: src.row_gap, col_gap: src.col_gap, has_gap: src.has_gap,
@@ -10002,7 +10084,8 @@ fn br_clone_css_cache(src &AqCssCache) AqCssCache {
         key: src.key + "", rules: cr, vars: cv, keyframes: kfs,
         has_hover_rules: src.has_hover_rules, has_active_rules: src.has_active_rules, has_focus_rules: src.has_focus_rules,
         ridx: br_rule_index_empty(), ridx_ready: false,
-        dom_hash: u64(0), dom_len: -1, dom_dark: false, dom: hdom.js_dom_new()
+        dom_hash: u64(0), dom_len: -1, dom_dark: false, dom: hdom.js_dom_new(),
+        max_rules: src.max_rules, soft_truncated: src.soft_truncated
     }
 }
 
