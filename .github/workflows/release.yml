@@ -215,9 +215,21 @@ jobs:
           if-no-files-found: error
 
   build-cross:
-    name: Cross-Build & Package (RISC-V64, LoongArch64, XUOS)
+    name: Cross-Build & Package (${{ matrix.target }})
     needs: release-policy
     if: needs.release-policy.outputs.published == 'false'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-riscv64
+            out: build/horizon-linux-riscv64
+          - target: linux-loongarch64
+            out: build/horizon-linux-loongarch64
+          - target: xuos-x64
+            out: build/horizon.xex
+          - target: xuos-arm64
+            out: build/horizon-arm64.xex
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -243,21 +255,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/install_xu_sdk.py --target linux-x64 --dest "${{ runner.temp }}/xu-sdk" --github-env
 
-      - name: Cross-check, build, verify headers, and package
+      - name: Cross-check, build, verify header, and package
         run: |
           mkdir -p build dist/staged
-          declare -A OUT_BINS=(
-            ["linux-riscv64"]="build/horizon-linux-riscv64"
-            ["linux-loongarch64"]="build/horizon-linux-loongarch64"
-            ["xuos-x64"]="build/horizon.xex"
-            ["xuos-arm64"]="build/horizon-arm64.xex"
-          )
-          for t in linux-riscv64 linux-loongarch64 xuos-x64 xuos-arm64; do
-            out="${OUT_BINS[$t]}"
-            echo "=== cross-build $t -> $out ==="
-            "$XU" check --target="$t" .
-            "$XU" build --target="$t" . -o "$out"
-            python3 - "$t" "$out" <<'PY'
+          t="${{ matrix.target }}"
+          out="${{ matrix.out }}"
+          echo "=== cross-build $t -> $out ==="
+          "$XU" check --target="$t" .
+          "$XU" build --target="$t" . -o "$out"
+          python3 - "$t" "$out" <<'PY'
           import pathlib, sys
           target, path = sys.argv[1], pathlib.Path(sys.argv[2])
           assert path.is_file() and path.stat().st_size > 0, f"missing/empty binary: {path}"
@@ -268,13 +274,12 @@ jobs:
               assert magic == b"XEX\x00", f"{target}: expected XEX header, got {magic!r}"
           print(f"PASS: verified {target} binary ({path.stat().st_size} bytes, header={magic!r})")
           PY
-            python3 scripts/package.py --target "$t" --bin "$out" --out-dir dist/staged --archive
-          done
+          python3 scripts/package.py --target "$t" --bin "$out" --out-dir dist/staged --archive
 
-      - name: Upload staged cross-target archives
+      - name: Upload staged cross-target archive
         uses: actions/upload-artifact@v4
         with:
-          name: horizon-release-staged-cross
+          name: horizon-release-staged-${{ matrix.target }}
           path: dist/staged/*.tar.gz
           if-no-files-found: error
 
