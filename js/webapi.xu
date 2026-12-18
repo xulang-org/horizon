@@ -31,6 +31,126 @@ fn js_is_valid_xml_name(s &string) bool {
     << true
 }
 
+fn js_batch_op_code(op_s &string) int {
+    ol := hcore.br_to_lower_ascii(op_s)
+    if ol == "setattr" || ol == "setattribute" || ol == "attr" { << hdom.DOM_MUT_SET_ATTR }
+    if ol == "removeattr" || ol == "removeattribute" { << hdom.DOM_MUT_REMOVE_ATTR }
+    if ol == "setstyle" || ol == "style" { << hdom.DOM_MUT_SET_STYLE }
+    if ol == "settext" || ol == "text" || ol == "textcontent" { << hdom.DOM_MUT_SET_TEXT }
+    if ol == "append" || ol == "appendchild" { << hdom.DOM_MUT_APPEND_CHILD }
+    if ol == "removechild" { << hdom.DOM_MUT_REMOVE_CHILD }
+    if ol == "insertbefore" { << hdom.DOM_MUT_INSERT_BEFORE }
+    if ol == "addclass" { << hdom.DOM_MUT_ADD_CLASS }
+    if ol == "removeclass" { << hdom.DOM_MUT_REMOVE_CLASS }
+    << 0
+}
+
+fn js_batch_target_nid(vm &JsVm, v &JsVal) int {
+    if v.kind == JS_DOM { << v.id }
+    if v.kind == JS_NUM { << int(v.n) }
+    if v.kind == JS_STR && v.s.len > 0 {
+        << hdom.js_dom_query_one(&vm.dom, 0, &v.s)
+    }
+    << -1
+}
+
+fn js_exec_dom_batch_array(vm $&JsVm, args &[]JsVal) JsVal {
+    if args.len == 0 || args[0].kind != JS_ARR || args[0].id < 0 || args[0].id >= vm.arrs.len {
+        << jv_num(0.0)
+    }
+    outer_aid := args[0].id
+    n_items := hcore.aq_min_i(4096, vm.arrs[outer_aid].items.len)
+    $ops := []hdom.DomMutationOp{}
+    ops.reserve(n_items)
+    for i in 0:n_items {
+        it := jv_clone(&vm.arrs[outer_aid].items[i])
+        if it.kind == JS_ARR && it.id >= 0 && it.id < vm.arrs.len {
+            ia := it.id
+            ilen := vm.arrs[ia].items.len
+            if ilen >= 2 {
+                v0 := jv_clone(&vm.arrs[ia].items[0])
+                v1 := jv_clone(&vm.arrs[ia].items[1])
+                $opc := 0
+                if v0.kind == JS_NUM { opc = int(v0.n) }
+                else {
+                    os := js_to_str(vm, &v0)
+                    opc = js_batch_op_code(&os)
+                }
+                tnid := js_batch_target_nid(vm, &v1)
+                if opc > 0 && tnid >= 0 {
+                    $anid := -1
+                    $rnid := -1
+                    $ks := ""
+                    $vs := ""
+                    if opc == hdom.DOM_MUT_APPEND_CHILD || opc == hdom.DOM_MUT_REMOVE_CHILD || opc == hdom.DOM_MUT_INSERT_BEFORE {
+                        if ilen >= 3 {
+                            v2 := jv_clone(&vm.arrs[ia].items[2])
+                            anid = js_batch_target_nid(vm, &v2)
+                        }
+                        if opc == hdom.DOM_MUT_INSERT_BEFORE && ilen >= 4 {
+                            v3 := jv_clone(&vm.arrs[ia].items[3])
+                            rnid = js_batch_target_nid(vm, &v3)
+                        }
+                    } else if opc == hdom.DOM_MUT_SET_TEXT || opc == hdom.DOM_MUT_ADD_CLASS || opc == hdom.DOM_MUT_REMOVE_CLASS {
+                        if ilen >= 3 {
+                            v2 := jv_clone(&vm.arrs[ia].items[2])
+                            vs = js_to_str(vm, &v2)
+                        }
+                    } else {
+                        if ilen >= 3 {
+                            v2 := jv_clone(&vm.arrs[ia].items[2])
+                            rv_k := js_to_str(vm, &v2)
+                            ks = hcore.aq_sel_s(opc == hdom.DOM_MUT_SET_STYLE && !hcore.aq_starts_with(&rv_k, "--"), hdom.js_dom_camel_to_kebab(&rv_k), rv_k)
+                        }
+                        if ilen >= 4 {
+                            v3 := jv_clone(&vm.arrs[ia].items[3])
+                            vs = js_to_str(vm, &v3)
+                        }
+                    }
+                    ops.push(hdom.DomMutationOp{op: opc, nid: tnid, arg_nid: anid, ref_nid: rnid, key: ks, val: vs})
+                }
+            }
+        } else if it.kind == JS_OBJ && it.id >= 0 && it.id < vm.objs.len {
+            oid := it.id
+            op_v := js_obj_get(vm, oid, &"op")
+            tg_v := js_obj_get(vm, oid, &"target")
+            os := js_to_str(vm, &op_v)
+            opc := hcore.aq_sel_i(op_v.kind == JS_NUM, int(op_v.n), js_batch_op_code(&os))
+            $tnid := js_batch_target_nid(vm, &tg_v)
+            if tnid < 0 {
+                id_v := js_obj_get(vm, oid, &"id")
+                if id_v.kind != JS_UNDEF && id_v.kind != JS_NULL {
+                    ids := js_to_str(vm, &id_v)
+                    tnid = hdom.js_dom_get_by_id(&vm.dom, &ids)
+                }
+            }
+            if opc > 0 && tnid >= 0 {
+                ch_v := js_obj_get(vm, oid, &"child")
+                rf_v := js_obj_get(vm, oid, &"ref")
+                $ky_v := js_obj_get(vm, oid, &"key")
+                if ky_v.kind == JS_UNDEF {
+                    ky_v = js_obj_get(vm, oid, &"name")
+                }
+                $vl_v := js_obj_get(vm, oid, &"value")
+                if vl_v.kind == JS_UNDEF {
+                    vl_v = js_obj_get(vm, oid, &"val")
+                }
+                anid := js_batch_target_nid(vm, &ch_v)
+                rnid := js_batch_target_nid(vm, &rf_v)
+                raw_k := hcore.aq_sel_s(ky_v.kind != JS_UNDEF && ky_v.kind != JS_NULL, js_to_str(vm, &ky_v), "")
+                ks := hcore.aq_sel_s(opc == hdom.DOM_MUT_SET_STYLE && !hcore.aq_starts_with(&raw_k, "--"), hdom.js_dom_camel_to_kebab(&raw_k), raw_k)
+                vs := hcore.aq_sel_s(vl_v.kind != JS_UNDEF && vl_v.kind != JS_NULL, js_to_str(vm, &vl_v), "")
+                ops.push(hdom.DomMutationOp{op: opc, nid: tnid, arg_nid: anid, ref_nid: rnid, key: ks, val: vs})
+            }
+        }
+    }
+    if ops.len == 0 { << jv_num(0.0) }
+    applied := hdom.js_dom_apply_mutation_batch($&vm.dom, &ops)
+    vm.bridge_batch_commits += 1
+    vm.bridge_batched_ops += applied
+    << jv_num(f64(applied))
+}
+
 fn js_throw_dom_exc(vm $&JsVm, name string, code int, msg string) JsVal {
     oid := js_new_obj(vm, vm.err_proto_obj)
     js_obj_set(vm, oid, "name", jv_str(name))
@@ -2286,6 +2406,23 @@ fn js_call_native_dom_a(vm $&JsVm, meth string, aux int, args &[]JsVal, handled 
             if nid < 0 { << jv_null() }
             << jv_dom(nid)
         }
+        if meth == "applyBatch" {
+            << js_exec_dom_batch_array(vm, args)
+        }
+        if meth == "batchMutations" {
+            if args.len >= 1 && (args[0].kind == JS_FUNC || args[0].kind == JS_NATIVE) {
+                vm.dom.batch_depth += 1
+                before_dirty := vm.dom.doc_dirty_mask
+                rv := js_call_val(vm, jv_clone(&args[0]), jv_dom(aux), &[]JsVal{})
+                if vm.dom.batch_depth > 0 { vm.dom.batch_depth -= 1 }
+                vm.bridge_batch_commits += 1
+                if vm.dom.doc_dirty_mask != before_dirty || vm.dom.dirty {
+                    vm.bridge_batched_ops += 1
+                }
+                << rv
+            }
+            << jv_undef()
+        }
         if meth == "createElement" && args.len >= 1 {
             ts := js_to_str(vm, &args[0])
             if !js_is_valid_xml_name(&ts) {
@@ -4229,52 +4366,31 @@ fn js_call_native_web_env(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&bool)
         }
         << jv_undef()
     }
+    if *nm == "__horizon_host_post" {
+        if vm.host_msg_channels.len < 512 {
+            ch_s := hcore.aq_sel_s(args.len >= 1 && args[0].kind != JS_UNDEF && args[0].kind != JS_NULL, js_to_str(vm, &args[0]), "")
+            pl_s := hcore.aq_sel_s(args.len >= 2 && args[1].kind != JS_UNDEF && args[1].kind != JS_NULL, js_to_str(vm, &args[1]), "")
+            vm.host_msg_channels.push(ch_s)
+            vm.host_msg_payloads.push(pl_s)
+        }
+        << jv_undef()
+    }
+    if *nm == "__horizon_apply_batch" {
+        << js_exec_dom_batch_array(vm, args)
+    }
     if *nm == "getComputedStyle" {
+        // Lazy read-barrier CSSStyleDeclaration: zero eager tree walks on creation;
+        // properties are resolved live via vm.objs[so].cs_nid and cs.getPropertyValue.
         so := js_new_obj(vm, -1)
         $dnid := -1
         if args.len >= 1 && args[0].kind == JS_DOM { dnid = args[0].id }
-        disp := js_compute_style_prop(vm, dnid, &"display")
-        vis := js_compute_style_prop(vm, dnid, &"visibility")
-        op_s := js_compute_style_prop(vm, dnid, &"opacity")
-        tf_s := js_compute_style_prop(vm, dnid, &"transform")
-        anm_s := js_compute_style_prop(vm, dnid, &"animation-name")
-        adur_s := js_compute_style_prop(vm, dnid, &"animation-duration")
-        adl_s := js_compute_style_prop(vm, dnid, &"animation-delay")
-        aps_s := js_compute_style_prop(vm, dnid, &"animation-play-state")
-        tdur_s := js_compute_style_prop(vm, dnid, &"transition-duration")
-        tpr_s := js_compute_style_prop(vm, dnid, &"transition-property")
-        tdl_s := js_compute_style_prop(vm, dnid, &"transition-delay")
-        col_s := js_compute_style_prop(vm, dnid, &"color")
-        bgc_s := js_compute_style_prop(vm, dnid, &"background-color")
-        fsz_s := js_compute_style_prop(vm, dnid, &"font-size")
-        pos_s := js_compute_style_prop(vm, dnid, &"position")
-        zi_s := js_compute_style_prop(vm, dnid, &"z-index")
-        w_s := js_compute_style_prop(vm, dnid, &"width")
-        h_s := js_compute_style_prop(vm, dnid, &"height")
-        js_obj_set(vm, so, "__cs_nid", jv_num(f64(hcore.aq_max_i(0, dnid))))
+        eff_nid := hcore.aq_max_i(0, dnid)
+        js_obj_set(vm, so, "__cs_nid", jv_num(f64(eff_nid)))
         if so >= 0 && so < vm.objs.len {
-            vm.objs[so].cs_nid = hcore.aq_max_i(0, dnid)
+            vm.objs[so].cs_nid = eff_nid
             js_obj_deopt_shape(vm, so)
         }
-        js_obj_set(vm, so, "display", jv_str(disp))
-        js_obj_set(vm, so, "visibility", jv_str(vis))
-        js_obj_set(vm, so, "opacity", jv_str(op_s))
-        js_obj_set(vm, so, "transform", jv_str(tf_s))
-        js_obj_set(vm, so, "animationName", jv_str(anm_s))
-        js_obj_set(vm, so, "animationDuration", jv_str(adur_s))
-        js_obj_set(vm, so, "animationDelay", jv_str(adl_s))
-        js_obj_set(vm, so, "animationPlayState", jv_str(aps_s))
-        js_obj_set(vm, so, "transitionDuration", jv_str(tdur_s))
-        js_obj_set(vm, so, "transitionProperty", jv_str(tpr_s))
-        js_obj_set(vm, so, "transitionDelay", jv_str(tdl_s))
-        js_obj_set(vm, so, "color", jv_str(col_s))
-        js_obj_set(vm, so, "backgroundColor", jv_str(bgc_s))
-        js_obj_set(vm, so, "fontSize", jv_str(fsz_s))
-        js_obj_set(vm, so, "position", jv_str(pos_s))
-        js_obj_set(vm, so, "zIndex", jv_str(zi_s))
-        if w_s.len > 0 { js_obj_set(vm, so, "width", jv_str(w_s)) }
-        if h_s.len > 0 { js_obj_set(vm, so, "height", jv_str(h_s)) }
-        js_obj_set(vm, so, "getPropertyValue", jv_native("cs.getPropertyValue", hcore.aq_max_i(0, dnid)))
+        js_obj_set(vm, so, "getPropertyValue", jv_native("cs.getPropertyValue", eff_nid))
         << jv_obj(so)
     }
     if *nm == "cs.getPropertyValue" && args.len >= 1 {
@@ -8231,7 +8347,7 @@ fn js_call_native_web_ctors(vm $&JsVm, fn_v &JsVal, args &[]JsVal, handled $&boo
             << js_throw_error(vm, "TypeError", "WebAssembly.Memory descriptor requires initial")
         }
         init_p := int(iv.n)
-        cap_p := hcore.aq_sel_i(xu_target_os() == 6, hwasm.WASM_XUOS_MAX_PAGES, 2048)
+        cap_p := hcore.aq_sel_i(xu_target_os() == 6, hwasm.WASM_XUOS_MAX_PAGES, hwasm.WASM_MAX_PAGES)
         $max_p := cap_p
         mv := js_obj_get(vm, args[0].id, &"maximum")
         if mv.kind == JS_NUM { max_p = int(mv.n) }

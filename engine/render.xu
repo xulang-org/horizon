@@ -8,6 +8,13 @@ hstyle #"github.com/xulang-org/horizon/style"
 #math
 #ui/font
 
+pub const ENG_ITEM_BOX = 1
+pub const ENG_ITEM_BAR = 2
+pub const ENG_ITEM_IMG = 3
+pub const ENG_ITEM_LINE = 4
+pub const ENG_BAND_PX = 256
+pub const ENG_TILE_PX = 256
+
 pub struct EngRenderOpts {
     pub origin_x int
     pub origin_y int
@@ -49,6 +56,75 @@ pub struct EngHitResult {
     pub cursor_kind int
     pub eff_x int
     pub eff_y int
+}
+
+pub struct EngDisplayItem {
+    pub kind int
+    pub idx int
+    pub paint_key int
+    pub paint_seq int
+    pub doc_x0 int
+    pub doc_y0 int
+    pub doc_x1 int
+    pub doc_y1 int
+    pub dynamic_pos bool
+    pub complex_fx bool
+}
+
+pub struct EngDisplayList {
+    pub items []EngDisplayItem
+    pub band_offs []int
+    pub band_items []int
+    pub dyn_items []int
+    pub band_count int
+    pub built_gen int
+    pub src_boxes int
+    pub src_bars int
+    pub src_imgs int
+    pub src_lines int
+    pub has_complex_fx bool
+    pub truncated bool
+}
+
+pub struct EngTileCache {
+    pub vw int
+    pub vh int
+    pub dpr int
+    pub cols int
+    pub rows int
+    pub tile_hashes []u64
+    pub pixels []u32
+    pub valid bool
+}
+
+pub fn eng_display_list_empty() EngDisplayList {
+    << EngDisplayList{
+        items: []EngDisplayItem{},
+        band_offs: []int{},
+        band_items: []int{},
+        dyn_items: []int{},
+        band_count: 0,
+        built_gen: -1,
+        src_boxes: 0,
+        src_bars: 0,
+        src_imgs: 0,
+        src_lines: 0,
+        has_complex_fx: false,
+        truncated: false
+    }
+}
+
+pub fn eng_tile_cache_new() EngTileCache {
+    << EngTileCache{
+        vw: 0,
+        vh: 0,
+        dpr: 1,
+        cols: 0,
+        rows: 0,
+        tile_hashes: []u64{},
+        pixels: []u32{},
+        valid: false
+    }
 }
 
 pub fn eng_sticky_dy(mode int, top_px int, orig_y int, max_y int, scroll_y int) int {
@@ -1620,7 +1696,252 @@ fn eng_draw_line_item(
     }
 }
 
-pub fn eng_render_display_list(
+fn eng_item_before(a &EngDisplayItem, b &EngDisplayItem) bool {
+    if a.paint_key != b.paint_key { << a.paint_key < b.paint_key }
+    if a.paint_seq != b.paint_seq { << a.paint_seq < b.paint_seq }
+    if a.kind != b.kind { << a.kind < b.kind }
+    << a.idx < b.idx
+}
+
+fn eng_sort_display_items(items $&[]EngDisplayItem) {
+    n := items.len
+    if n <= 1 { << }
+    $tmp := []EngDisplayItem{}
+    for i in 0:n {
+        tmp.push(items[i])
+    }
+    $width := 1
+    while width < n {
+        $left := 0
+        while left < n {
+            mid := hcore.aq_min_i(left + width, n)
+            right := hcore.aq_min_i(left + width * 2, n)
+            $i := left
+            $j := mid
+            $k := left
+            while i < mid && j < right {
+                if !eng_item_before(&items[j], &items[i]) {
+                    tmp[k] = items[i]
+                    i += 1
+                } else {
+                    tmp[k] = items[j]
+                    j += 1
+                }
+                k += 1
+            }
+            while i < mid {
+                tmp[k] = items[i]
+                i += 1
+                k += 1
+            }
+            while j < right {
+                tmp[k] = items[j]
+                j += 1
+                k += 1
+            }
+            left += width * 2
+        }
+        for ci in 0:n {
+            items[ci] = tmp[ci]
+        }
+        width = width * 2
+    }
+}
+
+pub fn eng_build_display_list(
+    boxes &[]hstyle.AqDomBox,
+    bars &[]hstyle.AqDomBar,
+    imgs &[]hstyle.AqDomImg,
+    lines &[]hstyle.AqDomLine,
+    max_items int,
+    built_gen int
+) EngDisplayList {
+    eff_cap := hcore.aq_sel_i(max_items > 0, max_items, 262144)
+    $items := []EngDisplayItem{}
+    $truncated := false
+    $has_cfx := false
+    $max_doc_y := 0
+
+    for bi in 0:boxes.len {
+        if items.len >= eff_cap {
+            truncated = true
+            <-
+        }
+        bx := &boxes[bi]
+        dx_a := hcore.aq_sel_i(bx.sh_dx < 0, -bx.sh_dx, bx.sh_dx)
+        dy_a := hcore.aq_sel_i(bx.sh_dy < 0, -bx.sh_dy, bx.sh_dy)
+        sh_p := hcore.aq_sel_i(bx.has_shadow, hcore.aq_clamp_i(bx.sh_blur, 0, 64) + hcore.aq_max_i(0, bx.sh_spread) + hcore.aq_max_i(dx_a, dy_a) + 8, 0)
+        pad := 4 + sh_p + hcore.aq_sel_i(bx.anim_kind == 4, 24, 0)
+        dyn := bx.sticky_mode != 0 || bx.scroll_host_bidx >= 0 || bx.motion_id >= 0 || bx.anim_kind != 0
+        cfx := (bx.has_clip && bx.clip_radius > 0) || bx.backdrop_filter_css.len > 0 || bx.filter_css.len > 0 || bx.clip_path_css.len > 0 || bx.mix_blend_mode > 0
+        if cfx { has_cfx = true }
+        y1 := bx.y + hcore.aq_max_i(0, bx.h) + pad
+        if !dyn && y1 > max_doc_y { max_doc_y = y1 }
+        items.push(EngDisplayItem{
+            kind: ENG_ITEM_BOX,
+            idx: bi,
+            paint_key: hstyle.br_paint_key(bx.paint_layer, bx.paint_sub),
+            paint_seq: bx.paint_seq,
+            doc_x0: bx.x - pad,
+            doc_y0: bx.y - pad,
+            doc_x1: bx.x + hcore.aq_max_i(0, bx.w) + pad,
+            doc_y1: y1,
+            dynamic_pos: dyn,
+            complex_fx: cfx
+        })
+    }
+    for bri in 0:bars.len {
+        if items.len >= eff_cap {
+            truncated = true
+            <-
+        }
+        br := &bars[bri]
+        dyn := br.sticky_mode != 0 || br.scroll_host_bidx >= 0 || br.motion_id >= 0
+        cfx := br.has_clip && br.clip_radius > 0
+        if cfx { has_cfx = true }
+        y1 := br.y + hcore.aq_max_i(0, br.h) + 8
+        if !dyn && y1 > max_doc_y { max_doc_y = y1 }
+        items.push(EngDisplayItem{
+            kind: ENG_ITEM_BAR,
+            idx: bri,
+            paint_key: hstyle.br_paint_key(br.paint_layer, br.paint_sub),
+            paint_seq: br.paint_seq,
+            doc_x0: br.x - 8,
+            doc_y0: br.y - 8,
+            doc_x1: br.x + hcore.aq_max_i(0, br.w) + 8,
+            doc_y1: y1,
+            dynamic_pos: dyn,
+            complex_fx: cfx
+        })
+    }
+    for ii in 0:imgs.len {
+        if items.len >= eff_cap {
+            truncated = true
+            <-
+        }
+        im := &imgs[ii]
+        dyn := im.sticky_mode != 0 || im.scroll_host_bidx >= 0 || im.motion_id >= 0 || im.w <= 0 || im.h <= 0
+        cfx := (im.has_clip && im.clip_radius > 0) || im.filter_css.len > 0 || im.clip_path_css.len > 0 || im.mix_blend_mode > 0
+        if cfx { has_cfx = true }
+        y1 := im.y + hcore.aq_max_i(1, im.h) + 4
+        if !dyn && y1 > max_doc_y { max_doc_y = y1 }
+        items.push(EngDisplayItem{
+            kind: ENG_ITEM_IMG,
+            idx: ii,
+            paint_key: hstyle.br_paint_key(im.paint_layer, im.paint_sub),
+            paint_seq: im.paint_seq,
+            doc_x0: im.x - 4,
+            doc_y0: im.y - 4,
+            doc_x1: im.x + hcore.aq_max_i(1, im.w) + 4,
+            doc_y1: y1,
+            dynamic_pos: dyn,
+            complex_fx: cfx
+        })
+    }
+    for li in 0:lines.len {
+        if items.len >= eff_cap {
+            truncated = true
+            <-
+        }
+        ln := &lines[li]
+        dyn := ln.sticky_mode != 0 || ln.scroll_host_bidx >= 0 || ln.motion_id >= 0 || ln.writing_mode != 0
+        cfx := ln.has_clip && ln.clip_radius > 0
+        if cfx { has_cfx = true }
+        x_max := hcore.aq_sel_i(ln.w > 0, ln.x + ln.w + 24, 1000000)
+        y1 := ln.y + hcore.aq_max_i(1, ln.h) + 12
+        if !dyn && y1 > max_doc_y { max_doc_y = y1 }
+        items.push(EngDisplayItem{
+            kind: ENG_ITEM_LINE,
+            idx: li,
+            paint_key: hstyle.br_paint_key(ln.paint_layer, ln.paint_sub),
+            paint_seq: ln.paint_seq,
+            doc_x0: ln.x - 24,
+            doc_y0: ln.y - 8,
+            doc_x1: x_max,
+            doc_y1: y1,
+            dynamic_pos: dyn,
+            complex_fx: cfx
+        })
+    }
+
+    eng_sort_display_items($&items)
+
+    nbands := hcore.aq_clamp_i((max_doc_y / ENG_BAND_PX) + 2, 1, 8192)
+    $counts := []int{}
+    for _ in 0:nbands {
+        counts.push(0)
+    }
+    $dyn_items := []int{}
+    for idx_i in 0:items.len {
+        it := &items[idx_i]
+        if it.dynamic_pos {
+            dyn_items.push(idx_i)
+        } else {
+            b0 := hcore.aq_clamp_i(it.doc_y0 / ENG_BAND_PX, 0, nbands - 1)
+            b1 := hcore.aq_clamp_i(it.doc_y1 / ENG_BAND_PX, 0, nbands - 1)
+            for bi_b in b0:(b1 + 1) {
+                counts[bi_b] = counts[bi_b] + 1
+            }
+        }
+    }
+    $band_offs := []int{}
+    $acc := 0
+    for bi_b in 0:nbands {
+        band_offs.push(acc)
+        acc += counts[bi_b]
+        counts[bi_b] = 0
+    }
+    band_offs.push(acc)
+    $band_items := []int{}
+    for _ in 0:acc {
+        band_items.push(0)
+    }
+    for idx_i in 0:items.len {
+        it := &items[idx_i]
+        if !it.dynamic_pos {
+            b0 := hcore.aq_clamp_i(it.doc_y0 / ENG_BAND_PX, 0, nbands - 1)
+            b1 := hcore.aq_clamp_i(it.doc_y1 / ENG_BAND_PX, 0, nbands - 1)
+            for bi_b in b0:(b1 + 1) {
+                pos := band_offs[bi_b] + counts[bi_b]
+                band_items[pos] = idx_i
+                counts[bi_b] = counts[bi_b] + 1
+            }
+        }
+    }
+
+    << EngDisplayList{
+        items: items,
+        band_offs: band_offs,
+        band_items: band_items,
+        dyn_items: dyn_items,
+        band_count: nbands,
+        built_gen: built_gen,
+        src_boxes: boxes.len,
+        src_bars: bars.len,
+        src_imgs: imgs.len,
+        src_lines: lines.len,
+        has_complex_fx: has_cfx,
+        truncated: truncated
+    }
+}
+
+pub fn eng_display_list_synced(
+    dl &EngDisplayList,
+    boxes &[]hstyle.AqDomBox,
+    bars &[]hstyle.AqDomBar,
+    imgs &[]hstyle.AqDomImg,
+    lines &[]hstyle.AqDomLine,
+    gen int
+) bool {
+    << dl.built_gen == gen &&
+       dl.src_boxes == boxes.len &&
+       dl.src_bars == bars.len &&
+       dl.src_imgs == imgs.len &&
+       dl.src_lines == lines.len
+}
+
+pub fn eng_render_compiled_display_list(
+    dl &EngDisplayList,
     base *raw u32,
     fstack &font.FontStack,
     atl $&font.GlyphAtlas,
@@ -1645,6 +1966,9 @@ pub fn eng_render_display_list(
     if opts.draw_canvas_bg && opts.clip_x1 > opts.clip_x0 && opts.clip_y1 > opts.clip_y0 {
         hgfx.aq_fill_rrect(base, f64(opts.clip_x0), f64(opts.clip_y0), f64(opts.clip_x1 - opts.clip_x0), f64(opts.clip_y1 - opts.clip_y0), 0.0, opts.page_bg, 255)
     }
+    if opts.clip_x1 <= opts.clip_x0 || opts.clip_y1 <= opts.clip_y0 {
+        << stats
+    }
 
     $sr0 := opts.sel_r0
     $sc0 := opts.sel_c0
@@ -1660,58 +1984,66 @@ pub fn eng_render_display_list(
     }
     fq_low := hcore.aq_sel_s(opts.find_active && find_q.len > 0, hcore.br_to_lower_ascii(find_q), "")
 
-    pkeys := eng_collect_paint_keys(boxes, bars, imgs, lines)
-    nb := boxes.len
-    nbr := bars.len
-    nim := imgs.len
-    nln := lines.len
+    vis_doc_x0 := opts.clip_x0 - opts.origin_x - 8
+    vis_doc_x1 := opts.clip_x1 - opts.origin_x + 8
+    vis_doc_y0 := opts.clip_y0 - opts.origin_y + opts.scroll_y - 8
+    vis_doc_y1 := opts.clip_y1 - opts.origin_y + opts.scroll_y + 8
 
-    for pk_idx in 0:pkeys.len {
-        cur_lyr := pkeys[pk_idx]
-        $bi := 0
-        $bri := 0
-        $ii := 0
-        $li := 0
-        for {
-            while bi < nb && hstyle.br_paint_key(boxes[bi].paint_layer, boxes[bi].paint_sub) != cur_lyr { bi += 1 }
-            while bri < nbr && hstyle.br_paint_key(bars[bri].paint_layer, bars[bri].paint_sub) != cur_lyr { bri += 1 }
-            while ii < nim && hstyle.br_paint_key(imgs[ii].paint_layer, imgs[ii].paint_sub) != cur_lyr { ii += 1 }
-            while li < nln && hstyle.br_paint_key(lines[li].paint_layer, lines[li].paint_sub) != cur_lyr { li += 1 }
-
-            $best_t := 0
-            $best_seq := 2147483647
-            if bi < nb {
-                best_t = 1
-                best_seq = boxes[bi].paint_seq
+    for idx_i in 0:dl.items.len {
+        it := &dl.items[idx_i]
+        if !it.dynamic_pos {
+            if it.doc_y1 < vis_doc_y0 || it.doc_y0 > vis_doc_y1 || it.doc_x1 < vis_doc_x0 || it.doc_x0 > vis_doc_x1 {
+                ->
             }
-            if bri < nbr && bars[bri].paint_seq < best_seq {
-                best_t = 2
-                best_seq = bars[bri].paint_seq
+        }
+        item_idx := it.idx
+        if it.kind == ENG_ITEM_BOX {
+            if item_idx >= 0 && item_idx < boxes.len {
+                eng_draw_box_item(base, boxes, &boxes[item_idx], img_cache, motions, motion_frames, opts, $&canvas_clean, $&stats)
             }
-            if ii < nim && imgs[ii].paint_seq < best_seq {
-                best_t = 3
-                best_seq = imgs[ii].paint_seq
+        } else if it.kind == ENG_ITEM_BAR {
+            if item_idx >= 0 && item_idx < bars.len {
+                eng_draw_bar_item(base, boxes, &bars[item_idx], motion_frames, opts, $&canvas_clean, $&stats)
             }
-            if li < nln && lines[li].paint_seq < best_seq {
-                best_t = 4
+        } else if it.kind == ENG_ITEM_IMG {
+            if item_idx >= 0 && item_idx < imgs.len {
+                eng_draw_img_item(base, boxes, &imgs[item_idx], img_cache, motion_frames, opts, $&canvas_clean, $&stats)
             }
-            if best_t == 0 { <- }
-            if best_t == 1 {
-                eng_draw_box_item(base, boxes, &boxes[bi], img_cache, motions, motion_frames, opts, $&canvas_clean, $&stats)
-                bi += 1
-            } else if best_t == 2 {
-                eng_draw_bar_item(base, boxes, &bars[bri], motion_frames, opts, $&canvas_clean, $&stats)
-                bri += 1
-            } else if best_t == 3 {
-                eng_draw_img_item(base, boxes, &imgs[ii], img_cache, motion_frames, opts, $&canvas_clean, $&stats)
-                ii += 1
-            } else {
-                eng_draw_line_item(base, fstack, atl, mfstack, matl, wf_fams, wf_stacks, boxes, lines, li, motions, motion_frames, &fq_low, find_q, find_matches, hov_href, sr0, sc0, sr1, sc1, opts, $&canvas_clean, $&stats)
-                li += 1
+        } else if it.kind == ENG_ITEM_LINE {
+            if item_idx >= 0 && item_idx < lines.len {
+                eng_draw_line_item(base, fstack, atl, mfstack, matl, wf_fams, wf_stacks, boxes, lines, item_idx, motions, motion_frames, &fq_low, find_q, find_matches, hov_href, sr0, sc0, sr1, sc1, opts, $&canvas_clean, $&stats)
             }
         }
     }
     << stats
+}
+
+pub fn eng_render_display_list(
+    base *raw u32,
+    fstack &font.FontStack,
+    atl $&font.GlyphAtlas,
+    mfstack &font.FontStack,
+    matl $&font.GlyphAtlas,
+    wf_fams &[]string,
+    wf_stacks &[]font.FontStack,
+    boxes &[]hstyle.AqDomBox,
+    bars &[]hstyle.AqDomBar,
+    imgs &[]hstyle.AqDomImg,
+    lines $&[]hstyle.AqDomLine,
+    img_cache &[]himg.AqImgCacheEntry,
+    motions &[]hstyle.BrMotionNode,
+    motion_frames &[]hstyle.BrAnimFrameState,
+    find_q &string,
+    find_matches &[]int,
+    hov_href &string,
+    opts &EngRenderOpts
+) EngRenderStats {
+    dl := eng_build_display_list(boxes, bars, imgs, lines, 0, 0)
+    << eng_render_compiled_display_list(
+        &dl, base, fstack, atl, mfstack, matl,
+        wf_fams, wf_stacks, boxes, bars, imgs, lines,
+        img_cache, motions, motion_frames, find_q, find_matches, hov_href, opts
+    )
 }
 
 fn eng_hit_clip_ok(
@@ -1789,7 +2121,8 @@ fn eng_line_href_at(ln &hstyle.AqDomLine, lx_local int) string {
     << ""
 }
 
-pub fn eng_hit_test_display_list(
+pub fn eng_hit_test_compiled_display_list(
+    dl &EngDisplayList,
     boxes &[]hstyle.AqDomBox,
     bars &[]hstyle.AqDomBar,
     imgs &[]hstyle.AqDomImg,
@@ -1800,44 +2133,24 @@ pub fn eng_hit_test_display_list(
     doc_y int,
     has_open_dialog bool
 ) EngHitResult {
-    pkeys := eng_collect_paint_keys(boxes, bars, imgs, lines)
-    $pk_idx := pkeys.len - 1
-    while pk_idx >= 0 {
-        cur_lyr := pkeys[pk_idx]
-        pk_idx -= 1
-        if has_open_dialog && cur_lyr <= 0 {
+    if dl.items.len == 0 && has_open_dialog {
+        << EngHitResult{hit: true, kind: 1, idx: -1, dom_nid: -1, href: "", cursor_kind: 0, eff_x: doc_x, eff_y: doc_y}
+    }
+    $idx_i := dl.items.len - 1
+    while idx_i >= 0 {
+        it := &dl.items[idx_i]
+        idx_i -= 1
+        if has_open_dialog && it.paint_key <= 0 {
             << EngHitResult{hit: true, kind: 1, idx: -1, dom_nid: -1, href: "", cursor_kind: 0, eff_x: doc_x, eff_y: doc_y}
         }
-        $bi := boxes.len - 1
-        $bri := bars.len - 1
-        $ii := imgs.len - 1
-        $li := lines.len - 1
-        for {
-            while bi >= 0 && hstyle.br_paint_key(boxes[bi].paint_layer, boxes[bi].paint_sub) != cur_lyr { bi -= 1 }
-            while bri >= 0 && hstyle.br_paint_key(bars[bri].paint_layer, bars[bri].paint_sub) != cur_lyr { bri -= 1 }
-            while ii >= 0 && hstyle.br_paint_key(imgs[ii].paint_layer, imgs[ii].paint_sub) != cur_lyr { ii -= 1 }
-            while li >= 0 && hstyle.br_paint_key(lines[li].paint_layer, lines[li].paint_sub) != cur_lyr { li -= 1 }
-
-            $best_t := 0
-            $best_seq := -2147483647
-            if li >= 0 {
-                best_t = 4
-                best_seq = lines[li].paint_seq
+        if !it.dynamic_pos {
+            if doc_y < it.doc_y0 || doc_y > it.doc_y1 || doc_x < it.doc_x0 || doc_x > it.doc_x1 {
+                ->
             }
-            if ii >= 0 && imgs[ii].paint_seq > best_seq {
-                best_t = 3
-                best_seq = imgs[ii].paint_seq
-            }
-            if bri >= 0 && bars[bri].paint_seq > best_seq {
-                best_t = 2
-                best_seq = bars[bri].paint_seq
-            }
-            if bi >= 0 && boxes[bi].paint_seq > best_seq {
-                best_t = 1
-            }
-            if best_t == 0 { <- }
-
-            if best_t == 4 {
+        }
+        if it.kind == ENG_ITEM_LINE {
+            li := it.idx
+            if li >= 0 && li < lines.len {
                 ln := &lines[li]
                 if ln.dom_nid > -2 {
                     sdy := eng_sticky_dy(ln.sticky_mode, ln.sticky_top, ln.sticky_orig_y, ln.sticky_max_y, scroll_y)
@@ -1857,8 +2170,10 @@ pub fn eng_hit_test_display_list(
                         }
                     }
                 }
-                li -= 1
-            } else if best_t == 3 {
+            }
+        } else if it.kind == ENG_ITEM_IMG {
+            ii := it.idx
+            if ii >= 0 && ii < imgs.len {
                 im := &imgs[ii]
                 if im.dom_nid > -2 {
                     sdy := eng_sticky_dy(im.sticky_mode, im.sticky_top, im.sticky_orig_y, im.sticky_max_y, scroll_y)
@@ -1877,8 +2192,10 @@ pub fn eng_hit_test_display_list(
                         }
                     }
                 }
-                ii -= 1
-            } else if best_t == 2 {
+            }
+        } else if it.kind == ENG_ITEM_BAR {
+            bri := it.idx
+            if bri >= 0 && bri < bars.len {
                 br := &bars[bri]
                 if br.dom_nid >= 0 {
                     sdy := eng_sticky_dy(br.sticky_mode, br.sticky_top, br.sticky_orig_y, br.sticky_max_y, scroll_y)
@@ -1895,8 +2212,10 @@ pub fn eng_hit_test_display_list(
                         }
                     }
                 }
-                bri -= 1
-            } else {
+            }
+        } else if it.kind == ENG_ITEM_BOX {
+            bi := it.idx
+            if bi >= 0 && bi < boxes.len {
                 bx := &boxes[bi]
                 if bx.dom_nid > -2 && bx.w > 0 && bx.h > 0 {
                     sdy := eng_sticky_dy(bx.sticky_mode, bx.sticky_top, bx.sticky_orig_y, bx.sticky_max_y, scroll_y)
@@ -1911,18 +2230,555 @@ pub fn eng_hit_test_display_list(
                                 if bx.dom_nid >= 0 || bx.href.len > 0 {
                                     << EngHitResult{hit: true, kind: 1, idx: bi, dom_nid: bx.dom_nid, href: bx.href + "", cursor_kind: bx.cursor_kind, eff_x: ilx, eff_y: ily}
                                 }
-                                if cur_lyr > 0 && ((bx.has_bg && bx.alpha > 0) || bx.has_border || bx.has_border_t || bx.has_border_b || bx.has_border_l || bx.has_border_r) {
+                                if it.paint_key > 0 && ((bx.has_bg && bx.alpha > 0) || bx.has_border || bx.has_border_t || bx.has_border_b || bx.has_border_l || bx.has_border_r) {
                                     << EngHitResult{hit: true, kind: 1, idx: bi, dom_nid: -1, href: "", cursor_kind: bx.cursor_kind, eff_x: ilx, eff_y: ily}
                                 }
                             }
                         }
                     }
                 }
-                bi -= 1
             }
         }
     }
     << EngHitResult{hit: false, kind: 0, idx: -1, dom_nid: -1, href: "", cursor_kind: 0, eff_x: doc_x, eff_y: doc_y}
+}
+
+pub fn eng_hit_test_display_list(
+    boxes &[]hstyle.AqDomBox,
+    bars &[]hstyle.AqDomBar,
+    imgs &[]hstyle.AqDomImg,
+    lines &[]hstyle.AqDomLine,
+    motion_frames &[]hstyle.BrAnimFrameState,
+    scroll_y int,
+    doc_x int,
+    doc_y int,
+    has_open_dialog bool
+) EngHitResult {
+    dl := eng_build_display_list(boxes, bars, imgs, lines, 0, 0)
+    << eng_hit_test_compiled_display_list(&dl, boxes, bars, imgs, lines, motion_frames, scroll_y, doc_x, doc_y, has_open_dialog)
+}
+
+fn eng_fnv_offset() u64 {
+    << (u64(0xCBF29CE4) << u64(32)) | u64(0x84222325)
+}
+
+fn eng_fnv_prime() u64 {
+    << (u64(0x00000100) << u64(32)) | u64(0x000001B3)
+}
+
+fn eng_fnv_mix_i(h u64, v int) u64 {
+    << (h ^ u64(v & 0xFFFFFFFF)) * eng_fnv_prime()
+}
+
+fn eng_fnv_mix_s(h u64, s &string) u64 {
+    $cur := eng_fnv_mix_i(h, s.len)
+    for i in 0:s.len {
+        cur = (cur ^ u64(int((*s)[i]) & 255)) * eng_fnv_prime()
+    }
+    << cur
+}
+
+fn eng_fnv_mix_motion(h u64, mid int, motion_frames &[]hstyle.BrAnimFrameState) u64 {
+    if mid < 0 || mid >= motion_frames.len {
+        << eng_fnv_mix_i(h, -1)
+    }
+    mf := &motion_frames[mid]
+    $cur := eng_fnv_mix_i(h, mid)
+    cur = eng_fnv_mix_i(cur, mf.dx)
+    cur = eng_fnv_mix_i(cur, mf.dy)
+    cur = eng_fnv_mix_i(cur, int(mf.scale_x * 1000.0))
+    cur = eng_fnv_mix_i(cur, int(mf.scale_y * 1000.0))
+    cur = eng_fnv_mix_i(cur, int(mf.rotate_deg * 100.0))
+    cur = eng_fnv_mix_i(cur, mf.alpha_255)
+    cur = eng_fnv_mix_i(cur, hcore.aq_sel_i(mf.has_bg, mf.bg_rgb, -1))
+    cur = eng_fnv_mix_i(cur, mf.bg_a)
+    cur = eng_fnv_mix_i(cur, hcore.aq_sel_i(mf.has_fg, mf.fg_rgb, -1))
+    cur = eng_fnv_mix_i(cur, hcore.aq_sel_i(mf.has_border, mf.border_rgb, -1))
+    cur = eng_fnv_mix_i(cur, hcore.aq_sel_i(mf.has_shadow, mf.sh_blur + mf.sh_alpha * 128, -1))
+    if mf.has_matrix {
+        cur = eng_fnv_mix_i(cur, int(mf.m00 * 1000.0))
+        cur = eng_fnv_mix_i(cur, int(mf.m01 * 1000.0))
+        cur = eng_fnv_mix_i(cur, int(mf.m10 * 1000.0))
+        cur = eng_fnv_mix_i(cur, int(mf.m11 * 1000.0))
+        cur = eng_fnv_mix_i(cur, int(mf.m_tx * 16.0))
+        cur = eng_fnv_mix_i(cur, int(mf.m_ty * 16.0))
+    }
+    << cur
+}
+
+fn eng_fnv_mix_img_ref(h u64, cidx int, img_cache &[]himg.AqImgCacheEntry, canvas_gen int, anim_ms int) u64 {
+    if cidx < 0 || cidx >= img_cache.len {
+        << eng_fnv_mix_i(h, -1)
+    }
+    ent := &img_cache[cidx]
+    $cur := eng_fnv_mix_i(h, cidx)
+    cur = eng_fnv_mix_i(cur, ent.w)
+    cur = eng_fnv_mix_i(cur, ent.h)
+    cur = eng_fnv_mix_i(cur, ent.anim_idx)
+    cur = eng_fnv_mix_i(cur, ent.pixels.len)
+    if hcore.aq_starts_with(&ent.key, "canvas:") {
+        cur = eng_fnv_mix_i(cur, canvas_gen)
+    } else if hcore.aq_starts_with(&ent.key, "video:") {
+        cur = eng_fnv_mix_i(cur, canvas_gen)
+        cur = eng_fnv_mix_i(cur, anim_ms)
+    }
+    << cur
+}
+
+pub fn eng_build_batch2d(
+    dl &EngDisplayList,
+    boxes &[]hstyle.AqDomBox,
+    bars &[]hstyle.AqDomBar,
+    imgs &[]hstyle.AqDomImg,
+    lines &[]hstyle.AqDomLine,
+    img_cache &[]himg.AqImgCacheEntry,
+    motion_frames &[]hstyle.BrAnimFrameState,
+    opts &EngRenderOpts,
+    batcher $&hgfx.GfxBatcher2D
+) {
+    hgfx.gfx_batcher2d_reset(batcher)
+    vw_sc := hgfx.gfx_scissor_new(opts.clip_x0, opts.clip_y0, opts.clip_x1, opts.clip_y1)
+    if opts.draw_canvas_bg {
+        _ := hgfx.gfx_batcher2d_push_solid(
+            batcher,
+            f64(opts.clip_x0), f64(opts.clip_y0),
+            f64(opts.clip_x1 - opts.clip_x0), f64(opts.clip_y1 - opts.clip_y0),
+            opts.page_bg, 255, hgfx.AQ_BLEND_NORMAL, vw_sc
+        )
+    }
+    vis_doc_y0 := opts.clip_y0 - opts.origin_y + opts.scroll_y - 16
+    vis_doc_y1 := opts.clip_y1 - opts.origin_y + opts.scroll_y + 16
+    for idx_i in 0:dl.items.len {
+        it := &dl.items[idx_i]
+        if !it.dynamic_pos && (it.doc_y1 < vis_doc_y0 || it.doc_y0 > vis_doc_y1) { -> }
+        item_idx := it.idx
+        if it.kind == ENG_ITEM_BOX && item_idx >= 0 && item_idx < boxes.len {
+            bx := &boxes[item_idx]
+            if bx.w <= 0 || bx.h <= 0 || bx.alpha <= 0 { -> }
+            hdy := eng_scroll_host_dy(boxes, bx.scroll_host_bidx)
+            sdy := eng_sticky_dy(bx.sticky_mode, bx.sticky_top, bx.sticky_orig_y, bx.sticky_max_y, opts.scroll_y)
+            $icx0 := 0
+            $icy0 := 0
+            $icx1 := 0
+            $icy1 := 0
+            $er := 0
+            eng_compute_item_clip(boxes, bx.has_clip, bx.clip_x0, bx.clip_y0, bx.clip_x1, bx.clip_y1, bx.clip_radius, bx.scroll_host_bidx, bx.inner_clip_moves, sdy, hdy, opts, $&icx0, $&icy0, $&icx1, $&icy1, $&er)
+            sc := hgfx.gfx_scissor_new(icx0, icy0, icx1, icy1)
+            $mdx := 0
+            $mdy := 0
+            if bx.motion_id >= 0 && bx.motion_id < motion_frames.len {
+                mdx = motion_frames[bx.motion_id].dx
+                mdy = motion_frames[bx.motion_id].dy
+            }
+            sx := f64(opts.origin_x + bx.x + mdx)
+            sy := f64(opts.origin_y + bx.y + sdy + mdy - opts.scroll_y - hdy)
+            has_any_bdr := bx.has_border || bx.has_border_t || bx.has_border_r || bx.has_border_b || bx.has_border_l
+            if bx.has_bg || has_any_bdr {
+                bw := hstyle.br_sel_f(has_any_bdr, 1.0, 0.0)
+                ba := hcore.aq_sel_i(has_any_bdr, bx.alpha, 0)
+                fa := hcore.aq_sel_i(bx.has_bg, bx.alpha, 0)
+                _ := hgfx.gfx_batcher2d_push_rrect(batcher, sx, sy, f64(bx.w), f64(bx.h), f64(bx.radius), bw, bx.bg, fa, bx.border, ba, bx.mix_blend_mode, sc)
+            }
+            if bx.bg_img_cidx >= 0 && bx.bg_img_cidx < img_cache.len {
+                _ := hgfx.gfx_batcher2d_push_texture(batcher, bx.bg_img_cidx + 1, sx, sy, f64(bx.w), f64(bx.h), f64(bx.radius), bx.alpha, bx.mix_blend_mode, sc)
+            }
+        } else if it.kind == ENG_ITEM_BAR && item_idx >= 0 && item_idx < bars.len {
+            br := &bars[item_idx]
+            hdy := eng_scroll_host_dy(boxes, br.scroll_host_bidx)
+            sdy := eng_sticky_dy(br.sticky_mode, br.sticky_top, br.sticky_orig_y, br.sticky_max_y, opts.scroll_y)
+            $icx0 := 0
+            $icy0 := 0
+            $icx1 := 0
+            $icy1 := 0
+            $er := 0
+            eng_compute_item_clip(boxes, br.has_clip, br.clip_x0, br.clip_y0, br.clip_x1, br.clip_y1, br.clip_radius, br.scroll_host_bidx, br.inner_clip_moves, sdy, hdy, opts, $&icx0, $&icy0, $&icx1, $&icy1, $&er)
+            sc := hgfx.gfx_scissor_new(icx0, icy0, icx1, icy1)
+            sx := f64(opts.origin_x + br.x)
+            sy := f64(opts.origin_y + br.y + sdy - opts.scroll_y - hdy)
+            _ := hgfx.gfx_batcher2d_push_rrect(batcher, sx, sy, f64(br.w), f64(br.h), 4.0, 0.0, br.fill_rgb, 255, 0, 0, hgfx.AQ_BLEND_NORMAL, sc)
+        } else if it.kind == ENG_ITEM_IMG && item_idx >= 0 && item_idx < imgs.len {
+            im := &imgs[item_idx]
+            if im.cache_idx < 0 || im.cache_idx >= img_cache.len { -> }
+            hdy := eng_scroll_host_dy(boxes, im.scroll_host_bidx)
+            sdy := eng_sticky_dy(im.sticky_mode, im.sticky_top, im.sticky_orig_y, im.sticky_max_y, opts.scroll_y)
+            $icx0 := 0
+            $icy0 := 0
+            $icx1 := 0
+            $icy1 := 0
+            $er := 0
+            eng_compute_item_clip(boxes, im.has_clip, im.clip_x0, im.clip_y0, im.clip_x1, im.clip_y1, im.clip_radius, im.scroll_host_bidx, im.inner_clip_moves, sdy, hdy, opts, $&icx0, $&icy0, $&icx1, $&icy1, $&er)
+            sc := hgfx.gfx_scissor_new(icx0, icy0, icx1, icy1)
+            dw := hcore.aq_sel_i(im.w > 0, im.w, img_cache[im.cache_idx].w)
+            dh := hcore.aq_sel_i(im.h > 0, im.h, img_cache[im.cache_idx].h)
+            sx := f64(opts.origin_x + im.x)
+            sy := f64(opts.origin_y + im.y + sdy - opts.scroll_y - hdy)
+            _ := hgfx.gfx_batcher2d_push_texture(batcher, im.cache_idx + 1, sx, sy, f64(dw), f64(dh), f64(im.radius), 255, im.mix_blend_mode, sc)
+        } else if it.kind == ENG_ITEM_LINE && item_idx >= 0 && item_idx < lines.len {
+            ln := &lines[item_idx]
+            if ln.text.len == 0 && !ln.has_bg { -> }
+            hdy := eng_scroll_host_dy(boxes, ln.scroll_host_bidx)
+            sdy := eng_sticky_dy(ln.sticky_mode, ln.sticky_top, ln.sticky_orig_y, ln.sticky_max_y, opts.scroll_y)
+            $icx0 := 0
+            $icy0 := 0
+            $icx1 := 0
+            $icy1 := 0
+            $er := 0
+            eng_compute_item_clip(boxes, ln.has_clip, ln.clip_x0, ln.clip_y0, ln.clip_x1, ln.clip_y1, ln.clip_radius, ln.scroll_host_bidx, ln.inner_clip_moves, sdy, hdy, opts, $&icx0, $&icy0, $&icx1, $&icy1, $&er)
+            sc := hgfx.gfx_scissor_new(icx0, icy0, icx1, icy1)
+            sx := f64(opts.origin_x + ln.x)
+            sy := f64(opts.origin_y + ln.y + sdy - opts.scroll_y - hdy)
+            lw := f64(hcore.aq_max_i(16, ln.w))
+            lh := f64(hcore.aq_max_i(8, ln.h))
+            if ln.box_pos > 0 && ln.has_bg {
+                _ := hgfx.gfx_batcher2d_push_rrect(batcher, sx, sy, lw, lh, f64(ln.radius), 0.0, ln.box_bg, 245, 0, 0, hgfx.AQ_BLEND_NORMAL, sc)
+            }
+            if ln.text.len > 0 {
+                is_mono := ln.kind == hcore.BR_LINE_CODE || ((ln.text_deco & 16) != 0)
+                atl_id := hcore.aq_sel_i(is_mono, 2, 1)
+                fg := hcore.aq_sel_i(ln.has_fg, ln.fg, opts.page_fg)
+                _ := hgfx.gfx_batcher2d_push_text_run(batcher, atl_id, sx, sy, lw, lh, fg, 255, sc)
+            }
+        }
+    }
+}
+
+fn eng_mix_item_into_tiles(
+    hashes $&[]u64,
+    cols int,
+    rows int,
+    vw int,
+    vh int,
+    sx0 int,
+    sy0 int,
+    sx1 int,
+    sy1 int,
+    order_idx int,
+    item_h u64
+) {
+    if sx1 <= 0 || sy1 <= 0 || sx0 >= vw || sy0 >= vh { << }
+    cx0 := hcore.aq_clamp_i(sx0, 0, vw - 1)
+    cy0 := hcore.aq_clamp_i(sy0, 0, vh - 1)
+    cx1 := hcore.aq_clamp_i(sx1 - 1, 0, vw - 1)
+    cy1 := hcore.aq_clamp_i(sy1 - 1, 0, vh - 1)
+    tc0 := hcore.aq_clamp_i(cx0 / ENG_TILE_PX, 0, cols - 1)
+    tc1 := hcore.aq_clamp_i(cx1 / ENG_TILE_PX, 0, cols - 1)
+    tr0 := hcore.aq_clamp_i(cy0 / ENG_TILE_PX, 0, rows - 1)
+    tr1 := hcore.aq_clamp_i(cy1 / ENG_TILE_PX, 0, rows - 1)
+    prime := eng_fnv_prime()
+    salted := eng_fnv_mix_i(item_h, order_idx)
+    for tr in tr0:(tr1 + 1) {
+        row_off := tr * cols
+        for tc in tc0:(tc1 + 1) {
+            ti := row_off + tc
+            hashes[ti] = (hashes[ti] ^ salted) * prime
+        }
+    }
+}
+
+fn eng_compute_tile_hashes(
+    dl &EngDisplayList,
+    boxes &[]hstyle.AqDomBox,
+    bars &[]hstyle.AqDomBar,
+    imgs &[]hstyle.AqDomImg,
+    lines &[]hstyle.AqDomLine,
+    img_cache &[]himg.AqImgCacheEntry,
+    motion_frames &[]hstyle.BrAnimFrameState,
+    opts &EngRenderOpts,
+    vw int,
+    vh int,
+    dpr int,
+    cols int,
+    rows int,
+    canvas_gen int
+) []u64 {
+    ntiles := cols * rows
+    $base_seed := eng_fnv_offset()
+    base_seed = eng_fnv_mix_i(base_seed, opts.page_bg)
+    base_seed = eng_fnv_mix_i(base_seed, opts.page_fg)
+    base_seed = eng_fnv_mix_i(base_seed, opts.page_link)
+    base_seed = eng_fnv_mix_i(base_seed, hcore.aq_sel_i(opts.page_dark, 1, 0))
+    base_seed = eng_fnv_mix_i(base_seed, dpr)
+    $hashes := []u64{}
+    for ti in 0:ntiles {
+        hashes.push(eng_fnv_mix_i(base_seed, ti + 1))
+    }
+
+    vis_doc_y0 := opts.scroll_y - 16
+    vis_doc_y1 := opts.scroll_y + vh + 16
+
+    for idx_i in 0:dl.items.len {
+        it := &dl.items[idx_i]
+        if !it.dynamic_pos {
+            if it.doc_y1 < vis_doc_y0 || it.doc_y0 > vis_doc_y1 || it.doc_x1 < -16 || it.doc_x0 > vw + 16 {
+                ->
+            }
+        }
+        item_idx := it.idx
+        if it.kind == ENG_ITEM_BOX && item_idx >= 0 && item_idx < boxes.len {
+            bx := &boxes[item_idx]
+            if bx.w <= 0 || bx.h <= 0 { -> }
+            hdy := eng_scroll_host_dy(boxes, bx.scroll_host_bidx)
+            sdy := eng_sticky_dy(bx.sticky_mode, bx.sticky_top, bx.sticky_orig_y, bx.sticky_max_y, opts.scroll_y)
+            $icx0 := 0
+            $icy0 := 0
+            $icx1 := 0
+            $icy1 := 0
+            $er := 0
+            eng_compute_item_clip(boxes, bx.has_clip, bx.clip_x0, bx.clip_y0, bx.clip_x1, bx.clip_y1, bx.clip_radius, bx.scroll_host_bidx, bx.inner_clip_moves, sdy, hdy, opts, $&icx0, $&icy0, $&icx1, $&icy1, $&er)
+            if icx1 <= icx0 || icy1 <= icy0 { -> }
+            dx_a := hcore.aq_sel_i(bx.sh_dx < 0, -bx.sh_dx, bx.sh_dx)
+            dy_a := hcore.aq_sel_i(bx.sh_dy < 0, -bx.sh_dy, bx.sh_dy)
+            pad := 6 + hcore.aq_sel_i(bx.has_shadow, hcore.aq_clamp_i(bx.sh_blur, 0, 64) + hcore.aq_max_i(0, bx.sh_spread) + hcore.aq_max_i(dx_a, dy_a) + 8, 0) + hcore.aq_sel_i(bx.anim_kind != 0, 24, 0)
+            $bx0 := bx.x - pad
+            $by0 := bx.y + sdy - opts.scroll_y - hdy - pad
+            $bx1 := bx.x + bx.w + pad
+            $by1 := bx.y + sdy - opts.scroll_y - hdy + bx.h + pad
+            mid := bx.motion_id
+            if mid >= 0 && mid < motion_frames.len {
+                mf := &motion_frames[mid]
+                if mf.has_matrix {
+                    $tcx := 0.0
+                    $tcy := 0.0
+                    hstyle.br_motion_transform_pt(mf, f64(bx.x) + f64(bx.w) * 0.5, f64(bx.y) + f64(bx.h) * 0.5, $&tcx, $&tcy)
+                    ext := int(f64(hcore.aq_max_i(bx.w, bx.h)) * math.max(1.0, math.max(math.abs(mf.scale_x), math.abs(mf.scale_y)))) + pad + 8
+                    cy_scr := int(tcy) + sdy - opts.scroll_y - hdy
+                    bx0 = int(tcx) - ext
+                    by0 = cy_scr - ext
+                    bx1 = int(tcx) + ext
+                    by1 = cy_scr + ext
+                } else {
+                    ext_x := int(f64(bx.w) * math.max(1.0, math.abs(mf.scale_x))) + pad
+                    ext_y := int(f64(bx.h) * math.max(1.0, math.abs(mf.scale_y))) + pad
+                    bx0 = bx.x + mf.dx - pad
+                    by0 = bx.y + sdy + mf.dy - opts.scroll_y - hdy - pad
+                    bx1 = bx.x + mf.dx + ext_x
+                    by1 = bx.y + sdy + mf.dy - opts.scroll_y - hdy + ext_y
+                }
+            }
+            sx0 := hcore.aq_max_i(icx0, bx0)
+            sy0 := hcore.aq_max_i(icy0, by0)
+            sx1 := hcore.aq_min_i(icx1, bx1)
+            sy1 := hcore.aq_min_i(icy1, by1)
+            if sx1 > sx0 && sy1 > sy0 {
+                $ih := eng_fnv_offset()
+                ih = eng_fnv_mix_i(ih, ENG_ITEM_BOX)
+                ih = eng_fnv_mix_i(ih, bx0)
+                ih = eng_fnv_mix_i(ih, by0)
+                ih = eng_fnv_mix_i(ih, bx.w)
+                ih = eng_fnv_mix_i(ih, bx.h)
+                ih = eng_fnv_mix_i(ih, icx0)
+                ih = eng_fnv_mix_i(ih, icy0)
+                ih = eng_fnv_mix_i(ih, icx1)
+                ih = eng_fnv_mix_i(ih, icy1)
+                ih = eng_fnv_mix_i(ih, er)
+                ih = eng_fnv_mix_i(ih, hcore.aq_sel_i(bx.has_bg, bx.bg, -1))
+                ih = eng_fnv_mix_i(ih, hcore.aq_sel_i(bx.has_grad2, bx.bg_grad2, -1))
+                ih = eng_fnv_mix_i(ih, hcore.aq_sel_i(bx.has_grad3, bx.bg_grad3, -1))
+                ih = eng_fnv_mix_i(ih, bx.grad_kind * 1024 + bx.grad_angle)
+                ih = eng_fnv_mix_i(ih, bx.alpha)
+                ih = eng_fnv_mix_i(ih, bx.radius)
+                ih = eng_fnv_mix_i(ih, hcore.aq_sel_i(bx.has_border, bx.border, -1))
+                ih = eng_fnv_mix_i(ih, hcore.aq_sel_i(bx.has_border_t, bx.border_t, -1))
+                ih = eng_fnv_mix_i(ih, hcore.aq_sel_i(bx.has_border_r, bx.border_r, -1))
+                ih = eng_fnv_mix_i(ih, hcore.aq_sel_i(bx.has_border_b, bx.border_b, -1))
+                ih = eng_fnv_mix_i(ih, hcore.aq_sel_i(bx.has_border_l, bx.border_l, -1))
+                ih = eng_fnv_mix_i(ih, bx.border_widths)
+                ih = eng_fnv_mix_i(ih, hcore.aq_sel_i(bx.has_shadow, bx.sh_rgb ^ (bx.sh_blur << 8) ^ (bx.sh_alpha << 16), -1))
+                ih = eng_fnv_mix_i(ih, bx.mix_blend_mode)
+                if bx.anim_kind != 0 {
+                    ih = eng_fnv_mix_i(ih, bx.anim_kind)
+                    ih = eng_fnv_mix_i(ih, opts.anim_ms)
+                }
+                ih = eng_fnv_mix_motion(ih, bx.motion_id, motion_frames)
+                ih = eng_fnv_mix_img_ref(ih, bx.bg_img_cidx, img_cache, canvas_gen, opts.anim_ms)
+                eng_mix_item_into_tiles($&hashes, cols, rows, vw, vh, sx0, sy0, sx1, sy1, idx_i, ih)
+            }
+        } else if it.kind == ENG_ITEM_BAR && item_idx >= 0 && item_idx < bars.len {
+            br := &bars[item_idx]
+            hdy := eng_scroll_host_dy(boxes, br.scroll_host_bidx)
+            sdy := eng_sticky_dy(br.sticky_mode, br.sticky_top, br.sticky_orig_y, br.sticky_max_y, opts.scroll_y)
+            $icx0 := 0
+            $icy0 := 0
+            $icx1 := 0
+            $icy1 := 0
+            $er := 0
+            eng_compute_item_clip(boxes, br.has_clip, br.clip_x0, br.clip_y0, br.clip_x1, br.clip_y1, br.clip_radius, br.scroll_host_bidx, br.inner_clip_moves, sdy, hdy, opts, $&icx0, $&icy0, $&icx1, $&icy1, $&er)
+            $mdx := 0
+            $mdy := 0
+            if br.motion_id >= 0 && br.motion_id < motion_frames.len {
+                mdx = motion_frames[br.motion_id].dx
+                mdy = motion_frames[br.motion_id].dy
+            }
+            sx0 := hcore.aq_max_i(icx0, br.x + mdx - 8)
+            sy0 := hcore.aq_max_i(icy0, br.y + sdy + mdy - opts.scroll_y - hdy - 8)
+            sx1 := hcore.aq_min_i(icx1, br.x + mdx + br.w + 8)
+            sy1 := hcore.aq_min_i(icy1, br.y + sdy + mdy - opts.scroll_y - hdy + br.h + 8)
+            if sx1 > sx0 && sy1 > sy0 {
+                $ih := eng_fnv_offset()
+                ih = eng_fnv_mix_i(ih, ENG_ITEM_BAR)
+                ih = eng_fnv_mix_i(ih, sx0)
+                ih = eng_fnv_mix_i(ih, sy0)
+                ih = eng_fnv_mix_i(ih, int(br.pct * 1000.0))
+                ih = eng_fnv_mix_i(ih, int(br.parity_pct * 1000.0))
+                ih = eng_fnv_mix_i(ih, br.fill_rgb)
+                ih = eng_fnv_mix_i(ih, br.track_rgb)
+                ih = eng_fnv_mix_motion(ih, br.motion_id, motion_frames)
+                eng_mix_item_into_tiles($&hashes, cols, rows, vw, vh, sx0, sy0, sx1, sy1, idx_i, ih)
+            }
+        } else if it.kind == ENG_ITEM_IMG && item_idx >= 0 && item_idx < imgs.len {
+            im := &imgs[item_idx]
+            if im.cache_idx < 0 || im.cache_idx >= img_cache.len { -> }
+            hdy := eng_scroll_host_dy(boxes, im.scroll_host_bidx)
+            sdy := eng_sticky_dy(im.sticky_mode, im.sticky_top, im.sticky_orig_y, im.sticky_max_y, opts.scroll_y)
+            $icx0 := 0
+            $icy0 := 0
+            $icx1 := 0
+            $icy1 := 0
+            $er := 0
+            eng_compute_item_clip(boxes, im.has_clip, im.clip_x0, im.clip_y0, im.clip_x1, im.clip_y1, im.clip_radius, im.scroll_host_bidx, im.inner_clip_moves, sdy, hdy, opts, $&icx0, $&icy0, $&icx1, $&icy1, $&er)
+            dw := hcore.aq_sel_i(im.w > 0, im.w, img_cache[im.cache_idx].w)
+            dh := hcore.aq_sel_i(im.h > 0, im.h, img_cache[im.cache_idx].h)
+            $ix0 := im.x - 4
+            $iy0 := im.y + sdy - opts.scroll_y - hdy - 4
+            $ix1 := im.x + dw + 4
+            $iy1 := im.y + sdy - opts.scroll_y - hdy + dh + 4
+            mid := im.motion_id
+            if mid >= 0 && mid < motion_frames.len {
+                mf := &motion_frames[mid]
+                if mf.has_matrix {
+                    $tcx := 0.0
+                    $tcy := 0.0
+                    hstyle.br_motion_transform_pt(mf, f64(im.x) + f64(dw) * 0.5, f64(im.y) + f64(dh) * 0.5, $&tcx, $&tcy)
+                    ext := int(f64(hcore.aq_max_i(dw, dh)) * math.max(1.0, math.max(math.abs(mf.scale_x), math.abs(mf.scale_y)))) + 8
+                    cy_scr := int(tcy) + sdy - opts.scroll_y - hdy
+                    ix0 = int(tcx) - ext
+                    iy0 = cy_scr - ext
+                    ix1 = int(tcx) + ext
+                    iy1 = cy_scr + ext
+                } else {
+                    ix0 += mf.dx
+                    iy0 += mf.dy
+                    ix1 += mf.dx + int(f64(dw) * math.max(0.0, math.abs(mf.scale_x) - 1.0))
+                    iy1 += mf.dy + int(f64(dh) * math.max(0.0, math.abs(mf.scale_y) - 1.0))
+                }
+            }
+            sx0 := hcore.aq_max_i(icx0, ix0)
+            sy0 := hcore.aq_max_i(icy0, iy0)
+            sx1 := hcore.aq_min_i(icx1, ix1)
+            sy1 := hcore.aq_min_i(icy1, iy1)
+            if sx1 > sx0 && sy1 > sy0 {
+                $ih := eng_fnv_offset()
+                ih = eng_fnv_mix_i(ih, ENG_ITEM_IMG)
+                ih = eng_fnv_mix_i(ih, ix0)
+                ih = eng_fnv_mix_i(ih, iy0)
+                ih = eng_fnv_mix_i(ih, dw)
+                ih = eng_fnv_mix_i(ih, dh)
+                ih = eng_fnv_mix_i(ih, icx0)
+                ih = eng_fnv_mix_i(ih, icy0)
+                ih = eng_fnv_mix_i(ih, icx1)
+                ih = eng_fnv_mix_i(ih, icy1)
+                ih = eng_fnv_mix_i(ih, er)
+                ih = eng_fnv_mix_i(ih, im.radius)
+                ih = eng_fnv_mix_i(ih, im.mix_blend_mode)
+                ih = eng_fnv_mix_motion(ih, im.motion_id, motion_frames)
+                ih = eng_fnv_mix_img_ref(ih, im.cache_idx, img_cache, canvas_gen, opts.anim_ms)
+                eng_mix_item_into_tiles($&hashes, cols, rows, vw, vh, sx0, sy0, sx1, sy1, idx_i, ih)
+            }
+        } else if it.kind == ENG_ITEM_LINE && item_idx >= 0 && item_idx < lines.len {
+            ln := &lines[item_idx]
+            hdy := eng_scroll_host_dy(boxes, ln.scroll_host_bidx)
+            sdy := eng_sticky_dy(ln.sticky_mode, ln.sticky_top, ln.sticky_orig_y, ln.sticky_max_y, opts.scroll_y)
+            $icx0 := 0
+            $icy0 := 0
+            $icx1 := 0
+            $icy1 := 0
+            $er := 0
+            eng_compute_item_clip(boxes, ln.has_clip, ln.clip_x0, ln.clip_y0, ln.clip_x1, ln.clip_y1, ln.clip_radius, ln.scroll_host_bidx, ln.inner_clip_moves, sdy, hdy, opts, $&icx0, $&icy0, $&icx1, $&icy1, $&er)
+            eff_w := hcore.aq_sel_i(ln.w > 0, ln.w, vw)
+            $lx0 := ln.x - 24
+            $ly0 := ln.y + sdy - opts.scroll_y - hdy - 8
+            $lx1 := ln.x + eff_w + 24
+            $ly1 := ln.y + sdy - opts.scroll_y - hdy + ln.h + 12
+            if ln.writing_mode != 0 {
+                span_m := hcore.aq_max_i(eff_w, ln.h) + 24
+                lx1 = ln.x + span_m
+                ly1 = ln.y + sdy - opts.scroll_y - hdy + span_m
+            }
+            mid := ln.motion_id
+            if mid >= 0 && mid < motion_frames.len {
+                mf := &motion_frames[mid]
+                if mf.has_matrix {
+                    $tcx := 0.0
+                    $tcy := 0.0
+                    hstyle.br_motion_transform_pt(mf, f64(ln.x) + f64(eff_w) * 0.5, f64(ln.y) + f64(ln.h) * 0.5, $&tcx, $&tcy)
+                    ext := hcore.aq_max_i(eff_w, ln.h) + 24
+                    cy_scr := int(tcy) + sdy - opts.scroll_y - hdy
+                    lx0 = int(tcx) - ext
+                    ly0 = cy_scr - ext
+                    lx1 = int(tcx) + ext
+                    ly1 = cy_scr + ext
+                } else {
+                    lx0 += mf.dx
+                    ly0 += mf.dy
+                    lx1 += mf.dx
+                    ly1 += mf.dy
+                }
+            }
+            sx0 := hcore.aq_max_i(icx0, lx0)
+            sy0 := hcore.aq_max_i(icy0, ly0)
+            sx1 := hcore.aq_min_i(icx1, lx1)
+            sy1 := hcore.aq_min_i(icy1, ly1)
+            if sx1 > sx0 && sy1 > sy0 {
+                $ih := eng_fnv_offset()
+                ih = eng_fnv_mix_i(ih, ENG_ITEM_LINE)
+                ih = eng_fnv_mix_i(ih, lx0)
+                ih = eng_fnv_mix_i(ih, ly0)
+                ih = eng_fnv_mix_i(ih, eff_w)
+                ih = eng_fnv_mix_i(ih, ln.h)
+                ih = eng_fnv_mix_i(ih, icx0)
+                ih = eng_fnv_mix_i(ih, icy0)
+                ih = eng_fnv_mix_i(ih, icx1)
+                ih = eng_fnv_mix_i(ih, icy1)
+                ih = eng_fnv_mix_i(ih, ln.kind)
+                ih = eng_fnv_mix_i(ih, int(ln.font_sz * 100.0))
+                ih = eng_fnv_mix_i(ih, hcore.aq_sel_i(ln.bold, 1, 0) + hcore.aq_sel_i(ln.is_italic, 2, 0))
+                ih = eng_fnv_mix_i(ih, ln.align * 64 + ln.text_deco)
+                ih = eng_fnv_mix_i(ih, hcore.aq_sel_i(ln.has_fg, ln.fg, -1))
+                ih = eng_fnv_mix_i(ih, hcore.aq_sel_i(ln.has_bg, ln.box_bg, -1))
+                ih = eng_fnv_mix_i(ih, hcore.aq_sel_i(ln.has_border, ln.box_border, -1))
+                ih = eng_fnv_mix_i(ih, ln.box_pos * 256 + ln.radius)
+                ih = eng_fnv_mix_i(ih, ln.writing_mode)
+                ih = eng_fnv_mix_s(ih, &ln.text)
+                ih = eng_fnv_mix_s(ih, &ln.font_fam)
+                for spi in 0:ln.spans.len {
+                    sp := &ln.spans[spi]
+                    ih = eng_fnv_mix_i(ih, sp.x0 * 1024 + sp.x1)
+                    ih = eng_fnv_mix_i(ih, hcore.aq_sel_i(sp.has_fg, sp.fg, -1))
+                    ih = eng_fnv_mix_i(ih, hcore.aq_sel_i(sp.has_bg, sp.bg, -1))
+                }
+                ih = eng_fnv_mix_motion(ih, ln.motion_id, motion_frames)
+                eng_mix_item_into_tiles($&hashes, cols, rows, vw, vh, sx0, sy0, sx1, sy1, idx_i, ih)
+            }
+        }
+    }
+    << hashes
+}
+
+fn eng_blit_u32_buf(dst *raw u32, src_u usize, count int) {
+    if count <= 0 || src_u == usize(0) { << }
+    dst_u := dst as usize
+    if dst_u == usize(0) || dst_u == src_u { << }
+    n64 := count / 2
+    unsafe {
+        for i in 0:n64 {
+            off := usize(i * 8)
+            *((dst_u + off) as *raw u64) = *((src_u + off) as *raw u64)
+        }
+        if (count & 1) != 0 {
+            off_last := usize(n64 * 8)
+            *((dst_u + off_last) as *raw u32) = *((src_u + off_last) as *raw u32)
+        }
+    }
 }
 
 pub fn (v $&WebView) render_to_buffer(
@@ -1932,11 +2788,16 @@ pub fn (v $&WebView) render_to_buffer(
     mfstack &font.FontStack,
     matl $&font.GlyphAtlas
 ) {
-    eng_sync_vm_canvases($&v.js_vm, $&v.img_cache)
+    if eng_sync_vm_canvases_changed($&v.js_vm, $&v.img_cache) {
+        v.canvas_gen += 1
+    }
     if eng_sync_vm_media($&v.js_vm, $&v.img_cache, false, !v.cfg.enable_net, v.anim_ms, &v.net_rules, &v.routes) {
         v.layout_dirty = true
     }
     v.layout()
+    if !eng_display_list_synced(&v.display_list, &v.boxes, &v.bars, &v.imgs, &v.lines, v.layout_gen) {
+        v.display_list = eng_build_display_list(&v.boxes, &v.bars, &v.imgs, &v.lines, v.cfg.max_display_items, v.layout_gen)
+    }
     if !hstyle.br_font_metrics_calibrated() {
         hstyle.br_calibrate_font_metrics(fstack, atl, mfstack, matl)
     }
@@ -1956,11 +2817,12 @@ pub fn (v $&WebView) render_to_buffer(
     }
     vw := hcore.aq_max_i(64, v.cfg.viewport_w)
     vh := hcore.aq_max_i(64, v.cfg.viewport_h)
+    dpr := hcore.aq_clamp_i(v.cfg.dpr, 1, 2)
     prev_w := hplat.aq_fb_w()
     prev_h := hplat.aq_fb_h()
     prev_dpr := hplat.aq_fb_dpr()
     hplat.aq_set_fb_size(vw, vh)
-    hplat.aq_set_fb_dpr(v.cfg.dpr)
+    hplat.aq_set_fb_dpr(dpr)
 
     $page_dark := v.page_dark
     if v.page_bg_rgb >= 0 {
@@ -1984,13 +2846,103 @@ pub fn (v $&WebView) render_to_buffer(
         sel_active: false, sel_r0: 0, sel_c0: 0, sel_r1: 0, sel_c1: 0,
         draw_canvas_bg: true
     }
-    _ := eng_render_display_list(
-        base, fstack, atl, mfstack, matl,
-        &v.webfonts.fams, &v.webfonts.stacks,
-        &v.boxes, &v.bars, &v.imgs, $&v.lines,
-        &v.img_cache, &v.motions, &v.motion_frames,
-        &"", &[]int{}, &"", &opts
+
+    eng_build_batch2d(
+        &v.display_list,
+        &v.boxes, &v.bars, &v.imgs, &v.lines,
+        &v.img_cache, &v.motion_frames,
+        &opts, $&v.batcher2d
     )
+    v.batch2d_draws = hgfx.gfx_batcher2d_draw_calls(&v.batcher2d)
+
+    cols := (vw + ENG_TILE_PX - 1) / ENG_TILE_PX
+    rows := (vh + ENG_TILE_PX - 1) / ENG_TILE_PX
+    ntiles := cols * rows
+    pw := vw * dpr
+    ph := vh * dpr
+    npix := pw * ph
+
+    if !v.tile_cache.valid || v.tile_cache.vw != vw || v.tile_cache.vh != vh || v.tile_cache.dpr != dpr || v.tile_cache.pixels.len != npix || v.tile_cache.tile_hashes.len != ntiles {
+        $pix := []u32{}
+        for _ in 0:npix {
+            pix.push(u32(0xFF000000) | u32(page_bg & 0xFFFFFF))
+        }
+        $ths := []u64{}
+        for _ in 0:ntiles {
+            ths.push(u64(0))
+        }
+        v.tile_cache = EngTileCache{
+            vw: vw, vh: vh, dpr: dpr,
+            cols: cols, rows: rows,
+            tile_hashes: ths,
+            pixels: pix,
+            valid: true
+        }
+    }
+
+    new_hashes := eng_compute_tile_hashes(
+        &v.display_list,
+        &v.boxes, &v.bars, &v.imgs, &v.lines,
+        &v.img_cache, &v.motion_frames,
+        &opts, vw, vh, dpr, cols, rows, v.canvas_gen
+    )
+
+    $dirty_cnt := 0
+    for ti in 0:ntiles {
+        if new_hashes[ti] != v.tile_cache.tile_hashes[ti] {
+            dirty_cnt += 1
+        }
+    }
+    v.dirty_tiles_painted = dirty_cnt
+
+    $cache_u := usize(0)
+    unsafe { cache_u = usize(*((&v.tile_cache.pixels) as *raw u64)) }
+    cache_ptr := cache_u as *raw u32
+
+    if dirty_cnt > 0 && cache_u != usize(0) {
+        empty_s := ""
+        empty_m := []int{}
+        if dirty_cnt == ntiles || v.display_list.has_complex_fx {
+            _ := eng_render_compiled_display_list(
+                &v.display_list,
+                cache_ptr, fstack, atl, mfstack, matl,
+                &v.webfonts.fams, &v.webfonts.stacks,
+                &v.boxes, &v.bars, &v.imgs, $&v.lines,
+                &v.img_cache, &v.motions, &v.motion_frames,
+                &empty_s, &empty_m, &empty_s, &opts
+            )
+        } else {
+            for tr in 0:rows {
+                ty0 := tr * ENG_TILE_PX
+                ty1 := hcore.aq_min_i(vh, ty0 + ENG_TILE_PX)
+                for tc in 0:cols {
+                    ti := tr * cols + tc
+                    if new_hashes[ti] != v.tile_cache.tile_hashes[ti] {
+                        tx0 := tc * ENG_TILE_PX
+                        tx1 := hcore.aq_min_i(vw, tx0 + ENG_TILE_PX)
+                        $t_opts := opts
+                        t_opts.clip_x0 = tx0
+                        t_opts.clip_y0 = ty0
+                        t_opts.clip_x1 = tx1
+                        t_opts.clip_y1 = ty1
+                        _ := eng_render_compiled_display_list(
+                            &v.display_list,
+                            cache_ptr, fstack, atl, mfstack, matl,
+                            &v.webfonts.fams, &v.webfonts.stacks,
+                            &v.boxes, &v.bars, &v.imgs, $&v.lines,
+                            &v.img_cache, &v.motions, &v.motion_frames,
+                            &empty_s, &empty_m, &empty_s, &t_opts
+                        )
+                    }
+                }
+            }
+        }
+        for ti in 0:ntiles {
+            v.tile_cache.tile_hashes[ti] = new_hashes[ti]
+        }
+    }
+
+    eng_blit_u32_buf(base, cache_u, npix)
 
     hplat.aq_set_fb_size(prev_w, prev_h)
     hplat.aq_set_fb_dpr(prev_dpr)

@@ -8,9 +8,9 @@ Standalone pure-Xu web browser and embeddable WebView engine (`github.com/xulang
 
 | Target / Form Factor | Window / Display | Audio | Profile / Cache Paths | Modifier Keys | Verification Status |
 |---|---|---|---|---|---|
-| `macos-arm64` / `macos-x64` | `#window` + SDL3 dylib (`libSDL3.dylib`) | `#audio/stream` | `~/Library/Application Support/Horizon`, `~/Library/Caches/Horizon` | `Cmd` | Compiled, unit-tested, native GUI/headless smoke + `.app` bundle |
-| `linux-x64` | `#window` + multi-distro `libSDL3.so.0` / headless | `#audio/stream` | `$XDG_DATA_HOME/horizon` / `~/.local/share/horizon` | `Ctrl` | 6-target cross-checked, `horizon.desktop` packaging, CI verified |
-| `windows-x64` | `#window` + `SDL3.dll` / headless | `#audio/stream` | `%LOCALAPPDATA%\Horizon`, `%USERPROFILE%\Downloads` | `Ctrl` | 6-target cross-checked, `.zip` packaging, CI verified |
+| `macos-arm64` / `macos-x64` | `#window` (pure-Xu AppKit/Metal) | `#audio/stream` | `~/Library/Application Support/Horizon`, `~/Library/Caches/Horizon` | `Cmd` | Compiled, unit-tested, native GUI/headless smoke + `.app` bundle |
+| `linux-x64` | `#window` (pure-Xu X11) / headless | `#audio/stream` | `$XDG_DATA_HOME/horizon` / `~/.local/share/horizon` | `Ctrl` | 6-target cross-checked, `horizon.desktop` packaging, CI verified |
+| `windows-x64` | `#window` (pure-Xu Win32) / headless | `#audio/stream` | `%LOCALAPPDATA%\Horizon`, `%USERPROFILE%\Downloads` | `Ctrl` | 6-target cross-checked, `.zip` packaging, CI verified |
 | `xuos-x64` / `xuos-arm64` | Ring-3 `XuosRingHeader` + framebuffer VMO | `SYS_SOUND_PLAY` ABI | `/tmp` + VFS `/etc/*.ttf` | `Ctrl` | Compiled to `.xex`, zero external `../xuos` dependency |
 | Headless / Mobile / Tablet / Embedded | Software rasterizer + PNG export (`--viewport-only`) | Optional (`--no-audio`) | Default or `--profile-dir <dir>` | Unified mouse/touch/key | Full automated tests + runnable `examples/*.xu` |
 
@@ -20,7 +20,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for full dependency DAG, security boundar
 
 - `core/` (`primitives.xu`, `util.xu`, `encoding.xu`, `gbk_table.xu`, `theme_css.xu`): Shared constants, structs, URL/SOP/color/CSS utilities, GBK/UTF-8 decoding tables, and dual-mode CSS token sheets.
 - `i18n/` (`i18n.xu`): UI localization dictionary (`en-US` / `zh-CN` / `ja-JP`).
-- `platform/` (`caps.xu`, `paths.xu`, `desktop.xu`, `framebuffer.xu`, `cancel.xu`, `macos_arm64.xu`, `macos_x64.xu`, `linux.xu`, `windows.xu`, `xuos.xu`, `xuos_abi.xu`): Unified `PlatformCaps`, `platform_warm_desktop_stack()`, OS-native profile/cache/downloads directories, crash-safe atomic file writes (`atomic_write_file`), OS-adaptive shortcuts & system font fallbacks, SDL3 + audio (`$hosted`), self-contained XUOS Ring-3/XuRing ABI (`$xuos`).
+- `platform/` (`caps.xu`, `paths.xu`, `desktop.xu`, `framebuffer.xu`, `cancel.xu`, `macos_arm64.xu`, `macos_x64.xu`, `linux.xu`, `windows.xu`, `xuos.xu`, `xuos_abi.xu`): Unified `PlatformCaps`, `platform_warm_desktop_stack()`, OS-native profile/cache/downloads directories, crash-safe atomic file writes (`atomic_write_file`), OS-adaptive shortcuts & system font fallbacks, `#window` + `#audio/stream` (`$hosted`), self-contained XUOS Ring-3/XuRing ABI (`$xuos`).
 - `gfx/` (`canvas2d.xu`): Software 2D rasterizer, gradients, shadows, vector primitives, TTF/CJK typography.
 - `dom/` (`dom.xu`): Live DOM tree, HTML5 foreign SVG/MathML/form state/validation/template parsing, Declarative Shadow DOM & `getHTML`/`setHTMLUnsafe`/`parseHTMLUnsafe`, Invoker Commands (`command`/`commandfor`), `ElementInternals` & `:state(...)`, atomic `moveBefore`, exclusive `<details name>`, `<dialog closedby>`, `inert` subtrees, geometry & event dispatch, and selector matching (`querySelector` / `matches`).
 - `img/` (`img.xu`): PNG/JPEG/GIF (including animated GIF)/ICO/WebP/BMP/SVG (with CSS clipping) decoder and rasterizer.
@@ -36,8 +36,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for full dependency DAG, security boundar
 
 ## Prerequisites
 
-- **Xu Toolchain** (`../xu/bin/xu` or `xu` in `PATH`, pinned to `xu.xun`).
-- **SDL3** runtime library at launch time for interactive desktop GUI windows on macOS, Linux, and Windows (`--smoke`, `--headless`, `--viewport-only`, `--screenshot`, `--caps`, and `--version` work without opening a window).
+- **Xu Toolchain** (`../xu/bin/xu` or `xu` in `PATH`, pinned to `xu.xun`; zero external SDL3 dependency).
 
 ## Quick Start & CLI Options
 

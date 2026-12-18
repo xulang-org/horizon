@@ -1,0 +1,266 @@
+@"github.com/xulang-org/horizon/gfx"
+
+hcore #"github.com/xulang-org/horizon/core"
+
+pub const GFX_PIPE_NONE = 0
+pub const GFX_PIPE_SOLID = 1
+pub const GFX_PIPE_SDF_RRECT = 2
+pub const GFX_PIPE_TEXTURE = 3
+pub const GFX_PIPE_TEXT = 4
+
+pub struct GfxScissor2D {
+    pub x0 int
+    pub y0 int
+    pub x1 int
+    pub y1 int
+}
+
+pub struct GfxQuad2D {
+    pub x f64
+    pub y f64
+    pub w f64
+    pub h f64
+    pub u0 f64
+    pub v0 f64
+    pub u1 f64
+    pub v1 f64
+    pub radius f64
+    pub border_w f64
+    pub rgb int
+    pub alpha int
+    pub border_rgb int
+    pub border_alpha int
+}
+
+pub struct GfxDrawBatch2D {
+    pub pipeline int
+    pub tex_id int
+    pub blend_mode int
+    pub scissor GfxScissor2D
+    pub first_prim int
+    pub prim_count int
+}
+
+pub struct GfxBatcher2D {
+    pub quads []GfxQuad2D
+    pub batches []GfxDrawBatch2D
+    pub submitted_prims int
+    pub coalesced_prims int
+    pub state_switches int
+    pub max_prims int
+    pub truncated bool
+}
+
+pub fn gfx_scissor_new(x0 int, y0 int, x1 int, y1 int) GfxScissor2D {
+    << GfxScissor2D{x0: x0, y0: y0, x1: x1, y1: y1}
+}
+
+pub fn gfx_scissor_eq(a &GfxScissor2D, b &GfxScissor2D) bool {
+    << a.x0 == b.x0 && a.y0 == b.y0 && a.x1 == b.x1 && a.y1 == b.y1
+}
+
+pub fn gfx_scissor_intersect(a &GfxScissor2D, b &GfxScissor2D) GfxScissor2D {
+    nx0 := hcore.aq_max_i(a.x0, b.x0)
+    ny0 := hcore.aq_max_i(a.y0, b.y0)
+    nx1 := hcore.aq_min_i(a.x1, b.x1)
+    ny1 := hcore.aq_min_i(a.y1, b.y1)
+    << GfxScissor2D{x0: nx0, y0: ny0, x1: nx1, y1: ny1}
+}
+
+pub fn gfx_pack_rgba(rgb int, alpha int) u32 {
+    a := u32(hcore.aq_clamp_i(alpha, 0, 255))
+    c := u32(rgb & 0xFFFFFF)
+    << (a << u32(24)) | c
+}
+
+pub fn gfx_batcher2d_new(max_prims int) GfxBatcher2D {
+    cap := hcore.aq_sel_i(max_prims > 0, max_prims, 65536)
+    << GfxBatcher2D{
+        quads: []GfxQuad2D{},
+        batches: []GfxDrawBatch2D{},
+        submitted_prims: 0,
+        coalesced_prims: 0,
+        state_switches: 0,
+        max_prims: cap,
+        truncated: false
+    }
+}
+
+pub fn gfx_batcher2d_reset(b $&GfxBatcher2D) {
+    b.quads = []GfxQuad2D{}
+    b.batches = []GfxDrawBatch2D{}
+    b.submitted_prims = 0
+    b.coalesced_prims = 0
+    b.state_switches = 0
+    b.truncated = false
+}
+
+pub fn gfx_batcher2d_submit_quad(
+    b $&GfxBatcher2D,
+    pipeline int,
+    tex_id int,
+    blend_mode int,
+    sc GfxScissor2D,
+    q GfxQuad2D
+) bool {
+    if pipeline <= 0 || q.w <= 0.0 || q.h <= 0.0 { << false }
+    if sc.x1 <= sc.x0 || sc.y1 <= sc.y0 { << false }
+    if q.x + q.w <= f64(sc.x0) || q.x >= f64(sc.x1) || q.y + q.h <= f64(sc.y0) || q.y >= f64(sc.y1) {
+        << false
+    }
+    if b.max_prims > 0 && b.quads.len >= b.max_prims {
+        b.truncated = true
+        << false
+    }
+    q_idx := b.quads.len
+    b.quads.push(q)
+    b.submitted_prims += 1
+
+    nb := b.batches.len
+    if nb > 0 {
+        last := nb - 1
+        if b.batches[last].pipeline == pipeline &&
+           b.batches[last].tex_id == tex_id &&
+           b.batches[last].blend_mode == blend_mode &&
+           gfx_scissor_eq(&b.batches[last].scissor, &sc) {
+            b.batches[last].prim_count += 1
+            b.coalesced_prims += 1
+            << true
+        }
+    }
+    b.batches.push(GfxDrawBatch2D{
+        pipeline: pipeline,
+        tex_id: tex_id,
+        blend_mode: blend_mode,
+        scissor: sc,
+        first_prim: q_idx,
+        prim_count: 1
+    })
+    b.state_switches += 1
+    << true
+}
+
+pub fn gfx_batcher2d_push_solid(
+    b $&GfxBatcher2D,
+    x f64,
+    y f64,
+    w f64,
+    h f64,
+    rgb int,
+    alpha int,
+    blend_mode int,
+    sc GfxScissor2D
+) bool {
+    if alpha <= 0 { << false }
+    q := GfxQuad2D{
+        x: x, y: y, w: w, h: h,
+        u0: 0.0, v0: 0.0, u1: 1.0, v1: 1.0,
+        radius: 0.0, border_w: 0.0,
+        rgb: rgb, alpha: alpha,
+        border_rgb: 0, border_alpha: 0
+    }
+    << gfx_batcher2d_submit_quad(b, GFX_PIPE_SOLID, 0, blend_mode, sc, q)
+}
+
+pub fn gfx_batcher2d_push_rrect(
+    b $&GfxBatcher2D,
+    x f64,
+    y f64,
+    w f64,
+    h f64,
+    radius f64,
+    border_w f64,
+    rgb int,
+    alpha int,
+    border_rgb int,
+    border_alpha int,
+    blend_mode int,
+    sc GfxScissor2D
+) bool {
+    if alpha <= 0 && border_alpha <= 0 { << false }
+    pipe := hcore.aq_sel_i(radius <= 0.0 && border_w <= 0.0, GFX_PIPE_SOLID, GFX_PIPE_SDF_RRECT)
+    q := GfxQuad2D{
+        x: x, y: y, w: w, h: h,
+        u0: 0.0, v0: 0.0, u1: 1.0, v1: 1.0,
+        radius: radius, border_w: border_w,
+        rgb: rgb, alpha: alpha,
+        border_rgb: border_rgb, border_alpha: border_alpha
+    }
+    << gfx_batcher2d_submit_quad(b, pipe, 0, blend_mode, sc, q)
+}
+
+pub fn gfx_batcher2d_push_texture(
+    b $&GfxBatcher2D,
+    tex_id int,
+    x f64,
+    y f64,
+    w f64,
+    h f64,
+    radius f64,
+    alpha int,
+    blend_mode int,
+    sc GfxScissor2D
+) bool {
+    if alpha <= 0 || tex_id < 0 { << false }
+    q := GfxQuad2D{
+        x: x, y: y, w: w, h: h,
+        u0: 0.0, v0: 0.0, u1: 1.0, v1: 1.0,
+        radius: radius, border_w: 0.0,
+        rgb: 0xFFFFFF, alpha: alpha,
+        border_rgb: 0, border_alpha: 0
+    }
+    << gfx_batcher2d_submit_quad(b, GFX_PIPE_TEXTURE, tex_id, blend_mode, sc, q)
+}
+
+pub fn gfx_batcher2d_push_text_run(
+    b $&GfxBatcher2D,
+    atlas_id int,
+    x f64,
+    y f64,
+    w f64,
+    h f64,
+    rgb int,
+    alpha int,
+    sc GfxScissor2D
+) bool {
+    if alpha <= 0 { << false }
+    q := GfxQuad2D{
+        x: x, y: y, w: w, h: h,
+        u0: 0.0, v0: 0.0, u1: 1.0, v1: 1.0,
+        radius: 0.0, border_w: 0.0,
+        rgb: rgb, alpha: alpha,
+        border_rgb: 0, border_alpha: 0
+    }
+    << gfx_batcher2d_submit_quad(b, GFX_PIPE_TEXT, atlas_id, AQ_BLEND_NORMAL, sc, q)
+}
+
+pub fn gfx_batcher2d_draw_calls(b &GfxBatcher2D) int {
+    << b.batches.len
+}
+
+pub fn gfx_batcher2d_prim_count(b &GfxBatcher2D) int {
+    << b.quads.len
+}
+
+pub fn gfx_batcher2d_replay_shapes(base *raw u32, b &GfxBatcher2D) int {
+    $drawn := 0
+    for bi in 0:b.batches.len {
+        bt := &b.batches[bi]
+        sc := bt.scissor
+        end_p := bt.first_prim + bt.prim_count
+        if bt.pipeline == GFX_PIPE_SOLID || bt.pipeline == GFX_PIPE_SDF_RRECT {
+            for qi in bt.first_prim:end_p {
+                if qi >= b.quads.len { <- }
+                q := &b.quads[qi]
+                if q.alpha > 0 {
+                    aq_fill_rrect_clipped(base, q.x, q.y, q.w, q.h, q.radius, q.rgb, q.alpha, sc.x0, sc.y0, sc.x1, sc.y1)
+                }
+                if q.border_w > 0.0 && q.border_alpha > 0 {
+                    aq_stroke_rrect_clipped(base, q.x, q.y, q.w, q.h, q.radius, q.border_w, q.border_rgb, q.border_alpha, sc.x0, sc.y0, sc.x1, sc.y1)
+                }
+                drawn += 1
+            }
+        }
+    }
+    << drawn
+}

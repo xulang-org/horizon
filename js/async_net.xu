@@ -144,15 +144,18 @@ fn js_async_http_worker(
     cookie_hdr string,
     page_url string,
     enforce_cors bool,
+    block_private_net bool,
+    allow_file_urls bool,
     ev_ch chan string
 ) {
     $st := 0
     $resp_hdrs := ""
     $new_cks := []string{}
     $net_logs := []hcore.AqNetLogEntry{}
-    body := hnet.br_js_http_request_ex_opt(
+    body := hnet.br_js_http_request_ex_sandbox(
         method, &req_url, &req_body, &req_hdrs, &cookie_hdr, &page_url,
-        enforce_cors, $&new_cks, $&net_logs, $&resp_hdrs, $&st, false
+        enforce_cors, $&new_cks, $&net_logs, $&resp_hdrs, $&st, false,
+        block_private_net, allow_file_urls
     )
     pkt := js_an_pack_http_resp(st, &resp_hdrs, &body, &new_cks, &net_logs)
     select {
@@ -219,11 +222,17 @@ pub fn js_async_net_start_fetch(
         js_promise_settle(vm, p, true, reason)
         << p
     }
-    if req_url.len == 0 || !hcore.br_is_allowed_target_url(&vm.url, &req_url) {
-        hdrs_o := js_make_headers_from_raw(vm, &"")
-        resp := js_make_response_obj(vm, "", 403, js_http_status_text(403), req_url, hdrs_o, "")
-        js_promise_settle(vm, p, false, jv_obj(resp))
-        << p
+    if req_url.len == 0 || !hcore.br_is_allowed_target_url_sandbox(&vm.url, &req_url, vm.block_private_net, vm.allow_file_urls) {
+        if (vm.block_private_net || !vm.allow_file_urls) && js_an_match_route(vm, &req_url) == "__NONE__" {
+            js_promise_settle(vm, p, true, js_make_error(vm, "TypeError", "Refused to fetch '" + req_url + "': blocked by WebView sandbox policy."))
+            << p
+        }
+        if js_an_match_route(vm, &req_url) == "__NONE__" {
+            hdrs_o := js_make_headers_from_raw(vm, &"")
+            resp := js_make_response_obj(vm, "", 403, js_http_status_text(403), req_url, hdrs_o, "")
+            js_promise_settle(vm, p, false, jv_obj(resp))
+            << p
+        }
     }
     rbody := js_an_match_route(vm, &req_url)
     if rbody != "__NONE__" {
@@ -255,7 +264,7 @@ pub fn js_async_net_start_fetch(
         aborted: false,
         ev_ch: ch
     })
-    xu js_async_http_worker(method + "", req_url + "", req_body + "", req_hdrs + "", cur_ck, cur_pu, true, ch)
+    xu js_async_http_worker(method + "", req_url + "", req_body + "", req_hdrs + "", cur_ck, cur_pu, true, vm.block_private_net, vm.allow_file_urls, ch)
     << p
 }
 
@@ -374,11 +383,14 @@ pub fn js_async_net_start_xhr(
 
     eff_b := hdom.js_dom_extract_base_href(&vm.dom, &vm.url)
     res_xu := hcore.br_resolve_url(&eff_b, &raw_tr)
-    if res_xu.len == 0 || !hcore.br_is_allowed_target_url(&vm.url, &res_xu) {
-        eh := ""
-        eb := ""
-        js_xhr_finalize_response(vm, xhr_oid, 403, &eh, &eb, &empty_cks)
-        <<
+    if res_xu.len == 0 || !hcore.br_is_allowed_target_url_sandbox(&vm.url, &res_xu, vm.block_private_net, vm.allow_file_urls) {
+        if js_an_match_route(vm, &res_xu) == "__NONE__" {
+            eh := ""
+            eb := ""
+            err_st := hcore.aq_sel_i(vm.block_private_net || !vm.allow_file_urls, 0, 403)
+            js_xhr_finalize_response(vm, xhr_oid, err_st, &eh, &eb, &empty_cks)
+            <<
+        }
     }
     if !js_vm_csp_allows_url(vm, "connect-src", &res_xu) {
         eh := ""
@@ -400,7 +412,7 @@ pub fn js_async_net_start_xhr(
         $x_st := 0
         $x_rh := ""
         $new_cks := []string{}
-        $resp_txt := hnet.br_js_http_request_ex(method, &res_xu, &req_body, &req_hdrs, &cur_ck, &cur_pu, true, $&new_cks, $&vm.pending_net_logs, $&x_rh, $&x_st)
+        $resp_txt := hnet.br_js_http_request_ex_sandbox(method, &res_xu, &req_body, &req_hdrs, &cur_ck, &cur_pu, true, $&new_cks, $&vm.pending_net_logs, $&x_rh, $&x_st, false, vm.block_private_net, vm.allow_file_urls)
         if x_st > 0 && with_creds && !hcore.br_same_origin(&vm.url, &res_xu) && !hcore.br_is_privileged_url(&vm.url) {
             $has_acao := false
             acao := strings.trim_space(&hnet.br_http_hdr_lookup(&x_rh, &"access-control-allow-origin", $&has_acao))
@@ -434,7 +446,7 @@ pub fn js_async_net_start_xhr(
         aborted: false,
         ev_ch: ch
     })
-    xu js_async_http_worker(method + "", res_xu + "", req_body + "", req_hdrs + "", cur_ck, cur_pu, true, ch)
+    xu js_async_http_worker(method + "", res_xu + "", req_body + "", req_hdrs + "", cur_ck, cur_pu, true, vm.block_private_net, vm.allow_file_urls, ch)
 }
 
 pub fn js_async_net_abort_signal(vm $&JsVm, signal_oid int, reason JsVal) {
@@ -1161,7 +1173,7 @@ pub fn js_es_open(vm $&JsVm, raw_url string, with_creds bool) int {
     js_obj_set(vm, es, "removeEventListener", jv_native("et.remove", es))
     js_obj_set(vm, es, "dispatchEvent", jv_native("et.dispatch", es))
 
-    if res_u.len == 0 || !hcore.br_is_allowed_target_url(&vm.url, &res_u) || !js_vm_csp_allows_url(vm, "connect-src", &res_u) {
+    if res_u.len == 0 || !hcore.br_is_allowed_target_url_sandbox(&vm.url, &res_u, vm.block_private_net, vm.allow_file_urls) || !js_vm_csp_allows_url(vm, "connect-src", &res_u) {
         js_obj_set(vm, es, "readyState", jv_num(2.0))
         js_obj_set(vm, es, "close", jv_native("es.close", -1))
         << es

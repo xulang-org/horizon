@@ -18,14 +18,7 @@ pub fn js_vm_bare() JsVm {
         asts: []JsAst{}, objs: []JsObj{}, arrs: []JsArr{}, funcs: []JsFunc{}, envs: []JsEnv{},
         env_free: []int{}, env_free_len: 0,
         global_env: 0, window_obj: -1, doc_obj: -1,
-        dom: hdom.JsDomDoc{
-            nodes: []hdom.JsDomNode{},
-            doc_id: -1, html_id: -1, head_id: -1, body_id: -1,
-            dirty: false, vm_id: 0, scripts: []hdom.JsScriptItem{},
-            hover_nid: -1, active_nid: -1, focus_nid: -1,
-            has_media_tags: false, url_hash: "",
-            style_nids: []int{}, style_ver: 0
-        },
+        dom: hdom.js_dom_bare(),
         url: "", page_dark: false,
         console_logs: []string{}, ls_keys: []string{}, ls_vals: []string{},
         ss_keys: []string{}, ss_vals: []string{}, hist_len: 0, hist_obj: -1,
@@ -200,7 +193,13 @@ pub fn js_vm_bare() JsVm {
         bc_exec_cnt: 0,
         bc_ic_hits: 0,
         bc_ic_misses: 0,
-        bc_enabled: true
+        bc_enabled: true,
+        block_private_net: false,
+        allow_file_urls: true,
+        host_msg_channels: []string{},
+        host_msg_payloads: []string{},
+        bridge_batch_commits: 0,
+        bridge_batched_ops: 0
     }
 }
 
@@ -232,11 +231,15 @@ pub fn js_vm_new(url string, html &string, page_dark bool) JsVm {
 }
 
 pub fn js_vm_new_ex(url string, html &string, page_dark bool, is_private bool) JsVm {
+    << js_vm_new_ex_quota(url, html, page_dark, is_private, 32768, 256)
+}
+
+pub fn js_vm_new_ex_quota(url string, html &string, page_dark bool, is_private bool, max_dom_nodes int, max_tree_depth int) JsVm {
     $vm := JsVm{
         asts: []JsAst{}, objs: []JsObj{}, arrs: []JsArr{}, funcs: []JsFunc{}, envs: []JsEnv{},
         env_free: []int{}, env_free_len: 0,
         global_env: 0, window_obj: -1, doc_obj: -1,
-        dom: hdom.js_dom_parse_html(html),
+        dom: hdom.js_dom_parse_html_quota(html, max_dom_nodes, max_tree_depth, 256, 16777216),
         url: url + "", page_dark: page_dark,
         console_logs: []string{}, ls_keys: []string{}, ls_vals: []string{},
         ss_keys: []string{}, ss_vals: []string{}, hist_len: 1, hist_obj: -1,
@@ -415,7 +418,13 @@ pub fn js_vm_new_ex(url string, html &string, page_dark bool, is_private bool) J
         bc_exec_cnt: 0,
         bc_ic_hits: 0,
         bc_ic_misses: 0,
-        bc_enabled: true
+        bc_enabled: true,
+        block_private_net: false,
+        allow_file_urls: true,
+        host_msg_channels: []string{},
+        host_msg_payloads: []string{},
+        bridge_batch_commits: 0,
+        bridge_batched_ops: 0
     }
     vm.perf_entries.push(JsPerfEntry{
         name: url + "", entry_type: "navigation", start_time: 0.0, duration: 0.0, detail: jv_null()
@@ -894,6 +903,8 @@ pub fn js_vm_new_ex(url string, html &string, page_dark bool, is_private bool) J
     js_bind_global($&vm, win, genv, "matchMedia", jv_native("matchMedia", 0))
     js_bind_global($&vm, win, genv, "getComputedStyle", jv_native("getComputedStyle", 0))
     js_bind_global($&vm, win, genv, "getSelection", jv_native("getSelection", 0))
+    js_bind_global($&vm, win, genv, "__horizon_host_post", jv_native("__horizon_host_post", 0))
+    js_bind_global($&vm, win, genv, "__horizon_apply_batch", jv_native("__horizon_apply_batch", 0))
     js_et_init($&vm, win)
     js_bind_global($&vm, win, genv, "addEventListener", jv_native("win.addEventListener", 0))
     js_bind_global($&vm, win, genv, "removeEventListener", jv_native("win.removeEventListener", 0))
@@ -1782,7 +1793,13 @@ pub fn js_vm_clone(src &JsVm) JsVm {
         bc_exec_cnt: 0,
         bc_ic_hits: 0,
         bc_ic_misses: 0,
-        bc_enabled: src.bc_enabled
+        bc_enabled: src.bc_enabled,
+        block_private_net: src.block_private_net,
+        allow_file_urls: src.allow_file_urls,
+        host_msg_channels: []string{},
+        host_msg_payloads: []string{},
+        bridge_batch_commits: src.bridge_batch_commits,
+        bridge_batched_ops: src.bridge_batched_ops
     }
 }
 
@@ -4953,7 +4970,8 @@ fn js_get_prop_recv_impl(vm $&JsVm, obj JsVal, key &string, receiver JsVal) JsVa
            *key == "createEvent" || *key == "splitText" || *key == "deleteData" || *key == "insertData" || *key == "replaceData" || *key == "appendData" ||
            *key == "createTHead" || *key == "deleteTHead" || *key == "createTFoot" || *key == "deleteTFoot" || *key == "createCaption" || *key == "deleteCaption" ||
            *key == "insertRow" || *key == "deleteRow" || *key == "insertCell" || *key == "deleteCell" || *key == "add" || *key == "submit" || *key == "requestSubmit" ||
-           *key == "attachInternals" || *key == "moveBefore" || *key == "setHTMLUnsafe" || *key == "getHTML" || *key == "startViewTransition" {
+           *key == "attachInternals" || *key == "moveBefore" || *key == "setHTMLUnsafe" || *key == "getHTML" || *key == "startViewTransition" ||
+           *key == "batchMutations" || *key == "applyBatch" {
             << jv_native("dom." + *key, nid)
         }
         ce_eoid := js_dom_find_exp(vm, nid)
@@ -5743,14 +5761,9 @@ pub fn js_vm_release(vm $&JsVm) {
     vm.bc_sp = 0
     vm.env_free = []int{}
     vm.env_free_len = 0
-    vm.dom = hdom.JsDomDoc{
-        nodes: []hdom.JsDomNode{},
-        doc_id: -1, html_id: -1, head_id: -1, body_id: -1,
-        dirty: false, vm_id: 0, scripts: []hdom.JsScriptItem{},
-        hover_nid: -1, active_nid: -1, focus_nid: -1,
-        has_media_tags: false, url_hash: "",
-        style_nids: []int{}, style_ver: 0
-    }
+    vm.dom = hdom.js_dom_bare()
+    vm.host_msg_channels = []string{}
+    vm.host_msg_payloads = []string{}
     vm.url = ""
     vm.last_err = ""
     vm.pending_nav = ""

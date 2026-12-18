@@ -34,6 +34,9 @@ const XU_SYS_BOOTSTRAP_RECV = 0x0300007Fu64
 const XU_SYS_BOOTSTRAP_SEND = 0x03000080u64
 const XU_SYS_RING_CREATE    = 0x03000090u64
 const XU_SYS_RING_ENTER     = 0x03000091u64
+const XU_SYS_DISP_CTL       = 0x030000C7u64
+
+const DISP_CTL_QUERY        = u64(3)
 
 const XURING_MAGIC          = 0x474E495255583031u64
 const XURING_SQ_OFF         = 64
@@ -89,6 +92,19 @@ struct XuosCqe {
     user_data u64
     res i64
     aux u64
+}
+
+@repr("C")
+struct XuosDispInfo {
+    master_pid u32
+    master_ht u32
+    width u32
+    height u32
+    pitch u32
+    backend u32
+    presents u64
+    dirty_rows u64
+    scanout_hash u64
 }
 
 static $g_ring_h u64 = u64(0)
@@ -244,18 +260,42 @@ fn xuos_raw_tcp_handle() int {
     }
 }
 
+fn xuos_fb_query_size(out_w $&int, out_h $&int) bool {
+    $dinfo := XuosDispInfo{
+        master_pid: u32(0), master_ht: u32(0), width: u32(0), height: u32(0),
+        pitch: u32(0), backend: u32(0), presents: u64(0), dirty_rows: u64(0), scanout_hash: u64(0)
+    }
+    unsafe {
+        rc := arch.syscall2(XU_SYS_DISP_CTL, DISP_CTL_QUERY, (($&dinfo) as *raw XuosDispInfo) as u64)
+        if rc == u64(0) && dinfo.width >= u32(320) && dinfo.width <= u32(4096) &&
+           dinfo.height >= u32(200) && dinfo.height <= u32(4096) {
+            *out_w = int(dinfo.width)
+            *out_h = int(dinfo.height)
+            << true
+        }
+    }
+    << false
+}
+
 fn xuos_ring_fb_map() u64 {
     _ := xuos_ensure_ring()
-    unsafe {
-        fh := arch.syscall1(XU_SYS_FB_VMO_CREATE, u64(0))
-        if fh > u64(0) && fh < 0xFFFFFFFFFFFF0000u64 {
-            packed := u64(1000) | ((RIGHT_READ | RIGHT_WRITE | RIGHT_MAP) << u64(32))
-            va := arch.syscall3(XU_SYS_VMAR_MAP_RANGE, fh, u64(0), packed)
-            if va != u64(0) && va < 0xFFFFFFFFFFFFF000u64 {
-                g_fb_vmo_h = fh
-                << va
+    $fw := 1280
+    $fh := 800
+    _ := xuos_fb_query_size($&fw, $&fh)
+    $pages := ((fw * fh * 4) + 4095) / 4096
+    if pages < 1 { pages = 1 }
+    if pages <= VMO_MAX_PAGES {
+        unsafe {
+            fh_vmo := arch.syscall1(XU_SYS_FB_VMO_CREATE, u64(0))
+            if fh_vmo > u64(0) && fh_vmo < 0xFFFFFFFFFFFF0000u64 {
+                packed := u64(pages) | ((RIGHT_READ | RIGHT_WRITE | RIGHT_MAP) << u64(32))
+                va := arch.syscall3(XU_SYS_VMAR_MAP_RANGE, fh_vmo, u64(0), packed)
+                if va != u64(0) && va < 0xFFFFFFFFFFFFF000u64 {
+                    g_fb_vmo_h = fh_vmo
+                    << va
+                }
+                _ := arch.syscall1(XU_SYS_HANDLE_CLOSE, fh_vmo)
             }
-            _ := arch.syscall1(XU_SYS_HANDLE_CLOSE, fh)
         }
     }
     << xuos_raw_fb_map()
