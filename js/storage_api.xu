@@ -1,0 +1,1946 @@
+@"github.com/xulang-org/horizon/js"
+
+hcore #"github.com/xulang-org/horizon/core"
+hnet #"github.com/xulang-org/horizon/net"
+#strings
+#time
+
+fn js_m22_make_dom_err(vm $&JsVm, name string, msg string) int {
+    oid := js_new_obj(vm, vm.err_proto_obj)
+    js_obj_set(vm, oid, "__ctor", jv_str("DOMException"))
+    js_obj_set(vm, oid, "__err_data", jv_bool(true))
+    js_obj_set(vm, oid, "name", jv_str(name + ""))
+    js_obj_set(vm, oid, "message", jv_str(msg + ""))
+    js_obj_set(vm, oid, "stack", jv_str(name + ": " + msg))
+    << oid
+}
+
+fn js_m22_make_dom_string_list(vm $&JsVm, items &[]string) int {
+    oid := js_new_obj(vm, -1)
+    arr_id := js_new_arr(vm, []JsVal{})
+    for i in 0:items.len {
+        s := items[i] + ""
+        js_obj_set(vm, oid, str(i), jv_str(s + ""))
+        vm.arrs[arr_id].items.push(jv_str(s + ""))
+    }
+    js_obj_set(vm, oid, "length", jv_num(f64(items.len)))
+    js_obj_set(vm, oid, "__list_arr", jv_arr(arr_id))
+    js_obj_set(vm, oid, "contains", jv_native("dsl.contains", arr_id))
+    js_obj_set(vm, oid, "item", jv_native("dsl.item", arr_id))
+    << oid
+}
+
+fn js_m22_emit_ev_on_obj(vm $&JsVm, oid int, ev_name &string, ev_oid int) {
+    if oid < 0 || oid >= vm.objs.len { << }
+    prop_k := "on" + *ev_name
+    fn_on := js_obj_get(vm, oid, &prop_k)
+    if js_is_callable_vm(vm, &fn_on) {
+        _ := js_call_val(vm, jv_clone(&fn_on), jv_obj(oid), &[jv_obj(ev_oid)])
+        if vm.sig == JS_SIG_THROW {
+            vm.last_err = js_to_str(vm, &vm.sig_val)
+            vm.sig = JS_SIG_NONE
+            vm.sig_val = jv_undef()
+        }
+    }
+    evk := "__ev_" + *ev_name
+    lv := js_obj_get(vm, oid, &evk)
+    if lv.kind == JS_ARR && lv.id >= 0 && lv.id < vm.arrs.len {
+        laid := lv.id
+        $cbs := []JsVal{}
+        for i in 0:vm.arrs[laid].items.len {
+            cbs.push(jv_clone(&vm.arrs[laid].items[i]))
+        }
+        for i in 0:cbs.len {
+            _ := js_call_val(vm, jv_clone(&cbs[i]), jv_obj(oid), &[jv_obj(ev_oid)])
+            if vm.sig == JS_SIG_THROW {
+                vm.last_err = js_to_str(vm, &vm.sig_val)
+                vm.sig = JS_SIG_NONE
+                vm.sig_val = jv_undef()
+            }
+        }
+    }
+}
+
+fn js_m22_add_ev_listener(vm $&JsVm, oid int, ev_name &string, cb &JsVal) {
+    if oid < 0 || oid >= vm.objs.len || !js_is_callable_vm(vm, cb) { << }
+    k := "__ev_" + *ev_name
+    lv := js_obj_get(vm, oid, &k)
+    if lv.kind == JS_ARR && lv.id >= 0 && lv.id < vm.arrs.len {
+        laid := lv.id
+        for i in 0:vm.arrs[laid].items.len {
+            if js_same_listener(&vm.arrs[laid].items[i], cb) { << }
+        }
+        vm.arrs[laid].items.push(jv_clone(cb))
+        <<
+    }
+    aid := js_new_arr(vm, [jv_clone(cb)])
+    js_obj_set(vm, oid, k, jv_arr(aid))
+}
+
+fn js_m22_remove_ev_listener(vm $&JsVm, oid int, ev_name &string, cb &JsVal) {
+    if oid < 0 || oid >= vm.objs.len { << }
+    k := "__ev_" + *ev_name
+    lv := js_obj_get(vm, oid, &k)
+    if lv.kind != JS_ARR || lv.id < 0 || lv.id >= vm.arrs.len { << }
+    laid := lv.id
+    $kept := []JsVal{}
+    for i in 0:vm.arrs[laid].items.len {
+        if !js_same_listener(&vm.arrs[laid].items[i], cb) {
+            kept.push(jv_clone(&vm.arrs[laid].items[i]))
+        }
+    }
+    vm.arrs[laid].items = kept
+}
+
+// === Track A: Real CacheStorage & Cache API ===
+
+fn js_cache_entry_clone(e &JsCacheEntry) JsCacheEntry {
+    $hks := []string{}
+    for i in 0:e.hdr_keys.len { hks.push(e.hdr_keys[i] + "") }
+    $hvs := []string{}
+    for i in 0:e.hdr_vals.len { hvs.push(e.hdr_vals[i] + "") }
+    << JsCacheEntry{
+        url: e.url + "", status: e.status, status_text: e.status_text + "",
+        hdr_keys: hks, hdr_vals: hvs, body: e.body + ""
+    }
+}
+
+fn js_cache_bucket_clone(b &JsCacheBucket) JsCacheBucket {
+    $es := []JsCacheEntry{}
+    for i in 0:b.entries.len { es.push(js_cache_entry_clone(&b.entries[i])) }
+    << JsCacheBucket{name: b.name + "", entries: es}
+}
+
+fn js_idb_store_clone(s &JsIdbStore) JsIdbStore {
+    $ks := []string{}
+    for i in 0:s.keys.len { ks.push(s.keys[i] + "") }
+    $vs := []string{}
+    for i in 0:s.vals.len { vs.push(s.vals[i] + "") }
+    $ixs := []JsIdbIndex{}
+    for i in 0:s.indexes.len {
+        ix := &s.indexes[i]
+        ixs.push(JsIdbIndex{name: ix.name + "", key_path: ix.key_path + "", unique: ix.unique})
+    }
+    << JsIdbStore{
+        name: s.name + "", key_path: s.key_path + "", auto_inc: s.auto_inc, next_key: s.next_key,
+        keys: ks, vals: vs, indexes: ixs
+    }
+}
+
+fn js_idb_db_clone(d &JsIdbDb) JsIdbDb {
+    $sts := []JsIdbStore{}
+    for i in 0:d.stores.len { sts.push(js_idb_store_clone(&d.stores[i])) }
+    << JsIdbDb{name: d.name + "", version: d.version, stores: sts}
+}
+
+fn js_perf_entry_clone(p &JsPerfEntry) JsPerfEntry {
+    << JsPerfEntry{
+        name: p.name + "", entry_type: p.entry_type + "",
+        start_time: p.start_time, duration: p.duration, detail: jv_clone(&p.detail)
+    }
+}
+
+fn js_cache_caps_buckets() int { << hcore.aq_sel_i(xu_target_os() == 6, 8, 32) }
+fn js_cache_caps_entries() int { << hcore.aq_sel_i(xu_target_os() == 6, 32, 256) }
+
+fn js_cache_find_bucket(vm &JsVm, name &string) int {
+    for i in 0:vm.cache_buckets.len {
+        if vm.cache_buckets[i].name == *name { << i }
+    }
+    << -1
+}
+
+fn js_m22_resolve_sub_url(base_u &string, raw &string) string {
+    t := strings.trim_space(raw)
+    if t.len == 0 { << "" }
+    low := hcore.br_to_lower_ascii(&t)
+    if hcore.aq_starts_with(&low, "data:") || hcore.aq_starts_with(&low, "blob:") {
+        << t
+    }
+    << hcore.br_resolve_url(base_u, &t)
+}
+
+fn js_cache_extract_req_info(vm $&JsVm, v &JsVal, out_url $&string, out_method $&string) bool {
+    *out_method = "GET"
+    if v.kind == JS_STR {
+        *out_url = js_m22_resolve_sub_url(&vm.url, &v.s)
+        << out_url.len > 0
+    }
+    if v.kind == JS_OBJ && v.id >= 0 && v.id < vm.objs.len {
+        if js_obj_get(vm, v.id, &"__ctor").s == "Request" {
+            u := js_obj_get(vm, v.id, &"url").s + ""
+            m := js_obj_get(vm, v.id, &"method").s + ""
+            *out_url = js_m22_resolve_sub_url(&vm.url, &u)
+            if m.len > 0 { *out_method = strings.to_upper(&m) }
+            << out_url.len > 0
+        }
+        if js_obj_get(vm, v.id, &"__ctor").s == "URL" {
+            u := js_obj_get(vm, v.id, &"href").s + ""
+            *out_url = js_m22_resolve_sub_url(&vm.url, &u)
+            << out_url.len > 0
+        }
+    }
+    s := js_to_str(vm, v)
+    *out_url = js_m22_resolve_sub_url(&vm.url, &s)
+    << out_url.len > 0
+}
+
+fn js_cache_strip_search(u &string) string {
+    q := hcore.br_index_of(u, "?", 0)
+    if q >= 0 { << (*u)[0:q] }
+    << *u + ""
+}
+
+fn js_cache_url_matches(stored &string, query &string, ignore_search bool) bool {
+    if !ignore_search { << *stored == *query }
+    << js_cache_strip_search(stored) == js_cache_strip_search(query)
+}
+
+fn js_cache_entry_to_response(vm $&JsVm, ce &JsCacheEntry) JsVal {
+    ho := js_headers_init_empty(vm)
+    $raw_lines := ""
+    for hi in 0:hcore.aq_min_i(ce.hdr_keys.len, ce.hdr_vals.len) {
+        js_headers_append(vm, ho, ce.hdr_keys[hi] + "", ce.hdr_vals[hi] + "")
+        raw_lines = raw_lines + ce.hdr_keys[hi] + ": " + ce.hdr_vals[hi] + "\n"
+    }
+    if raw_lines.len > 0 { js_obj_set(vm, ho, "__raw", jv_str(raw_lines)) }
+    ro := js_make_response_obj(vm, ce.body + "", ce.status, ce.status_text + "", ce.url + "", ho, "")
+    << jv_obj(ro)
+}
+
+fn js_cache_make_request_obj(vm $&JsVm, url &string) JsVal {
+    ho := js_headers_init_empty(vm)
+    req := js_new_obj(vm, -1)
+    js_obj_set(vm, req, "__ctor", jv_str("Request"))
+    js_obj_set(vm, req, "url", jv_str(*url + ""))
+    js_obj_set(vm, req, "method", jv_str("GET"))
+    js_obj_set(vm, req, "headers", jv_obj(ho))
+    js_obj_set(vm, req, "bodyUsed", jv_bool(false))
+    js_obj_set(vm, req, "__body", jv_str(""))
+    js_obj_set(vm, req, "text", jv_native("fetch.text", req))
+    js_obj_set(vm, req, "json", jv_native("fetch.json", req))
+    js_obj_set(vm, req, "arrayBuffer", jv_native("fetch.arrayBuffer", req))
+    js_obj_set(vm, req, "blob", jv_native("fetch.blob", req))
+    js_obj_set(vm, req, "clone", jv_native("fetch.clone", req))
+    << jv_obj(req)
+}
+
+fn js_cache_make_bucket_obj(vm $&JsVm, name &string) JsVal {
+    co := js_new_obj(vm, -1)
+    js_obj_set(vm, co, "__ctor", jv_str("Cache"))
+    js_obj_set(vm, co, "__cname", jv_str(*name + ""))
+    js_obj_set(vm, co, "put", jv_native("cache.put", co))
+    js_obj_set(vm, co, "match", jv_native("cache.match", co))
+    js_obj_set(vm, co, "matchAll", jv_native("cache.matchAll", co))
+    js_obj_set(vm, co, "add", jv_native("cache.add", co))
+    js_obj_set(vm, co, "addAll", jv_native("cache.addAll", co))
+    js_obj_set(vm, co, "delete", jv_native("cache.delete", co))
+    js_obj_set(vm, co, "keys", jv_native("cache.keys", co))
+    << jv_obj(co)
+}
+
+fn js_cache_store_response_obj(vm $&JsVm, bidx int, url &string, resp_oid int) {
+    status := int(js_obj_get(vm, resp_oid, &"status").n)
+    st_txt := js_obj_get(vm, resp_oid, &"statusText").s + ""
+    body := js_obj_get(vm, resp_oid, &"__body").s + ""
+    $hks := []string{}
+    $hvs := []string{}
+    hv := js_obj_get(vm, resp_oid, &"headers")
+    if hv.kind == JS_OBJ && hv.id >= 0 && hv.id < vm.objs.len {
+        ks := js_obj_get(vm, hv.id, &"__keys")
+        vs := js_obj_get(vm, hv.id, &"__vals")
+        if ks.kind == JS_ARR && vs.kind == JS_ARR {
+            ka := ks.id
+            va := vs.id
+            for i in 0:hcore.aq_min_i(vm.arrs[ka].items.len, vm.arrs[va].items.len) {
+                hks.push(vm.arrs[ka].items[i].s + "")
+                hvs.push(vm.arrs[va].items[i].s + "")
+            }
+        }
+    }
+    entry := JsCacheEntry{
+        url: *url + "", status: status, status_text: st_txt,
+        hdr_keys: hks, hdr_vals: hvs, body: body
+    }
+    for i in 0:vm.cache_buckets[bidx].entries.len {
+        if vm.cache_buckets[bidx].entries[i].url == *url {
+            vm.cache_buckets[bidx].entries[i] = entry
+            <<
+        }
+    }
+    if vm.cache_buckets[bidx].entries.len >= js_cache_caps_entries() {
+        $trimmed := []JsCacheEntry{}
+        for i in 1:vm.cache_buckets[bidx].entries.len {
+            trimmed.push(js_cache_entry_clone(&vm.cache_buckets[bidx].entries[i]))
+        }
+        vm.cache_buckets[bidx].entries = trimmed
+    }
+    vm.cache_buckets[bidx].entries.push(entry)
+}
+
+fn js_cache_fetch_one(vm $&JsVm, bidx int, req_val &JsVal, err_msg $&string) bool {
+    $rurl := ""
+    $rmeth := "GET"
+    if !js_cache_extract_req_info(vm, req_val, $&rurl, $&rmeth) {
+        *err_msg = "Cache.add: invalid request URL"
+        << false
+    }
+    if rmeth != "GET" {
+        *err_msg = "Cache.add: only GET requests can be cached"
+        << false
+    }
+    $body := ""
+    $status := 0
+    $hdrs_raw := ""
+    low := hcore.br_to_lower_ascii(&rurl)
+    if hcore.aq_starts_with(&low, "data:") {
+        body = hnet.br_decode_data_uri_asset(&rurl)
+        status = 200
+    } else if hcore.aq_starts_with(&low, "blob:") {
+        for bi in 0:vm.blobs.len {
+            if "blob:" + vm.url + "#" + str(bi) == rurl || hcore.aq_ends_with(&rurl, "#" + str(bi)) {
+                body = vm.blobs[bi] + ""
+                status = 200
+                <-
+            }
+        }
+    } else {
+        for ri in 0:vm.mod_route_urls.len {
+            if vm.mod_route_urls[ri] == rurl {
+                body = vm.mod_route_bodies[ri] + ""
+                status = 200
+                <-
+            }
+        }
+        if status == 0 && (hcore.aq_starts_with(&low, "http://") || hcore.aq_starts_with(&low, "https://")) {
+            if !hcore.br_is_allowed_target_url(&vm.url, &rurl) || !js_vm_csp_allows_url(vm, "connect-src", &rurl) {
+                *err_msg = "Cache.add: blocked by origin or CSP policy"
+                << false
+            }
+            $ferr := ""
+            body = hnet.br_fetch_binary_asset_for(&vm.url, &rurl, $&status, $&ferr)
+            if status < 200 || status >= 300 {
+                *err_msg = hcore.aq_sel_s(ferr.len > 0, ferr, "Cache.add: network response status " + str(status))
+                << false
+            }
+        }
+    }
+    if status < 200 || status >= 300 {
+        *err_msg = "Cache.add: failed to fetch " + rurl
+        << false
+    }
+    ho := js_make_headers_from_raw(vm, &hdrs_raw)
+    ro := js_make_response_obj(vm, body, status, "OK", rurl + "", ho, "")
+    js_cache_store_response_obj(vm, bidx, &rurl, ro)
+    << true
+}
+
+fn js_cache_dispatch(vm $&JsVm, nm &string, aux int, args &[]JsVal) JsVal {
+    if *nm == "caches.open" {
+        pid := js_make_promise(vm)
+        cname := js_arg_str(vm, args, 0, "default")
+        idx := js_cache_find_bucket(vm, &cname)
+        if idx < 0 {
+            if vm.cache_buckets.len >= js_cache_caps_buckets() {
+                js_promise_settle(vm, pid, true, js_make_error(vm, "QuotaExceededError", "CacheStorage limit reached"))
+                << jv_obj(pid)
+            }
+            vm.cache_buckets.push(JsCacheBucket{name: cname + "", entries: []JsCacheEntry{}})
+        }
+        js_promise_settle(vm, pid, false, js_cache_make_bucket_obj(vm, &cname))
+        << jv_obj(pid)
+    }
+    if *nm == "caches.has" {
+        pid := js_make_promise(vm)
+        cname := js_arg_str(vm, args, 0, "")
+        js_promise_settle(vm, pid, false, jv_bool(js_cache_find_bucket(vm, &cname) >= 0))
+        << jv_obj(pid)
+    }
+    if *nm == "caches.delete" {
+        pid := js_make_promise(vm)
+        cname := js_arg_str(vm, args, 0, "")
+        idx := js_cache_find_bucket(vm, &cname)
+        if idx < 0 {
+            js_promise_settle(vm, pid, false, jv_bool(false))
+            << jv_obj(pid)
+        }
+        $nb := []JsCacheBucket{}
+        for i in 0:vm.cache_buckets.len {
+            if i != idx { nb.push(js_cache_bucket_clone(&vm.cache_buckets[i])) }
+        }
+        vm.cache_buckets = nb
+        js_promise_settle(vm, pid, false, jv_bool(true))
+        << jv_obj(pid)
+    }
+    if *nm == "caches.keys" {
+        pid := js_make_promise(vm)
+        $ks := []JsVal{}
+        for i in 0:vm.cache_buckets.len {
+            ks.push(jv_str(vm.cache_buckets[i].name + ""))
+        }
+        js_promise_settle(vm, pid, false, jv_arr(js_new_arr(vm, ks)))
+        << jv_obj(pid)
+    }
+    if *nm == "caches.match" {
+        pid := js_make_promise(vm)
+        if args.len < 1 {
+            js_promise_settle(vm, pid, false, jv_undef())
+            << jv_obj(pid)
+        }
+        $rurl := ""
+        $rmeth := "GET"
+        _ := js_cache_extract_req_info(vm, &args[0], $&rurl, $&rmeth)
+        $ig_search := false
+        $bname := ""
+        if args.len >= 2 && args[1].kind == JS_OBJ {
+            ig_search = js_obj_get(vm, args[1].id, &"ignoreSearch").b
+            cn := js_obj_get(vm, args[1].id, &"cacheName")
+            if cn.kind == JS_STR { bname = cn.s + "" }
+        }
+        for bi in 0:vm.cache_buckets.len {
+            if bname.len > 0 && vm.cache_buckets[bi].name != bname { -> }
+            for ei in 0:vm.cache_buckets[bi].entries.len {
+                if js_cache_url_matches(&vm.cache_buckets[bi].entries[ei].url, &rurl, ig_search) {
+                    $hks := []string{}
+                    $hvs := []string{}
+                    for hi in 0:vm.cache_buckets[bi].entries[ei].hdr_keys.len {
+                        hks.push(vm.cache_buckets[bi].entries[ei].hdr_keys[hi] + "")
+                        hvs.push(vm.cache_buckets[bi].entries[ei].hdr_vals[hi] + "")
+                    }
+                    ent_cp := JsCacheEntry{
+                        url: vm.cache_buckets[bi].entries[ei].url + "",
+                        status: vm.cache_buckets[bi].entries[ei].status,
+                        status_text: vm.cache_buckets[bi].entries[ei].status_text + "",
+                        hdr_keys: hks, hdr_vals: hvs,
+                        body: vm.cache_buckets[bi].entries[ei].body + ""
+                    }
+                    resp_v := js_cache_entry_to_response(vm, &ent_cp)
+                    js_promise_settle(vm, pid, false, resp_v)
+                    << jv_obj(pid)
+                }
+            }
+        }
+        js_promise_settle(vm, pid, false, jv_undef())
+        << jv_obj(pid)
+    }
+
+    // Instance methods on Cache object (aux = Cache oid)
+    cname := hcore.aq_sel_s(aux >= 0 && aux < vm.objs.len, js_obj_get(vm, aux, &"__cname").s + "", "")
+    bidx := js_cache_find_bucket(vm, &cname)
+    pid := js_make_promise(vm)
+    if bidx < 0 {
+        js_promise_settle(vm, pid, true, js_make_error(vm, "TypeError", "Invalid Cache object"))
+        << jv_obj(pid)
+    }
+    if *nm == "cache.put" {
+        if args.len < 2 || args[1].kind != JS_OBJ || js_obj_get(vm, args[1].id, &"__ctor").s != "Response" {
+            js_promise_settle(vm, pid, true, js_make_error(vm, "TypeError", "Cache.put requires (request, Response)"))
+            << jv_obj(pid)
+        }
+        $rurl := ""
+        $rmeth := "GET"
+        if !js_cache_extract_req_info(vm, &args[0], $&rurl, $&rmeth) || rmeth != "GET" {
+            js_promise_settle(vm, pid, true, js_make_error(vm, "TypeError", "Cache.put requires a GET request with valid URL"))
+            << jv_obj(pid)
+        }
+        st := int(js_obj_get(vm, args[1].id, &"status").n)
+        if st == 206 {
+            js_promise_settle(vm, pid, true, js_make_error(vm, "TypeError", "Cache.put does not accept 206 partial responses"))
+            << jv_obj(pid)
+        }
+        js_cache_store_response_obj(vm, bidx, &rurl, args[1].id)
+        js_promise_settle(vm, pid, false, jv_undef())
+        << jv_obj(pid)
+    }
+    if *nm == "cache.add" {
+        if args.len < 1 {
+            js_promise_settle(vm, pid, true, js_make_error(vm, "TypeError", "Cache.add requires 1 argument"))
+            << jv_obj(pid)
+        }
+        $ferr := ""
+        if !js_cache_fetch_one(vm, bidx, &args[0], $&ferr) {
+            js_promise_settle(vm, pid, true, js_make_error(vm, "TypeError", ferr))
+            << jv_obj(pid)
+        }
+        js_promise_settle(vm, pid, false, jv_undef())
+        << jv_obj(pid)
+    }
+    if *nm == "cache.addAll" {
+        if args.len < 1 || args[0].kind != JS_ARR || args[0].id < 0 || args[0].id >= vm.arrs.len {
+            js_promise_settle(vm, pid, true, js_make_error(vm, "TypeError", "Cache.addAll requires an array of requests"))
+            << jv_obj(pid)
+        }
+        aid := args[0].id
+        $reqs := []JsVal{}
+        for i in 0:vm.arrs[aid].items.len { reqs.push(jv_clone(&vm.arrs[aid].items[i])) }
+        for i in 0:reqs.len {
+            $ferr := ""
+            if !js_cache_fetch_one(vm, bidx, &reqs[i], $&ferr) {
+                js_promise_settle(vm, pid, true, js_make_error(vm, "TypeError", ferr))
+                << jv_obj(pid)
+            }
+        }
+        js_promise_settle(vm, pid, false, jv_undef())
+        << jv_obj(pid)
+    }
+    if *nm == "cache.match" {
+        if args.len < 1 {
+            js_promise_settle(vm, pid, false, jv_undef())
+            << jv_obj(pid)
+        }
+        $rurl := ""
+        $rmeth := "GET"
+        _ := js_cache_extract_req_info(vm, &args[0], $&rurl, $&rmeth)
+        $ig_search := false
+        if args.len >= 2 && args[1].kind == JS_OBJ { ig_search = js_obj_get(vm, args[1].id, &"ignoreSearch").b }
+        for ei in 0:vm.cache_buckets[bidx].entries.len {
+            if js_cache_url_matches(&vm.cache_buckets[bidx].entries[ei].url, &rurl, ig_search) {
+                $hks := []string{}
+                $hvs := []string{}
+                for hi in 0:vm.cache_buckets[bidx].entries[ei].hdr_keys.len {
+                    hks.push(vm.cache_buckets[bidx].entries[ei].hdr_keys[hi] + "")
+                    hvs.push(vm.cache_buckets[bidx].entries[ei].hdr_vals[hi] + "")
+                }
+                ent_cp := JsCacheEntry{
+                    url: vm.cache_buckets[bidx].entries[ei].url + "",
+                    status: vm.cache_buckets[bidx].entries[ei].status,
+                    status_text: vm.cache_buckets[bidx].entries[ei].status_text + "",
+                    hdr_keys: hks, hdr_vals: hvs,
+                    body: vm.cache_buckets[bidx].entries[ei].body + ""
+                }
+                resp_v := js_cache_entry_to_response(vm, &ent_cp)
+                js_promise_settle(vm, pid, false, resp_v)
+                << jv_obj(pid)
+            }
+        }
+        js_promise_settle(vm, pid, false, jv_undef())
+        << jv_obj(pid)
+    }
+    if *nm == "cache.matchAll" {
+        $has_q := args.len >= 1 && args[0].kind != JS_UNDEF
+        $rurl := ""
+        $rmeth := "GET"
+        if has_q { _ := js_cache_extract_req_info(vm, &args[0], $&rurl, $&rmeth) }
+        $ig_search := false
+        if args.len >= 2 && args[1].kind == JS_OBJ { ig_search = js_obj_get(vm, args[1].id, &"ignoreSearch").b }
+        $resps := []JsVal{}
+        for ei in 0:vm.cache_buckets[bidx].entries.len {
+            if !has_q || js_cache_url_matches(&vm.cache_buckets[bidx].entries[ei].url, &rurl, ig_search) {
+                e_ref := &vm.cache_buckets[bidx].entries[ei]
+                $hks := []string{}
+                $hvs := []string{}
+                for hi in 0:e_ref.hdr_keys.len { hks.push(e_ref.hdr_keys[hi] + "") }
+                for hi in 0:e_ref.hdr_vals.len { hvs.push(e_ref.hdr_vals[hi] + "") }
+                ent_cp := JsCacheEntry{
+                    url: e_ref.url + "", status: e_ref.status, status_text: e_ref.status_text + "",
+                    hdr_keys: hks, hdr_vals: hvs, body: e_ref.body + ""
+                }
+                resps.push(js_cache_entry_to_response(vm, &ent_cp))
+            }
+        }
+        js_promise_settle(vm, pid, false, jv_arr(js_new_arr(vm, resps)))
+        << jv_obj(pid)
+    }
+    if *nm == "cache.delete" {
+        if args.len < 1 {
+            js_promise_settle(vm, pid, false, jv_bool(false))
+            << jv_obj(pid)
+        }
+        $rurl := ""
+        $rmeth := "GET"
+        _ := js_cache_extract_req_info(vm, &args[0], $&rurl, $&rmeth)
+        $ig_search := false
+        if args.len >= 2 && args[1].kind == JS_OBJ { ig_search = js_obj_get(vm, args[1].id, &"ignoreSearch").b }
+        $kept := []JsCacheEntry{}
+        $deleted := false
+        for ei in 0:vm.cache_buckets[bidx].entries.len {
+            if js_cache_url_matches(&vm.cache_buckets[bidx].entries[ei].url, &rurl, ig_search) {
+                deleted = true
+            } else {
+                kept.push(js_cache_entry_clone(&vm.cache_buckets[bidx].entries[ei]))
+            }
+        }
+        vm.cache_buckets[bidx].entries = kept
+        js_promise_settle(vm, pid, false, jv_bool(deleted))
+        << jv_obj(pid)
+    }
+    if *nm == "cache.keys" {
+        $has_q := args.len >= 1 && args[0].kind != JS_UNDEF
+        $rurl := ""
+        $rmeth := "GET"
+        if has_q { _ := js_cache_extract_req_info(vm, &args[0], $&rurl, $&rmeth) }
+        $ig_search := false
+        if args.len >= 2 && args[1].kind == JS_OBJ { ig_search = js_obj_get(vm, args[1].id, &"ignoreSearch").b }
+        $out := []JsVal{}
+        for ei in 0:vm.cache_buckets[bidx].entries.len {
+            if !has_q || js_cache_url_matches(&vm.cache_buckets[bidx].entries[ei].url, &rurl, ig_search) {
+                eu := vm.cache_buckets[bidx].entries[ei].url + ""
+                out.push(js_cache_make_request_obj(vm, &eu))
+            }
+        }
+        js_promise_settle(vm, pid, false, jv_arr(js_new_arr(vm, out)))
+        << jv_obj(pid)
+    }
+    js_promise_settle(vm, pid, false, jv_undef())
+    << jv_obj(pid)
+}
+
+// === Track B: Real Asynchronous Origin-Scoped IndexedDB ===
+
+fn js_idb_ensure_loaded(vm $&JsVm) {
+    if vm.idb_loaded { << }
+    vm.idb_loaded = true
+    if vm.is_private { << }
+    orig := hcore.br_storage_origin_key(&vm.url)
+    if orig.len == 0 { << }
+    raw := hnet.br_idb_load_origin(&orig)
+    if raw.len == 0 { << }
+    $pos := 0
+    parsed := js_json_parse_val_strict(vm, &raw, $&pos, 0)
+    if vm.sig != JS_SIG_NONE {
+        vm.sig = JS_SIG_NONE
+        vm.sig_val = jv_undef()
+        <<
+    }
+    if parsed.kind != JS_ARR || parsed.id < 0 || parsed.id >= vm.arrs.len { << }
+    aid := parsed.id
+    for di in 0:vm.arrs[aid].items.len {
+        dv_k := vm.arrs[aid].items[di].kind
+        dv_id := vm.arrs[aid].items[di].id
+        if dv_k != JS_OBJ { -> }
+        dname := js_obj_get(vm, dv_id, &"name").s + ""
+        dver := int(js_obj_get(vm, dv_id, &"version").n)
+        if dname.len == 0 || dver < 1 { -> }
+        $stores := []JsIdbStore{}
+        sv := js_obj_get(vm, dv_id, &"stores")
+        if sv.kind == JS_ARR && sv.id >= 0 && sv.id < vm.arrs.len {
+            said := sv.id
+            for si in 0:vm.arrs[said].items.len {
+                st_k := vm.arrs[said].items[si].kind
+                st_id := vm.arrs[said].items[si].id
+                if st_k != JS_OBJ { -> }
+                sname := js_obj_get(vm, st_id, &"name").s + ""
+                skp := js_obj_get(vm, st_id, &"kp").s + ""
+                sai := js_obj_get(vm, st_id, &"ai").b
+                snk := hcore.aq_max_i(1, int(js_obj_get(vm, st_id, &"nk").n))
+                $ks := []string{}
+                $vs := []string{}
+                kv := js_obj_get(vm, st_id, &"k")
+                vv := js_obj_get(vm, st_id, &"v")
+                if kv.kind == JS_ARR && vv.kind == JS_ARR {
+                    ka := kv.id
+                    va := vv.id
+                    for ki in 0:hcore.aq_min_i(vm.arrs[ka].items.len, vm.arrs[va].items.len) {
+                        ks.push(vm.arrs[ka].items[ki].s + "")
+                        vs.push(vm.arrs[va].items[ki].s + "")
+                    }
+                }
+                $idxs := []JsIdbIndex{}
+                iv := js_obj_get(vm, st_id, &"idx")
+                if iv.kind == JS_ARR && iv.id >= 0 && iv.id < vm.arrs.len {
+                    iaid := iv.id
+                    for ii in 0:vm.arrs[iaid].items.len {
+                        io_k := vm.arrs[iaid].items[ii].kind
+                        io_id := vm.arrs[iaid].items[ii].id
+                        if io_k != JS_OBJ { -> }
+                        idxs.push(JsIdbIndex{
+                            name: js_obj_get(vm, io_id, &"n").s + "",
+                            key_path: js_obj_get(vm, io_id, &"kp").s + "",
+                            unique: js_obj_get(vm, io_id, &"u").b
+                        })
+                    }
+                }
+                stores.push(JsIdbStore{
+                    name: sname, key_path: skp, auto_inc: sai, next_key: snk,
+                    keys: ks, vals: vs, indexes: idxs
+                })
+            }
+        }
+        vm.idb_dbs.push(JsIdbDb{name: dname, version: dver, stores: stores})
+    }
+}
+
+fn js_idb_persist_origin(vm $&JsVm) {
+    if vm.is_private { << }
+    orig := hcore.br_storage_origin_key(&vm.url)
+    if orig.len == 0 { << }
+    if vm.idb_dbs.len == 0 {
+        hnet.br_idb_save_origin(&orig, &"")
+        <<
+    }
+    $db_arr := []JsVal{}
+    for di in 0:vm.idb_dbs.len {
+        db_name := vm.idb_dbs[di].name + ""
+        db_ver := vm.idb_dbs[di].version
+        ns_cnt := vm.idb_dbs[di].stores.len
+        $st_arr := []JsVal{}
+        for si in 0:ns_cnt {
+            st_name := vm.idb_dbs[di].stores[si].name + ""
+            st_kp := vm.idb_dbs[di].stores[si].key_path + ""
+            st_ai := vm.idb_dbs[di].stores[si].auto_inc
+            st_nk := vm.idb_dbs[di].stores[si].next_key
+            $k_arr := []JsVal{}
+            $v_arr := []JsVal{}
+            for ki in 0:vm.idb_dbs[di].stores[si].keys.len {
+                k_arr.push(jv_str(vm.idb_dbs[di].stores[si].keys[ki] + ""))
+                v_arr.push(jv_str(vm.idb_dbs[di].stores[si].vals[ki] + ""))
+            }
+            $ix_ns := []string{}
+            $ix_kps := []string{}
+            $ix_us := []bool{}
+            for ii in 0:vm.idb_dbs[di].stores[si].indexes.len {
+                ix_ns.push(vm.idb_dbs[di].stores[si].indexes[ii].name + "")
+                ix_kps.push(vm.idb_dbs[di].stores[si].indexes[ii].key_path + "")
+                ix_us.push(vm.idb_dbs[di].stores[si].indexes[ii].unique)
+            }
+            $i_arr := []JsVal{}
+            for ii in 0:ix_ns.len {
+                io := js_new_obj(vm, -1)
+                js_obj_set(vm, io, "n", jv_str(ix_ns[ii] + ""))
+                js_obj_set(vm, io, "kp", jv_str(ix_kps[ii] + ""))
+                js_obj_set(vm, io, "u", jv_bool(ix_us[ii]))
+                i_arr.push(jv_obj(io))
+            }
+            sto := js_new_obj(vm, -1)
+            js_obj_set(vm, sto, "name", jv_str(st_name))
+            js_obj_set(vm, sto, "kp", jv_str(st_kp))
+            js_obj_set(vm, sto, "ai", jv_bool(st_ai))
+            js_obj_set(vm, sto, "nk", jv_num(f64(st_nk)))
+            js_obj_set(vm, sto, "k", jv_arr(js_new_arr(vm, k_arr)))
+            js_obj_set(vm, sto, "v", jv_arr(js_new_arr(vm, v_arr)))
+            js_obj_set(vm, sto, "idx", jv_arr(js_new_arr(vm, i_arr)))
+            st_arr.push(jv_obj(sto))
+        }
+        dbo := js_new_obj(vm, -1)
+        js_obj_set(vm, dbo, "name", jv_str(db_name))
+        js_obj_set(vm, dbo, "version", jv_num(f64(db_ver)))
+        js_obj_set(vm, dbo, "stores", jv_arr(js_new_arr(vm, st_arr)))
+        db_arr.push(jv_obj(dbo))
+    }
+    root := jv_arr(js_new_arr(vm, db_arr))
+    payload := js_json_stringify(vm, &root, 0)
+    hnet.br_idb_save_origin(&orig, &payload)
+}
+
+fn js_idb_find_db(vm &JsVm, name &string) int {
+    for i in 0:vm.idb_dbs.len {
+        if vm.idb_dbs[i].name == *name { << i }
+    }
+    << -1
+}
+
+fn js_idb_find_store(db &JsIdbDb, name &string) int {
+    for i in 0:db.stores.len {
+        if db.stores[i].name == *name { << i }
+    }
+    << -1
+}
+
+fn js_idb_key_encode(vm &JsVm, v &JsVal) string {
+    if v.kind == JS_NUM { << "n:" + js_format_num(v.n) }
+    if v.kind == JS_STR { << "s:" + v.s }
+    if v.kind == JS_BIGINT { << "b:" + v.s }
+    << "j:" + js_to_str(vm, v)
+}
+
+fn js_idb_key_decode(kenc &string) JsVal {
+    if hcore.aq_starts_with(kenc, "n:") {
+        ns := (*kenc)[2:kenc.len]
+        << jv_num(js_to_num(&jv_str(ns)))
+    }
+    if hcore.aq_starts_with(kenc, "s:") {
+        << jv_str((*kenc)[2:kenc.len])
+    }
+    if hcore.aq_starts_with(kenc, "b:") {
+        << jv_bigint((*kenc)[2:kenc.len])
+    }
+    << jv_str(*kenc + "")
+}
+
+fn js_idb_val_encode(vm &JsVm, v &JsVal) string {
+    if v.kind == JS_UNDEF { << "u:" }
+    << "j:" + js_json_stringify(vm, v, 0)
+}
+
+fn js_idb_val_decode(vm $&JsVm, raw &string) JsVal {
+    if raw.len == 0 || *raw == "u:" { << jv_undef() }
+    if hcore.aq_starts_with(raw, "j:") {
+        sub := (*raw)[2:raw.len]
+        $pos := 0
+        res := js_json_parse_val_strict(vm, &sub, $&pos, 0)
+        if vm.sig != JS_SIG_NONE {
+            vm.sig = JS_SIG_NONE
+            vm.sig_val = jv_undef()
+            << jv_undef()
+        }
+        << res
+    }
+    << jv_str(*raw + "")
+}
+
+fn js_idb_extract_path(vm $&JsVm, v &JsVal, kp &string) JsVal {
+    if kp.len == 0 || v.kind != JS_OBJ { << jv_undef() }
+    parts := strings.split(kp, ".")
+    $cur := jv_clone(v)
+    for pi in 0:parts.len {
+        if cur.kind != JS_OBJ { << jv_undef() }
+        cur = js_get_prop(vm, cur, &parts[pi])
+        if vm.sig != JS_SIG_NONE {
+            vm.sig = JS_SIG_NONE
+            vm.sig_val = jv_undef()
+            << jv_undef()
+        }
+    }
+    << cur
+}
+
+fn js_idb_set_path(vm $&JsVm, v &JsVal, kp &string, kv JsVal) {
+    if kp.len == 0 || v.kind != JS_OBJ || v.id < 0 || v.id >= vm.objs.len { << }
+    if hcore.br_index_of(kp, ".", 0) < 0 {
+        js_obj_set(vm, v.id, *kp + "", kv)
+        <<
+    }
+    parts := strings.split(kp, ".")
+    $cur_id := v.id
+    for pi in 0:(parts.len - 1) {
+        sub := js_obj_get(vm, cur_id, &parts[pi])
+        if sub.kind == JS_OBJ && sub.id >= 0 && sub.id < vm.objs.len {
+            cur_id = sub.id
+        } else {
+            nxt := js_new_obj(vm, -1)
+            js_obj_set(vm, cur_id, parts[pi] + "", jv_obj(nxt))
+            cur_id = nxt
+        }
+    }
+    js_obj_set(vm, cur_id, parts[parts.len - 1] + "", kv)
+}
+
+fn js_idb_make_req_obj(vm $&JsVm, ctor string, tx_oid int) int {
+    req := js_new_obj(vm, -1)
+    js_obj_set(vm, req, "__ctor", jv_str(ctor + ""))
+    js_obj_set(vm, req, "readyState", jv_str("pending"))
+    js_obj_set(vm, req, "result", jv_undef())
+    js_obj_set(vm, req, "error", jv_null())
+    js_obj_set(vm, req, "onsuccess", jv_null())
+    js_obj_set(vm, req, "onerror", jv_null())
+    if ctor == "IDBOpenDBRequest" {
+        js_obj_set(vm, req, "onupgradeneeded", jv_null())
+        js_obj_set(vm, req, "onblocked", jv_null())
+    }
+    if tx_oid >= 0 { js_obj_set(vm, req, "transaction", jv_obj(tx_oid)) }
+    else { js_obj_set(vm, req, "transaction", jv_null()) }
+    js_obj_set(vm, req, "addEventListener", jv_native("idb.ev_add", req))
+    js_obj_set(vm, req, "removeEventListener", jv_native("idb.ev_rem", req))
+    << req
+}
+
+fn js_idb_make_db_obj(vm $&JsVm, name &string, version int) int {
+    db_o := js_new_obj(vm, -1)
+    js_obj_set(vm, db_o, "__ctor", jv_str("IDBDatabase"))
+    js_obj_set(vm, db_o, "name", jv_str(*name + ""))
+    js_obj_set(vm, db_o, "version", jv_num(f64(version)))
+    js_obj_set(vm, db_o, "__closed", jv_bool(false))
+    didx := js_idb_find_db(vm, name)
+    $snames := []string{}
+    if didx >= 0 {
+        for si in 0:vm.idb_dbs[didx].stores.len { snames.push(vm.idb_dbs[didx].stores[si].name + "") }
+    }
+    js_obj_set(vm, db_o, "objectStoreNames", jv_obj(js_m22_make_dom_string_list(vm, &snames)))
+    js_obj_set(vm, db_o, "createObjectStore", jv_native("idb.createObjectStore", db_o))
+    js_obj_set(vm, db_o, "deleteObjectStore", jv_native("idb.deleteObjectStore", db_o))
+    js_obj_set(vm, db_o, "transaction", jv_native("idb.transaction", db_o))
+    js_obj_set(vm, db_o, "close", jv_native("idb.close", db_o))
+    js_obj_set(vm, db_o, "onversionchange", jv_null())
+    js_obj_set(vm, db_o, "addEventListener", jv_native("idb.ev_add", db_o))
+    js_obj_set(vm, db_o, "removeEventListener", jv_native("idb.ev_rem", db_o))
+    << db_o
+}
+
+fn js_idb_refresh_db_store_names(vm $&JsVm, db_o int, dname &string) {
+    if db_o < 0 || db_o >= vm.objs.len { << }
+    didx := js_idb_find_db(vm, dname)
+    $snames := []string{}
+    if didx >= 0 {
+        for si in 0:vm.idb_dbs[didx].stores.len { snames.push(vm.idb_dbs[didx].stores[si].name + "") }
+    }
+    js_obj_set(vm, db_o, "objectStoreNames", jv_obj(js_m22_make_dom_string_list(vm, &snames)))
+}
+
+fn js_idb_make_tx_obj(vm $&JsVm, db_o int, dname &string, mode string, scope &[]string) int {
+    tx := js_new_obj(vm, -1)
+    js_obj_set(vm, tx, "__ctor", jv_str("IDBTransaction"))
+    js_obj_set(vm, tx, "__db_name", jv_str(*dname + ""))
+    js_obj_set(vm, tx, "db", jv_obj(db_o))
+    js_obj_set(vm, tx, "mode", jv_str(mode))
+    js_obj_set(vm, tx, "error", jv_null())
+    js_obj_set(vm, tx, "__aborted", jv_bool(false))
+    js_obj_set(vm, tx, "__done", jv_bool(false))
+    js_obj_set(vm, tx, "__pend", jv_num(0.0))
+    js_obj_set(vm, tx, "objectStoreNames", jv_obj(js_m22_make_dom_string_list(vm, scope)))
+    js_obj_set(vm, tx, "oncomplete", jv_null())
+    js_obj_set(vm, tx, "onerror", jv_null())
+    js_obj_set(vm, tx, "onabort", jv_null())
+    js_obj_set(vm, tx, "objectStore", jv_native("idb.objectStore", tx))
+    js_obj_set(vm, tx, "abort", jv_native("idb.tx_abort", tx))
+    js_obj_set(vm, tx, "addEventListener", jv_native("idb.ev_add", tx))
+    js_obj_set(vm, tx, "removeEventListener", jv_native("idb.ev_rem", tx))
+    js_enqueue_microtask(vm, JsMicrotask{kind: 5, np: 13, cb: jv_undef(), arg: jv_obj(tx), arg2: jv_undef(), is_rej: false, is_fin: false})
+    << tx
+}
+
+fn js_idb_make_store_obj(vm $&JsVm, tx_o int, dname &string, sname &string) int {
+    st_o := js_new_obj(vm, -1)
+    js_obj_set(vm, st_o, "__ctor", jv_str("IDBObjectStore"))
+    js_obj_set(vm, st_o, "__db_name", jv_str(*dname + ""))
+    js_obj_set(vm, st_o, "__sname", jv_str(*sname + ""))
+    js_obj_set(vm, st_o, "__tx_oid", jv_num(f64(tx_o)))
+    js_obj_set(vm, st_o, "transaction", jv_obj(tx_o))
+    js_obj_set(vm, st_o, "name", jv_str(*sname + ""))
+    $kp := ""
+    $ai := false
+    $inames := []string{}
+    didx := js_idb_find_db(vm, dname)
+    if didx >= 0 {
+        sidx := js_idb_find_store(&vm.idb_dbs[didx], sname)
+        if sidx >= 0 {
+            kp = vm.idb_dbs[didx].stores[sidx].key_path + ""
+            ai = vm.idb_dbs[didx].stores[sidx].auto_inc
+            for ii in 0:vm.idb_dbs[didx].stores[sidx].indexes.len {
+                inames.push(vm.idb_dbs[didx].stores[sidx].indexes[ii].name + "")
+            }
+        }
+    }
+    if kp.len > 0 { js_obj_set(vm, st_o, "keyPath", jv_str(kp)) }
+    else { js_obj_set(vm, st_o, "keyPath", jv_null()) }
+    js_obj_set(vm, st_o, "autoIncrement", jv_bool(ai))
+    js_obj_set(vm, st_o, "indexNames", jv_obj(js_m22_make_dom_string_list(vm, &inames)))
+    js_obj_set(vm, st_o, "put", jv_native("idb.put", st_o))
+    js_obj_set(vm, st_o, "add", jv_native("idb.add", st_o))
+    js_obj_set(vm, st_o, "get", jv_native("idb.get", st_o))
+    js_obj_set(vm, st_o, "getAll", jv_native("idb.getAll", st_o))
+    js_obj_set(vm, st_o, "getAllKeys", jv_native("idb.getAllKeys", st_o))
+    js_obj_set(vm, st_o, "delete", jv_native("idb.delete", st_o))
+    js_obj_set(vm, st_o, "clear", jv_native("idb.clear", st_o))
+    js_obj_set(vm, st_o, "count", jv_native("idb.count", st_o))
+    js_obj_set(vm, st_o, "openCursor", jv_native("idb.openCursor", st_o))
+    js_obj_set(vm, st_o, "createIndex", jv_native("idb.createIndex", st_o))
+    js_obj_set(vm, st_o, "index", jv_native("idb.index", st_o))
+    << st_o
+}
+
+fn js_idb_make_index_obj(vm $&JsVm, st_o int, dname &string, sname &string, iname &string, kp &string, uniq bool) int {
+    io := js_new_obj(vm, -1)
+    js_obj_set(vm, io, "__ctor", jv_str("IDBIndex"))
+    js_obj_set(vm, io, "name", jv_str(*iname + ""))
+    js_obj_set(vm, io, "keyPath", jv_str(*kp + ""))
+    js_obj_set(vm, io, "unique", jv_bool(uniq))
+    js_obj_set(vm, io, "objectStore", jv_obj(st_o))
+    js_obj_set(vm, io, "__db_name", jv_str(*dname + ""))
+    js_obj_set(vm, io, "__sname", jv_str(*sname + ""))
+    js_obj_set(vm, io, "__kp", jv_str(*kp + ""))
+    js_obj_set(vm, io, "__tx_oid", jv_num(js_obj_get(vm, st_o, &"__tx_oid").n))
+    js_obj_set(vm, io, "get", jv_native("idb.idx_get", io))
+    js_obj_set(vm, io, "getAll", jv_native("idb.idx_getAll", io))
+    js_obj_set(vm, io, "getKey", jv_native("idb.idx_getKey", io))
+    js_obj_set(vm, io, "count", jv_native("idb.idx_count", io))
+    << io
+}
+
+fn js_idb_schedule_req(vm $&JsVm, req_oid int, tx_oid int, res JsVal, err_oid int) {
+    if req_oid < 0 || req_oid >= vm.objs.len { << }
+    js_obj_set(vm, req_oid, "__pend_res", res)
+    $perr := jv_null()
+    if err_oid >= 0 { perr = jv_obj(err_oid) }
+    js_obj_set(vm, req_oid, "__pend_err", perr)
+    $tx_v := jv_undef()
+    if tx_oid >= 0 && tx_oid < vm.objs.len {
+        cur_p := js_obj_get(vm, tx_oid, &"__pend").n
+        js_obj_set(vm, tx_oid, "__pend", jv_num(cur_p + 1.0))
+        tx_v = jv_obj(tx_oid)
+    }
+    js_enqueue_microtask(vm, JsMicrotask{
+        kind: 5, np: 12, cb: jv_undef(),
+        arg: jv_obj(req_oid),
+        arg2: tx_v,
+        is_rej: false, is_fin: false
+    })
+}
+
+fn js_idb_maybe_complete_tx(vm $&JsVm, tx_oid int) {
+    if tx_oid < 0 || tx_oid >= vm.objs.len { << }
+    if js_obj_get(vm, tx_oid, &"__done").b { << }
+    pend := int(js_obj_get(vm, tx_oid, &"__pend").n)
+    if pend > 0 { << }
+    js_obj_set(vm, tx_oid, "__done", jv_bool(true))
+    mode := js_obj_get(vm, tx_oid, &"mode").s + ""
+    aborted := js_obj_get(vm, tx_oid, &"__aborted").b
+    if !aborted && mode != "readonly" {
+        js_idb_persist_origin(vm)
+    }
+    ev := js_new_obj(vm, -1)
+    js_obj_set(vm, ev, "type", jv_str(hcore.aq_sel_s(aborted, "abort", "complete")))
+    js_obj_set(vm, ev, "target", jv_obj(tx_oid))
+    ev_nm := hcore.aq_sel_s(aborted, "abort", "complete")
+    js_m22_emit_ev_on_obj(vm, tx_oid, &ev_nm, ev)
+}
+
+fn js_idb_resolve_store_ref(vm &JsVm, aux int, out_didx $&int, out_sidx $&int, out_tx $&int) bool {
+    if aux < 0 || aux >= vm.objs.len { << false }
+    dname := js_obj_get(vm, aux, &"__db_name").s + ""
+    sname := js_obj_get(vm, aux, &"__sname").s + ""
+    *out_tx = int(js_obj_get(vm, aux, &"__tx_oid").n)
+    di := js_idb_find_db(vm, &dname)
+    *out_didx = di
+    if di < 0 { << false }
+    *out_sidx = js_idb_find_store(&vm.idb_dbs[di], &sname)
+    << *out_sidx >= 0
+}
+
+fn js_idb_check_writable(vm $&JsVm, tx_o int) bool {
+    if tx_o < 0 || tx_o >= vm.objs.len {
+        _ := js_throw_dom_exc(vm, "TransactionInactiveError", 0, "No active IndexedDB transaction")
+        << false
+    }
+    if js_obj_get(vm, tx_o, &"__aborted").b || js_obj_get(vm, tx_o, &"__done").b {
+        _ := js_throw_dom_exc(vm, "TransactionInactiveError", 0, "Transaction has already finished")
+        << false
+    }
+    if js_obj_get(vm, tx_o, &"mode").s == "readonly" {
+        _ := js_throw_dom_exc(vm, "ReadOnlyError", 0, "Attempted mutation on readonly IndexedDB transaction")
+        << false
+    }
+    << true
+}
+
+fn js_idb_cursor_populate(vm $&JsVm, cur_oid int, req_oid int, tx_oid int) {
+    ks_v := js_obj_get(vm, cur_oid, &"__ckeys")
+    vs_v := js_obj_get(vm, cur_oid, &"__cvals")
+    idx := int(js_obj_get(vm, cur_oid, &"__cidx").n)
+    if ks_v.kind != JS_ARR || vs_v.kind != JS_ARR || idx < 0 || idx >= vm.arrs[ks_v.id].items.len {
+        js_idb_schedule_req(vm, req_oid, tx_oid, jv_null(), -1)
+        <<
+    }
+    kenc := vm.arrs[ks_v.id].items[idx].s + ""
+    venc := vm.arrs[vs_v.id].items[idx].s + ""
+    dk := js_idb_key_decode(&kenc)
+    js_obj_set(vm, cur_oid, "key", jv_clone(&dk))
+    js_obj_set(vm, cur_oid, "primaryKey", jv_clone(&dk))
+    js_obj_set(vm, cur_oid, "value", js_idb_val_decode(vm, &venc))
+    js_idb_schedule_req(vm, req_oid, tx_oid, jv_obj(cur_oid), -1)
+}
+
+fn js_idb_dispatch(vm $&JsVm, nm &string, aux int, args &[]JsVal) JsVal {
+    if *nm == "dsl.contains" {
+        if aux >= 0 && aux < vm.arrs.len && args.len >= 1 {
+            target := js_to_str(vm, &args[0])
+            for i in 0:vm.arrs[aux].items.len {
+                if vm.arrs[aux].items[i].s == target { << jv_bool(true) }
+            }
+        }
+        << jv_bool(false)
+    }
+    if *nm == "dsl.item" {
+        idx := js_arg_int(args, 0, -1)
+        if aux >= 0 && aux < vm.arrs.len && idx >= 0 && idx < vm.arrs[aux].items.len {
+            << jv_clone(&vm.arrs[aux].items[idx])
+        }
+        << jv_null()
+    }
+    if *nm == "idb.ev_add" && args.len >= 2 {
+        evn := js_to_str(vm, &args[0])
+        js_m22_add_ev_listener(vm, aux, &evn, &args[1])
+        << jv_undef()
+    }
+    if *nm == "idb.ev_rem" && args.len >= 2 {
+        evn := js_to_str(vm, &args[0])
+        js_m22_remove_ev_listener(vm, aux, &evn, &args[1])
+        << jv_undef()
+    }
+
+    js_idb_ensure_loaded(vm)
+
+    if *nm == "idb.open" {
+        dname := js_arg_str(vm, args, 0, "default")
+        $req_ver := -1
+        if args.len >= 2 && args[1].kind != JS_UNDEF {
+            vn := int(js_to_num(&args[1]))
+            if vn < 1 {
+                << js_throw_error(vm, "TypeError", "IndexedDB version must be >= 1")
+            }
+            req_ver = vn
+        }
+        req := js_idb_make_req_obj(vm, "IDBOpenDBRequest", -1)
+        js_obj_set(vm, req, "__open_name", jv_str(dname))
+        js_obj_set(vm, req, "__open_ver", jv_num(f64(req_ver)))
+        js_enqueue_microtask(vm, JsMicrotask{kind: 5, np: 10, cb: jv_undef(), arg: jv_obj(req), arg2: jv_undef(), is_rej: false, is_fin: false})
+        << jv_obj(req)
+    }
+    if *nm == "idb.deleteDatabase" {
+        dname := js_arg_str(vm, args, 0, "")
+        req := js_idb_make_req_obj(vm, "IDBOpenDBRequest", -1)
+        js_obj_set(vm, req, "__del_name", jv_str(dname))
+        js_enqueue_microtask(vm, JsMicrotask{kind: 5, np: 11, cb: jv_undef(), arg: jv_obj(req), arg2: jv_undef(), is_rej: false, is_fin: false})
+        << jv_obj(req)
+    }
+    if *nm == "idb.databases" {
+        pid := js_make_promise(vm)
+        $items := []JsVal{}
+        for i in 0:vm.idb_dbs.len {
+            o := js_new_obj(vm, -1)
+            js_obj_set(vm, o, "name", jv_str(vm.idb_dbs[i].name + ""))
+            js_obj_set(vm, o, "version", jv_num(f64(vm.idb_dbs[i].version)))
+            items.push(jv_obj(o))
+        }
+        js_promise_settle(vm, pid, false, jv_arr(js_new_arr(vm, items)))
+        << jv_obj(pid)
+    }
+    if *nm == "idb.close" {
+        if aux >= 0 && aux < vm.objs.len { js_obj_set(vm, aux, "__closed", jv_bool(true)) }
+        << jv_undef()
+    }
+    if *nm == "idb.createObjectStore" {
+        if aux < 0 || aux >= vm.objs.len { << jv_undef() }
+        dname := js_obj_get(vm, aux, &"name").s + ""
+        sname := js_arg_str(vm, args, 0, "store")
+        $kp := ""
+        $ai := false
+        if args.len >= 2 && args[1].kind == JS_OBJ {
+            kv := js_obj_get(vm, args[1].id, &"keyPath")
+            if kv.kind == JS_STR { kp = kv.s + "" }
+            ai = js_obj_get(vm, args[1].id, &"autoIncrement").b
+        }
+        didx := js_idb_find_db(vm, &dname)
+        if didx < 0 { << js_throw_dom_exc(vm, "NotFoundError", 8, "Database not found") }
+        if js_idb_find_store(&vm.idb_dbs[didx], &sname) >= 0 {
+            << js_throw_dom_exc(vm, "ConstraintError", 0, "Object store already exists: " + sname)
+        }
+        vm.idb_dbs[didx].stores.push(JsIdbStore{
+            name: sname + "", key_path: kp, auto_inc: ai, next_key: 1,
+            keys: []string{}, vals: []string{}, indexes: []JsIdbIndex{}
+        })
+        js_idb_refresh_db_store_names(vm, aux, &dname)
+        << jv_obj(js_idb_make_store_obj(vm, -1, &dname, &sname))
+    }
+    if *nm == "idb.deleteObjectStore" {
+        if aux < 0 || aux >= vm.objs.len { << jv_undef() }
+        dname := js_obj_get(vm, aux, &"name").s + ""
+        sname := js_arg_str(vm, args, 0, "")
+        didx := js_idb_find_db(vm, &dname)
+        if didx >= 0 {
+            $kept := []JsIdbStore{}
+            for si in 0:vm.idb_dbs[didx].stores.len {
+                if vm.idb_dbs[didx].stores[si].name != sname {
+                    kept.push(js_idb_store_clone(&vm.idb_dbs[didx].stores[si]))
+                }
+            }
+            vm.idb_dbs[didx].stores = kept
+            js_idb_refresh_db_store_names(vm, aux, &dname)
+        }
+        << jv_undef()
+    }
+    if *nm == "idb.transaction" {
+        if aux < 0 || aux >= vm.objs.len || js_obj_get(vm, aux, &"__closed").b {
+            << js_throw_dom_exc(vm, "InvalidStateError", 11, "Database connection is closed")
+        }
+        dname := js_obj_get(vm, aux, &"name").s + ""
+        didx := js_idb_find_db(vm, &dname)
+        if didx < 0 || args.len < 1 {
+            << js_throw_dom_exc(vm, "NotFoundError", 8, "Store not found")
+        }
+        $scope := []string{}
+        if args[0].kind == JS_STR {
+            scope.push(args[0].s + "")
+        } else if args[0].kind == JS_ARR && args[0].id >= 0 && args[0].id < vm.arrs.len {
+            aid := args[0].id
+            for i in 0:vm.arrs[aid].items.len { scope.push(js_to_str(vm, &vm.arrs[aid].items[i])) }
+        }
+        for si in 0:scope.len {
+            if js_idb_find_store(&vm.idb_dbs[didx], &scope[si]) < 0 {
+                << js_throw_dom_exc(vm, "NotFoundError", 8, "Object store not found: " + scope[si])
+            }
+        }
+        mode := js_arg_str(vm, args, 1, "readonly")
+        if mode != "readonly" && mode != "readwrite" {
+            << js_throw_error(vm, "TypeError", "Invalid IDBTransaction mode: " + mode)
+        }
+        << jv_obj(js_idb_make_tx_obj(vm, aux, &dname, mode, &scope))
+    }
+    if *nm == "idb.tx_abort" {
+        if aux >= 0 && aux < vm.objs.len && !js_obj_get(vm, aux, &"__done").b {
+            js_obj_set(vm, aux, "__aborted", jv_bool(true))
+            js_idb_maybe_complete_tx(vm, aux)
+        }
+        << jv_undef()
+    }
+    if *nm == "idb.objectStore" {
+        if aux < 0 || aux >= vm.objs.len { << jv_undef() }
+        dname := js_obj_get(vm, aux, &"__db_name").s + ""
+        sname := js_arg_str(vm, args, 0, "")
+        didx := js_idb_find_db(vm, &dname)
+        if didx < 0 || js_idb_find_store(&vm.idb_dbs[didx], &sname) < 0 {
+            << js_throw_dom_exc(vm, "NotFoundError", 8, "Object store not found: " + sname)
+        }
+        << jv_obj(js_idb_make_store_obj(vm, aux, &dname, &sname))
+    }
+
+    // ObjectStore / Index / Cursor operations
+    if *nm == "idb.put" || *nm == "idb.add" {
+        $didx := -1
+        $sidx := -1
+        $tx_o := -1
+        if !js_idb_resolve_store_ref(vm, aux, $&didx, $&sidx, $&tx_o) || args.len < 1 { << jv_undef() }
+        if !js_idb_check_writable(vm, tx_o) { << jv_undef() }
+        val_v := args[0]
+        $key_v := jv_undef()
+        if args.len >= 2 && args[1].kind != JS_UNDEF {
+            key_v = jv_clone(&args[1])
+        } else if vm.idb_dbs[didx].stores[sidx].key_path.len > 0 {
+            kp := vm.idb_dbs[didx].stores[sidx].key_path + ""
+            key_v = js_idb_extract_path(vm, &val_v, &kp)
+        }
+        if key_v.kind == JS_UNDEF && vm.idb_dbs[didx].stores[sidx].auto_inc {
+            nk := vm.idb_dbs[didx].stores[sidx].next_key
+            vm.idb_dbs[didx].stores[sidx].next_key = nk + 1
+            key_v = jv_num(f64(nk))
+            if vm.idb_dbs[didx].stores[sidx].key_path.len > 0 {
+                kp := vm.idb_dbs[didx].stores[sidx].key_path + ""
+                js_idb_set_path(vm, &val_v, &kp, jv_clone(&key_v))
+            }
+        }
+        if key_v.kind == JS_UNDEF {
+            << js_throw_dom_exc(vm, "DataError", 0, "IndexedDB put/add requires a valid key")
+        }
+        kenc := js_idb_key_encode(vm, &key_v)
+        venc := js_idb_val_encode(vm, &val_v)
+        $ex_idx := -1
+        for ki in 0:vm.idb_dbs[didx].stores[sidx].keys.len {
+            if vm.idb_dbs[didx].stores[sidx].keys[ki] == kenc {
+                ex_idx = ki
+                <-
+            }
+        }
+        req := js_idb_make_req_obj(vm, "IDBRequest", tx_o)
+        if *nm == "idb.add" && ex_idx >= 0 {
+            e_o := js_m22_make_dom_err(vm, "ConstraintError", "Key already exists in store")
+            js_idb_schedule_req(vm, req, tx_o, jv_undef(), e_o)
+            << jv_obj(req)
+        }
+        // Check unique indexes
+        for ii in 0:vm.idb_dbs[didx].stores[sidx].indexes.len {
+            ix := &vm.idb_dbs[didx].stores[sidx].indexes[ii]
+            if ix.unique {
+                ikp := ix.key_path + ""
+                iv := js_idb_extract_path(vm, &val_v, &ikp)
+                if iv.kind != JS_UNDEF {
+                    ienc := js_idb_key_encode(vm, &iv)
+                    for ki in 0:vm.idb_dbs[didx].stores[sidx].vals.len {
+                        if ki == ex_idx { -> }
+                        old_venc := vm.idb_dbs[didx].stores[sidx].vals[ki] + ""
+                        old_v := js_idb_val_decode(vm, &old_venc)
+                        old_iv := js_idb_extract_path(vm, &old_v, &ikp)
+                        if old_iv.kind != JS_UNDEF && js_idb_key_encode(vm, &old_iv) == ienc {
+                            e_o := js_m22_make_dom_err(vm, "ConstraintError", "Unique index constraint failed")
+                            js_idb_schedule_req(vm, req, tx_o, jv_undef(), e_o)
+                            << jv_obj(req)
+                        }
+                    }
+                }
+            }
+        }
+        if ex_idx >= 0 {
+            vm.idb_dbs[didx].stores[sidx].vals[ex_idx] = venc
+        } else {
+            vm.idb_dbs[didx].stores[sidx].keys.push(kenc)
+            vm.idb_dbs[didx].stores[sidx].vals.push(venc)
+        }
+        js_idb_schedule_req(vm, req, tx_o, jv_clone(&key_v), -1)
+        << jv_obj(req)
+    }
+    if *nm == "idb.get" {
+        $didx := -1
+        $sidx := -1
+        $tx_o := -1
+        if !js_idb_resolve_store_ref(vm, aux, $&didx, $&sidx, $&tx_o) { << jv_undef() }
+        req := js_idb_make_req_obj(vm, "IDBRequest", tx_o)
+        $res := jv_undef()
+        if args.len >= 1 {
+            kenc := js_idb_key_encode(vm, &args[0])
+            for ki in 0:vm.idb_dbs[didx].stores[sidx].keys.len {
+                if vm.idb_dbs[didx].stores[sidx].keys[ki] == kenc {
+                    venc := vm.idb_dbs[didx].stores[sidx].vals[ki] + ""
+                    res = js_idb_val_decode(vm, &venc)
+                    <-
+                }
+            }
+        }
+        js_idb_schedule_req(vm, req, tx_o, res, -1)
+        << jv_obj(req)
+    }
+    if *nm == "idb.getAll" || *nm == "idb.getAllKeys" {
+        $didx := -1
+        $sidx := -1
+        $tx_o := -1
+        if !js_idb_resolve_store_ref(vm, aux, $&didx, $&sidx, $&tx_o) { << jv_undef() }
+        req := js_idb_make_req_obj(vm, "IDBRequest", tx_o)
+        $has_q := args.len >= 1 && args[0].kind != JS_UNDEF && args[0].kind != JS_NULL
+        $qenc := ""
+        if has_q { qenc = js_idb_key_encode(vm, &args[0]) }
+        $max_c := 1000000
+        if args.len >= 2 && args[1].kind == JS_NUM { max_c = int(args[1].n) }
+        $items := []JsVal{}
+        n_k := vm.idb_dbs[didx].stores[sidx].keys.len
+        for ki in 0:n_k {
+            if items.len >= max_c { <- }
+            kenc := vm.idb_dbs[didx].stores[sidx].keys[ki] + ""
+            if has_q && kenc != qenc { -> }
+            if *nm == "idb.getAllKeys" {
+                items.push(js_idb_key_decode(&kenc))
+            } else {
+                venc := vm.idb_dbs[didx].stores[sidx].vals[ki] + ""
+                items.push(js_idb_val_decode(vm, &venc))
+            }
+        }
+        js_idb_schedule_req(vm, req, tx_o, jv_arr(js_new_arr(vm, items)), -1)
+        << jv_obj(req)
+    }
+    if *nm == "idb.delete" {
+        $didx := -1
+        $sidx := -1
+        $tx_o := -1
+        if !js_idb_resolve_store_ref(vm, aux, $&didx, $&sidx, $&tx_o) { << jv_undef() }
+        if !js_idb_check_writable(vm, tx_o) { << jv_undef() }
+        req := js_idb_make_req_obj(vm, "IDBRequest", tx_o)
+        if args.len >= 1 {
+            kenc := js_idb_key_encode(vm, &args[0])
+            $nk := []string{}
+            $nv := []string{}
+            for ki in 0:vm.idb_dbs[didx].stores[sidx].keys.len {
+                if vm.idb_dbs[didx].stores[sidx].keys[ki] != kenc {
+                    nk.push(vm.idb_dbs[didx].stores[sidx].keys[ki] + "")
+                    nv.push(vm.idb_dbs[didx].stores[sidx].vals[ki] + "")
+                }
+            }
+            vm.idb_dbs[didx].stores[sidx].keys = nk
+            vm.idb_dbs[didx].stores[sidx].vals = nv
+        }
+        js_idb_schedule_req(vm, req, tx_o, jv_undef(), -1)
+        << jv_obj(req)
+    }
+    if *nm == "idb.clear" {
+        $didx := -1
+        $sidx := -1
+        $tx_o := -1
+        if !js_idb_resolve_store_ref(vm, aux, $&didx, $&sidx, $&tx_o) { << jv_undef() }
+        if !js_idb_check_writable(vm, tx_o) { << jv_undef() }
+        req := js_idb_make_req_obj(vm, "IDBRequest", tx_o)
+        vm.idb_dbs[didx].stores[sidx].keys = []string{}
+        vm.idb_dbs[didx].stores[sidx].vals = []string{}
+        js_idb_schedule_req(vm, req, tx_o, jv_undef(), -1)
+        << jv_obj(req)
+    }
+    if *nm == "idb.count" {
+        $didx := -1
+        $sidx := -1
+        $tx_o := -1
+        if !js_idb_resolve_store_ref(vm, aux, $&didx, $&sidx, $&tx_o) { << jv_undef() }
+        req := js_idb_make_req_obj(vm, "IDBRequest", tx_o)
+        $cnt := vm.idb_dbs[didx].stores[sidx].keys.len
+        if args.len >= 1 && args[0].kind != JS_UNDEF && args[0].kind != JS_NULL {
+            qenc := js_idb_key_encode(vm, &args[0])
+            cnt = 0
+            for ki in 0:vm.idb_dbs[didx].stores[sidx].keys.len {
+                if vm.idb_dbs[didx].stores[sidx].keys[ki] == qenc { cnt += 1 }
+            }
+        }
+        js_idb_schedule_req(vm, req, tx_o, jv_num(f64(cnt)), -1)
+        << jv_obj(req)
+    }
+    if *nm == "idb.openCursor" {
+        $didx := -1
+        $sidx := -1
+        $tx_o := -1
+        if !js_idb_resolve_store_ref(vm, aux, $&didx, $&sidx, $&tx_o) { << jv_undef() }
+        req := js_idb_make_req_obj(vm, "IDBRequest", tx_o)
+        $has_q := args.len >= 1 && args[0].kind != JS_UNDEF && args[0].kind != JS_NULL
+        $qenc := ""
+        if has_q { qenc = js_idb_key_encode(vm, &args[0]) }
+        $ckeys := []JsVal{}
+        $cvals := []JsVal{}
+        for ki in 0:vm.idb_dbs[didx].stores[sidx].keys.len {
+            kenc := vm.idb_dbs[didx].stores[sidx].keys[ki] + ""
+            if has_q && kenc != qenc { -> }
+            ckeys.push(jv_str(kenc))
+            cvals.push(jv_str(vm.idb_dbs[didx].stores[sidx].vals[ki] + ""))
+        }
+        if ckeys.len == 0 {
+            js_idb_schedule_req(vm, req, tx_o, jv_null(), -1)
+            << jv_obj(req)
+        }
+        cur_o := js_new_obj(vm, -1)
+        js_obj_set(vm, cur_o, "__ctor", jv_str("IDBCursorWithValue"))
+        js_obj_set(vm, cur_o, "source", jv_obj(aux))
+        js_obj_set(vm, cur_o, "direction", jv_str("next"))
+        js_obj_set(vm, cur_o, "__ckeys", jv_arr(js_new_arr(vm, ckeys)))
+        js_obj_set(vm, cur_o, "__cvals", jv_arr(js_new_arr(vm, cvals)))
+        js_obj_set(vm, cur_o, "__cidx", jv_num(0.0))
+        js_obj_set(vm, cur_o, "__creq", jv_num(f64(req)))
+        js_obj_set(vm, cur_o, "__ctx", jv_num(f64(tx_o)))
+        js_obj_set(vm, cur_o, "continue", jv_native("idb.cursor_cont", cur_o))
+        js_idb_cursor_populate(vm, cur_o, req, tx_o)
+        << jv_obj(req)
+    }
+    if *nm == "idb.cursor_cont" {
+        if aux >= 0 && aux < vm.objs.len {
+            next_i := int(js_obj_get(vm, aux, &"__cidx").n) + 1
+            js_obj_set(vm, aux, "__cidx", jv_num(f64(next_i)))
+            req := int(js_obj_get(vm, aux, &"__creq").n)
+            tx_o := int(js_obj_get(vm, aux, &"__ctx").n)
+            js_idb_cursor_populate(vm, aux, req, tx_o)
+        }
+        << jv_undef()
+    }
+    if *nm == "idb.createIndex" {
+        $didx := -1
+        $sidx := -1
+        $tx_o := -1
+        if !js_idb_resolve_store_ref(vm, aux, $&didx, $&sidx, $&tx_o) { << jv_undef() }
+        iname := js_arg_str(vm, args, 0, "idx")
+        kp := js_arg_str(vm, args, 1, iname + "")
+        $uniq := false
+        if args.len >= 3 && args[2].kind == JS_OBJ { uniq = js_obj_get(vm, args[2].id, &"unique").b }
+        vm.idb_dbs[didx].stores[sidx].indexes.push(JsIdbIndex{name: iname + "", key_path: kp + "", unique: uniq})
+        $inames := []string{}
+        for ii in 0:vm.idb_dbs[didx].stores[sidx].indexes.len {
+            inames.push(vm.idb_dbs[didx].stores[sidx].indexes[ii].name + "")
+        }
+        js_obj_set(vm, aux, "indexNames", jv_obj(js_m22_make_dom_string_list(vm, &inames)))
+        dname := vm.idb_dbs[didx].name + ""
+        sname := vm.idb_dbs[didx].stores[sidx].name + ""
+        << jv_obj(js_idb_make_index_obj(vm, aux, &dname, &sname, &iname, &kp, uniq))
+    }
+    if *nm == "idb.index" {
+        $didx := -1
+        $sidx := -1
+        $tx_o := -1
+        if !js_idb_resolve_store_ref(vm, aux, $&didx, $&sidx, $&tx_o) { << jv_undef() }
+        iname := js_arg_str(vm, args, 0, "")
+        for ii in 0:vm.idb_dbs[didx].stores[sidx].indexes.len {
+            if vm.idb_dbs[didx].stores[sidx].indexes[ii].name == iname {
+                dname := vm.idb_dbs[didx].name + ""
+                sname := vm.idb_dbs[didx].stores[sidx].name + ""
+                kp := vm.idb_dbs[didx].stores[sidx].indexes[ii].key_path + ""
+                uniq := vm.idb_dbs[didx].stores[sidx].indexes[ii].unique
+                << jv_obj(js_idb_make_index_obj(vm, aux, &dname, &sname, &iname, &kp, uniq))
+            }
+        }
+        << js_throw_dom_exc(vm, "NotFoundError", 8, "Index not found: " + iname)
+    }
+    if *nm == "idb.idx_get" || *nm == "idb.idx_getKey" || *nm == "idb.idx_getAll" || *nm == "idb.idx_count" {
+        $didx := -1
+        $sidx := -1
+        $tx_o := -1
+        if !js_idb_resolve_store_ref(vm, aux, $&didx, $&sidx, $&tx_o) { << jv_undef() }
+        kp := js_obj_get(vm, aux, &"__kp").s + ""
+        req := js_idb_make_req_obj(vm, "IDBRequest", tx_o)
+        $has_q := args.len >= 1 && args[0].kind != JS_UNDEF && args[0].kind != JS_NULL
+        $qenc := ""
+        if has_q { qenc = js_idb_key_encode(vm, &args[0]) }
+        $hits := []JsVal{}
+        $first_key := jv_undef()
+        $first_val := jv_undef()
+        $found := false
+        n_k := vm.idb_dbs[didx].stores[sidx].keys.len
+        for ki in 0:n_k {
+            venc := vm.idb_dbs[didx].stores[sidx].vals[ki] + ""
+            val := js_idb_val_decode(vm, &venc)
+            fv := js_idb_extract_path(vm, &val, &kp)
+            if fv.kind == JS_UNDEF { -> }
+            if !has_q || js_idb_key_encode(vm, &fv) == qenc {
+                if !found {
+                    found = true
+                    kenc := vm.idb_dbs[didx].stores[sidx].keys[ki] + ""
+                    first_key = js_idb_key_decode(&kenc)
+                    first_val = jv_clone(&val)
+                }
+                hits.push(jv_clone(&val))
+            }
+        }
+        if *nm == "idb.idx_get" { js_idb_schedule_req(vm, req, tx_o, jv_clone(&first_val), -1) }
+        else if *nm == "idb.idx_getKey" { js_idb_schedule_req(vm, req, tx_o, jv_clone(&first_key), -1) }
+        else if *nm == "idb.idx_count" { js_idb_schedule_req(vm, req, tx_o, jv_num(f64(hits.len)), -1) }
+        else {
+            aid := js_new_arr(vm, []JsVal{})
+            for hi in 0:hits.len { vm.arrs[aid].items.push(jv_clone(&hits[hi])) }
+            js_idb_schedule_req(vm, req, tx_o, jv_arr(aid), -1)
+        }
+        << jv_obj(req)
+    }
+    << jv_undef()
+}
+
+fn js_idb_async_step(vm $&JsVm, op int, arg &JsVal, arg2 &JsVal) {
+    js_idb_ensure_loaded(vm)
+    if op == 10 && arg.kind == JS_OBJ && arg.id >= 0 && arg.id < vm.objs.len {
+        req := arg.id
+        dname := js_obj_get(vm, req, &"__open_name").s + ""
+        req_ver := int(js_obj_get(vm, req, &"__open_ver").n)
+        $didx := js_idb_find_db(vm, &dname)
+        $need_upgrade := false
+        $old_ver := 0
+        if didx < 0 {
+            ver := hcore.aq_sel_i(req_ver >= 1, req_ver, 1)
+            vm.idb_dbs.push(JsIdbDb{name: dname + "", version: ver, stores: []JsIdbStore{}})
+            didx = vm.idb_dbs.len - 1
+            need_upgrade = true
+        } else {
+            old_ver = vm.idb_dbs[didx].version
+            if req_ver >= 1 && req_ver < old_ver {
+                err_o := js_m22_make_dom_err(vm, "VersionError", "Requested version lower than existing IndexedDB version")
+                js_obj_set(vm, req, "readyState", jv_str("done"))
+                js_obj_set(vm, req, "error", jv_obj(err_o))
+                ev := js_new_obj(vm, -1)
+                js_obj_set(vm, ev, "type", jv_str("error"))
+                js_obj_set(vm, ev, "target", jv_obj(req))
+                js_m22_emit_ev_on_obj(vm, req, &"error", ev)
+                <<
+            }
+            if req_ver > old_ver {
+                vm.idb_dbs[didx].version = req_ver
+                need_upgrade = true
+            }
+        }
+        cur_ver := vm.idb_dbs[didx].version
+        db_o := js_idb_make_db_obj(vm, &dname, cur_ver)
+        js_obj_set(vm, req, "result", jv_obj(db_o))
+        if need_upgrade {
+            $empty_scope := []string{}
+            tx_o := js_idb_make_tx_obj(vm, db_o, &dname, "versionchange", &empty_scope)
+            js_obj_set(vm, req, "transaction", jv_obj(tx_o))
+            js_obj_set(vm, req, "readyState", jv_str("done"))
+            ev_u := js_new_obj(vm, -1)
+            js_obj_set(vm, ev_u, "type", jv_str("upgradeneeded"))
+            js_obj_set(vm, ev_u, "oldVersion", jv_num(f64(old_ver)))
+            js_obj_set(vm, ev_u, "newVersion", jv_num(f64(cur_ver)))
+            js_obj_set(vm, ev_u, "target", jv_obj(req))
+            js_m22_emit_ev_on_obj(vm, req, &"upgradeneeded", ev_u)
+            js_idb_refresh_db_store_names(vm, db_o, &dname)
+            js_idb_persist_origin(vm)
+        }
+        js_obj_set(vm, req, "readyState", jv_str("done"))
+        ev_s := js_new_obj(vm, -1)
+        js_obj_set(vm, ev_s, "type", jv_str("success"))
+        js_obj_set(vm, ev_s, "target", jv_obj(req))
+        js_m22_emit_ev_on_obj(vm, req, &"success", ev_s)
+        <<
+    }
+    if op == 11 && arg.kind == JS_OBJ && arg.id >= 0 && arg.id < vm.objs.len {
+        req := arg.id
+        dname := js_obj_get(vm, req, &"__del_name").s + ""
+        $kept := []JsIdbDb{}
+        for i in 0:vm.idb_dbs.len {
+            if vm.idb_dbs[i].name != dname { kept.push(js_idb_db_clone(&vm.idb_dbs[i])) }
+        }
+        vm.idb_dbs = kept
+        js_idb_persist_origin(vm)
+        js_obj_set(vm, req, "readyState", jv_str("done"))
+        js_obj_set(vm, req, "result", jv_undef())
+        ev_s := js_new_obj(vm, -1)
+        js_obj_set(vm, ev_s, "type", jv_str("success"))
+        js_obj_set(vm, ev_s, "target", jv_obj(req))
+        js_m22_emit_ev_on_obj(vm, req, &"success", ev_s)
+        <<
+    }
+    if op == 12 && arg.kind == JS_OBJ && arg.id >= 0 && arg.id < vm.objs.len {
+        req := arg.id
+        tx_o := hcore.aq_sel_i(arg2.kind == JS_OBJ, arg2.id, -1)
+        perr := js_obj_get(vm, req, &"__pend_err")
+        pres := js_obj_get(vm, req, &"__pend_res")
+        js_obj_set(vm, req, "readyState", jv_str("done"))
+        if perr.kind == JS_OBJ {
+            js_obj_set(vm, req, "error", jv_clone(&perr))
+            ev := js_new_obj(vm, -1)
+            js_obj_set(vm, ev, "type", jv_str("error"))
+            js_obj_set(vm, ev, "target", jv_obj(req))
+            js_m22_emit_ev_on_obj(vm, req, &"error", ev)
+        } else {
+            js_obj_set(vm, req, "result", jv_clone(&pres))
+            ev := js_new_obj(vm, -1)
+            js_obj_set(vm, ev, "type", jv_str("success"))
+            js_obj_set(vm, ev, "target", jv_obj(req))
+            js_m22_emit_ev_on_obj(vm, req, &"success", ev)
+        }
+        if tx_o >= 0 && tx_o < vm.objs.len {
+            cur_p := hcore.aq_max_i(0, int(js_obj_get(vm, tx_o, &"__pend").n) - 1)
+            js_obj_set(vm, tx_o, "__pend", jv_num(f64(cur_p)))
+            js_idb_maybe_complete_tx(vm, tx_o)
+        }
+        <<
+    }
+    if op == 13 && arg.kind == JS_OBJ && arg.id >= 0 && arg.id < vm.objs.len {
+        js_idb_maybe_complete_tx(vm, arg.id)
+    }
+}
+
+// === Track C: Performance Timeline & PerformanceObserver ===
+
+fn js_perf_entry_to_obj(vm $&JsVm, pe &JsPerfEntry) JsVal {
+    o := js_new_obj(vm, -1)
+    js_obj_set(vm, o, "__ctor", jv_str("PerformanceEntry"))
+    js_obj_set(vm, o, "name", jv_str(pe.name + ""))
+    js_obj_set(vm, o, "entryType", jv_str(pe.entry_type + ""))
+    js_obj_set(vm, o, "startTime", jv_num(pe.start_time))
+    js_obj_set(vm, o, "duration", jv_num(pe.duration))
+    js_obj_set(vm, o, "detail", jv_clone(&pe.detail))
+    js_obj_set(vm, o, "toJSON", jv_native("perf.entry_json", o))
+    << jv_obj(o)
+}
+
+fn js_perf_entries_to_arr(vm $&JsVm, idxs &[]int) JsVal {
+    $items := []JsVal{}
+    for i in 0:idxs.len {
+        ei := idxs[i]
+        if ei >= 0 && ei < vm.perf_entries.len {
+            pe_cp := JsPerfEntry{
+                name: vm.perf_entries[ei].name + "",
+                entry_type: vm.perf_entries[ei].entry_type + "",
+                start_time: vm.perf_entries[ei].start_time,
+                duration: vm.perf_entries[ei].duration,
+                detail: jv_clone(&vm.perf_entries[ei].detail)
+            }
+            items.push(js_perf_entry_to_obj(vm, &pe_cp))
+        }
+    }
+    << jv_arr(js_new_arr(vm, items))
+}
+
+fn js_perf_filter_idxs(vm &JsVm, has_name bool, name &string, has_type bool, etype &string) []int {
+    $out := []int{}
+    for i in 0:vm.perf_entries.len {
+        if has_name && vm.perf_entries[i].name != *name { -> }
+        if has_type && vm.perf_entries[i].entry_type != *etype { -> }
+        out.push(i)
+    }
+    << out
+}
+
+fn js_perf_obs_wants_type(obs &JsPerfObs, et &string) bool {
+    for i in 0:obs.entry_types.len {
+        if obs.entry_types[i] == *et { << true }
+    }
+    << false
+}
+
+fn js_perf_record_entry(vm $&JsVm, pe JsPerfEntry) int {
+    max_e := hcore.aq_sel_i(xu_target_os() == 6, 128, 1024)
+    if vm.perf_entries.len >= max_e {
+        $trim := []JsPerfEntry{}
+        for i in 1:vm.perf_entries.len { trim.push(js_perf_entry_clone(&vm.perf_entries[i])) }
+        vm.perf_entries = trim
+    }
+    eidx := vm.perf_entries.len
+    etype := pe.entry_type + ""
+    vm.perf_entries.push(pe)
+    for oi in 0:vm.perf_obs.len {
+        if !vm.perf_obs[oi].active { -> }
+        if js_perf_obs_wants_type(&vm.perf_obs[oi], &etype) {
+            was_empty := vm.perf_obs[oi].pending.len == 0
+            vm.perf_obs[oi].pending.push(eidx)
+            if was_empty {
+                js_enqueue_microtask(vm, JsMicrotask{
+                    kind: 6, np: vm.perf_obs[oi].oid, cb: jv_undef(),
+                    arg: jv_undef(), arg2: jv_undef(), is_rej: false, is_fin: false
+                })
+            }
+        }
+    }
+    << eidx
+}
+
+fn js_perf_make_entry_list_obj(vm $&JsVm, entry_arr_val JsVal) int {
+    lo := js_new_obj(vm, -1)
+    js_obj_set(vm, lo, "__ctor", jv_str("PerformanceObserverEntryList"))
+    js_obj_set(vm, lo, "__entries", entry_arr_val)
+    js_obj_set(vm, lo, "getEntries", jv_native("po_list.getEntries", lo))
+    js_obj_set(vm, lo, "getEntriesByName", jv_native("po_list.getEntriesByName", lo))
+    js_obj_set(vm, lo, "getEntriesByType", jv_native("po_list.getEntriesByType", lo))
+    << lo
+}
+
+fn js_perf_obs_construct(vm $&JsVm, cb JsVal) int {
+    oid := js_new_obj(vm, -1)
+    js_obj_set(vm, oid, "__ctor", jv_str("PerformanceObserver"))
+    js_obj_set(vm, oid, "observe", jv_native("po.observe", oid))
+    js_obj_set(vm, oid, "disconnect", jv_native("po.disconnect", oid))
+    js_obj_set(vm, oid, "takeRecords", jv_native("po.takeRecords", oid))
+    vm.perf_obs.push(JsPerfObs{
+        oid: oid, cb: cb, entry_types: []string{}, pending: []int{}, active: false
+    })
+    << oid
+}
+
+fn js_perf_obs_find(vm &JsVm, oid int) int {
+    for i in 0:vm.perf_obs.len {
+        if vm.perf_obs[i].oid == oid { << i }
+    }
+    << -1
+}
+
+fn js_perf_obs_flush(vm $&JsVm, poid int) {
+    idx := js_perf_obs_find(vm, poid)
+    if idx < 0 || !vm.perf_obs[idx].active || vm.perf_obs[idx].pending.len == 0 { << }
+    $pend := []int{}
+    for i in 0:vm.perf_obs[idx].pending.len { pend.push(vm.perf_obs[idx].pending[i]) }
+    vm.perf_obs[idx].pending = []int{}
+    cb := jv_clone(&vm.perf_obs[idx].cb)
+    arr_v := js_perf_entries_to_arr(vm, &pend)
+    list_o := js_perf_make_entry_list_obj(vm, arr_v)
+    _ := js_call_val(vm, cb, jv_obj(poid), &[jv_obj(list_o), jv_obj(poid)])
+    if vm.sig == JS_SIG_THROW {
+        vm.last_err = js_to_str(vm, &vm.sig_val)
+        vm.sig = JS_SIG_NONE
+        vm.sig_val = jv_undef()
+    }
+}
+
+fn js_perf_resolve_mark_ts(vm &JsVm, name &string, out_ts $&f64) bool {
+    $i := vm.perf_entries.len - 1
+    while i >= 0 {
+        if vm.perf_entries[i].entry_type == "mark" && vm.perf_entries[i].name == *name {
+            *out_ts = vm.perf_entries[i].start_time
+            << true
+        }
+        i -= 1
+    }
+    << false
+}
+
+fn js_perf_dispatch(vm $&JsVm, nm &string, aux int, args &[]JsVal) JsVal {
+    if *nm == "perf.entry_json" {
+        if aux < 0 || aux >= vm.objs.len { << jv_obj(js_new_obj(vm, -1)) }
+        res := js_new_obj(vm, -1)
+        js_obj_set(vm, res, "name", jv_clone(&js_obj_get(vm, aux, &"name")))
+        js_obj_set(vm, res, "entryType", jv_clone(&js_obj_get(vm, aux, &"entryType")))
+        js_obj_set(vm, res, "startTime", jv_clone(&js_obj_get(vm, aux, &"startTime")))
+        js_obj_set(vm, res, "duration", jv_clone(&js_obj_get(vm, aux, &"duration")))
+        << jv_obj(res)
+    }
+    if *nm == "perf.mark" {
+        if args.len < 1 { << js_throw_error(vm, "TypeError", "performance.mark requires a name") }
+        mname := js_to_str(vm, &args[0])
+        $ts := js_perf_now_ms(vm)
+        $det := jv_null()
+        if args.len >= 2 && args[1].kind == JS_OBJ {
+            st_v := js_obj_get(vm, args[1].id, &"startTime")
+            if st_v.kind == JS_NUM { ts = st_v.n }
+            dt_v := js_obj_get(vm, args[1].id, &"detail")
+            if dt_v.kind != JS_UNDEF { det = js_structured_clone(vm, &dt_v, 0) }
+        }
+        pe := JsPerfEntry{name: mname, entry_type: "mark", start_time: ts, duration: 0.0, detail: jv_clone(&det)}
+        eidx := js_perf_record_entry(vm, pe)
+        if eidx >= 0 && eidx < vm.perf_entries.len {
+            pe_cp := JsPerfEntry{
+                name: vm.perf_entries[eidx].name + "",
+                entry_type: vm.perf_entries[eidx].entry_type + "",
+                start_time: vm.perf_entries[eidx].start_time,
+                duration: vm.perf_entries[eidx].duration,
+                detail: jv_clone(&vm.perf_entries[eidx].detail)
+            }
+            << js_perf_entry_to_obj(vm, &pe_cp)
+        }
+        << jv_undef()
+    }
+    if *nm == "perf.measure" {
+        if args.len < 1 { << js_throw_error(vm, "TypeError", "performance.measure requires a name") }
+        mname := js_to_str(vm, &args[0])
+        now_t := js_perf_now_ms(vm)
+        $t_start := 0.0
+        $t_end := now_t
+        $det := jv_null()
+        if args.len >= 2 && args[1].kind == JS_OBJ {
+            dt_v := js_obj_get(vm, args[1].id, &"detail")
+            if dt_v.kind != JS_UNDEF { det = js_structured_clone(vm, &dt_v, 0) }
+            sv := js_obj_get(vm, args[1].id, &"start")
+            if sv.kind == JS_STR {
+                if !js_perf_resolve_mark_ts(vm, &sv.s, $&t_start) {
+                    << js_throw_dom_exc(vm, "SyntaxError", 12, "Mark not found: " + sv.s)
+                }
+            } else if sv.kind == JS_NUM { t_start = sv.n }
+            ev := js_obj_get(vm, args[1].id, &"end")
+            if ev.kind == JS_STR {
+                if !js_perf_resolve_mark_ts(vm, &ev.s, $&t_end) {
+                    << js_throw_dom_exc(vm, "SyntaxError", 12, "Mark not found: " + ev.s)
+                }
+            } else if ev.kind == JS_NUM { t_end = ev.n }
+            dv := js_obj_get(vm, args[1].id, &"duration")
+            if dv.kind == JS_NUM && ev.kind == JS_UNDEF { t_end = t_start + dv.n }
+        } else {
+            if args.len >= 2 && args[1].kind != JS_UNDEF {
+                if args[1].kind == JS_NUM { t_start = args[1].n }
+                else {
+                    sm := js_to_str(vm, &args[1])
+                    if !js_perf_resolve_mark_ts(vm, &sm, $&t_start) {
+                        << js_throw_dom_exc(vm, "SyntaxError", 12, "Mark not found: " + sm)
+                    }
+                }
+            }
+            if args.len >= 3 && args[2].kind != JS_UNDEF {
+                if args[2].kind == JS_NUM { t_end = args[2].n }
+                else {
+                    em := js_to_str(vm, &args[2])
+                    if !js_perf_resolve_mark_ts(vm, &em, $&t_end) {
+                        << js_throw_dom_exc(vm, "SyntaxError", 12, "Mark not found: " + em)
+                    }
+                }
+            }
+        }
+        pe := JsPerfEntry{name: mname, entry_type: "measure", start_time: t_start, duration: t_end - t_start, detail: jv_clone(&det)}
+        eidx := js_perf_record_entry(vm, pe)
+        if eidx >= 0 && eidx < vm.perf_entries.len {
+            pe_cp := JsPerfEntry{
+                name: vm.perf_entries[eidx].name + "",
+                entry_type: vm.perf_entries[eidx].entry_type + "",
+                start_time: vm.perf_entries[eidx].start_time,
+                duration: vm.perf_entries[eidx].duration,
+                detail: jv_clone(&vm.perf_entries[eidx].detail)
+            }
+            << js_perf_entry_to_obj(vm, &pe_cp)
+        }
+        << jv_undef()
+    }
+    if *nm == "perf.getEntries" {
+        idxs := js_perf_filter_idxs(vm, false, &"", false, &"")
+        << js_perf_entries_to_arr(vm, &idxs)
+    }
+    if *nm == "perf.getEntriesByName" {
+        qname := js_arg_str(vm, args, 0, "")
+        has_t := args.len >= 2 && args[1].kind != JS_UNDEF
+        $qtype := ""
+        if has_t { qtype = js_to_str(vm, &args[1]) }
+        idxs := js_perf_filter_idxs(vm, true, &qname, has_t, &qtype)
+        << js_perf_entries_to_arr(vm, &idxs)
+    }
+    if *nm == "perf.getEntriesByType" {
+        qtype := js_arg_str(vm, args, 0, "")
+        idxs := js_perf_filter_idxs(vm, false, &"", true, &qtype)
+        << js_perf_entries_to_arr(vm, &idxs)
+    }
+    if *nm == "perf.clearMarks" || *nm == "perf.clearMeasures" {
+        target_t := hcore.aq_sel_s(*nm == "perf.clearMarks", "mark", "measure")
+        has_n := args.len >= 1 && args[0].kind != JS_UNDEF
+        $qname := ""
+        if has_n { qname = js_to_str(vm, &args[0]) }
+        $kept := []JsPerfEntry{}
+        for i in 0:vm.perf_entries.len {
+            drop := vm.perf_entries[i].entry_type == target_t && (!has_n || vm.perf_entries[i].name == qname)
+            if !drop { kept.push(js_perf_entry_clone(&vm.perf_entries[i])) }
+        }
+        vm.perf_entries = kept
+        << jv_undef()
+    }
+    if *nm == "perf.toJSON" {
+        o := js_new_obj(vm, -1)
+        js_obj_set(vm, o, "timeOrigin", jv_num(vm.perf_origin_epoch_ms))
+        << jv_obj(o)
+    }
+    if *nm == "po.observe" {
+        idx := js_perf_obs_find(vm, aux)
+        if idx < 0 || args.len < 1 || args[0].kind != JS_OBJ {
+            << js_throw_error(vm, "TypeError", "PerformanceObserver.observe requires an options object")
+        }
+        $ets := []string{}
+        et_arr := js_obj_get(vm, args[0].id, &"entryTypes")
+        if et_arr.kind == JS_ARR && et_arr.id >= 0 && et_arr.id < vm.arrs.len {
+            aid := et_arr.id
+            for i in 0:vm.arrs[aid].items.len {
+                t := js_to_str(vm, &vm.arrs[aid].items[i])
+                if t.len > 0 { ets.push(t) }
+            }
+        }
+        one_t := js_obj_get(vm, args[0].id, &"type")
+        if one_t.kind == JS_STR && one_t.s.len > 0 { ets.push(one_t.s + "") }
+        if ets.len == 0 {
+            << js_throw_error(vm, "TypeError", "PerformanceObserver.observe requires type or entryTypes")
+        }
+        vm.perf_obs[idx].entry_types = ets
+        vm.perf_obs[idx].active = true
+        if js_obj_get(vm, args[0].id, &"buffered").b {
+            for ei in 0:vm.perf_entries.len {
+                et := vm.perf_entries[ei].entry_type + ""
+                if js_perf_obs_wants_type(&vm.perf_obs[idx], &et) {
+                    vm.perf_obs[idx].pending.push(ei)
+                }
+            }
+            if vm.perf_obs[idx].pending.len > 0 {
+                js_enqueue_microtask(vm, JsMicrotask{
+                    kind: 6, np: aux, cb: jv_undef(),
+                    arg: jv_undef(), arg2: jv_undef(), is_rej: false, is_fin: false
+                })
+            }
+        }
+        << jv_undef()
+    }
+    if *nm == "po.disconnect" {
+        idx := js_perf_obs_find(vm, aux)
+        if idx >= 0 {
+            vm.perf_obs[idx].active = false
+            vm.perf_obs[idx].pending = []int{}
+        }
+        << jv_undef()
+    }
+    if *nm == "po.takeRecords" {
+        idx := js_perf_obs_find(vm, aux)
+        if idx < 0 { << jv_arr(js_new_arr(vm, []JsVal{})) }
+        $pend := []int{}
+        for i in 0:vm.perf_obs[idx].pending.len { pend.push(vm.perf_obs[idx].pending[i]) }
+        vm.perf_obs[idx].pending = []int{}
+        << js_perf_entries_to_arr(vm, &pend)
+    }
+    if *nm == "po_list.getEntries" || *nm == "po_list.getEntriesByName" || *nm == "po_list.getEntriesByType" {
+        if aux < 0 || aux >= vm.objs.len { << jv_arr(js_new_arr(vm, []JsVal{})) }
+        ev := js_obj_get(vm, aux, &"__entries")
+        if ev.kind != JS_ARR || ev.id < 0 || ev.id >= vm.arrs.len { << jv_arr(js_new_arr(vm, []JsVal{})) }
+        aid := ev.id
+        $res := []JsVal{}
+        for i in 0:vm.arrs[aid].items.len {
+            it_k := vm.arrs[aid].items[i].kind
+            it_id := vm.arrs[aid].items[i].id
+            if it_k != JS_OBJ { -> }
+            if *nm == "po_list.getEntriesByType" {
+                qt := js_arg_str(vm, args, 0, "")
+                if js_obj_get(vm, it_id, &"entryType").s != qt { -> }
+            } else if *nm == "po_list.getEntriesByName" {
+                qn := js_arg_str(vm, args, 0, "")
+                if js_obj_get(vm, it_id, &"name").s != qn { -> }
+                if args.len >= 2 && args[1].kind != JS_UNDEF && js_obj_get(vm, it_id, &"entryType").s != js_to_str(vm, &args[1]) { -> }
+            }
+            res.push(jv_clone(&vm.arrs[aid].items[i]))
+        }
+        << jv_arr(js_new_arr(vm, res))
+    }
+    << jv_undef()
+}
+
+fn js_m22_run_async_mt(vm $&JsVm, op int, cb JsVal, arg JsVal, arg2 JsVal) {
+    _ := cb
+    if op >= 10 && op < 20 {
+        js_idb_async_step(vm, op, &arg, &arg2)
+        <<
+    }
+    if op == 20 && arg.kind == JS_NUM {
+        js_worker_mt_deliver_to_worker(vm, int(arg.n), &arg2)
+        <<
+    }
+    if op == 21 && arg.kind == JS_NUM {
+        js_worker_mt_deliver_to_host(vm, int(arg.n), &arg2)
+        <<
+    }
+    if op == 22 && arg.kind == JS_NUM {
+        js_bc_mt_deliver(vm, int(arg.n), &arg2)
+        <<
+    }
+    if op == 23 && arg.kind == JS_NUM {
+        emsg := arg2.s + ""
+        js_worker_emit_host_error(vm, int(arg.n), &emsg)
+        <<
+    }
+}

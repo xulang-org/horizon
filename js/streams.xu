@@ -1,0 +1,1157 @@
+@"github.com/xulang-org/horizon/js"
+
+hcore #"github.com/xulang-org/horizon/core"
+#compress/flate
+#compress/gzip
+#compress/zlib
+#math
+
+fn st_chunk_to_raw_str(vm $&JsVm, v &JsVal) string {
+    if v.kind == JS_STR { << v.s + "" }
+    if v.kind == JS_TYPED_ARR || (v.kind == JS_OBJ && v.id >= 0 && v.id < vm.objs.len && js_obj_get(vm, v.id, &"__buf_id").kind == JS_NUM) {
+        << js_extract_wasm_bytes(vm, v, 0)
+    }
+    if v.kind == JS_ARR && v.id >= 0 && v.id < vm.arrs.len {
+        << js_extract_wasm_bytes(vm, v, 0)
+    }
+    << js_to_str(vm, v)
+}
+
+fn st_raw_str_to_u8_val(vm $&JsVm, raw &string) JsVal {
+    bytes := js_raw_str_to_bytes(raw)
+    abv := js_make_ab_obj_bytes(vm, bytes)
+    bid := int(js_obj_get(vm, abv.id, &"__buf_id").n)
+    tid := js_new_typed_arr(vm, TA_U8, bid, abv.id, 0, raw.len, 1)
+    << jv_typed_arr(tid, TA_U8)
+}
+
+fn st_raw_str_to_ab_val(vm $&JsVm, raw &string) JsVal {
+    bytes := js_raw_str_to_bytes(raw)
+    << js_make_ab_obj_bytes(vm, bytes)
+}
+
+fn st_arr_shift(vm $&JsVm, aid int) JsVal {
+    if aid < 0 || aid >= vm.arrs.len || vm.arrs[aid].items.len == 0 { << jv_undef() }
+    head := jv_clone(&vm.arrs[aid].items[0])
+    $rest := []JsVal{}
+    for i in 1:vm.arrs[aid].items.len {
+        rest.push(jv_clone(&vm.arrs[aid].items[i]))
+    }
+    vm.arrs[aid].items = rest
+    << head
+}
+
+fn st_chain_promise(vm $&JsVm, v JsVal, on_ful JsVal, on_rej JsVal) bool {
+    if v.kind == JS_OBJ && v.id >= 0 && v.id < vm.objs.len {
+        if js_obj_has_own(vm, v.id, &"__state") {
+            _ := js_promise_then(vm, v.id, on_ful, on_rej)
+            << true
+        }
+        then_v := js_get_prop(vm, jv_clone(&v), &"then")
+        if vm.sig != JS_SIG_NONE { << false }
+        if js_is_callable_vm(vm, &then_v) {
+            _ := js_call_val(vm, then_v, v, &[on_ful, on_rej])
+            << true
+        }
+    }
+    << false
+}
+
+fn st_make_resolved_promise(vm $&JsVm, val JsVal) int {
+    p := js_make_promise(vm)
+    js_promise_settle(vm, p, false, val)
+    << p
+}
+
+fn st_make_rejected_promise(vm $&JsVm, err_v JsVal) int {
+    p := js_make_promise(vm)
+    js_promise_settle(vm, p, true, err_v)
+    << p
+}
+
+fn st_make_read_result(vm $&JsVm, val JsVal, done bool) JsVal {
+    ro := js_new_obj(vm, -1)
+    js_obj_set(vm, ro, "value", val)
+    js_obj_set(vm, ro, "done", jv_bool(done))
+    << jv_obj(ro)
+}
+
+// === ReadableStream Core ===
+
+fn st_rs_alloc(vm $&JsVm) int {
+    rs := js_new_obj(vm, -1)
+    js_obj_set(vm, rs, "__ctor", jv_str("ReadableStream"))
+    js_obj_set(vm, rs, "locked", jv_bool(false))
+    js_obj_set(vm, rs, "__closed", jv_bool(false))
+    js_obj_set(vm, rs, "__errored", jv_bool(false))
+    js_obj_set(vm, rs, "__err", jv_undef())
+    js_obj_set(vm, rs, "__chunks", jv_arr(js_new_arr(vm, []JsVal{})))
+    js_obj_set(vm, rs, "__waiters", jv_arr(js_new_arr(vm, []JsVal{})))
+    closed_p := js_make_promise(vm)
+    js_promise_mark_handled(vm, closed_p)
+    js_obj_set(vm, rs, "__closed_p", jv_obj(closed_p))
+    js_obj_set(vm, rs, "__rd", jv_null())
+    js_obj_set(vm, rs, "getReader", jv_native("rs.getReader", rs))
+    js_obj_set(vm, rs, "cancel", jv_native("rs.cancel", rs))
+    js_obj_set(vm, rs, "tee", jv_native("rs.tee", rs))
+    js_obj_set(vm, rs, "pipeTo", jv_native("rs.pipeTo", rs))
+    js_obj_set(vm, rs, "pipeThrough", jv_native("rs.pipeThrough", rs))
+    js_obj_set(vm, rs, "values", jv_native("rs.values", rs))
+    js_obj_set(vm, rs, js_sym_key(JS_SYM_ASYNC_ITER), jv_native("rs.values", rs))
+
+    ctrl := js_new_obj(vm, -1)
+    js_obj_set(vm, ctrl, "__rs", jv_obj(rs))
+    js_obj_set(vm, ctrl, "desiredSize", jv_num(1.0))
+    js_obj_set(vm, ctrl, "enqueue", jv_native("rs.enqueue", rs))
+    js_obj_set(vm, ctrl, "close", jv_native("rs.close", rs))
+    js_obj_set(vm, ctrl, "error", jv_native("rs.error", rs))
+    js_obj_set(vm, rs, "__ctrl", jv_obj(ctrl))
+    << rs
+}
+
+fn st_rs_ctrl_enqueue(vm $&JsVm, rs int, chunk JsVal) {
+    if rs < 0 || rs >= vm.objs.len { << }
+    if js_obj_get(vm, rs, &"__closed").b || js_obj_get(vm, rs, &"__errored").b { << }
+    wv := js_obj_get(vm, rs, &"__waiters")
+    if wv.kind == JS_ARR && wv.id >= 0 && wv.id < vm.arrs.len && vm.arrs[wv.id].items.len > 0 {
+        wp := st_arr_shift(vm, wv.id)
+        if wp.kind == JS_OBJ && wp.id >= 0 && wp.id < vm.objs.len {
+            js_promise_settle(vm, wp.id, false, st_make_read_result(vm, jv_clone(&chunk), false))
+        }
+        <<
+    }
+    cv := js_obj_get(vm, rs, &"__chunks")
+    if cv.kind == JS_ARR && cv.id >= 0 && cv.id < vm.arrs.len {
+        vm.arrs[cv.id].items.push(jv_clone(&chunk))
+    }
+}
+
+fn st_rs_ctrl_close(vm $&JsVm, rs int) {
+    if rs < 0 || rs >= vm.objs.len { << }
+    if js_obj_get(vm, rs, &"__closed").b || js_obj_get(vm, rs, &"__errored").b { << }
+    js_obj_set(vm, rs, "__closed", jv_bool(true))
+    ctrl_v := js_obj_get(vm, rs, &"__ctrl")
+    if ctrl_v.kind == JS_OBJ && ctrl_v.id >= 0 && ctrl_v.id < vm.objs.len {
+        js_obj_set(vm, ctrl_v.id, "desiredSize", jv_num(0.0))
+    }
+    wv := js_obj_get(vm, rs, &"__waiters")
+    if wv.kind == JS_ARR && wv.id >= 0 && wv.id < vm.arrs.len {
+        while vm.arrs[wv.id].items.len > 0 {
+            wp := st_arr_shift(vm, wv.id)
+            if wp.kind == JS_OBJ && wp.id >= 0 && wp.id < vm.objs.len {
+                js_promise_settle(vm, wp.id, false, st_make_read_result(vm, jv_undef(), true))
+            }
+        }
+    }
+    cp := js_obj_get(vm, rs, &"__closed_p")
+    if cp.kind == JS_OBJ && cp.id >= 0 && cp.id < vm.objs.len {
+        js_promise_settle(vm, cp.id, false, jv_undef())
+    }
+}
+
+fn st_rs_ctrl_error(vm $&JsVm, rs int, err_v JsVal) {
+    if rs < 0 || rs >= vm.objs.len { << }
+    if js_obj_get(vm, rs, &"__closed").b || js_obj_get(vm, rs, &"__errored").b { << }
+    js_obj_set(vm, rs, "__errored", jv_bool(true))
+    js_obj_set(vm, rs, "__err", jv_clone(&err_v))
+    wv := js_obj_get(vm, rs, &"__waiters")
+    if wv.kind == JS_ARR && wv.id >= 0 && wv.id < vm.arrs.len {
+        while vm.arrs[wv.id].items.len > 0 {
+            wp := st_arr_shift(vm, wv.id)
+            if wp.kind == JS_OBJ && wp.id >= 0 && wp.id < vm.objs.len {
+                js_promise_settle(vm, wp.id, true, jv_clone(&err_v))
+            }
+        }
+    }
+    cp := js_obj_get(vm, rs, &"__closed_p")
+    if cp.kind == JS_OBJ && cp.id >= 0 && cp.id < vm.objs.len {
+        js_promise_settle(vm, cp.id, true, jv_clone(&err_v))
+    }
+}
+
+fn st_rs_make_reader(vm $&JsVm, rs int) int {
+    js_obj_set(vm, rs, "locked", jv_bool(true))
+    rd := js_new_obj(vm, -1)
+    js_obj_set(vm, rd, "__ctor", jv_str("ReadableStreamDefaultReader"))
+    js_obj_set(vm, rd, "__rs", jv_obj(rs))
+    js_obj_set(vm, rd, "closed", js_obj_get(vm, rs, &"__closed_p"))
+    js_obj_set(vm, rd, "read", jv_native("rs.read", rs))
+    js_obj_set(vm, rd, "releaseLock", jv_native("rs.releaseLock", rs))
+    js_obj_set(vm, rd, "cancel", jv_native("rs.rdCancel", rs))
+    js_obj_set(vm, rs, "__rd", jv_obj(rd))
+    << rd
+}
+
+fn st_rs_read_impl(vm $&JsVm, rs int) JsVal {
+    if rs < 0 || rs >= vm.objs.len {
+        << jv_obj(st_make_resolved_promise(vm, st_make_read_result(vm, jv_undef(), true)))
+    }
+    ch_v := js_obj_get(vm, rs, &"__chunks")
+    if ch_v.kind == JS_ARR && ch_v.id >= 0 && ch_v.id < vm.arrs.len {
+        if vm.arrs[ch_v.id].items.len > 0 {
+            head_v := st_arr_shift(vm, ch_v.id)
+            << jv_obj(st_make_resolved_promise(vm, st_make_read_result(vm, head_v, false)))
+        }
+    }
+    if js_obj_get(vm, rs, &"__errored").b {
+        << jv_obj(st_make_rejected_promise(vm, js_obj_get(vm, rs, &"__err")))
+    }
+    if js_obj_get(vm, rs, &"__closed").b {
+        << jv_obj(st_make_resolved_promise(vm, st_make_read_result(vm, jv_undef(), true)))
+    }
+    pull_fn := js_obj_get(vm, rs, &"__pull")
+    if js_is_callable_vm(vm, &pull_fn) {
+        p := js_make_promise(vm)
+        wv := js_obj_get(vm, rs, &"__waiters")
+        if wv.kind == JS_ARR && wv.id >= 0 && wv.id < vm.arrs.len {
+            vm.arrs[wv.id].items.push(jv_obj(p))
+        }
+        ctrl_v := js_obj_get(vm, rs, &"__ctrl")
+        src_v := js_obj_get(vm, rs, &"__src")
+        pull_this := jv_obj(rs)
+        $eff_this := pull_this
+        if src_v.kind == JS_OBJ { eff_this = jv_clone(&src_v) }
+        pr := js_call_val(vm, jv_clone(&pull_fn), eff_this, &[jv_clone(&ctrl_v)])
+        if vm.sig == JS_SIG_THROW {
+            ev := jv_clone(&vm.sig_val)
+            vm.sig = JS_SIG_NONE
+            vm.sig_val = jv_undef()
+            st_rs_ctrl_error(vm, rs, ev)
+        } else if pr.kind == JS_OBJ && js_obj_has_own(vm, pr.id, &"__state") {
+            _ := st_chain_promise(vm, jv_clone(&pr), jv_native("noop", 0), jv_native("rs.pullErr", rs))
+        }
+        << jv_obj(p)
+    }
+    // No pull callback: if closed now resolve done, else wait for producer enqueue/close
+    if js_obj_get(vm, rs, &"__closed").b {
+        << jv_obj(st_make_resolved_promise(vm, st_make_read_result(vm, jv_undef(), true)))
+    }
+    p := js_make_promise(vm)
+    wv := js_obj_get(vm, rs, &"__waiters")
+    if wv.kind == JS_ARR && wv.id >= 0 && wv.id < vm.arrs.len {
+        vm.arrs[wv.id].items.push(jv_obj(p))
+    }
+    << jv_obj(p)
+}
+
+fn st_rs_cancel_impl(vm $&JsVm, rs int, args &[]JsVal) JsVal {
+    if rs < 0 || rs >= vm.objs.len {
+        << jv_obj(st_make_resolved_promise(vm, jv_undef()))
+    }
+    $reason := jv_undef()
+    if args.len >= 1 { reason = jv_clone(&args[0]) }
+    cfn := js_obj_get(vm, rs, &"__cancel")
+    $res := jv_undef()
+    if js_is_callable_vm(vm, &cfn) {
+        src_v := js_obj_get(vm, rs, &"__src")
+        $eff_this := jv_obj(rs)
+        if src_v.kind == JS_OBJ { eff_this = jv_clone(&src_v) }
+        res = js_call_val(vm, jv_clone(&cfn), eff_this, &[jv_clone(&reason)])
+        if vm.sig == JS_SIG_THROW {
+            ev := jv_clone(&vm.sig_val)
+            vm.sig = JS_SIG_NONE
+            vm.sig_val = jv_undef()
+            st_rs_ctrl_close(vm, rs)
+            << jv_obj(st_make_rejected_promise(vm, ev))
+        }
+    }
+    ch_v := js_obj_get(vm, rs, &"__chunks")
+    if ch_v.kind == JS_ARR && ch_v.id >= 0 && ch_v.id < vm.arrs.len {
+        vm.arrs[ch_v.id].items = []JsVal{}
+    }
+    st_rs_ctrl_close(vm, rs)
+    if res.kind == JS_OBJ && js_obj_has_own(vm, res.id, &"__state") {
+        << res
+    }
+    << jv_obj(st_make_resolved_promise(vm, jv_undef()))
+}
+
+fn js_streams_make_from_bytes(vm $&JsVm, raw &string) JsVal {
+    rs := st_rs_alloc(vm)
+    if raw.len > 0 {
+        st_rs_ctrl_enqueue(vm, rs, st_raw_str_to_u8_val(vm, raw))
+    }
+    st_rs_ctrl_close(vm, rs)
+    << jv_obj(rs)
+}
+
+fn js_streams_is_readable(vm &JsVm, v &JsVal) bool {
+    if v.kind != JS_OBJ || v.id < 0 || v.id >= vm.objs.len { << false }
+    << js_obj_get(vm, v.id, &"__ctor").s == "ReadableStream"
+}
+
+// === ReadableStream drain to Response (.text/.arrayBuffer/.json/.blob/.bytes) ===
+
+fn st_drain_step(vm $&JsVm, d_o int) {
+    rs := int(js_obj_get(vm, d_o, &"__rs_id").n)
+    p := st_rs_read_impl(vm, rs)
+    if p.kind == JS_OBJ && js_obj_has_own(vm, p.id, &"__state") {
+        _ := js_promise_then(vm, p.id, jv_native("rs.drainCont", d_o), jv_native("rs.drainErr", d_o))
+    }
+}
+
+fn js_streams_drain_to_bytes_promise(vm $&JsVm, rs_oid int, mode int, ctype string) JsVal {
+    out_p := js_make_promise(vm)
+    if rs_oid < 0 || rs_oid >= vm.objs.len {
+        js_promise_settle(vm, out_p, true, js_make_error(vm, "TypeError", "Invalid stream body"))
+        << jv_obj(out_p)
+    }
+    if js_obj_get(vm, rs_oid, &"locked").b {
+        js_promise_settle(vm, out_p, true, js_make_error(vm, "TypeError", "ReadableStream is locked"))
+        << jv_obj(out_p)
+    }
+    rd := st_rs_make_reader(vm, rs_oid)
+    d_o := js_new_obj(vm, -1)
+    js_obj_set(vm, d_o, "__rs_id", jv_num(f64(rs_oid)))
+    js_obj_set(vm, d_o, "__rs_ref", jv_obj(rs_oid))
+    js_obj_set(vm, d_o, "__rd_ref", jv_obj(rd))
+    js_obj_set(vm, d_o, "__out_p", jv_num(f64(out_p)))
+    js_obj_set(vm, d_o, "__out_p_ref", jv_obj(out_p))
+    js_obj_set(vm, d_o, "__mode", jv_num(f64(mode)))
+    js_obj_set(vm, d_o, "__ctype", jv_str(ctype + ""))
+    js_obj_set(vm, d_o, "__buf", jv_str(""))
+    st_drain_step(vm, d_o)
+    << jv_obj(out_p)
+}
+
+// === pipeTo pump ===
+
+fn st_pipe_finish_close(vm $&JsVm, po int) {
+    out_p := int(js_obj_get(vm, po, &"__out_p").n)
+    rs_id := int(js_obj_get(vm, po, &"__rs_id").n)
+    ws_id := int(js_obj_get(vm, po, &"__ws_id").n)
+    js_obj_set(vm, rs_id, "locked", jv_bool(false))
+    js_obj_set(vm, ws_id, "locked", jv_bool(false))
+    js_promise_settle(vm, out_p, false, jv_undef())
+}
+
+fn st_pipe_fail(vm $&JsVm, po int, err_v JsVal) {
+    out_p := int(js_obj_get(vm, po, &"__out_p").n)
+    rs_id := int(js_obj_get(vm, po, &"__rs_id").n)
+    ws_id := int(js_obj_get(vm, po, &"__ws_id").n)
+    js_obj_set(vm, rs_id, "locked", jv_bool(false))
+    js_obj_set(vm, ws_id, "locked", jv_bool(false))
+    js_promise_settle(vm, out_p, true, err_v)
+}
+
+fn st_pipe_step(vm $&JsVm, po int) {
+    rs_id := int(js_obj_get(vm, po, &"__rs_id").n)
+    rp := st_rs_read_impl(vm, rs_id)
+    if rp.kind == JS_OBJ && js_obj_has_own(vm, rp.id, &"__state") {
+        _ := js_promise_then(vm, rp.id, jv_native("rs.pipeReadOk", po), jv_native("rs.pipeErr", po))
+    }
+}
+
+// === WritableStream Core ===
+
+fn st_ws_alloc(vm $&JsVm, sink_v &JsVal) int {
+    ws := js_new_obj(vm, -1)
+    js_obj_set(vm, ws, "__ctor", jv_str("WritableStream"))
+    js_obj_set(vm, ws, "locked", jv_bool(false))
+    js_obj_set(vm, ws, "__closed", jv_bool(false))
+    js_obj_set(vm, ws, "__errored", jv_bool(false))
+    js_obj_set(vm, ws, "__err", jv_undef())
+    closed_p := js_make_promise(vm)
+    js_promise_mark_handled(vm, closed_p)
+    js_obj_set(vm, ws, "__closed_p", jv_obj(closed_p))
+    js_obj_set(vm, ws, "__sink", jv_clone(sink_v))
+    js_obj_set(vm, ws, "getWriter", jv_native("wst.getWriter", ws))
+    js_obj_set(vm, ws, "close", jv_native("wst.close", ws))
+    js_obj_set(vm, ws, "abort", jv_native("wst.abort", ws))
+
+    ctrl := js_new_obj(vm, -1)
+    js_obj_set(vm, ctrl, "__ws", jv_obj(ws))
+    js_obj_set(vm, ctrl, "error", jv_native("wst.ctrlError", ws))
+    js_obj_set(vm, ws, "__ctrl", jv_obj(ctrl))
+
+    if sink_v.kind == JS_OBJ && sink_v.id >= 0 && sink_v.id < vm.objs.len {
+        sid := sink_v.id
+        wf := js_obj_get(vm, sid, &"write")
+        if js_is_callable_vm(vm, &wf) { js_obj_set(vm, ws, "__write", jv_clone(&wf)) }
+        cf := js_obj_get(vm, sid, &"close")
+        if js_is_callable_vm(vm, &cf) { js_obj_set(vm, ws, "__close", jv_clone(&cf)) }
+        af := js_obj_get(vm, sid, &"abort")
+        if js_is_callable_vm(vm, &af) { js_obj_set(vm, ws, "__abort", jv_clone(&af)) }
+        sf := js_obj_get(vm, sid, &"start")
+        if js_is_callable_vm(vm, &sf) {
+            _ := js_call_val(vm, jv_clone(&sf), jv_clone(sink_v), &[jv_obj(ctrl)])
+            if vm.sig == JS_SIG_THROW {
+                ev := jv_clone(&vm.sig_val)
+                vm.sig = JS_SIG_NONE
+                vm.sig_val = jv_undef()
+                js_obj_set(vm, ws, "__errored", jv_bool(true))
+                js_obj_set(vm, ws, "__err", jv_clone(&ev))
+                js_promise_settle(vm, closed_p, true, ev)
+            }
+        }
+    }
+    << ws
+}
+
+fn st_ws_write_impl(vm $&JsVm, ws int, chunk JsVal) JsVal {
+    if ws < 0 || ws >= vm.objs.len {
+        << jv_obj(st_make_rejected_promise(vm, js_make_error(vm, "TypeError", "Invalid WritableStream")))
+    }
+    if js_obj_get(vm, ws, &"__errored").b {
+        << jv_obj(st_make_rejected_promise(vm, js_obj_get(vm, ws, &"__err")))
+    }
+    if js_obj_get(vm, ws, &"__closed").b {
+        << jv_obj(st_make_rejected_promise(vm, js_make_error(vm, "TypeError", "WritableStream is closed")))
+    }
+    wf := js_obj_get(vm, ws, &"__write")
+    if js_is_callable_vm(vm, &wf) {
+        sink_v := js_obj_get(vm, ws, &"__sink")
+        ctrl_v := js_obj_get(vm, ws, &"__ctrl")
+        $eff_this := jv_obj(ws)
+        if sink_v.kind == JS_OBJ { eff_this = jv_clone(&sink_v) }
+        res := js_call_val(vm, jv_clone(&wf), eff_this, &[jv_clone(&chunk), jv_clone(&ctrl_v)])
+        if vm.sig == JS_SIG_THROW {
+            ev := jv_clone(&vm.sig_val)
+            vm.sig = JS_SIG_NONE
+            vm.sig_val = jv_undef()
+            << jv_obj(st_make_rejected_promise(vm, ev))
+        }
+        if res.kind == JS_OBJ && js_obj_has_own(vm, res.id, &"__state") { << res }
+        << jv_obj(st_make_resolved_promise(vm, res))
+    }
+    << jv_obj(st_make_resolved_promise(vm, jv_undef()))
+}
+
+fn st_ws_close_impl(vm $&JsVm, ws int) JsVal {
+    if ws < 0 || ws >= vm.objs.len {
+        << jv_obj(st_make_resolved_promise(vm, jv_undef()))
+    }
+    if js_obj_get(vm, ws, &"__errored").b {
+        << jv_obj(st_make_rejected_promise(vm, js_obj_get(vm, ws, &"__err")))
+    }
+    if js_obj_get(vm, ws, &"__closed").b {
+        << js_obj_get(vm, ws, &"__closed_p")
+    }
+    js_obj_set(vm, ws, "__closed", jv_bool(true))
+    closed_p := js_obj_get(vm, ws, &"__closed_p")
+    cf := js_obj_get(vm, ws, &"__close")
+    if js_is_callable_vm(vm, &cf) {
+        sink_v := js_obj_get(vm, ws, &"__sink")
+        $eff_this := jv_obj(ws)
+        if sink_v.kind == JS_OBJ { eff_this = jv_clone(&sink_v) }
+        empty_a := []JsVal{}
+        res := js_call_val(vm, jv_clone(&cf), eff_this, &empty_a)
+        if vm.sig == JS_SIG_THROW {
+            ev := jv_clone(&vm.sig_val)
+            vm.sig = JS_SIG_NONE
+            vm.sig_val = jv_undef()
+            if closed_p.kind == JS_OBJ && closed_p.id >= 0 {
+                js_promise_settle(vm, closed_p.id, true, jv_clone(&ev))
+            }
+            << jv_obj(st_make_rejected_promise(vm, ev))
+        }
+        if res.kind == JS_OBJ && js_obj_has_own(vm, res.id, &"__state") {
+            _ := js_promise_then(vm, res.id, jv_native("wst.settleClosed", ws), jv_native("wst.ctrlError", ws))
+            << res
+        }
+    }
+    if closed_p.kind == JS_OBJ && closed_p.id >= 0 {
+        js_promise_settle(vm, closed_p.id, false, jv_undef())
+    }
+    << jv_obj(st_make_resolved_promise(vm, jv_undef()))
+}
+
+fn st_ws_abort_impl(vm $&JsVm, ws int, args &[]JsVal) JsVal {
+    if ws < 0 || ws >= vm.objs.len {
+        << jv_obj(st_make_resolved_promise(vm, jv_undef()))
+    }
+    $reason := js_make_error(vm, "AbortError", "WritableStream aborted")
+    if args.len >= 1 && args[0].kind != JS_UNDEF { reason = jv_clone(&args[0]) }
+    js_obj_set(vm, ws, "__errored", jv_bool(true))
+    js_obj_set(vm, ws, "__err", jv_clone(&reason))
+    af := js_obj_get(vm, ws, &"__abort")
+    if js_is_callable_vm(vm, &af) {
+        sink_v := js_obj_get(vm, ws, &"__sink")
+        $eff_this := jv_obj(ws)
+        if sink_v.kind == JS_OBJ { eff_this = jv_clone(&sink_v) }
+        _ := js_call_val(vm, jv_clone(&af), eff_this, &[jv_clone(&reason)])
+        if vm.sig == JS_SIG_THROW {
+            vm.sig = JS_SIG_NONE
+            vm.sig_val = jv_undef()
+        }
+    }
+    closed_p := js_obj_get(vm, ws, &"__closed_p")
+    if closed_p.kind == JS_OBJ && closed_p.id >= 0 {
+        js_promise_settle(vm, closed_p.id, true, jv_clone(&reason))
+    }
+    << jv_obj(st_make_resolved_promise(vm, jv_undef()))
+}
+
+// === TransformStream & Compression/Text Streams ===
+
+fn st_ts_alloc(vm $&JsVm, tr_v &JsVal) int {
+    rs := st_rs_alloc(vm)
+    t_ctrl := js_new_obj(vm, -1)
+    js_obj_set(vm, t_ctrl, "__rs", jv_obj(rs))
+    js_obj_set(vm, t_ctrl, "desiredSize", jv_num(1.0))
+    js_obj_set(vm, t_ctrl, "enqueue", jv_native("rs.enqueue", rs))
+    js_obj_set(vm, t_ctrl, "terminate", jv_native("rs.close", rs))
+    js_obj_set(vm, t_ctrl, "error", jv_native("rs.error", rs))
+
+    state := js_new_obj(vm, -1)
+    js_obj_set(vm, state, "__rs_ref", jv_obj(rs))
+    js_obj_set(vm, state, "__tctrl", jv_obj(t_ctrl))
+    js_obj_set(vm, state, "__tr", jv_clone(tr_v))
+
+    sink := js_new_obj(vm, -1)
+    js_obj_set(vm, sink, "write", jv_native("ts.sinkWrite", state))
+    js_obj_set(vm, sink, "close", jv_native("ts.sinkClose", state))
+    js_obj_set(vm, sink, "abort", jv_native("ts.sinkAbort", state))
+    ws := st_ws_alloc(vm, &jv_obj(sink))
+
+    if tr_v.kind == JS_OBJ && tr_v.id >= 0 && tr_v.id < vm.objs.len {
+        tf := js_obj_get(vm, tr_v.id, &"transform")
+        if js_is_callable_vm(vm, &tf) { js_obj_set(vm, state, "__transform", jv_clone(&tf)) }
+        ff := js_obj_get(vm, tr_v.id, &"flush")
+        if js_is_callable_vm(vm, &ff) { js_obj_set(vm, state, "__flush", jv_clone(&ff)) }
+        sf := js_obj_get(vm, tr_v.id, &"start")
+        if js_is_callable_vm(vm, &sf) {
+            _ := js_call_val(vm, jv_clone(&sf), jv_clone(tr_v), &[jv_obj(t_ctrl)])
+        }
+    }
+    ts := js_new_obj(vm, -1)
+    js_obj_set(vm, ts, "__ctor", jv_str("TransformStream"))
+    js_obj_set(vm, ts, "readable", jv_obj(rs))
+    js_obj_set(vm, ts, "writable", jv_obj(ws))
+    js_obj_set(vm, ts, "__state", jv_obj(state))
+    << ts
+}
+
+fn st_make_comp_stream(vm $&JsVm, fmt &string, is_decomp bool) JsVal {
+    $fmt_id := -1
+    if *fmt == "gzip" { fmt_id = 0 }
+    else if *fmt == "deflate" { fmt_id = 1 }
+    else if *fmt == "deflate-raw" { fmt_id = 2 }
+    if fmt_id < 0 {
+        << js_throw_error(vm, "TypeError", "Unsupported compression format: " + *fmt)
+    }
+    tr := js_new_obj(vm, -1)
+    js_obj_set(vm, tr, "__fmt", jv_num(f64(fmt_id)))
+    js_obj_set(vm, tr, "__decomp", jv_bool(is_decomp))
+    js_obj_set(vm, tr, "__chunks", jv_arr(js_new_arr(vm, []JsVal{})))
+    js_obj_set(vm, tr, "transform", jv_native("ts.compTransform", tr))
+    js_obj_set(vm, tr, "flush", jv_native("ts.compFlush", tr))
+    ts := st_ts_alloc(vm, &jv_obj(tr))
+    js_obj_set(vm, ts, "__ctor", jv_str(hcore.aq_sel_s(is_decomp, "DecompressionStream", "CompressionStream")))
+    << jv_obj(ts)
+}
+
+fn st_utf8_split_complete(s &string) int {
+    n := s.len
+    if n == 0 { << 0 }
+    // Scan backward up to 3 bytes to check for trailing incomplete UTF-8 sequence
+    $check := n - 1
+    $back := 0
+    while check >= 0 && back < 4 {
+        b := (*s)[check] & 255
+        if (b & 192) != 128 {
+            // Lead byte or ASCII
+            if (b & 128) == 0 { << n }
+            $need := 1
+            if (b & 224) == 192 { need = 2 }
+            else if (b & 240) == 224 { need = 3 }
+            else if (b & 248) == 240 { need = 4 }
+            have := n - check
+            if have < need { << check }
+            << n
+        }
+        check -= 1
+        back += 1
+    }
+    << n
+}
+
+fn st_make_text_encoder_stream(vm $&JsVm) JsVal {
+    tr := js_new_obj(vm, -1)
+    js_obj_set(vm, tr, "transform", jv_native("ts.teTransform", tr))
+    ts := st_ts_alloc(vm, &jv_obj(tr))
+    js_obj_set(vm, ts, "__ctor", jv_str("TextEncoderStream"))
+    js_obj_set(vm, ts, "encoding", jv_str("utf-8"))
+    << jv_obj(ts)
+}
+
+fn st_make_text_decoder_stream(vm $&JsVm, label string) JsVal {
+    tr := js_new_obj(vm, -1)
+    js_obj_set(vm, tr, "__pending", jv_str(""))
+    js_obj_set(vm, tr, "transform", jv_native("ts.tdTransform", tr))
+    js_obj_set(vm, tr, "flush", jv_native("ts.tdFlush", tr))
+    ts := st_ts_alloc(vm, &jv_obj(tr))
+    js_obj_set(vm, ts, "__ctor", jv_str("TextDecoderStream"))
+    js_obj_set(vm, ts, "encoding", jv_str(hcore.aq_sel_s(label.len > 0, label, "utf-8")))
+    << jv_obj(ts)
+}
+
+// === Stream Native Dispatcher ===
+
+fn js_streams_handle_native(vm $&JsVm, nm &string, aux int, this_v &JsVal, args &[]JsVal, handled $&bool) JsVal {
+    *handled = true
+
+    if *nm == "ReadableStream" {
+        rs := st_rs_alloc(vm)
+        if args.len >= 1 && args[0].kind == JS_OBJ && args[0].id >= 0 && args[0].id < vm.objs.len {
+            src_id := args[0].id
+            js_obj_set(vm, rs, "__src", jv_clone(&args[0]))
+            pull_fn := js_obj_get(vm, src_id, &"pull")
+            if js_is_callable_vm(vm, &pull_fn) { js_obj_set(vm, rs, "__pull", jv_clone(&pull_fn)) }
+            cancel_fn := js_obj_get(vm, src_id, &"cancel")
+            if js_is_callable_vm(vm, &cancel_fn) { js_obj_set(vm, rs, "__cancel", jv_clone(&cancel_fn)) }
+            start_fn := js_obj_get(vm, src_id, &"start")
+            if js_is_callable_vm(vm, &start_fn) {
+                ctrl_v := js_obj_get(vm, rs, &"__ctrl")
+                _ := js_call_val(vm, jv_clone(&start_fn), jv_clone(&args[0]), &[ctrl_v])
+                if vm.sig == JS_SIG_THROW {
+                    ev := jv_clone(&vm.sig_val)
+                    vm.sig = JS_SIG_NONE
+                    vm.sig_val = jv_undef()
+                    st_rs_ctrl_error(vm, rs, ev)
+                }
+            }
+        }
+        << jv_obj(rs)
+    }
+
+    if *nm == "WritableStream" {
+        $sv := jv_undef()
+        if args.len >= 1 { sv = jv_clone(&args[0]) }
+        << jv_obj(st_ws_alloc(vm, &sv))
+    }
+
+    if *nm == "TransformStream" {
+        $tv := jv_undef()
+        if args.len >= 1 { tv = jv_clone(&args[0]) }
+        << jv_obj(st_ts_alloc(vm, &tv))
+    }
+
+    if *nm == "CompressionStream" || *nm == "DecompressionStream" {
+        if args.len == 0 {
+            << js_throw_error(vm, "TypeError", "Missing compression format argument")
+        }
+        fmt := js_to_str(vm, &args[0])
+        << st_make_comp_stream(vm, &fmt, *nm == "DecompressionStream")
+    }
+
+    if *nm == "TextEncoderStream" {
+        << st_make_text_encoder_stream(vm)
+    }
+    if *nm == "TextDecoderStream" {
+        lbl := js_arg_str(vm, args, 0, "utf-8")
+        << st_make_text_decoder_stream(vm, lbl)
+    }
+
+    // ReadableStream instance/controller methods
+    if *nm == "rs.enqueue" {
+        if args.len >= 1 { st_rs_ctrl_enqueue(vm, aux, jv_clone(&args[0])) }
+        << jv_undef()
+    }
+    if *nm == "rs.close" {
+        st_rs_ctrl_close(vm, aux)
+        << jv_undef()
+    }
+    if *nm == "rs.error" || *nm == "rs.pullErr" {
+        $ev := js_make_error(vm, "TypeError", "Stream errored")
+        if args.len >= 1 && args[0].kind != JS_UNDEF { ev = jv_clone(&args[0]) }
+        st_rs_ctrl_error(vm, aux, ev)
+        << jv_undef()
+    }
+    if *nm == "rs.cancel" || *nm == "rs.rdCancel" {
+        << st_rs_cancel_impl(vm, aux, args)
+    }
+    if *nm == "rs.getReader" {
+        if aux < 0 || aux >= vm.objs.len { << js_throw_error(vm, "TypeError", "Invalid ReadableStream") }
+        if js_obj_get(vm, aux, &"locked").b {
+            << js_throw_error(vm, "TypeError", "ReadableStream is already locked to a reader")
+        }
+        << jv_obj(st_rs_make_reader(vm, aux))
+    }
+    if *nm == "rs.releaseLock" {
+        if aux >= 0 && aux < vm.objs.len { js_obj_set(vm, aux, "locked", jv_bool(false)) }
+        << jv_undef()
+    }
+    if *nm == "rs.read" {
+        << st_rs_read_impl(vm, aux)
+    }
+    if *nm == "rs.values" {
+        if aux < 0 || aux >= vm.objs.len { << js_throw_error(vm, "TypeError", "Invalid ReadableStream") }
+        if js_obj_get(vm, aux, &"locked").b {
+            << js_throw_error(vm, "TypeError", "ReadableStream is locked")
+        }
+        $prev_cancel := false
+        if args.len >= 1 && args[0].kind == JS_OBJ && args[0].id >= 0 {
+            prev_cancel = js_obj_get(vm, args[0].id, &"preventCancel").b
+        }
+        rd := st_rs_make_reader(vm, aux)
+        it := js_new_obj(vm, -1)
+        js_obj_set(vm, it, "__rs", jv_obj(aux))
+        js_obj_set(vm, it, "__rd", jv_obj(rd))
+        js_obj_set(vm, it, "__prev_cancel", jv_bool(prev_cancel))
+        js_obj_set(vm, it, "next", jv_native("rs.iterNext", it))
+        js_obj_set(vm, it, "return", jv_native("rs.iterRet", it))
+        js_obj_set(vm, it, js_sym_key(JS_SYM_ASYNC_ITER), jv_native("rs.iterSelf", it))
+        << jv_obj(it)
+    }
+    if *nm == "rs.iterSelf" { << jv_obj(aux) }
+    if *nm == "rs.iterNext" {
+        rs_v := js_obj_get(vm, aux, &"__rs")
+        if rs_v.kind != JS_OBJ {
+            << jv_obj(st_make_resolved_promise(vm, st_make_read_result(vm, jv_undef(), true)))
+        }
+        rp := st_rs_read_impl(vm, rs_v.id)
+        if rp.kind == JS_OBJ && js_obj_has_own(vm, rp.id, &"__state") {
+            ret_p := js_promise_then(vm, rp.id, jv_native("rs.iterCheckDone", aux), jv_native("rs.iterErrDone", aux))
+            << ret_p
+        }
+        << rp
+    }
+    if *nm == "rs.iterCheckDone" {
+        if args.len >= 1 && args[0].kind == JS_OBJ && args[0].id >= 0 {
+            if js_obj_get(vm, args[0].id, &"done").b {
+                rs_v := js_obj_get(vm, aux, &"__rs")
+                if rs_v.kind == JS_OBJ && rs_v.id >= 0 { js_obj_set(vm, rs_v.id, "locked", jv_bool(false)) }
+            }
+            << jv_clone(&args[0])
+        }
+        << st_make_read_result(vm, jv_undef(), true)
+    }
+    if *nm == "rs.iterErrDone" {
+        rs_v := js_obj_get(vm, aux, &"__rs")
+        if rs_v.kind == JS_OBJ && rs_v.id >= 0 { js_obj_set(vm, rs_v.id, "locked", jv_bool(false)) }
+        $ev := jv_undef()
+        if args.len >= 1 { ev = jv_clone(&args[0]) }
+        << jv_obj(st_make_rejected_promise(vm, ev))
+    }
+    if *nm == "rs.iterRet" {
+        rs_v := js_obj_get(vm, aux, &"__rs")
+        prev_c := js_obj_get(vm, aux, &"__prev_cancel").b
+        if rs_v.kind == JS_OBJ && rs_v.id >= 0 {
+            js_obj_set(vm, rs_v.id, "locked", jv_bool(false))
+            if !prev_c { _ := st_rs_cancel_impl(vm, rs_v.id, args) }
+        }
+        << jv_obj(st_make_resolved_promise(vm, st_make_read_result(vm, jv_undef(), true)))
+    }
+
+    if *nm == "rs.tee" {
+        if aux < 0 || aux >= vm.objs.len { << js_throw_error(vm, "TypeError", "Invalid ReadableStream") }
+        if js_obj_get(vm, aux, &"locked").b {
+            << js_throw_error(vm, "TypeError", "ReadableStream is locked")
+        }
+        rd := st_rs_make_reader(vm, aux)
+        b1 := st_rs_alloc(vm)
+        b2 := st_rs_alloc(vm)
+        tso := js_new_obj(vm, -1)
+        js_obj_set(vm, tso, "__orig", jv_obj(aux))
+        js_obj_set(vm, tso, "__rd", jv_obj(rd))
+        js_obj_set(vm, tso, "__b1", jv_obj(b1))
+        js_obj_set(vm, tso, "__b2", jv_obj(b2))
+        js_obj_set(vm, tso, "__pulling", jv_bool(false))
+        js_obj_set(vm, tso, "__done", jv_bool(false))
+        js_obj_set(vm, b1, "__pull", jv_native("rs.teePull", tso))
+        js_obj_set(vm, b2, "__pull", jv_native("rs.teePull", tso))
+        << jv_arr(js_new_arr(vm, [jv_obj(b1), jv_obj(b2)]))
+    }
+    if *nm == "rs.teePull" {
+        if js_obj_get(vm, aux, &"__pulling").b || js_obj_get(vm, aux, &"__done").b {
+            << jv_undef()
+        }
+        orig_v := js_obj_get(vm, aux, &"__orig")
+        if orig_v.kind != JS_OBJ { << jv_undef() }
+        js_obj_set(vm, aux, "__pulling", jv_bool(true))
+        rp := st_rs_read_impl(vm, orig_v.id)
+        if rp.kind == JS_OBJ && js_obj_has_own(vm, rp.id, &"__state") {
+            _ := js_promise_then(vm, rp.id, jv_native("rs.teeStep", aux), jv_native("rs.teeErr", aux))
+        }
+        << jv_undef()
+    }
+    if *nm == "rs.teeStep" {
+        js_obj_set(vm, aux, "__pulling", jv_bool(false))
+        b1_v := js_obj_get(vm, aux, &"__b1")
+        b2_v := js_obj_get(vm, aux, &"__b2")
+        if args.len >= 1 && args[0].kind == JS_OBJ && args[0].id >= 0 {
+            if js_obj_get(vm, args[0].id, &"done").b {
+                js_obj_set(vm, aux, "__done", jv_bool(true))
+                orig_v := js_obj_get(vm, aux, &"__orig")
+                if orig_v.kind == JS_OBJ && orig_v.id >= 0 { js_obj_set(vm, orig_v.id, "locked", jv_bool(false)) }
+                if b1_v.kind == JS_OBJ { st_rs_ctrl_close(vm, b1_v.id) }
+                if b2_v.kind == JS_OBJ { st_rs_ctrl_close(vm, b2_v.id) }
+                << jv_undef()
+            }
+            val := js_obj_get(vm, args[0].id, &"value")
+            if b1_v.kind == JS_OBJ { st_rs_ctrl_enqueue(vm, b1_v.id, jv_clone(&val)) }
+            if b2_v.kind == JS_OBJ { st_rs_ctrl_enqueue(vm, b2_v.id, jv_clone(&val)) }
+        }
+        << jv_undef()
+    }
+    if *nm == "rs.teeErr" {
+        js_obj_set(vm, aux, "__pulling", jv_bool(false))
+        js_obj_set(vm, aux, "__done", jv_bool(true))
+        b1_v := js_obj_get(vm, aux, &"__b1")
+        b2_v := js_obj_get(vm, aux, &"__b2")
+        $ev := jv_undef()
+        if args.len >= 1 { ev = jv_clone(&args[0]) }
+        if b1_v.kind == JS_OBJ { st_rs_ctrl_error(vm, b1_v.id, jv_clone(&ev)) }
+        if b2_v.kind == JS_OBJ { st_rs_ctrl_error(vm, b2_v.id, jv_clone(&ev)) }
+        << jv_undef()
+    }
+
+    if *nm == "rs.pipeThrough" {
+        if aux < 0 || aux >= vm.objs.len { << js_throw_error(vm, "TypeError", "Invalid ReadableStream") }
+        if args.len == 0 || args[0].kind != JS_OBJ || args[0].id < 0 {
+            << js_throw_error(vm, "TypeError", "pipeThrough requires a TransformStream-like object")
+        }
+        tr_id := args[0].id
+        wr := js_obj_get(vm, tr_id, &"writable")
+        rd := js_obj_get(vm, tr_id, &"readable")
+        $opts := jv_undef()
+        if args.len >= 2 { opts = jv_clone(&args[1]) }
+        pv := js_streams_handle_native(vm, &"rs.pipeTo", aux, this_v, &[wr, opts], handled)
+        if pv.kind == JS_OBJ && pv.id >= 0 { js_promise_mark_handled(vm, pv.id) }
+        << rd
+    }
+    if *nm == "rs.pipeTo" {
+        if aux < 0 || aux >= vm.objs.len { << jv_obj(st_make_rejected_promise(vm, js_make_error(vm, "TypeError", "Invalid ReadableStream"))) }
+        if args.len == 0 || args[0].kind != JS_OBJ || args[0].id < 0 {
+            << jv_obj(st_make_rejected_promise(vm, js_make_error(vm, "TypeError", "pipeTo requires a WritableStream")))
+        }
+        ws_id := args[0].id
+        if js_obj_get(vm, aux, &"locked").b || js_obj_get(vm, ws_id, &"locked").b {
+            << jv_obj(st_make_rejected_promise(vm, js_make_error(vm, "TypeError", "Stream is already locked")))
+        }
+        $prev_close := false
+        $prev_abort := false
+        if args.len >= 2 && args[1].kind == JS_OBJ && args[1].id >= 0 {
+            prev_close = js_obj_get(vm, args[1].id, &"preventClose").b
+            prev_abort = js_obj_get(vm, args[1].id, &"preventAbort").b
+        }
+        rd_id := st_rs_make_reader(vm, aux)
+        js_obj_set(vm, ws_id, "locked", jv_bool(true))
+        out_p := js_make_promise(vm)
+        po := js_new_obj(vm, -1)
+        js_obj_set(vm, po, "__rs_id", jv_num(f64(aux)))
+        js_obj_set(vm, po, "__ws_id", jv_num(f64(ws_id)))
+        js_obj_set(vm, po, "__rs_ref", jv_obj(aux))
+        js_obj_set(vm, po, "__ws_ref", jv_obj(ws_id))
+        js_obj_set(vm, po, "__rd_ref", jv_obj(rd_id))
+        js_obj_set(vm, po, "__out_p", jv_num(f64(out_p)))
+        js_obj_set(vm, po, "__out_p_ref", jv_obj(out_p))
+        js_obj_set(vm, po, "__prev_close", jv_bool(prev_close))
+        js_obj_set(vm, po, "__prev_abort", jv_bool(prev_abort))
+        st_pipe_step(vm, po)
+        << jv_obj(out_p)
+    }
+    if *nm == "rs.pipeReadOk" {
+        if args.len >= 1 && args[0].kind == JS_OBJ && args[0].id >= 0 {
+            if js_obj_get(vm, args[0].id, &"done").b {
+                ws_id := int(js_obj_get(vm, aux, &"__ws_id").n)
+                if js_obj_get(vm, aux, &"__prev_close").b {
+                    st_pipe_finish_close(vm, aux)
+                } else {
+                    cp := st_ws_close_impl(vm, ws_id)
+                    if cp.kind == JS_OBJ && js_obj_has_own(vm, cp.id, &"__state") {
+                        _ := js_promise_then(vm, cp.id, jv_native("rs.pipeCloseOk", aux), jv_native("rs.pipeErr", aux))
+                    } else {
+                        st_pipe_finish_close(vm, aux)
+                    }
+                }
+                << jv_undef()
+            }
+            ws_id := int(js_obj_get(vm, aux, &"__ws_id").n)
+            chunk := js_obj_get(vm, args[0].id, &"value")
+            wp := st_ws_write_impl(vm, ws_id, chunk)
+            if wp.kind == JS_OBJ && js_obj_has_own(vm, wp.id, &"__state") {
+                _ := js_promise_then(vm, wp.id, jv_native("rs.pipeWriteOk", aux), jv_native("rs.pipeErr", aux))
+            } else {
+                st_pipe_step(vm, aux)
+            }
+        }
+        << jv_undef()
+    }
+    if *nm == "rs.pipeWriteOk" {
+        st_pipe_step(vm, aux)
+        << jv_undef()
+    }
+    if *nm == "rs.pipeCloseOk" {
+        st_pipe_finish_close(vm, aux)
+        << jv_undef()
+    }
+    if *nm == "rs.pipeErr" {
+        $ev := jv_undef()
+        if args.len >= 1 { ev = jv_clone(&args[0]) }
+        if !js_obj_get(vm, aux, &"__prev_abort").b {
+            ws_id := int(js_obj_get(vm, aux, &"__ws_id").n)
+            _ := st_ws_abort_impl(vm, ws_id, &[jv_clone(&ev)])
+        }
+        st_pipe_fail(vm, aux, ev)
+        << jv_undef()
+    }
+
+    // Drain continuations
+    if *nm == "rs.drainCont" {
+        if args.len >= 1 && args[0].kind == JS_OBJ && args[0].id >= 0 {
+            if js_obj_get(vm, args[0].id, &"done").b {
+                rs_id := int(js_obj_get(vm, aux, &"__rs_id").n)
+                out_p := int(js_obj_get(vm, aux, &"__out_p").n)
+                mode := int(js_obj_get(vm, aux, &"__mode").n)
+                ctype := js_obj_get(vm, aux, &"__ctype").s + ""
+                raw := js_obj_get(vm, aux, &"__buf").s + ""
+                if rs_id >= 0 && rs_id < vm.objs.len { js_obj_set(vm, rs_id, "locked", jv_bool(false)) }
+                if mode == 0 {
+                    js_promise_settle(vm, out_p, false, jv_str(raw))
+                } else if mode == 1 {
+                    js_promise_settle(vm, out_p, false, st_raw_str_to_ab_val(vm, &raw))
+                } else if mode == 2 {
+                    $jp := 0
+                    js_promise_settle(vm, out_p, false, js_json_parse_val(vm, &raw, $&jp, 0))
+                } else if mode == 3 {
+                    bid := js_new_blob_slot(vm, raw + "", ctype + "")
+                    bo := js_new_obj(vm, -1)
+                    js_obj_set(vm, bo, "__ctor", jv_str("Blob"))
+                    js_obj_set(vm, bo, "__bid", jv_num(f64(bid)))
+                    js_obj_set(vm, bo, "size", jv_num(f64(raw.len)))
+                    js_obj_set(vm, bo, "type", jv_str(ctype))
+                    js_obj_set(vm, bo, "text", jv_native("blob.text", bid))
+                    js_obj_set(vm, bo, "arrayBuffer", jv_native("blob.ab", bid))
+                    js_obj_set(vm, bo, "slice", jv_native("blob.slice", bid))
+                    js_obj_set(vm, bo, "stream", jv_native("blob.stream", bid))
+                    js_promise_settle(vm, out_p, false, jv_obj(bo))
+                } else {
+                    js_promise_settle(vm, out_p, false, st_raw_str_to_u8_val(vm, &raw))
+                }
+                << jv_undef()
+            }
+            val := js_obj_get(vm, args[0].id, &"value")
+            prev := js_obj_get(vm, aux, &"__buf").s + ""
+            add_raw := st_chunk_to_raw_str(vm, &val)
+            js_obj_set(vm, aux, "__buf", jv_str(prev + add_raw))
+            st_drain_step(vm, aux)
+        }
+        << jv_undef()
+    }
+    if *nm == "rs.drainErr" {
+        rs_id := int(js_obj_get(vm, aux, &"__rs_id").n)
+        out_p := int(js_obj_get(vm, aux, &"__out_p").n)
+        if rs_id >= 0 && rs_id < vm.objs.len { js_obj_set(vm, rs_id, "locked", jv_bool(false)) }
+        $ev := jv_undef()
+        if args.len >= 1 { ev = jv_clone(&args[0]) }
+        js_promise_settle(vm, out_p, true, ev)
+        << jv_undef()
+    }
+
+    // WritableStream methods
+    if *nm == "wst.getWriter" {
+        if aux < 0 || aux >= vm.objs.len { << js_throw_error(vm, "TypeError", "Invalid WritableStream") }
+        if js_obj_get(vm, aux, &"locked").b {
+            << js_throw_error(vm, "TypeError", "WritableStream is already locked")
+        }
+        js_obj_set(vm, aux, "locked", jv_bool(true))
+        wr := js_new_obj(vm, -1)
+        js_obj_set(vm, wr, "__ctor", jv_str("WritableStreamDefaultWriter"))
+        js_obj_set(vm, wr, "__ws", jv_obj(aux))
+        js_obj_set(vm, wr, "desiredSize", jv_num(1.0))
+        js_obj_set(vm, wr, "ready", jv_obj(st_make_resolved_promise(vm, jv_undef())))
+        js_obj_set(vm, wr, "closed", js_obj_get(vm, aux, &"__closed_p"))
+        js_obj_set(vm, wr, "write", jv_native("wst.write", aux))
+        js_obj_set(vm, wr, "close", jv_native("wst.close", aux))
+        js_obj_set(vm, wr, "abort", jv_native("wst.abort", aux))
+        js_obj_set(vm, wr, "releaseLock", jv_native("wst.releaseLock", aux))
+        << jv_obj(wr)
+    }
+    if *nm == "wst.releaseLock" {
+        if aux >= 0 && aux < vm.objs.len { js_obj_set(vm, aux, "locked", jv_bool(false)) }
+        << jv_undef()
+    }
+    if *nm == "wst.write" {
+        $cv := jv_undef()
+        if args.len >= 1 { cv = jv_clone(&args[0]) }
+        << st_ws_write_impl(vm, aux, cv)
+    }
+    if *nm == "wst.close" {
+        << st_ws_close_impl(vm, aux)
+    }
+    if *nm == "wst.abort" {
+        << st_ws_abort_impl(vm, aux, args)
+    }
+    if *nm == "wst.settleClosed" {
+        if aux >= 0 && aux < vm.objs.len {
+            cp := js_obj_get(vm, aux, &"__closed_p")
+            if cp.kind == JS_OBJ && cp.id >= 0 { js_promise_settle(vm, cp.id, false, jv_undef()) }
+        }
+        << jv_undef()
+    }
+    if *nm == "wst.ctrlError" {
+        if aux >= 0 && aux < vm.objs.len {
+            $ev := js_make_error(vm, "TypeError", "WritableStream errored")
+            if args.len >= 1 && args[0].kind != JS_UNDEF { ev = jv_clone(&args[0]) }
+            js_obj_set(vm, aux, "__errored", jv_bool(true))
+            js_obj_set(vm, aux, "__err", jv_clone(&ev))
+            cp := js_obj_get(vm, aux, &"__closed_p")
+            if cp.kind == JS_OBJ && cp.id >= 0 { js_promise_settle(vm, cp.id, true, jv_clone(&ev)) }
+        }
+        << jv_undef()
+    }
+
+    // TransformStream sink hooks
+    if *nm == "ts.sinkWrite" {
+        t_ctrl := js_obj_get(vm, aux, &"__tctrl")
+        rs_v := js_obj_get(vm, aux, &"__rs_ref")
+        tf := js_obj_get(vm, aux, &"__transform")
+        $chunk := jv_undef()
+        if args.len >= 1 { chunk = jv_clone(&args[0]) }
+        if js_is_callable_vm(vm, &tf) {
+            tr_v := js_obj_get(vm, aux, &"__tr")
+            res := js_call_val(vm, jv_clone(&tf), jv_clone(&tr_v), &[jv_clone(&chunk), jv_clone(&t_ctrl)])
+            if vm.sig == JS_SIG_THROW {
+                ev := jv_clone(&vm.sig_val)
+                vm.sig = JS_SIG_NONE
+                vm.sig_val = jv_undef()
+                if rs_v.kind == JS_OBJ { st_rs_ctrl_error(vm, rs_v.id, jv_clone(&ev)) }
+                << jv_obj(st_make_rejected_promise(vm, ev))
+            }
+            << res
+        }
+        if rs_v.kind == JS_OBJ { st_rs_ctrl_enqueue(vm, rs_v.id, jv_clone(&chunk)) }
+        << jv_undef()
+    }
+    if *nm == "ts.sinkClose" {
+        t_ctrl := js_obj_get(vm, aux, &"__tctrl")
+        rs_v := js_obj_get(vm, aux, &"__rs_ref")
+        ff := js_obj_get(vm, aux, &"__flush")
+        if js_is_callable_vm(vm, &ff) {
+            tr_v := js_obj_get(vm, aux, &"__tr")
+            res := js_call_val(vm, jv_clone(&ff), jv_clone(&tr_v), &[jv_clone(&t_ctrl)])
+            if vm.sig == JS_SIG_THROW {
+                ev := jv_clone(&vm.sig_val)
+                vm.sig = JS_SIG_NONE
+                vm.sig_val = jv_undef()
+                if rs_v.kind == JS_OBJ { st_rs_ctrl_error(vm, rs_v.id, jv_clone(&ev)) }
+                << jv_obj(st_make_rejected_promise(vm, ev))
+            }
+            if res.kind == JS_OBJ && js_obj_has_own(vm, res.id, &"__state") {
+                _ := js_promise_then(vm, res.id, jv_native("ts.finishClose", rs_v.id), jv_native("rs.error", rs_v.id))
+                << jv_clone(&res)
+            }
+        }
+        if rs_v.kind == JS_OBJ { st_rs_ctrl_close(vm, rs_v.id) }
+        << jv_undef()
+    }
+    if *nm == "ts.finishClose" {
+        st_rs_ctrl_close(vm, aux)
+        << jv_undef()
+    }
+    if *nm == "ts.sinkAbort" {
+        rs_v := js_obj_get(vm, aux, &"__rs_ref")
+        $ev := js_make_error(vm, "AbortError", "TransformStream aborted")
+        if args.len >= 1 && args[0].kind != JS_UNDEF { ev = jv_clone(&args[0]) }
+        if rs_v.kind == JS_OBJ { st_rs_ctrl_error(vm, rs_v.id, jv_clone(&ev)) }
+        << jv_undef()
+    }
+
+    // Compression / Decompression transform hooks
+    if *nm == "ts.compTransform" {
+        ch_v := js_obj_get(vm, aux, &"__chunks")
+        if ch_v.kind == JS_ARR && ch_v.id >= 0 && ch_v.id < vm.arrs.len && args.len >= 1 {
+            vm.arrs[ch_v.id].items.push(jv_clone(&args[0]))
+        }
+        << jv_undef()
+    }
+    if *nm == "ts.compFlush" {
+        fmt_id := int(js_obj_get(vm, aux, &"__fmt").n)
+        is_decomp := js_obj_get(vm, aux, &"__decomp").b
+        ch_v := js_obj_get(vm, aux, &"__chunks")
+        $raw := ""
+        if ch_v.kind == JS_ARR && ch_v.id >= 0 && ch_v.id < vm.arrs.len {
+            aid := ch_v.id
+            for ci in 0:vm.arrs[aid].items.len {
+                chi := jv_clone(&vm.arrs[aid].items[ci])
+                raw = raw + st_chunk_to_raw_str(vm, &chi)
+            }
+            vm.arrs[aid].items = []JsVal{}
+        }
+        $out_raw := ""
+        if !is_decomp {
+            if fmt_id == 0 {
+                gz := gzip.compress(&raw) >>> (err) { << js_throw_error(vm, "TypeError", "CompressionStream failed: " + err.msg()) }
+                out_raw = gz
+            }
+            else if fmt_id == 1 {
+                zl := zlib.compress_string(&raw) >>> (err) { << js_throw_error(vm, "TypeError", "CompressionStream failed: " + err.msg()) }
+                out_raw = zl
+            }
+            else { out_raw = flate.deflate(&raw) }
+        } else {
+            max_lim := 16777216
+            if fmt_id == 0 {
+                gz := gzip.decompress_limit(&raw, max_lim) >>> (err) { << js_throw_error(vm, "TypeError", "DecompressionStream failed: " + err.msg()) }
+                out_raw = gz
+            } else if fmt_id == 1 {
+                zl := zlib.decompress_string_limit(&raw, max_lim) >>> (err) { << js_throw_error(vm, "TypeError", "DecompressionStream failed: " + err.msg()) }
+                out_raw = zl
+            } else {
+                fl := flate.inflate_limit(&raw, max_lim) >>> (err) { << js_throw_error(vm, "TypeError", "DecompressionStream failed: " + err.msg()) }
+                out_raw = fl
+            }
+        }
+        if args.len >= 1 && args[0].kind == JS_OBJ && args[0].id >= 0 {
+            enq := js_obj_get(vm, args[0].id, &"enqueue")
+            if js_is_callable_vm(vm, &enq) {
+                u8v := st_raw_str_to_u8_val(vm, &out_raw)
+                _ := js_call_val(vm, jv_clone(&enq), jv_clone(&args[0]), &[u8v])
+            }
+        }
+        << jv_undef()
+    }
+
+    // TextEncoderStream & TextDecoderStream hooks
+    if *nm == "ts.teTransform" {
+        if args.len >= 2 && args[1].kind == JS_OBJ && args[1].id >= 0 {
+            s := js_to_str(vm, &args[0])
+            if s.len > 0 {
+                enq := js_obj_get(vm, args[1].id, &"enqueue")
+                if js_is_callable_vm(vm, &enq) {
+                    u8v := st_raw_str_to_u8_val(vm, &s)
+                    _ := js_call_val(vm, jv_clone(&enq), jv_clone(&args[1]), &[u8v])
+                }
+            }
+        }
+        << jv_undef()
+    }
+    if *nm == "ts.tdTransform" {
+        if args.len >= 2 && args[1].kind == JS_OBJ && args[1].id >= 0 {
+            pend := js_obj_get(vm, aux, &"__pending").s + ""
+            add_s := st_chunk_to_raw_str(vm, &args[0])
+            comb := pend + add_s
+            cut := st_utf8_split_complete(&comb)
+            emit_s := comb[0:cut]
+            rem_s := comb[cut:comb.len]
+            js_obj_set(vm, aux, "__pending", jv_str(rem_s))
+            if emit_s.len > 0 {
+                enq := js_obj_get(vm, args[1].id, &"enqueue")
+                if js_is_callable_vm(vm, &enq) {
+                    _ := js_call_val(vm, jv_clone(&enq), jv_clone(&args[1]), &[jv_str(emit_s)])
+                }
+            }
+        }
+        << jv_undef()
+    }
+    if *nm == "ts.tdFlush" {
+        pend := js_obj_get(vm, aux, &"__pending").s + ""
+        js_obj_set(vm, aux, "__pending", jv_str(""))
+        if pend.len > 0 && args.len >= 1 && args[0].kind == JS_OBJ && args[0].id >= 0 {
+            enq := js_obj_get(vm, args[0].id, &"enqueue")
+            if js_is_callable_vm(vm, &enq) {
+                $fffd := ""
+                fffd.push_byte(239)
+                fffd.push_byte(191)
+                fffd.push_byte(189)
+                _ := js_call_val(vm, jv_clone(&enq), jv_clone(&args[0]), &[jv_str(fffd)])
+            }
+        }
+        << jv_undef()
+    }
+
+    *handled = false
+    << jv_undef()
+}

@@ -1,0 +1,792 @@
+@"github.com/xulang-org/horizon/js"
+
+hcore #"github.com/xulang-org/horizon/core"
+#crypto/tls
+#crypto/x509
+#net/websocket
+#strings
+#time
+
+pub const JS_WS_CONNECTING = 0
+
+pub const JS_WS_OPEN = 1
+
+pub const JS_WS_CLOSING = 2
+
+pub const JS_WS_CLOSED = 3
+
+const JS_WS_CMD_TEXT = 1
+
+const JS_WS_CMD_BIN = 2
+
+const JS_WS_CMD_CLOSE = 3
+
+const JS_WS_CMD_ABORT = 4
+
+const JS_WS_EV_OPEN = 1
+
+const JS_WS_EV_MSG_TEXT = 2
+
+const JS_WS_EV_MSG_BIN = 3
+
+const JS_WS_EV_ERROR = 4
+
+const JS_WS_EV_CLOSE = 5
+
+const JS_WS_EV_SENT = 6
+
+const JS_WS_MAX_MSG_BYTES = 16777216
+
+pub struct JsWebSocket {
+    pub js_oid int
+    pub url string
+    pub origin string
+    pub ready_state int
+    pub protocol string
+    pub extensions string
+    pub buffered_amount int
+    pub closed bool
+    pub cmd_ch chan string
+    pub ev_ch chan string
+}
+
+fn js_ws_pack(kind int, code int, clean bool, data &string, extra &string) string {
+    $out := ""
+    out.push_byte(kind & 255)
+    out.push_byte(hcore.aq_sel_i(clean, 1, 0))
+    out.push_byte(code & 255)
+    out.push_byte((code >> 8) & 255)
+    out.push_byte((code >> 16) & 255)
+    out.push_byte((code >> 24) & 255)
+    elen := extra.len
+    out.push_byte(elen & 255)
+    out.push_byte((elen >> 8) & 255)
+    out.push_byte((elen >> 16) & 255)
+    out.push_byte((elen >> 24) & 255)
+    if elen > 0 { out.push_str(*extra) }
+    if (*data).len > 0 { out.push_str(*data) }
+    << out
+}
+
+fn js_ws_u32_le(s &string, off int) int {
+    << ((*s)[off] & 255) |
+       (((*s)[off + 1] & 255) << 8) |
+       (((*s)[off + 2] & 255) << 16) |
+       (((*s)[off + 3] & 255) << 24)
+}
+
+fn js_ws_unpack(pkt &string, out_kind $&int, out_code $&int, out_clean $&bool, out_data $&string, out_extra $&string) bool {
+    if (*pkt).len < 10 { << false }
+    *out_kind = (*pkt)[0] & 255
+    *out_clean = ((*pkt)[1] & 255) != 0
+    *out_code = js_ws_u32_le(pkt, 2)
+    elen := js_ws_u32_le(pkt, 6)
+    if elen < 0 || 10 + elen > (*pkt).len { << false }
+    *out_extra = hcore.aq_sel_s(elen > 0, (*pkt)[10 : 10 + elen], "")
+    *out_data = hcore.aq_sel_s(10 + elen < (*pkt).len, (*pkt)[10 + elen : (*pkt).len], "")
+    << true
+}
+
+fn js_ws_push_pkt(ev_ch chan string, pkt string) {
+    select {
+        ev_ch <- pkt {}
+        else {}
+    }
+}
+
+fn js_ws_is_timeout_err(msg &string) bool {
+    low := hcore.br_to_lower_ascii(msg)
+    if hcore.br_index_of(&low, "timeout", 0) >= 0 { << true }
+    if hcore.br_index_of(&low, "timed out", 0) >= 0 { << true }
+    if hcore.br_index_of(&low, "temporarily unavailable", 0) >= 0 { << true }
+    if hcore.br_index_of(&low, "again", 0) >= 0 { << true }
+    if hcore.br_index_of(&low, "would block", 0) >= 0 { << true }
+    if hcore.br_index_of(&low, "etimedout", 0) >= 0 { << true }
+    << false
+}
+
+fn js_ws_valid_token(s &string) bool {
+    if s.len == 0 { << false }
+    for i in 0:s.len {
+        c := (*s)[i] & 255
+        if c < 0x21 || c > 0x7E { << false }
+        if c == 40 || c == 41 || c == 60 || c == 62 || c == 64 ||
+           c == 44 || c == 59 || c == 58 || c == 92 || c == 34 ||
+           c == 47 || c == 91 || c == 93 || c == 63 || c == 61 ||
+           c == 123 || c == 125 {
+            << false
+        }
+    }
+    << true
+}
+
+fn js_ws_extract_authority(raw &string) string {
+    scheme_sep := hcore.br_index_of(raw, "://", 0)
+    if scheme_sep < 0 { << "" }
+    $s := scheme_sep + 3
+    $e := s
+    while e < raw.len {
+        ch := (*raw)[e] & 255
+        if ch == 47 || ch == 63 || ch == 35 { <- }
+        e += 1
+    }
+    << raw[s:e]
+}
+
+fn js_ws_resolve_url(base_url &string, raw &string, out_url $&string, out_origin $&string) bool {
+    if raw.len == 0 { << false }
+    for i in 0:raw.len {
+        c := (*raw)[i] & 255
+        if c <= 31 || c == 35 || c == 127 { << false }
+    }
+    low := hcore.br_to_lower_ascii(raw)
+    $resolved := ""
+    if hcore.aq_starts_with(&low, "ws://") {
+        resolved = "ws://" + (*raw)[5:(*raw).len]
+    } else if hcore.aq_starts_with(&low, "wss://") {
+        resolved = "wss://" + (*raw)[6:(*raw).len]
+    } else if hcore.aq_starts_with(&low, "http://") || hcore.aq_starts_with(&low, "https://") {
+        << false
+    } else if hcore.br_index_of(raw, "://", 0) >= 0 {
+        << false
+    } else {
+        abs := hcore.br_resolve_url(base_url, raw)
+        abs_low := hcore.br_to_lower_ascii(&abs)
+        if hcore.aq_starts_with(&abs_low, "ws://") || hcore.aq_starts_with(&abs_low, "wss://") {
+            resolved = abs
+        } else if hcore.aq_starts_with(&abs_low, "http://") {
+            resolved = "ws://" + abs[7:abs.len]
+        } else if hcore.aq_starts_with(&abs_low, "https://") {
+            resolved = "wss://" + abs[8:abs.len]
+        } else {
+            << false
+        }
+    }
+    if hcore.br_index_of(&resolved, "#", 0) >= 0 { << false }
+    auth := js_ws_extract_authority(&resolved)
+    if auth.len == 0 { << false }
+    is_wss := hcore.aq_starts_with(&resolved, "wss://")
+    origin_scheme := hcore.aq_sel_s(is_wss, "https://", "http://")
+    $host_port := auth
+    at_idx := hcore.aq_last_index_of_ch(&host_port, 64)
+    if at_idx >= 0 {
+        if at_idx + 1 >= host_port.len { << false }
+        host_port = host_port[at_idx + 1 : host_port.len]
+    }
+    *out_url = resolved
+    *out_origin = origin_scheme + host_port
+    << true
+}
+
+fn js_ws_page_origin(page_url &string) string {
+    low := hcore.br_to_lower_ascii(page_url)
+    $scheme := ""
+    if hcore.aq_starts_with(&low, "https://") {
+        scheme = "https://"
+    } else if hcore.aq_starts_with(&low, "http://") {
+        scheme = "http://"
+    } else {
+        << ""
+    }
+    auth := js_ws_extract_authority(page_url)
+    if auth.len == 0 { << "" }
+    at_idx := hcore.aq_last_index_of_ch(&auth, 64)
+    if at_idx >= 0 {
+        if at_idx + 1 >= auth.len { << "" }
+        << scheme + auth[at_idx + 1 : auth.len]
+    }
+    << scheme + auth
+}
+
+fn js_ws_host_only(raw &string) string {
+    $auth := js_ws_extract_authority(raw)
+    at_idx := hcore.aq_last_index_of_ch(&auth, 64)
+    if at_idx >= 0 && at_idx + 1 < auth.len {
+        auth = auth[at_idx + 1 : auth.len]
+    }
+    if auth.len > 0 && (auth[0] & 255) == 91 {
+        rb := hcore.br_index_of(&auth, "]", 0)
+        if rb > 0 { << hcore.br_to_lower_ascii(&auth[0 : rb + 1]) }
+    }
+    col := hcore.br_index_of(&auth, ":", 0)
+    if col > 0 { << hcore.br_to_lower_ascii(&auth[0:col]) }
+    << hcore.br_to_lower_ascii(&auth)
+}
+
+fn js_ws_build_tls_cfg(hn &string) tls.Config {
+    roots := x509.system_cert_pool()
+    if roots.certs.len > 0 {
+        $tcfg := tls.new_config(*hn)
+        tcfg.root_cas = roots
+        << tcfg
+    }
+    << tls.new_config(*hn)
+}
+
+fn js_ws_close_quiet(c $&websocket.Conn, code int, reason string) {
+    _ := c.close(code, reason) >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+fn js_ws_pong_quiet(c $&websocket.Conn, data string) {
+    _ := c.write_pong(data) >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+fn js_ws_write_ok(c $&websocket.Conn, is_bin bool, data string, out_err $&string) bool {
+    if is_bin {
+        _ := c.write_binary(data) >>> (err) {
+            *out_err = err.msg()
+            << false
+        }
+        << true
+    }
+    _ := c.write_text(data) >>> (err) {
+        *out_err = err.msg()
+        << false
+    }
+    << true
+}
+
+fn js_ws_read_frame_poll(c $&websocket.Conn, out_fin $&bool, out_op $&int, out_payload $&string, out_timeout $&bool, out_err $&string) bool {
+    *out_timeout = false
+    *out_err = ""
+    f := c.read_frame() >>> (err) {
+        em := err.msg()
+        if js_ws_is_timeout_err(&em) {
+            *out_timeout = true
+        } else {
+            *out_err = em
+        }
+        << false
+    }
+    *out_fin = f.fin
+    *out_op = f.opcode
+    *out_payload = f.payload + ""
+    << true
+}
+
+fn js_ws_worker(
+    raw_url string,
+    origin_hdr string,
+    cookie_hdr string,
+    protos []string,
+    cmd_ch chan string,
+    ev_ch chan string
+) {
+    $aborted := false
+    $has_pre := true
+    while has_pre {
+        select {
+            pkt := <-cmd_ch {
+                $pk := 0
+                $pc := 0
+                $pcln := false
+                $pd := ""
+                $pe := ""
+                if js_ws_unpack(&pkt, $&pk, $&pc, $&pcln, $&pd, $&pe) {
+                    if pk == JS_WS_CMD_ABORT || pk == JS_WS_CMD_CLOSE {
+                        aborted = true
+                    }
+                }
+            }
+            else {
+                has_pre = false
+            }
+        }
+    }
+    if aborted {
+        js_ws_push_pkt(ev_ch, js_ws_pack(JS_WS_EV_CLOSE, 1006, false, &"", &""))
+        <<
+    }
+
+    $opts := websocket.default_dial_options()
+    opts.subprotocols = protos
+    opts.enable_deflate = false
+    opts.timeout_ns = 10 * time.second()
+    if origin_hdr.len > 0 {
+        opts.headers.push("Origin: " + origin_hdr)
+    }
+    if cookie_hdr.len > 0 {
+        opts.headers.push("Cookie: " + cookie_hdr)
+    }
+    if hcore.aq_starts_with(&raw_url, "wss://") {
+        $hn := js_ws_host_only(&raw_url)
+        if hn.len >= 2 && (hn[0] & 255) == 91 && (hn[hn.len - 1] & 255) == 93 {
+            hn = hn[1 : hn.len - 1]
+        }
+        opts.set_tls_config(js_ws_build_tls_cfg(&hn))
+    }
+
+    $conn := websocket.dial_with_options(raw_url, &opts) >>> (err) {
+        em := err.msg()
+        js_ws_push_pkt(ev_ch, js_ws_pack(JS_WS_EV_ERROR, 0, false, &em, &""))
+        js_ws_push_pkt(ev_ch, js_ws_pack(JS_WS_EV_CLOSE, 1006, false, &"", &""))
+        <<
+    }
+    conn.set_max_message_bytes(JS_WS_MAX_MSG_BYTES)
+    subp := conn.subprotocol()
+    js_ws_push_pkt(ev_ch, js_ws_pack(JS_WS_EV_OPEN, 0, true, &subp, &""))
+
+    $in_frag := false
+    $frag_op := websocket.OP_TEXT
+    $frag_buf := ""
+    while true {
+        $draining := true
+        while draining {
+            select {
+                pkt := <-cmd_ch {
+                    $ck := 0
+                    $cc := 0
+                    $ccln := false
+                    $cd := ""
+                    $ce := ""
+                    if js_ws_unpack(&pkt, $&ck, $&cc, $&ccln, $&cd, $&ce) {
+                        if ck == JS_WS_CMD_ABORT {
+                            conn.set_write_deadline(time.now() + 2 * time.second())
+                            js_ws_close_quiet($&conn, websocket.STATUS_GOING_AWAY, "")
+                            <<
+                        }
+                        if ck == JS_WS_CMD_CLOSE {
+                            conn.set_write_deadline(time.now() + 3 * time.second())
+                            c_code := hcore.aq_sel_i(cc > 0, cc, websocket.STATUS_NORMAL)
+                            js_ws_close_quiet($&conn, c_code, cd + "")
+                            js_ws_push_pkt(ev_ch, js_ws_pack(JS_WS_EV_CLOSE, c_code, true, &cd, &""))
+                            <<
+                        }
+                        if ck == JS_WS_CMD_TEXT || ck == JS_WS_CMD_BIN {
+                            conn.set_write_deadline(time.now() + 10 * time.second())
+                            $send_err := ""
+                            send_ok := js_ws_write_ok($&conn, ck == JS_WS_CMD_BIN, cd + "", $&send_err)
+                            if !send_ok {
+                                js_ws_close_quiet($&conn, websocket.STATUS_GOING_AWAY, "")
+                                js_ws_push_pkt(ev_ch, js_ws_pack(JS_WS_EV_ERROR, 0, false, &send_err, &""))
+                                js_ws_push_pkt(ev_ch, js_ws_pack(JS_WS_EV_CLOSE, 1006, false, &"", &""))
+                                <<
+                            }
+                            js_ws_push_pkt(ev_ch, js_ws_pack(JS_WS_EV_SENT, cd.len, true, &"", &""))
+                        }
+                    }
+                }
+                else {
+                    draining = false
+                }
+            }
+        }
+
+        conn.set_read_deadline(time.now() + 15 * time.millisecond())
+        $f_fin := false
+        $f_op := 0
+        $f_payload := ""
+        $read_timed_out := false
+        $read_err := ""
+        _ := js_ws_read_frame_poll($&conn, $&f_fin, $&f_op, $&f_payload, $&read_timed_out, $&read_err)
+        if read_timed_out { -> }
+        if read_err.len > 0 {
+            if !strings.contains(&read_err, "unexpected EOF") {
+                js_ws_push_pkt(ev_ch, js_ws_pack(JS_WS_EV_ERROR, 0, false, &read_err, &""))
+            }
+            js_ws_push_pkt(ev_ch, js_ws_pack(JS_WS_EV_CLOSE, 1006, false, &"", &""))
+            <<
+        }
+
+        if f_op == websocket.OP_PING {
+            conn.set_write_deadline(time.now() + 3 * time.second())
+            js_ws_pong_quiet($&conn, f_payload + "")
+        } else if f_op == websocket.OP_PONG {
+            _ := 0
+        } else if f_op == websocket.OP_CLOSE {
+            $close_code := 1005
+            $close_reason := ""
+            if f_payload.len >= 2 {
+                close_code = ((f_payload[0] & 255) << 8) | (f_payload[1] & 255)
+                if f_payload.len > 2 {
+                    close_reason = f_payload[2:f_payload.len]
+                }
+            }
+            conn.set_write_deadline(time.now() + 3 * time.second())
+            $reply_code := hcore.aq_sel_i(close_code == 1005, websocket.STATUS_NORMAL, close_code)
+            js_ws_close_quiet($&conn, reply_code, close_reason + "")
+            js_ws_push_pkt(ev_ch, js_ws_pack(JS_WS_EV_CLOSE, close_code, true, &close_reason, &""))
+            <<
+        } else if f_op == websocket.OP_TEXT || f_op == websocket.OP_BINARY {
+            if f_fin {
+                ev_k := hcore.aq_sel_i(f_op == websocket.OP_TEXT, JS_WS_EV_MSG_TEXT, JS_WS_EV_MSG_BIN)
+                js_ws_push_pkt(ev_ch, js_ws_pack(ev_k, 0, true, &f_payload, &""))
+            } else {
+                in_frag = true
+                frag_op = f_op
+                frag_buf = f_payload + ""
+            }
+        } else if f_op == websocket.OP_CONTINUATION {
+            if in_frag {
+                if frag_buf.len + f_payload.len > JS_WS_MAX_MSG_BYTES {
+                    js_ws_close_quiet($&conn, websocket.STATUS_MESSAGE_TOO_BIG, "message too big")
+                    js_ws_push_pkt(ev_ch, js_ws_pack(JS_WS_EV_CLOSE, websocket.STATUS_MESSAGE_TOO_BIG, false, &"", &""))
+                    <<
+                }
+                frag_buf.push_str(f_payload)
+                if f_fin {
+                    ev_k := hcore.aq_sel_i(frag_op == websocket.OP_TEXT, JS_WS_EV_MSG_TEXT, JS_WS_EV_MSG_BIN)
+                    js_ws_push_pkt(ev_ch, js_ws_pack(ev_k, 0, true, &frag_buf, &""))
+                    in_frag = false
+                    frag_buf = ""
+                }
+            }
+        }
+    }
+}
+
+fn js_ws_fire_ev(vm $&JsVm, oid int, ev_type string, extra_pairs_k []string, extra_pairs_v []JsVal) {
+    if oid < 0 || oid >= vm.objs.len { << }
+    ev := js_new_obj(vm, -1)
+    js_obj_set(vm, ev, "type", jv_str(ev_type + ""))
+    js_obj_set(vm, ev, "target", jv_obj(oid))
+    js_obj_set(vm, ev, "currentTarget", jv_obj(oid))
+    js_obj_set(vm, ev, "srcElement", jv_obj(oid))
+    js_obj_set(vm, ev, "bubbles", jv_bool(false))
+    js_obj_set(vm, ev, "cancelable", jv_bool(false))
+    js_obj_set(vm, ev, "defaultPrevented", jv_bool(false))
+    js_obj_set(vm, ev, "preventDefault", jv_native("ev.preventDefault", ev))
+    js_obj_set(vm, ev, "stopPropagation", jv_native("ev.stopPropagation", 0))
+    js_obj_set(vm, ev, "stopImmediatePropagation", jv_native("ev.stopImmediatePropagation", 0))
+    for i in 0:extra_pairs_k.len {
+        if i < extra_pairs_v.len {
+            js_obj_set(vm, ev, extra_pairs_k[i] + "", jv_clone(&extra_pairs_v[i]))
+        }
+    }
+    onh := js_obj_get(vm, oid, &("on" + ev_type))
+    if onh.kind == JS_FUNC || onh.kind == JS_NATIVE {
+        js_invoke_ev_listener(vm, jv_clone(&onh), jv_obj(oid), jv_obj(ev))
+    }
+    _ := js_et_dispatch(vm, oid, jv_obj(ev))
+}
+
+fn js_ws_construct(vm $&JsVm, args &[]JsVal) JsVal {
+    if args.len < 1 {
+        << js_throw_error(vm, "TypeError", "Failed to construct 'WebSocket': 1 argument required, but only 0 present.")
+    }
+    $active_ws := 0
+    for wi in 0:vm.websockets.len {
+        if !vm.websockets[wi].closed && vm.websockets[wi].ready_state < JS_WS_CLOSED {
+            active_ws += 1
+        }
+    }
+    if active_ws >= 32 {
+        << js_throw_dom_exc(vm, "QuotaExceededError", 22, "Failed to construct 'WebSocket': Too many active WebSocket connections.")
+    }
+    raw := js_to_str(vm, &args[0])
+    $ws_url := ""
+    $ws_origin := ""
+    if !js_ws_resolve_url(&vm.url, &raw, $&ws_url, $&ws_origin) {
+        << js_throw_dom_exc(vm, "SyntaxError", 12, "Failed to construct 'WebSocket': The URL '" + raw + "' is invalid.")
+    }
+    ws_host := js_ws_host_only(&ws_url)
+    page_host := hcore.br_host_from_url(&vm.url)
+    is_wss := hcore.aq_starts_with(&ws_url, "wss://")
+    page_l := hcore.br_to_lower_ascii(&vm.url)
+    if hcore.aq_starts_with(&page_l, "https://") && !is_wss && !hcore.br_is_loopback_host(&ws_host) {
+        << js_throw_dom_exc(vm, "SecurityError", 18, "Failed to construct 'WebSocket': An insecure WebSocket connection may not be initiated from a page loaded over HTTPS.")
+    }
+    if vm.block_private_net && hcore.br_is_private_or_loopback_host(&ws_host) {
+        << js_throw_dom_exc(vm, "SecurityError", 18, "Failed to construct 'WebSocket': Access to private network address is blocked.")
+    }
+    if hcore.br_is_remote_url(&vm.url) && !hcore.br_is_private_or_loopback_host(&page_host) &&
+       hcore.br_is_private_or_loopback_host(&ws_host) && !hcore.br_is_loopback_host(&ws_host) {
+        << js_throw_dom_exc(vm, "SecurityError", 18, "Failed to construct 'WebSocket': Access to private network address is blocked.")
+    }
+    if !js_vm_csp_allows_url(vm, "connect-src", &ws_url) {
+        << js_throw_dom_exc(vm, "SecurityError", 18, "Refused to connect to '" + ws_url + "' because it violates Content-Security-Policy.")
+    }
+
+    $protos := []string{}
+    $seen_low := []string{}
+    if args.len >= 2 && args[1].kind != JS_UNDEF {
+        if args[1].kind == JS_ARR && args[1].id >= 0 && args[1].id < vm.arrs.len {
+            aid := args[1].id
+            n_p := vm.arrs[aid].items.len
+            for pi in 0:n_p {
+                pv := js_to_str(vm, &vm.arrs[aid].items[pi])
+                if !js_ws_valid_token(&pv) {
+                    << js_throw_dom_exc(vm, "SyntaxError", 12, "Failed to construct 'WebSocket': The subprotocol '" + pv + "' is invalid.")
+                }
+                pl := hcore.br_to_lower_ascii(&pv)
+                for si in 0:seen_low.len {
+                    if seen_low[si] == pl {
+                        << js_throw_dom_exc(vm, "SyntaxError", 12, "Failed to construct 'WebSocket': The subprotocol '" + pv + "' appears multiple times.")
+                    }
+                }
+                seen_low.push(pl)
+                protos.push(pv)
+            }
+        } else {
+            pv := js_to_str(vm, &args[1])
+            if !js_ws_valid_token(&pv) {
+                << js_throw_dom_exc(vm, "SyntaxError", 12, "Failed to construct 'WebSocket': The subprotocol '" + pv + "' is invalid.")
+            }
+            protos.push(pv)
+        }
+    }
+
+    cmd_ch := chan string{cap: 64}
+    ev_ch := chan string{cap: 128}
+    wid := vm.websockets.len
+
+    ws := js_new_obj(vm, -1)
+    js_et_init(vm, ws)
+    js_obj_set(vm, ws, "__ctor", jv_str("WebSocket"))
+    js_obj_set(vm, ws, "__wid", jv_num(f64(wid)))
+    js_obj_set(vm, ws, "url", jv_str(ws_url + ""))
+    js_obj_set(vm, ws, "readyState", jv_num(f64(JS_WS_CONNECTING)))
+    js_obj_set(vm, ws, "bufferedAmount", jv_num(0.0))
+    js_obj_set(vm, ws, "extensions", jv_str(""))
+    js_obj_set(vm, ws, "protocol", jv_str(""))
+    js_obj_set(vm, ws, "binaryType", jv_str("blob"))
+    js_obj_set(vm, ws, "CONNECTING", jv_num(f64(JS_WS_CONNECTING)))
+    js_obj_set(vm, ws, "OPEN", jv_num(f64(JS_WS_OPEN)))
+    js_obj_set(vm, ws, "CLOSING", jv_num(f64(JS_WS_CLOSING)))
+    js_obj_set(vm, ws, "CLOSED", jv_num(f64(JS_WS_CLOSED)))
+    js_obj_set(vm, ws, "onopen", jv_null())
+    js_obj_set(vm, ws, "onmessage", jv_null())
+    js_obj_set(vm, ws, "onerror", jv_null())
+    js_obj_set(vm, ws, "onclose", jv_null())
+    js_obj_set(vm, ws, "send", jv_native("ws.send", wid))
+    js_obj_set(vm, ws, "close", jv_native("ws.close", wid))
+    js_obj_set(vm, ws, "addEventListener", jv_native("et.add", ws))
+    js_obj_set(vm, ws, "removeEventListener", jv_native("et.remove", ws))
+    js_obj_set(vm, ws, "dispatchEvent", jv_native("et.dispatch", ws))
+
+    vm.websockets.push(JsWebSocket{
+        js_oid: ws,
+        url: ws_url + "",
+        origin: ws_origin + "",
+        ready_state: JS_WS_CONNECTING,
+        protocol: "",
+        extensions: "",
+        buffered_amount: 0,
+        closed: false,
+        cmd_ch: cmd_ch,
+        ev_ch: ev_ch
+    })
+
+    origin_hdr := js_ws_page_origin(&vm.url)
+    $cookie_hdr := ""
+    if (is_wss || !hcore.aq_starts_with(&page_l, "https://")) && hcore.br_same_origin(&vm.url, &ws_origin) {
+        cookie_hdr = js_merge_cookie_headers(&vm.req_cookie_hdr, &vm.doc_cookie)
+    }
+    xu js_ws_worker(ws_url + "", origin_hdr, cookie_hdr, protos, cmd_ch, ev_ch)
+    << jv_obj(ws)
+}
+
+fn js_ws_send(vm $&JsVm, wid int, args &[]JsVal) JsVal {
+    if wid < 0 || wid >= vm.websockets.len { << jv_undef() }
+    if vm.websockets[wid].ready_state == JS_WS_CONNECTING {
+        << js_throw_dom_exc(vm, "InvalidStateError", 11, "Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.")
+    }
+    if vm.websockets[wid].ready_state >= JS_WS_CLOSING || args.len == 0 {
+        << jv_undef()
+    }
+    $is_bin := false
+    $payload := ""
+    a0 := &args[0]
+    if a0.kind == JS_STR {
+        payload = a0.s + ""
+    } else if a0.kind == JS_OBJ && a0.id >= 0 && a0.id < vm.objs.len {
+        bid_v := js_obj_get(vm, a0.id, &"__bid")
+        if bid_v.kind == JS_NUM && int(bid_v.n) >= 0 && int(bid_v.n) < vm.blobs.len {
+            is_bin = true
+            payload = vm.blobs[int(bid_v.n)] + ""
+        } else {
+            buf_v := js_obj_get(vm, a0.id, &"__buf_id")
+            if buf_v.kind == JS_NUM {
+                is_bin = true
+                payload = js_val_to_raw_bytes_str(vm, a0)
+            } else {
+                payload = js_to_str(vm, a0)
+            }
+        }
+    } else if a0.kind == JS_TYPED_ARR {
+        is_bin = true
+        payload = js_val_to_raw_bytes_str(vm, a0)
+    } else {
+        payload = js_to_str(vm, a0)
+    }
+
+    vm.websockets[wid].buffered_amount += payload.len
+    oid := vm.websockets[wid].js_oid
+    if oid >= 0 && oid < vm.objs.len {
+        js_obj_set(vm, oid, "bufferedAmount", jv_num(f64(vm.websockets[wid].buffered_amount)))
+    }
+    cmd_k := hcore.aq_sel_i(is_bin, JS_WS_CMD_BIN, JS_WS_CMD_TEXT)
+    ch := vm.websockets[wid].cmd_ch
+    cmd_v := js_ws_pack(cmd_k, 0, true, &payload, &"")
+    select {
+        ch <- cmd_v {}
+        else {}
+    }
+    << jv_undef()
+}
+
+fn js_ws_close(vm $&JsVm, wid int, args &[]JsVal) JsVal {
+    if wid < 0 || wid >= vm.websockets.len { << jv_undef() }
+    $code := websocket.STATUS_NORMAL
+    if args.len >= 1 && args[0].kind != JS_UNDEF {
+        c := int(js_to_num(&args[0]))
+        if c != 1000 && (c < 3000 || c > 4999) {
+            << js_throw_dom_exc(vm, "InvalidAccessError", 15, "Failed to execute 'close' on 'WebSocket': The close code must be either 1000, or between 3000 and 4999.")
+        }
+        code = c
+    }
+    $reason := ""
+    if args.len >= 2 && args[1].kind != JS_UNDEF {
+        reason = js_to_str(vm, &args[1])
+        if reason.len > 123 {
+            << js_throw_dom_exc(vm, "SyntaxError", 12, "Failed to execute 'close' on 'WebSocket': The message must not be greater than 123 bytes.")
+        }
+    }
+    if vm.websockets[wid].ready_state == JS_WS_CLOSING || vm.websockets[wid].ready_state == JS_WS_CLOSED {
+        << jv_undef()
+    }
+    vm.websockets[wid].ready_state = JS_WS_CLOSING
+    oid := vm.websockets[wid].js_oid
+    if oid >= 0 && oid < vm.objs.len {
+        js_obj_set(vm, oid, "readyState", jv_num(f64(JS_WS_CLOSING)))
+    }
+    ch := vm.websockets[wid].cmd_ch
+    cmd_v := js_ws_pack(JS_WS_CMD_CLOSE, code, true, &reason, &"")
+    select {
+        ch <- cmd_v {}
+        else {}
+    }
+    << jv_undef()
+}
+
+pub fn js_ws_has_active(vm &JsVm) bool {
+    for i in 0:vm.websockets.len {
+        if !vm.websockets[i].closed && vm.websockets[i].ready_state != JS_WS_CLOSED {
+            << true
+        }
+    }
+    << false
+}
+
+pub fn js_ws_tick(vm $&JsVm) bool {
+    if vm.websockets.len == 0 { << false }
+    $any_ev := false
+    for wid in 0:vm.websockets.len {
+        ch := vm.websockets[wid].ev_ch
+        $draining := true
+        while draining {
+            select {
+                pkt := <-ch {
+                    $ev_kind := 0
+                    $ev_code := 0
+                    $ev_clean := false
+                    $ev_data := ""
+                    $ev_extra := ""
+                    if !js_ws_unpack(&pkt, $&ev_kind, $&ev_code, $&ev_clean, $&ev_data, $&ev_extra) { -> }
+                    oid := vm.websockets[wid].js_oid
+                    if ev_kind == JS_WS_EV_OPEN {
+                        if vm.websockets[wid].ready_state == JS_WS_CONNECTING {
+                            vm.websockets[wid].ready_state = JS_WS_OPEN
+                            vm.websockets[wid].protocol = ev_data + ""
+                            vm.websockets[wid].extensions = ev_extra + ""
+                            if oid >= 0 && oid < vm.objs.len {
+                                js_obj_set(vm, oid, "readyState", jv_num(f64(JS_WS_OPEN)))
+                                js_obj_set(vm, oid, "protocol", jv_str(ev_data + ""))
+                                js_obj_set(vm, oid, "extensions", jv_str(ev_extra + ""))
+                                js_ws_fire_ev(vm, oid, "open", []string{}, []JsVal{})
+                            }
+                            any_ev = true
+                        }
+                    } else if ev_kind == JS_WS_EV_SENT {
+                        rem := vm.websockets[wid].buffered_amount - ev_code
+                        vm.websockets[wid].buffered_amount = hcore.aq_max_i(0, rem)
+                        if oid >= 0 && oid < vm.objs.len {
+                            js_obj_set(vm, oid, "bufferedAmount", jv_num(f64(vm.websockets[wid].buffered_amount)))
+                        }
+                    } else if ev_kind == JS_WS_EV_MSG_TEXT || ev_kind == JS_WS_EV_MSG_BIN {
+                        if oid >= 0 && oid < vm.objs.len && vm.websockets[wid].ready_state != JS_WS_CLOSED {
+                            $data_val := jv_str("")
+                            if ev_kind == JS_WS_EV_MSG_TEXT {
+                                data_val = jv_str(ev_data + "")
+                            } else {
+                                btv := js_obj_get(vm, oid, &"binaryType")
+                                btype := hcore.aq_sel_s(btv.kind == JS_STR, btv.s + "", "blob")
+                                if btype == "arraybuffer" {
+                                    data_val = js_make_ab_obj_bytes(vm, js_raw_str_to_bytes(&ev_data))
+                                } else {
+                                    bid_b := js_new_blob_slot(vm, ev_data + "", "")
+                                    bo := js_new_obj(vm, -1)
+                                    js_obj_set(vm, bo, "__ctor", jv_str("Blob"))
+                                    js_obj_set(vm, bo, "__bid", jv_num(f64(bid_b)))
+                                    js_obj_set(vm, bo, "size", jv_num(f64(ev_data.len)))
+                                    js_obj_set(vm, bo, "type", jv_str(""))
+                                    js_obj_set(vm, bo, "text", jv_native("blob.text", bid_b))
+                                    js_obj_set(vm, bo, "arrayBuffer", jv_native("blob.ab", bid_b))
+                                    js_obj_set(vm, bo, "slice", jv_native("blob.slice", bid_b))
+                                    data_val = jv_obj(bo)
+                                }
+                            }
+                            ports := js_new_arr(vm, []JsVal{})
+                            js_ws_fire_ev(
+                                vm, oid, "message",
+                                ["data", "origin", "lastEventId", "source", "ports"],
+                                [data_val, jv_str(vm.websockets[wid].origin + ""), jv_str(""), jv_null(), jv_arr(ports)]
+                            )
+                            any_ev = true
+                        }
+                    } else if ev_kind == JS_WS_EV_ERROR {
+                        if oid >= 0 && oid < vm.objs.len {
+                            js_ws_fire_ev(vm, oid, "error", []string{}, []JsVal{})
+                        }
+                        any_ev = true
+                    } else if ev_kind == JS_WS_EV_CLOSE {
+                        if vm.websockets[wid].ready_state != JS_WS_CLOSED {
+                            vm.websockets[wid].ready_state = JS_WS_CLOSED
+                            vm.websockets[wid].closed = true
+                            vm.websockets[wid].buffered_amount = 0
+                            if oid >= 0 && oid < vm.objs.len {
+                                js_obj_set(vm, oid, "readyState", jv_num(f64(JS_WS_CLOSED)))
+                                js_obj_set(vm, oid, "bufferedAmount", jv_num(0.0))
+                                js_ws_fire_ev(
+                                    vm, oid, "close",
+                                    ["code", "reason", "wasClean"],
+                                    [jv_num(f64(ev_code)), jv_str(ev_data + ""), jv_bool(ev_clean)]
+                                )
+                            }
+                            any_ev = true
+                        }
+                    }
+                }
+                else {
+                    draining = false
+                }
+            }
+        }
+    }
+    if any_ev {
+        js_drain_microtasks(vm)
+    }
+    << any_ev
+}
+
+pub fn js_ws_close_all(vm $&JsVm) {
+    for i in 0:vm.websockets.len {
+        if !vm.websockets[i].closed {
+            ch := vm.websockets[i].cmd_ch
+            cmd_v := js_ws_pack(JS_WS_CMD_ABORT, 1001, true, &"", &"")
+            select {
+                ch <- cmd_v {}
+                else {}
+            }
+            vm.websockets[i].closed = true
+            vm.websockets[i].ready_state = JS_WS_CLOSED
+        }
+    }
+    vm.websockets = []JsWebSocket{}
+}

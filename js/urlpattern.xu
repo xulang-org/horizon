@@ -1,0 +1,945 @@
+@"github.com/xulang-org/horizon/js"
+
+hcore #"github.com/xulang-org/horizon/core"
+#strings
+#regexp
+
+struct JsUpPart {
+    kind int
+    lit string
+    name string
+    prefix string
+    suffix string
+    re string
+    mod string
+    opt_sep u8
+}
+
+struct JsUpParseOut {
+    protocol string
+    username string
+    password string
+    hostname string
+    port string
+    pathname string
+    search string
+    hash string
+}
+
+struct JsUpMatchRes {
+    matched bool
+    names []string
+    vals []string
+    pres []bool
+}
+
+fn up_empty_parse_out() JsUpParseOut {
+    << JsUpParseOut{protocol: "", username: "", password: "", hostname: "", port: "", pathname: "", search: "", hash: ""}
+}
+
+fn up_miss_res() JsUpMatchRes {
+    << JsUpMatchRes{matched: false, names: []string{}, vals: []string{}, pres: []bool{}}
+}
+
+fn up_is_ident_start(c int) bool {
+    << (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 36
+}
+
+fn up_is_ident_cont(c int) bool {
+    << up_is_ident_start(c) || (c >= 48 && c <= 57)
+}
+
+fn up_is_scheme_char(c int) bool {
+    << (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46
+}
+
+fn up_miss(want_bool bool) JsVal {
+    if want_bool { << jv_bool(false) }
+    << jv_null()
+}
+
+fn up_last_slash(s &string) int {
+    $i := s.len - 1
+    while i >= 0 {
+        if ((*s)[i] & 255) == 47 { << i }
+        i -= 1
+    }
+    << -1
+}
+
+fn up_has_scheme(s &string) bool {
+    col := hcore.br_index_of(s, ":", 0)
+    if col <= 0 { << false }
+    for si in 0:col {
+        if !up_is_scheme_char((*s)[si] & 255) { << false }
+    }
+    << true
+}
+
+fn up_is_default_port(proto &string, port &string) bool {
+    if (*proto == "http" && *port == "80") || (*proto == "https" && *port == "443") ||
+       (*proto == "ws" && *port == "80") || (*proto == "wss" && *port == "443") {
+        << true
+    }
+    << false
+}
+
+fn up_strip_leading_q(s &string) string {
+    if s.len > 0 && ((*s)[0] & 255) == 63 { << (*s)[1:s.len] }
+    << *s + ""
+}
+
+fn up_strip_leading_hash(s &string) string {
+    if s.len > 0 && ((*s)[0] & 255) == 35 { << (*s)[1:s.len] }
+    << *s + ""
+}
+
+fn up_find_outside_groups(s &string, start int, target u8, treat_quant_q bool) int {
+    $bd := 0
+    $pd := 0
+    $i := start
+    while i < s.len {
+        ch := (*s)[i] & 255
+        if ch == 92 && i + 1 < s.len {
+            i += 2
+            ->
+        }
+        if ch == 123 { bd += 1 }
+        else if ch == 125 && bd > 0 { bd -= 1 }
+        else if ch == 40 { pd += 1 }
+        else if ch == 41 && pd > 0 { pd -= 1 }
+        else if bd == 0 && pd == 0 && ch == int(target) {
+            if treat_quant_q && target == 63 {
+                prev := hcore.aq_sel_i(i > 0, (*s)[i - 1] & 255, 0)
+                nx := hcore.aq_sel_i(i + 1 < s.len, (*s)[i + 1] & 255, 0)
+                is_after_brace := prev == 125 || prev == 41
+                is_after_ident := up_is_ident_cont(prev) && (nx == 0 || nx == 47 || nx == 35 || nx == 123)
+                if is_after_brace || is_after_ident {
+                    i += 1
+                    ->
+                }
+            }
+            << i
+        }
+        i += 1
+    }
+    << -1
+}
+
+fn up_parse_concrete_url(raw &string, out_ok $&bool) JsUpParseOut {
+    *out_ok = false
+    s := strings.trim_space(raw)
+    if s.len == 0 { << up_empty_parse_out() }
+    $hash_s := ""
+    $main_s := s + ""
+    hi := hcore.br_index_of(&main_s, "#", 0)
+    if hi >= 0 {
+        hash_s = main_s[hi + 1 : main_s.len]
+        main_s = main_s[0:hi]
+    }
+    $search_s := ""
+    qi := hcore.br_index_of(&main_s, "?", 0)
+    if qi >= 0 {
+        search_s = main_s[qi + 1 : main_s.len]
+        main_s = main_s[0:qi]
+    }
+    col := hcore.br_index_of(&main_s, ":", 0)
+    if col <= 0 { << up_empty_parse_out() }
+    for si in 0:col {
+        if !up_is_scheme_char(main_s[si] & 255) { << up_empty_parse_out() }
+    }
+    proto := hcore.br_to_lower_ascii(&main_s[0:col])
+    $rest := main_s[col + 1 : main_s.len]
+    $user_s := ""
+    $pass_s := ""
+    $host_s := ""
+    $port_s := ""
+    $path_s := "/"
+    if hcore.aq_starts_with(&rest, "//") {
+        rest = rest[2:rest.len]
+        slash_i := hcore.br_index_of(&rest, "/", 0)
+        $auth := rest + ""
+        if slash_i >= 0 {
+            auth = rest[0:slash_i]
+            path_s = rest[slash_i:rest.len]
+        } else {
+            path_s = "/"
+        }
+        at_i := hcore.br_index_of(&auth, "@", 0)
+        $hostport := auth + ""
+        if at_i >= 0 {
+            ui := auth[0:at_i]
+            hostport = auth[at_i + 1 : auth.len]
+            uc := hcore.br_index_of(&ui, ":", 0)
+            if uc >= 0 {
+                user_s = ui[0:uc]
+                pass_s = ui[uc + 1 : ui.len]
+            } else {
+                user_s = ui
+            }
+        }
+        if hcore.aq_starts_with(&hostport, "[") {
+            rb := hcore.br_index_of(&hostport, "]", 0)
+            if rb >= 0 {
+                host_s = hcore.br_to_lower_ascii(&hostport[0 : rb + 1])
+                if rb + 1 < hostport.len && (hostport[rb + 1] & 255) == 58 {
+                    port_s = hostport[rb + 2 : hostport.len]
+                }
+            } else {
+                host_s = hcore.br_to_lower_ascii(&hostport)
+            }
+        } else {
+            pc := hcore.br_index_of(&hostport, ":", 0)
+            if pc >= 0 {
+                host_s = hcore.br_to_lower_ascii(&hostport[0:pc])
+                port_s = hostport[pc + 1 : hostport.len]
+            } else {
+                host_s = hcore.br_to_lower_ascii(&hostport)
+            }
+        }
+        if up_is_default_port(&proto, &port_s) { port_s = "" }
+    } else {
+        path_s = rest + ""
+    }
+    *out_ok = true
+    << JsUpParseOut{
+        protocol: proto, username: user_s, password: pass_s,
+        hostname: host_s, port: port_s, pathname: path_s,
+        search: search_s, hash: hash_s
+    }
+}
+
+fn up_parse_pattern_str(raw &string, base_ok bool, base &JsUpParseOut, out_ok $&bool) JsUpParseOut {
+    *out_ok = false
+    $s := strings.trim_space(raw)
+    if s.len == 0 {
+        if !base_ok { << up_empty_parse_out() }
+        *out_ok = true
+        << JsUpParseOut{
+            protocol: base.protocol + "", username: base.username + "", password: base.password + "",
+            hostname: base.hostname + "", port: base.port + "", pathname: base.pathname + "",
+            search: base.search + "", hash: base.hash + ""
+        }
+    }
+    $hash_s := "*"
+    $has_hash := false
+    hi := up_find_outside_groups(&s, 0, 35, false)
+    if hi >= 0 {
+        hash_s = s[hi + 1 : s.len]
+        s = s[0:hi]
+        has_hash = true
+    }
+    $search_s := "*"
+    $has_search := false
+    qi := up_find_outside_groups(&s, 0, 63, true)
+    if qi >= 0 {
+        search_s = s[qi + 1 : s.len]
+        s = s[0:qi]
+        has_search = true
+    }
+    $col := -1
+    $sl_first := up_find_outside_groups(&s, 0, 47, false)
+    for si in 0:s.len {
+        if sl_first >= 0 && si >= sl_first { <- }
+        ch := s[si] & 255
+        if ch == 58 {
+            col = si
+            <-
+        }
+        if !up_is_scheme_char(ch) && ch != 42 && ch != 123 && ch != 125 && ch != 40 && ch != 41 && ch != 92 {
+            <-
+        }
+    }
+    has_scheme_sep := col > 0 && col + 2 < s.len && (s[col + 1] & 255) == 47 && (s[col + 2] & 255) == 47
+    if !has_scheme_sep {
+        if !base_ok { << up_empty_parse_out() }
+        $eff_path := base.pathname + ""
+        if s.len > 0 {
+            if (s[0] & 255) == 47 {
+                eff_path = s + ""
+            } else {
+                ls := up_last_slash(&base.pathname)
+                if ls >= 0 { eff_path = base.pathname[0 : ls + 1] + s }
+                else { eff_path = "/" + s }
+            }
+        }
+        if !has_search {
+            search_s = hcore.aq_sel_s(s.len == 0, base.search + "", "*")
+        }
+        if !has_hash {
+            hash_s = hcore.aq_sel_s(s.len == 0 && !has_search, base.hash + "", "*")
+        }
+        *out_ok = true
+        << JsUpParseOut{
+            protocol: base.protocol + "", username: base.username + "", password: base.password + "",
+            hostname: base.hostname + "", port: base.port + "",
+            pathname: eff_path, search: search_s, hash: hash_s
+        }
+    }
+    proto := s[0:col]
+    rest := s[col + 3 : s.len]
+    auth_sl := up_find_outside_groups(&rest, 0, 47, false)
+    $auth := rest + ""
+    $path_s := "/"
+    if auth_sl >= 0 {
+        auth = rest[0:auth_sl]
+        path_s = rest[auth_sl:rest.len]
+    }
+    at_i := up_find_outside_groups(&auth, 0, 64, false)
+    $user_s := "*"
+    $pass_s := "*"
+    $hp := auth + ""
+    if at_i >= 0 {
+        ui := auth[0:at_i]
+        hp = auth[at_i + 1 : auth.len]
+        uc := up_find_outside_groups(&ui, 0, 58, false)
+        if uc >= 0 {
+            user_s = ui[0:uc]
+            pass_s = ui[uc + 1 : ui.len]
+        } else {
+            user_s = ui
+            pass_s = "*"
+        }
+    }
+    $host_s := ""
+    $port_s := "*"
+    pc := up_find_outside_groups(&hp, 0, 58, false)
+    if pc >= 0 && !hcore.aq_starts_with(&hp, "[") {
+        host_s = hp[0:pc]
+        port_s = hp[pc + 1 : hp.len]
+    } else {
+        host_s = hp
+        port_s = "*"
+    }
+    proto_low := hcore.br_to_lower_ascii(&proto)
+    if up_is_default_port(&proto_low, &port_s) { port_s = "" }
+    *out_ok = true
+    << JsUpParseOut{
+        protocol: proto, username: user_s, password: pass_s,
+        hostname: host_s, port: port_s, pathname: path_s,
+        search: search_s, hash: hash_s
+    }
+}
+
+fn up_tokenize_component(pat &string, delim u8, out_ok $&bool, out_has_re $&bool) []JsUpPart {
+    $out_parts := []JsUpPart{}
+    *out_has_re = false
+    *out_ok = true
+    if pat.len == 0 { << out_parts }
+    $anon_idx := 0
+    $i := 0
+    $cur_lit := ""
+    while i < pat.len {
+        c := (*pat)[i] & 255
+        if c == 92 && i + 1 < pat.len {
+            cur_lit.push_byte((*pat)[i + 1] & 255)
+            i += 2
+            ->
+        }
+        if c == 42 {
+            if cur_lit.len > 0 {
+                out_parts.push(JsUpPart{kind: 0, lit: cur_lit, name: "", prefix: "", suffix: "", re: "", mod: "", opt_sep: 0})
+                cur_lit = ""
+            }
+            out_parts.push(JsUpPart{kind: 1, lit: "", name: str(anon_idx), prefix: "", suffix: "", re: "", mod: "", opt_sep: 0})
+            anon_idx += 1
+            i += 1
+            ->
+        }
+        if c == 58 {
+            has_trail_slash := delim == 47 && cur_lit.len >= 1 && (cur_lit[cur_lit.len - 1] & 255) == 47
+            if !has_trail_slash && cur_lit.len > 0 {
+                out_parts.push(JsUpPart{kind: 0, lit: cur_lit, name: "", prefix: "", suffix: "", re: "", mod: "", opt_sep: 0})
+                cur_lit = ""
+            }
+            i += 1
+            n0 := i
+            if i < pat.len && up_is_ident_start((*pat)[i] & 255) {
+                i += 1
+                while i < pat.len && up_is_ident_cont((*pat)[i] & 255) { i += 1 }
+            }
+            nm := (*pat)[n0:i]
+            if nm.len == 0 {
+                *out_ok = false
+                << out_parts
+            }
+            $re_s := ""
+            if i < pat.len && ((*pat)[i] & 255) == 40 {
+                i += 1
+                r0 := i
+                $pd := 1
+                while i < pat.len && pd > 0 {
+                    ch := (*pat)[i] & 255
+                    if ch == 92 && i + 1 < pat.len {
+                        i += 2
+                        ->
+                    }
+                    if ch == 40 { pd += 1 }
+                    else if ch == 41 {
+                        pd -= 1
+                        if pd == 0 { <- }
+                    }
+                    i += 1
+                }
+                if pd != 0 {
+                    *out_ok = false
+                    << out_parts
+                }
+                re_s = (*pat)[r0:i]
+                i += 1
+                *out_has_re = true
+            }
+            $mod_s := ""
+            if i < pat.len {
+                mc := (*pat)[i] & 255
+                if mc == 63 {
+                    mod_s = "?"
+                    i += 1
+                } else if mc == 43 {
+                    mod_s = "+"
+                    i += 1
+                } else if mc == 42 {
+                    mod_s = "*"
+                    i += 1
+                }
+            }
+            if has_trail_slash {
+                if mod_s == "?" || mod_s == "*" {
+                    if cur_lit.len > 1 {
+                        out_parts.push(JsUpPart{kind: 0, lit: cur_lit[0 : cur_lit.len - 1], name: "", prefix: "", suffix: "", re: "", mod: "", opt_sep: 0})
+                    }
+                    cur_lit = ""
+                    out_parts.push(JsUpPart{kind: 2, lit: "", name: nm, prefix: "/", suffix: "", re: re_s, mod: mod_s, opt_sep: u8(47)})
+                } else {
+                    out_parts.push(JsUpPart{kind: 0, lit: cur_lit, name: "", prefix: "", suffix: "", re: "", mod: "", opt_sep: 0})
+                    cur_lit = ""
+                    out_parts.push(JsUpPart{kind: 2, lit: "", name: nm, prefix: "", suffix: "", re: re_s, mod: mod_s, opt_sep: 0})
+                }
+            } else {
+                out_parts.push(JsUpPart{kind: 2, lit: "", name: nm, prefix: "", suffix: "", re: re_s, mod: mod_s, opt_sep: 0})
+            }
+            ->
+        }
+        if c == 40 {
+            if cur_lit.len > 0 {
+                out_parts.push(JsUpPart{kind: 0, lit: cur_lit, name: "", prefix: "", suffix: "", re: "", mod: "", opt_sep: 0})
+                cur_lit = ""
+            }
+            i += 1
+            r0 := i
+            $pd := 1
+            while i < pat.len && pd > 0 {
+                ch := (*pat)[i] & 255
+                if ch == 92 && i + 1 < pat.len {
+                    i += 2
+                    ->
+                }
+                if ch == 40 { pd += 1 }
+                else if ch == 41 {
+                    pd -= 1
+                    if pd == 0 { <- }
+                }
+                i += 1
+            }
+            if pd != 0 {
+                *out_ok = false
+                << out_parts
+            }
+            re_s := (*pat)[r0:i]
+            i += 1
+            *out_has_re = true
+            $mod_s := ""
+            if i < pat.len {
+                mc := (*pat)[i] & 255
+                if mc == 63 {
+                    mod_s = "?"
+                    i += 1
+                } else if mc == 43 {
+                    mod_s = "+"
+                    i += 1
+                } else if mc == 42 {
+                    mod_s = "*"
+                    i += 1
+                }
+            }
+            out_parts.push(JsUpPart{kind: 2, lit: "", name: str(anon_idx), prefix: "", suffix: "", re: re_s, mod: mod_s, opt_sep: 0})
+            anon_idx += 1
+            ->
+        }
+        if c == 123 {
+            if cur_lit.len > 0 {
+                out_parts.push(JsUpPart{kind: 0, lit: cur_lit, name: "", prefix: "", suffix: "", re: "", mod: "", opt_sep: 0})
+                cur_lit = ""
+            }
+            i += 1
+            b0 := i
+            $bd := 1
+            while i < pat.len && bd > 0 {
+                ch := (*pat)[i] & 255
+                if ch == 92 && i + 1 < pat.len {
+                    i += 2
+                    ->
+                }
+                if ch == 123 { bd += 1 }
+                else if ch == 125 {
+                    bd -= 1
+                    if bd == 0 { <- }
+                }
+                i += 1
+            }
+            if bd != 0 {
+                *out_ok = false
+                << out_parts
+            }
+            inner := (*pat)[b0:i]
+            i += 1
+            $mod_s := ""
+            if i < pat.len {
+                mc := (*pat)[i] & 255
+                if mc == 63 {
+                    mod_s = "?"
+                    i += 1
+                } else if mc == 43 {
+                    mod_s = "+"
+                    i += 1
+                } else if mc == 42 {
+                    mod_s = "*"
+                    i += 1
+                }
+            }
+            $pref := ""
+            $gnm := ""
+            $gre := ""
+            $suff := ""
+            $gi := 0
+            while gi < inner.len {
+                gc := inner[gi] & 255
+                if gc == 58 {
+                    pref = inner[0:gi]
+                    gi += 1
+                    gn0 := gi
+                    if gi < inner.len && up_is_ident_start(inner[gi] & 255) {
+                        gi += 1
+                        while gi < inner.len && up_is_ident_cont(inner[gi] & 255) { gi += 1 }
+                    }
+                    gnm = inner[gn0:gi]
+                    if gi < inner.len && (inner[gi] & 255) == 40 {
+                        gi += 1
+                        gr0 := gi
+                        $gd := 1
+                        while gi < inner.len && gd > 0 {
+                            gch := inner[gi] & 255
+                            if gch == 92 && gi + 1 < inner.len {
+                                gi += 2
+                                ->
+                            }
+                            if gch == 40 { gd += 1 }
+                            else if gch == 41 {
+                                gd -= 1
+                                if gd == 0 { <- }
+                            }
+                            gi += 1
+                        }
+                        gre = inner[gr0:gi]
+                        gi += 1
+                        *out_has_re = true
+                    }
+                    if gi < inner.len { suff = inner[gi:inner.len] }
+                    <-
+                } else if gc == 40 {
+                    pref = inner[0:gi]
+                    gnm = str(anon_idx)
+                    anon_idx += 1
+                    gi += 1
+                    gr0 := gi
+                    $gd := 1
+                    while gi < inner.len && gd > 0 {
+                        gch := inner[gi] & 255
+                        if gch == 92 && gi + 1 < inner.len {
+                            gi += 2
+                            ->
+                        }
+                        if gch == 40 { gd += 1 }
+                        else if gch == 41 {
+                            gd -= 1
+                            if gd == 0 { <- }
+                        }
+                        gi += 1
+                    }
+                    gre = inner[gr0:gi]
+                    gi += 1
+                    *out_has_re = true
+                    if gi < inner.len { suff = inner[gi:inner.len] }
+                    <-
+                }
+                gi += 1
+            }
+            if gnm.len == 0 { pref = inner + "" }
+            out_parts.push(JsUpPart{kind: 2, lit: "", name: gnm, prefix: pref, suffix: suff, re: gre, mod: mod_s, opt_sep: 0})
+            ->
+        }
+        cur_lit.push_byte(c)
+        i += 1
+    }
+    if cur_lit.len > 0 {
+        out_parts.push(JsUpPart{kind: 0, lit: cur_lit, name: "", prefix: "", suffix: "", re: "", mod: "", opt_sep: 0})
+    }
+    << out_parts
+}
+
+fn up_check_group_regex(re_pat &string, seg &string) bool {
+    if re_pat.len == 0 { << true }
+    re := regexp.compile("^(" + *re_pat + ")" + hcore.aq_ascii_char(36)) >>> (err) {
+        << false
+    }
+    idxs := re.find_submatch_index(seg)
+    << idxs.len >= 2 && idxs[0].start == 0 && idxs[0].end == seg.len
+}
+
+fn up_prepend_group(nm string, val string, pres bool, sub &JsUpMatchRes) JsUpMatchRes {
+    $names := [nm]
+    $vals := [val]
+    $pr := [pres]
+    for si in 0:sub.names.len {
+        names.push(sub.names[si] + "")
+        vals.push(sub.vals[si] + "")
+        pr.push(sub.pres[si])
+    }
+    << JsUpMatchRes{matched: true, names: names, vals: vals, pres: pr}
+}
+
+fn up_match_parts_rec(parts &[]JsUpPart, pi int, input &string, pos int, delim u8) JsUpMatchRes {
+    if pi >= parts.len {
+        if pos == input.len { << JsUpMatchRes{matched: true, names: []string{}, vals: []string{}, pres: []bool{}} }
+        << up_miss_res()
+    }
+    p := &parts[pi]
+    if p.kind == 0 {
+        if pos + p.lit.len > input.len { << up_miss_res() }
+        if (*input)[pos : pos + p.lit.len] != p.lit { << up_miss_res() }
+        << up_match_parts_rec(parts, pi + 1, input, pos + p.lit.len, delim)
+    }
+    if p.kind == 1 {
+        $end := input.len
+        while end >= pos {
+            sub := up_match_parts_rec(parts, pi + 1, input, end, delim)
+            if sub.matched {
+                << up_prepend_group(p.name + "", (*input)[pos:end], true, &sub)
+            }
+            end -= 1
+        }
+        << up_miss_res()
+    }
+    allow_empty := p.mod == "?" || p.mod == "*"
+    allow_multi := p.mod == "+" || p.mod == "*"
+    max_end := input.len
+    $seg_limit := input.len
+    if delim != 0 && !allow_multi && p.re.len == 0 {
+        $di := pos + p.prefix.len
+        while di < input.len {
+            if ((*input)[di] & 255) == int(delim) { <- }
+            di += 1
+        }
+        seg_limit = di
+    }
+    has_pref := pos + p.prefix.len <= input.len && (*input)[pos : pos + p.prefix.len] == p.prefix
+    if has_pref {
+        body_start := pos + p.prefix.len
+        if p.name.len == 0 {
+            end_l := body_start + p.suffix.len
+            if end_l <= input.len && (*input)[body_start:end_l] == p.suffix {
+                sub := up_match_parts_rec(parts, pi + 1, input, end_l, delim)
+                if sub.matched { << sub }
+            }
+        } else {
+            min_b := hcore.aq_sel_i(p.re.len > 0, body_start, body_start + 1)
+            $b_end := hcore.aq_min_i(seg_limit, max_end - p.suffix.len)
+            while b_end >= min_b {
+                cand := (*input)[body_start:b_end]
+                if p.suffix.len == 0 || (b_end + p.suffix.len <= input.len && (*input)[b_end : b_end + p.suffix.len] == p.suffix) {
+                    if up_check_group_regex(&p.re, &cand) {
+                        sub := up_match_parts_rec(parts, pi + 1, input, b_end + p.suffix.len, delim)
+                        if sub.matched {
+                            << up_prepend_group(p.name + "", cand, true, &sub)
+                        }
+                    }
+                }
+                b_end -= 1
+            }
+        }
+    }
+    if allow_empty {
+        sub0 := up_match_parts_rec(parts, pi + 1, input, pos, delim)
+        if sub0.matched {
+            if p.name.len > 0 { << up_prepend_group(p.name + "", "", false, &sub0) }
+            << sub0
+        }
+        if p.opt_sep == u8(47) && pos < input.len && ((*input)[pos] & 255) == 47 {
+            sub1 := up_match_parts_rec(parts, pi + 1, input, pos + 1, delim)
+            if sub1.matched {
+                if p.name.len > 0 { << up_prepend_group(p.name + "", "", false, &sub1) }
+                << sub1
+            }
+        }
+    }
+    << up_miss_res()
+}
+
+fn up_match_component(pat &string, input &string, delim u8) JsUpMatchRes {
+    if *pat == "*" {
+        << JsUpMatchRes{matched: true, names: ["0"], vals: [*input + ""], pres: [true]}
+    }
+    if *pat == *input && hcore.br_index_of(pat, "*", 0) < 0 && hcore.br_index_of(pat, ":", 0) < 0 &&
+       hcore.br_index_of(pat, "{", 0) < 0 && hcore.br_index_of(pat, "(", 0) < 0 {
+        << JsUpMatchRes{matched: true, names: []string{}, vals: []string{}, pres: []bool{}}
+    }
+    $ok_tok := false
+    $has_re := false
+    parts := up_tokenize_component(pat, delim, $&ok_tok, $&has_re)
+    if !ok_tok { << up_miss_res() }
+    << up_match_parts_rec(&parts, 0, input, 0, delim)
+}
+
+fn up_make_comp_res_m(vm $&JsVm, inp string, mr &JsUpMatchRes) int {
+    co := js_new_obj(vm, -1)
+    go := js_new_obj(vm, -1)
+    for i in 0:mr.names.len {
+        if i < mr.vals.len && i < mr.pres.len {
+            if mr.pres[i] { js_obj_set(vm, go, mr.names[i] + "", jv_str(mr.vals[i] + "")) }
+            else { js_obj_set(vm, go, mr.names[i] + "", jv_undef()) }
+        }
+    }
+    js_obj_set(vm, co, "input", jv_str(inp))
+    js_obj_set(vm, co, "groups", jv_obj(go))
+    << co
+}
+
+fn js_urlpattern_exec_impl(vm $&JsVm, up_id int, args &[]JsVal, want_bool bool) JsVal {
+    if up_id < 0 || up_id >= vm.url_patterns.len { << up_miss(want_bool) }
+    up := vm.url_patterns[up_id]
+    $in_proto := ""
+    $in_user := ""
+    $in_pass := ""
+    $in_host := ""
+    $in_port := ""
+    $in_path := ""
+    $in_search := ""
+    $in_hash := ""
+    $inputs_arr := []JsVal{}
+    if args.len == 0 {
+        inputs_arr.push(jv_str(""))
+        << up_miss(want_bool)
+    }
+    if args[0].kind == JS_STR {
+        raw_s := args[0].s + ""
+        inputs_arr.push(jv_str(raw_s + ""))
+        $base_s := ""
+        if args.len >= 2 && args[1].kind == JS_STR {
+            base_s = args[1].s + ""
+            inputs_arr.push(jv_str(base_s + ""))
+        }
+        $p_ok := false
+        $eff_s := raw_s + ""
+        if base_s.len > 0 && !up_has_scheme(&raw_s) {
+            eff_s = hcore.br_resolve_url(&base_s, &raw_s)
+        }
+        pout := up_parse_concrete_url(&eff_s, $&p_ok)
+        if !p_ok {
+            << up_miss(want_bool)
+        }
+        in_proto = pout.protocol
+        in_user = pout.username
+        in_pass = pout.password
+        in_host = pout.hostname
+        in_port = pout.port
+        in_path = pout.pathname
+        in_search = pout.search
+        in_hash = pout.hash
+    } else if args[0].kind == JS_OBJ && args[0].id >= 0 && args[0].id < vm.objs.len {
+        oid := args[0].id
+        inputs_arr.push(jv_obj(oid))
+        $b_ok := false
+        $bout := up_empty_parse_out()
+        $bstr := ""
+        bv := js_obj_get(vm, oid, &"baseURL")
+        if bv.kind == JS_STR { bstr = bv.s + "" }
+        else if args.len >= 2 && args[1].kind == JS_STR { bstr = args[1].s + "" }
+        if bstr.len > 0 { bout = up_parse_concrete_url(&bstr, $&b_ok) }
+        v_pr := js_obj_get(vm, oid, &"protocol")
+        v_us := js_obj_get(vm, oid, &"username")
+        v_pw := js_obj_get(vm, oid, &"password")
+        v_hn := js_obj_get(vm, oid, &"hostname")
+        v_pt := js_obj_get(vm, oid, &"port")
+        v_pn := js_obj_get(vm, oid, &"pathname")
+        v_sr := js_obj_get(vm, oid, &"search")
+        v_hs := js_obj_get(vm, oid, &"hash")
+        in_proto = hcore.aq_sel_s(v_pr.kind == JS_STR, v_pr.s + "", hcore.aq_sel_s(b_ok, bout.protocol + "", ""))
+        in_user = hcore.aq_sel_s(v_us.kind == JS_STR, v_us.s + "", "")
+        in_pass = hcore.aq_sel_s(v_pw.kind == JS_STR, v_pw.s + "", "")
+        $hn_low := ""
+        if v_hn.kind == JS_STR { hn_low = hcore.br_to_lower_ascii(&v_hn.s) }
+        in_host = hcore.aq_sel_s(v_hn.kind == JS_STR, hn_low, hcore.aq_sel_s(b_ok, bout.hostname + "", ""))
+        in_port = hcore.aq_sel_s(v_pt.kind == JS_STR, v_pt.s + "", hcore.aq_sel_s(b_ok, bout.port + "", ""))
+        in_path = hcore.aq_sel_s(v_pn.kind == JS_STR, v_pn.s + "", hcore.aq_sel_s(b_ok, bout.pathname + "", "/"))
+        in_search = hcore.aq_sel_s(v_sr.kind == JS_STR, up_strip_leading_q(&v_sr.s), "")
+        in_hash = hcore.aq_sel_s(v_hs.kind == JS_STR, up_strip_leading_hash(&v_hs.s), "")
+        if up_is_default_port(&in_proto, &in_port) { in_port = "" }
+    } else {
+        << up_miss(want_bool)
+    }
+    m_pr := up_match_component(&up.protocol, &in_proto, u8(0))
+    if !m_pr.matched { << up_miss(want_bool) }
+    m_us := up_match_component(&up.username, &in_user, u8(0))
+    if !m_us.matched { << up_miss(want_bool) }
+    m_pw := up_match_component(&up.password, &in_pass, u8(0))
+    if !m_pw.matched { << up_miss(want_bool) }
+    m_hn := up_match_component(&up.hostname, &in_host, u8(46))
+    if !m_hn.matched { << up_miss(want_bool) }
+    m_pt := up_match_component(&up.port, &in_port, u8(0))
+    if !m_pt.matched { << up_miss(want_bool) }
+    m_pn := up_match_component(&up.pathname, &in_path, u8(47))
+    if !m_pn.matched { << up_miss(want_bool) }
+    m_sr := up_match_component(&up.search, &in_search, u8(0))
+    if !m_sr.matched { << up_miss(want_bool) }
+    m_hs := up_match_component(&up.hash, &in_hash, u8(0))
+    if !m_hs.matched { << up_miss(want_bool) }
+    if want_bool { << jv_bool(true) }
+    ro := js_new_obj(vm, -1)
+    js_obj_set(vm, ro, "inputs", jv_arr(js_new_arr(vm, inputs_arr)))
+    js_obj_set(vm, ro, "protocol", jv_obj(up_make_comp_res_m(vm, in_proto, &m_pr)))
+    js_obj_set(vm, ro, "username", jv_obj(up_make_comp_res_m(vm, in_user, &m_us)))
+    js_obj_set(vm, ro, "password", jv_obj(up_make_comp_res_m(vm, in_pass, &m_pw)))
+    js_obj_set(vm, ro, "hostname", jv_obj(up_make_comp_res_m(vm, in_host, &m_hn)))
+    js_obj_set(vm, ro, "port", jv_obj(up_make_comp_res_m(vm, in_port, &m_pt)))
+    js_obj_set(vm, ro, "pathname", jv_obj(up_make_comp_res_m(vm, in_path, &m_pn)))
+    js_obj_set(vm, ro, "search", jv_obj(up_make_comp_res_m(vm, in_search, &m_sr)))
+    js_obj_set(vm, ro, "hash", jv_obj(up_make_comp_res_m(vm, in_hash, &m_hs)))
+    << jv_obj(ro)
+}
+
+fn js_urlpattern_handle_native(vm $&JsVm, nm &string, aux int, this_v &JsVal, args &[]JsVal, handled $&bool) JsVal {
+    _ := this_v
+    *handled = true
+    if *nm == "URLPattern" {
+        $comp := JsUpParseOut{
+            protocol: "*", username: "*", password: "*", hostname: "*",
+            port: "*", pathname: "*", search: "*", hash: "*"
+        }
+        $base_ok := false
+        $bout := up_empty_parse_out()
+        if args.len >= 2 && args[1].kind == JS_STR {
+            bout = up_parse_concrete_url(&args[1].s, $&base_ok)
+            if !base_ok { << js_throw_error(vm, "TypeError", "Invalid URLPattern baseURL") }
+        }
+        if args.len >= 1 && args[0].kind == JS_STR {
+            $str_ok := false
+            comp = up_parse_pattern_str(&args[0].s, base_ok, &bout, $&str_ok)
+            if !str_ok {
+                << js_throw_error(vm, "TypeError", "Invalid URLPattern string")
+            }
+        } else if args.len >= 1 && args[0].kind == JS_OBJ && args[0].id >= 0 && args[0].id < vm.objs.len {
+            oid := args[0].id
+            if !base_ok {
+                bv := js_obj_get(vm, oid, &"baseURL")
+                if bv.kind == JS_STR {
+                    bout = up_parse_concrete_url(&bv.s, $&base_ok)
+                    if !base_ok { << js_throw_error(vm, "TypeError", "Invalid URLPattern baseURL") }
+                }
+            }
+            v_pr := js_obj_get(vm, oid, &"protocol")
+            v_us := js_obj_get(vm, oid, &"username")
+            v_pw := js_obj_get(vm, oid, &"password")
+            v_hn := js_obj_get(vm, oid, &"hostname")
+            v_pt := js_obj_get(vm, oid, &"port")
+            v_pn := js_obj_get(vm, oid, &"pathname")
+            v_sr := js_obj_get(vm, oid, &"search")
+            v_hs := js_obj_get(vm, oid, &"hash")
+            has_pr := v_pr.kind == JS_STR
+            has_us := v_us.kind == JS_STR
+            has_pw := v_pw.kind == JS_STR
+            has_hn := v_hn.kind == JS_STR
+            has_pt := v_pt.kind == JS_STR
+            has_pn := v_pn.kind == JS_STR
+            has_sr := v_sr.kind == JS_STR
+            if base_ok {
+                comp.protocol = bout.protocol + ""
+                if !has_pr && !has_hn && !has_pt {
+                    comp.username = bout.username + ""
+                    comp.password = bout.password + ""
+                }
+                if !has_pr {
+                    comp.hostname = bout.hostname + ""
+                    comp.port = bout.port + ""
+                }
+                if !has_pr && !has_hn && !has_pt && !has_us && !has_pw { comp.pathname = bout.pathname + "" }
+                if !has_pr && !has_hn && !has_pt && !has_us && !has_pw && !has_pn { comp.search = bout.search + "" }
+                if !has_pr && !has_hn && !has_pt && !has_us && !has_pw && !has_pn && !has_sr { comp.hash = bout.hash + "" }
+            }
+            if has_pr { comp.protocol = v_pr.s + "" }
+            if has_us { comp.username = v_us.s + "" }
+            if has_pw { comp.password = v_pw.s + "" }
+            if has_hn { comp.hostname = v_hn.s + "" }
+            if has_pt { comp.port = v_pt.s + "" }
+            if has_pn { comp.pathname = v_pn.s + "" }
+            if v_sr.kind == JS_STR { comp.search = up_strip_leading_q(&v_sr.s) }
+            if v_hs.kind == JS_STR { comp.hash = up_strip_leading_hash(&v_hs.s) }
+        }
+        $has_re := false
+        $ok_p := false
+        $re_flag := false
+        _ := up_tokenize_component(&comp.protocol, u8(0), $&ok_p, $&re_flag)
+        if !ok_p { << js_throw_error(vm, "TypeError", "Invalid protocol pattern") }
+        if re_flag { has_re = true }
+        _ := up_tokenize_component(&comp.username, u8(0), $&ok_p, $&re_flag)
+        if !ok_p { << js_throw_error(vm, "TypeError", "Invalid username pattern") }
+        if re_flag { has_re = true }
+        _ := up_tokenize_component(&comp.password, u8(0), $&ok_p, $&re_flag)
+        if !ok_p { << js_throw_error(vm, "TypeError", "Invalid password pattern") }
+        if re_flag { has_re = true }
+        _ := up_tokenize_component(&comp.hostname, u8(46), $&ok_p, $&re_flag)
+        if !ok_p { << js_throw_error(vm, "TypeError", "Invalid hostname pattern") }
+        if re_flag { has_re = true }
+        _ := up_tokenize_component(&comp.port, u8(0), $&ok_p, $&re_flag)
+        if !ok_p { << js_throw_error(vm, "TypeError", "Invalid port pattern") }
+        if re_flag { has_re = true }
+        _ := up_tokenize_component(&comp.pathname, u8(47), $&ok_p, $&re_flag)
+        if !ok_p { << js_throw_error(vm, "TypeError", "Invalid pathname pattern") }
+        if re_flag { has_re = true }
+        _ := up_tokenize_component(&comp.search, u8(0), $&ok_p, $&re_flag)
+        if !ok_p { << js_throw_error(vm, "TypeError", "Invalid search pattern") }
+        if re_flag { has_re = true }
+        _ := up_tokenize_component(&comp.hash, u8(0), $&ok_p, $&re_flag)
+        if !ok_p { << js_throw_error(vm, "TypeError", "Invalid hash pattern") }
+        if re_flag { has_re = true }
+
+        up_id := vm.url_patterns.len
+        vm.url_patterns.push(JsUrlPattern{
+            protocol: comp.protocol + "", username: comp.username + "", password: comp.password + "",
+            hostname: comp.hostname + "", port: comp.port + "", pathname: comp.pathname + "",
+            search: comp.search + "", hash: comp.hash + "", has_re_groups: has_re
+        })
+        uo := js_new_obj(vm, -1)
+        js_obj_set(vm, uo, "__ctor", jv_str("URLPattern"))
+        js_obj_set(vm, uo, "__up_id", jv_num(f64(up_id)))
+        js_obj_set(vm, uo, "protocol", jv_str(comp.protocol))
+        js_obj_set(vm, uo, "username", jv_str(comp.username))
+        js_obj_set(vm, uo, "password", jv_str(comp.password))
+        js_obj_set(vm, uo, "hostname", jv_str(comp.hostname))
+        js_obj_set(vm, uo, "port", jv_str(comp.port))
+        js_obj_set(vm, uo, "pathname", jv_str(comp.pathname))
+        js_obj_set(vm, uo, "search", jv_str(comp.search))
+        js_obj_set(vm, uo, "hash", jv_str(comp.hash))
+        js_obj_set(vm, uo, "hasRegExpGroups", jv_bool(has_re))
+        js_obj_set(vm, uo, "test", jv_native("up.test", up_id))
+        js_obj_set(vm, uo, "exec", jv_native("up.exec", up_id))
+        << jv_obj(uo)
+    }
+    if *nm == "up.test" {
+        << js_urlpattern_exec_impl(vm, aux, args, true)
+    }
+    if *nm == "up.exec" {
+        << js_urlpattern_exec_impl(vm, aux, args, false)
+    }
+    *handled = false
+    << jv_undef()
+}

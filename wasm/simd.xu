@@ -1,0 +1,1326 @@
+@"github.com/xulang-org/horizon/wasm"
+
+hcore #"github.com/xulang-org/horizon/core"
+#math
+
+const WSIMD_V128_LOCAL_GET = 0x1000
+const WSIMD_V128_LOCAL_SET = 0x1001
+const WSIMD_V128_LOCAL_TEE = 0x1002
+const WSIMD_V128_GLOBAL_GET = 0x1003
+const WSIMD_V128_GLOBAL_SET = 0x1004
+const WSIMD_V128_SELECT = 0x1005
+
+fn wasm_simd_is_valid_subop(sub int) bool {
+    if sub < 0 || sub > 0xFF { << false }
+    if sub == 0x74 || sub == 0x75 || sub == 0x7A || sub == 0x94 { << true }
+    if sub == 0x9A || sub == 0xA2 || sub == 0xA5 || sub == 0xA6 { << false }
+    if sub == 0xAF || sub == 0xB0 || sub == 0xB2 || sub == 0xB3 || sub == 0xB4 || sub == 0xBB { << false }
+    if sub == 0xC2 || sub == 0xC5 || sub == 0xC6 || sub == 0xCF || sub == 0xD0 { << false }
+    if sub == 0xD2 || sub == 0xD3 || sub == 0xD4 || sub == 0xE2 || sub == 0xEE { << false }
+    << true
+}
+
+fn simd_max_align(sub int) int {
+    if sub == 0x00 || sub == 0x0B { << 4 }
+    if sub >= 0x01 && sub <= 0x06 { << 3 }
+    if sub == 0x07 || sub == 0x54 || sub == 0x58 { << 0 }
+    if sub == 0x08 || sub == 0x55 || sub == 0x59 { << 1 }
+    if sub == 0x09 || sub == 0x56 || sub == 0x5A || sub == 0x5C { << 2 }
+    if sub == 0x0A || sub == 0x57 || sub == 0x5B || sub == 0x5D { << 3 }
+    << 0
+}
+
+fn simd_lane_limit(sub int) int {
+    if sub == 0x15 || sub == 0x16 || sub == 0x17 || sub == 0x54 || sub == 0x58 { << 16 }
+    if sub == 0x18 || sub == 0x19 || sub == 0x1A || sub == 0x55 || sub == 0x59 { << 8 }
+    if sub == 0x1B || sub == 0x1C || sub == 0x1F || sub == 0x20 || sub == 0x56 || sub == 0x5A { << 4 }
+    if sub == 0x1D || sub == 0x1E || sub == 0x21 || sub == 0x22 || sub == 0x57 || sub == 0x5B { << 2 }
+    << 0
+}
+
+fn simd_is_memop(sub int) bool {
+    << (sub >= 0x00 && sub <= 0x0B) || (sub >= 0x54 && sub <= 0x5D)
+}
+
+fn wasm_validate_simd_op(
+    m &WasmModule,
+    sub int,
+    raw &string,
+    pc $&int,
+    end int,
+    tstk $&[]int,
+    tsp $&int,
+    cur_h int,
+    unreach bool,
+    ok $&bool
+) string {
+    if !wasm_simd_is_valid_subop(sub) {
+        << "wasm validation: invalid SIMD opcode 0x" + str(sub)
+    }
+    if simd_is_memop(sub) {
+        align := wasm_read_leb_u32(raw, pc, end, ok)
+        _ := wasm_read_leb_u32(raw, pc, end, ok)
+        if !(*ok) || !m.has_mem { << "wasm validation: invalid SIMD memory access" }
+        if align < 0 || align > simd_max_align(sub) {
+            << "wasm validation: SIMD alignment must not exceed natural"
+        }
+        llim := simd_lane_limit(sub)
+        if llim > 0 {
+            if *pc >= end { << "wasm validation: truncated SIMD lane index" }
+            lidx := wasm_u8(raw, *pc)
+            *pc += 1
+            if lidx >= llim { << "wasm validation: invalid SIMD lane index" }
+        }
+        if sub == 0x0B || (sub >= 0x58 && sub <= 0x5B) {
+            _ := wasm_vpop(tstk, tsp, cur_h, unreach, WASM_T_V128, ok)
+            _ := wasm_vpop(tstk, tsp, cur_h, unreach, WASM_T_I32, ok)
+            if !(*ok) { << "wasm validation: type mismatch on SIMD store" }
+            << ""
+        }
+        if sub >= 0x54 && sub <= 0x57 {
+            _ := wasm_vpop(tstk, tsp, cur_h, unreach, WASM_T_V128, ok)
+            _ := wasm_vpop(tstk, tsp, cur_h, unreach, WASM_T_I32, ok)
+            if !(*ok) { << "wasm validation: type mismatch on SIMD load_lane" }
+            wasm_vpush(tstk, tsp, WASM_T_V128)
+            << ""
+        }
+        _ := wasm_vpop(tstk, tsp, cur_h, unreach, WASM_T_I32, ok)
+        if !(*ok) { << "wasm validation: type mismatch on SIMD load" }
+        wasm_vpush(tstk, tsp, WASM_T_V128)
+        << ""
+    }
+    if sub == 0x0C {
+        if *pc + 16 > end { << "wasm validation: truncated v128.const" }
+        *pc += 16
+        wasm_vpush(tstk, tsp, WASM_T_V128)
+        << ""
+    }
+    if sub == 0x0D {
+        if *pc + 16 > end { << "wasm validation: truncated i8x16.shuffle" }
+        for si in 0:16 {
+            lb := wasm_u8(raw, *pc + si)
+            if lb >= 32 { << "wasm validation: invalid i8x16.shuffle lane index" }
+        }
+        *pc += 16
+        _ := wasm_vpop(tstk, tsp, cur_h, unreach, WASM_T_V128, ok)
+        _ := wasm_vpop(tstk, tsp, cur_h, unreach, WASM_T_V128, ok)
+        if !(*ok) { << "wasm validation: type mismatch on i8x16.shuffle" }
+        wasm_vpush(tstk, tsp, WASM_T_V128)
+        << ""
+    }
+    if sub >= 0x0F && sub <= 0x14 {
+        $in_t := WASM_T_I32
+        if sub == 0x12 { in_t = WASM_T_I64 }
+        else if sub == 0x13 { in_t = WASM_T_F32 }
+        else if sub == 0x14 { in_t = WASM_T_F64 }
+        _ := wasm_vpop(tstk, tsp, cur_h, unreach, in_t, ok)
+        if !(*ok) { << "wasm validation: type mismatch on SIMD splat" }
+        wasm_vpush(tstk, tsp, WASM_T_V128)
+        << ""
+    }
+    if sub >= 0x15 && sub <= 0x22 {
+        if *pc >= end { << "wasm validation: truncated SIMD lane immediate" }
+        lidx := wasm_u8(raw, *pc)
+        *pc += 1
+        if lidx >= simd_lane_limit(sub) {
+            << "wasm validation: invalid SIMD lane index"
+        }
+        is_rep := sub == 0x17 || sub == 0x1A || sub == 0x1C || sub == 0x1E || sub == 0x20 || sub == 0x22
+        $lt := WASM_T_I32
+        if sub == 0x1D || sub == 0x1E { lt = WASM_T_I64 }
+        else if sub == 0x1F || sub == 0x20 { lt = WASM_T_F32 }
+        else if sub == 0x21 || sub == 0x22 { lt = WASM_T_F64 }
+        if is_rep {
+            _ := wasm_vpop(tstk, tsp, cur_h, unreach, lt, ok)
+            _ := wasm_vpop(tstk, tsp, cur_h, unreach, WASM_T_V128, ok)
+            if !(*ok) { << "wasm validation: type mismatch on SIMD replace_lane" }
+            wasm_vpush(tstk, tsp, WASM_T_V128)
+        } else {
+            _ := wasm_vpop(tstk, tsp, cur_h, unreach, WASM_T_V128, ok)
+            if !(*ok) { << "wasm validation: type mismatch on SIMD extract_lane" }
+            wasm_vpush(tstk, tsp, lt)
+        }
+        << ""
+    }
+    if sub == 0x52 {
+        _ := wasm_vpop(tstk, tsp, cur_h, unreach, WASM_T_V128, ok)
+        _ := wasm_vpop(tstk, tsp, cur_h, unreach, WASM_T_V128, ok)
+        _ := wasm_vpop(tstk, tsp, cur_h, unreach, WASM_T_V128, ok)
+        if !(*ok) { << "wasm validation: type mismatch on v128.bitselect" }
+        wasm_vpush(tstk, tsp, WASM_T_V128)
+        << ""
+    }
+    if sub == 0x53 || sub == 0x63 || sub == 0x64 || sub == 0x83 || sub == 0x84 || sub == 0xA3 || sub == 0xA4 || sub == 0xC3 || sub == 0xC4 {
+        _ := wasm_vpop(tstk, tsp, cur_h, unreach, WASM_T_V128, ok)
+        if !(*ok) { << "wasm validation: type mismatch on SIMD predicate/bitmask" }
+        wasm_vpush(tstk, tsp, WASM_T_I32)
+        << ""
+    }
+    if (sub >= 0x6B && sub <= 0x6D) || (sub >= 0x8B && sub <= 0x8D) || (sub >= 0xAB && sub <= 0xAD) || (sub >= 0xCB && sub <= 0xCD) {
+        _ := wasm_vpop(tstk, tsp, cur_h, unreach, WASM_T_I32, ok)
+        _ := wasm_vpop(tstk, tsp, cur_h, unreach, WASM_T_V128, ok)
+        if !(*ok) { << "wasm validation: type mismatch on SIMD shift" }
+        wasm_vpush(tstk, tsp, WASM_T_V128)
+        << ""
+    }
+    is_unary := sub == 0x4D || sub == 0x5E || sub == 0x5F || (sub >= 0x60 && sub <= 0x62) || (sub >= 0x67 && sub <= 0x6A) ||
+        sub == 0x74 || sub == 0x75 || sub == 0x7A || sub == 0x94 || (sub >= 0x7C && sub <= 0x81) ||
+        (sub >= 0x87 && sub <= 0x8A) || sub == 0xA0 || sub == 0xA1 || (sub >= 0xA7 && sub <= 0xAA) ||
+        sub == 0xC0 || sub == 0xC1 || (sub >= 0xC7 && sub <= 0xCA) ||
+        sub == 0xE0 || sub == 0xE1 || sub == 0xE3 || sub == 0xEC || sub == 0xED || sub == 0xEF ||
+        sub >= 0xF8
+    if is_unary {
+        _ := wasm_vpop(tstk, tsp, cur_h, unreach, WASM_T_V128, ok)
+        if !(*ok) { << "wasm validation: type mismatch on SIMD unary op" }
+        wasm_vpush(tstk, tsp, WASM_T_V128)
+        << ""
+    }
+    _ := wasm_vpop(tstk, tsp, cur_h, unreach, WASM_T_V128, ok)
+    _ := wasm_vpop(tstk, tsp, cur_h, unreach, WASM_T_V128, ok)
+    if !(*ok) { << "wasm validation: type mismatch on SIMD binary op" }
+    wasm_vpush(tstk, tsp, WASM_T_V128)
+    << ""
+}
+
+fn wasm_compile_simd_op(
+    m &WasmModule,
+    sub int,
+    pc $&int,
+    end int,
+    cur_unreach bool,
+    cur_sp $&int,
+    max_sp $&int,
+    tv_stk $&[]int,
+    tv_sp $&int,
+    ir $&[]WasmIr,
+    ok $&bool
+) {
+    $ext := 0
+    $imm := i64(0)
+    $pop_t0 := -1
+    $pop_t1 := -1
+    $pop_t2 := -1
+    $push_t := WASM_T_V128
+
+    if simd_is_memop(sub) {
+        _ := wasm_read_leb_u32(&m.raw, pc, end, ok)
+        imm = i64(wasm_read_leb_u32(&m.raw, pc, end, ok))
+        if simd_lane_limit(sub) > 0 && *pc < end {
+            ext = wasm_u8(&m.raw, *pc)
+            *pc += 1
+        }
+        if sub == 0x0B || (sub >= 0x58 && sub <= 0x5B) {
+            pop_t0 = WASM_T_V128
+            pop_t1 = WASM_T_I32
+            push_t = -1
+        } else if sub >= 0x54 && sub <= 0x57 {
+            pop_t0 = WASM_T_V128
+            pop_t1 = WASM_T_I32
+        } else {
+            pop_t0 = WASM_T_I32
+        }
+    } else if sub == 0x0C {
+        imm = i64(*pc)
+        *pc += 16
+    } else if sub == 0x0D {
+        imm = i64(*pc)
+        *pc += 16
+        pop_t0 = WASM_T_V128
+        pop_t1 = WASM_T_V128
+    } else if sub >= 0x0F && sub <= 0x14 {
+        pop_t0 = WASM_T_I32
+        if sub == 0x12 { pop_t0 = WASM_T_I64 }
+        else if sub == 0x13 { pop_t0 = WASM_T_F32 }
+        else if sub == 0x14 { pop_t0 = WASM_T_F64 }
+    } else if sub >= 0x15 && sub <= 0x22 {
+        if *pc < end {
+            ext = wasm_u8(&m.raw, *pc)
+            *pc += 1
+        }
+        $lt := WASM_T_I32
+        if sub == 0x1D || sub == 0x1E { lt = WASM_T_I64 }
+        else if sub == 0x1F || sub == 0x20 { lt = WASM_T_F32 }
+        else if sub == 0x21 || sub == 0x22 { lt = WASM_T_F64 }
+        is_rep := sub == 0x17 || sub == 0x1A || sub == 0x1C || sub == 0x1E || sub == 0x20 || sub == 0x22
+        if is_rep {
+            pop_t0 = lt
+            pop_t1 = WASM_T_V128
+        } else {
+            pop_t0 = WASM_T_V128
+            push_t = lt
+        }
+    } else if sub == 0x52 {
+        pop_t0 = WASM_T_V128
+        pop_t1 = WASM_T_V128
+        pop_t2 = WASM_T_V128
+    } else if sub == 0x53 || sub == 0x63 || sub == 0x64 || sub == 0x83 || sub == 0x84 || sub == 0xA3 || sub == 0xA4 || sub == 0xC3 || sub == 0xC4 {
+        pop_t0 = WASM_T_V128
+        push_t = WASM_T_I32
+    } else if (sub >= 0x6B && sub <= 0x6D) || (sub >= 0x8B && sub <= 0x8D) || (sub >= 0xAB && sub <= 0xAD) || (sub >= 0xCB && sub <= 0xCD) {
+        pop_t0 = WASM_T_I32
+        pop_t1 = WASM_T_V128
+    } else {
+        is_unary := sub == 0x4D || sub == 0x5E || sub == 0x5F || (sub >= 0x60 && sub <= 0x62) || (sub >= 0x67 && sub <= 0x6A) ||
+            sub == 0x74 || sub == 0x75 || sub == 0x7A || sub == 0x94 || (sub >= 0x7C && sub <= 0x81) ||
+            (sub >= 0x87 && sub <= 0x8A) || sub == 0xA0 || sub == 0xA1 || (sub >= 0xA7 && sub <= 0xAA) ||
+            sub == 0xC0 || sub == 0xC1 || (sub >= 0xC7 && sub <= 0xCA) ||
+            sub == 0xE0 || sub == 0xE1 || sub == 0xE3 || sub == 0xEC || sub == 0xED || sub == 0xEF ||
+            sub >= 0xF8
+        pop_t0 = WASM_T_V128
+        if !is_unary { pop_t1 = WASM_T_V128 }
+    }
+
+    if !cur_unreach {
+        if pop_t0 >= 0 {
+            *cur_sp -= wasm_val_slots(pop_t0)
+            if *tv_sp > 0 { *tv_sp -= 1 }
+        }
+        if pop_t1 >= 0 {
+            *cur_sp -= wasm_val_slots(pop_t1)
+            if *tv_sp > 0 { *tv_sp -= 1 }
+        }
+        if pop_t2 >= 0 {
+            *cur_sp -= wasm_val_slots(pop_t2)
+            if *tv_sp > 0 { *tv_sp -= 1 }
+        }
+        if push_t >= 0 {
+            *cur_sp += wasm_val_slots(push_t)
+            if *cur_sp > *max_sp { *max_sp = *cur_sp }
+            if *tv_sp < tv_stk.len { tv_stk[*tv_sp] = push_t }
+            else { tv_stk.push(push_t) }
+            *tv_sp += 1
+        }
+        ir.push(wasm_mk_ir(WOP_COLD_SIMD, imm, sub, ext))
+    }
+}
+
+fn simd_get_u8(lo i64, hi i64, idx int) int {
+    if idx < 8 { << int(u64(lo) >> u64(idx * 8)) & 255 }
+    << int(u64(hi) >> u64((idx - 8) * 8)) & 255
+}
+
+fn simd_get_s8(lo i64, hi i64, idx int) int {
+    v := simd_get_u8(lo, hi, idx)
+    if v >= 128 { << v - 256 }
+    << v
+}
+
+fn simd_set_u8(lo $&i64, hi $&i64, idx int, val int) {
+    v := u64(val & 255)
+    if idx < 8 {
+        sh := u64(idx * 8)
+        m := u64(0xFF) << sh
+        *lo = i64((u64(*lo) & (m ^ u64(i64(-1)))) | (v << sh))
+    } else {
+        sh := u64((idx - 8) * 8)
+        m := u64(0xFF) << sh
+        *hi = i64((u64(*hi) & (m ^ u64(i64(-1)))) | (v << sh))
+    }
+}
+
+fn simd_get_u16(lo i64, hi i64, idx int) int {
+    if idx < 4 { << int(u64(lo) >> u64(idx * 16)) & 0xFFFF }
+    << int(u64(hi) >> u64((idx - 4) * 16)) & 0xFFFF
+}
+
+fn simd_get_s16(lo i64, hi i64, idx int) int {
+    v := simd_get_u16(lo, hi, idx)
+    if v >= 32768 { << v - 65536 }
+    << v
+}
+
+fn simd_set_u16(lo $&i64, hi $&i64, idx int, val int) {
+    v := u64(val & 0xFFFF)
+    if idx < 4 {
+        sh := u64(idx * 16)
+        m := u64(0xFFFF) << sh
+        *lo = i64((u64(*lo) & (m ^ u64(i64(-1)))) | (v << sh))
+    } else {
+        sh := u64((idx - 4) * 16)
+        m := u64(0xFFFF) << sh
+        *hi = i64((u64(*hi) & (m ^ u64(i64(-1)))) | (v << sh))
+    }
+}
+
+fn simd_get_u32(lo i64, hi i64, idx int) i64 {
+    if idx == 0 { << lo & i64(0xFFFFFFFF) }
+    if idx == 1 { << i64(u64(lo) >> u64(32)) & i64(0xFFFFFFFF) }
+    if idx == 2 { << hi & i64(0xFFFFFFFF) }
+    << i64(u64(hi) >> u64(32)) & i64(0xFFFFFFFF)
+}
+
+fn simd_get_s32(lo i64, hi i64, idx int) i64 {
+    << wasm_sext32(simd_get_u32(lo, hi, idx))
+}
+
+fn simd_set_u32(lo $&i64, hi $&i64, idx int, val i64) {
+    v := u64(val) & u64(0xFFFFFFFF)
+    if idx == 0 {
+        *lo = i64((u64(*lo) & (u64(0xFFFFFFFF) << u64(32))) | v)
+    } else if idx == 1 {
+        *lo = i64((u64(*lo) & u64(0xFFFFFFFF)) | (v << u64(32)))
+    } else if idx == 2 {
+        *hi = i64((u64(*hi) & (u64(0xFFFFFFFF) << u64(32))) | v)
+    } else {
+        *hi = i64((u64(*hi) & u64(0xFFFFFFFF)) | (v << u64(32)))
+    }
+}
+
+fn simd_clamp_s8(v int) int {
+    if v < -128 { << -128 }
+    if v > 127 { << 127 }
+    << v
+}
+
+fn simd_clamp_u8(v int) int {
+    if v < 0 { << 0 }
+    if v > 255 { << 255 }
+    << v
+}
+
+fn simd_clamp_s16(v int) int {
+    if v < -32768 { << -32768 }
+    if v > 32767 { << 32767 }
+    << v
+}
+
+fn simd_clamp_u16(v int) int {
+    if v < 0 { << 0 }
+    if v > 65535 { << 65535 }
+    << v
+}
+
+fn simd_f32_op(sub int, a_in f64, b_in f64) f64 {
+    if sub == 0xE3 {
+        if a_in == 0.0 { << a_in }
+        if a_in < 0.0 || math.is_nan(a_in) { << math.nan() }
+        << wasm_f32_round(math.sqrt(a_in))
+    }
+    if sub == 0x67 {
+        if math.is_nan(a_in) || math.is_inf(a_in) || a_in == 0.0 { << a_in }
+        r := math.ceil(a_in)
+        if r == 0.0 && a_in < 0.0 { << -0.0 }
+        << r
+    }
+    if sub == 0x68 {
+        if math.is_nan(a_in) || math.is_inf(a_in) || a_in == 0.0 { << a_in }
+        << math.floor(a_in)
+    }
+    if sub == 0x69 {
+        if math.is_nan(a_in) || math.is_inf(a_in) || a_in == 0.0 { << a_in }
+        if a_in >= 0.0 { << math.floor(a_in) }
+        r := math.ceil(a_in)
+        if r == 0.0 { << -0.0 }
+        << r
+    }
+    if sub == 0x6A { << wasm_nearest(a_in) }
+    if sub == 0xE4 { << wasm_f32_round(a_in + b_in) }
+    if sub == 0xE5 { << wasm_f32_round(a_in - b_in) }
+    if sub == 0xE6 { << wasm_f32_round(a_in * b_in) }
+    if sub == 0xE7 { << wasm_f32_round(a_in / b_in) }
+    if sub == 0xE8 {
+        if math.is_nan(a_in) || math.is_nan(b_in) { << math.nan() }
+        if a_in == 0.0 && b_in == 0.0 {
+            if (wasm_f32_to_bits(a_in) & i64(0x80000000)) != i64(0) || (wasm_f32_to_bits(b_in) & i64(0x80000000)) != i64(0) { << -0.0 }
+            << 0.0
+        }
+        << math.min(a_in, b_in)
+    }
+    if sub == 0xE9 {
+        if math.is_nan(a_in) || math.is_nan(b_in) { << math.nan() }
+        if a_in == 0.0 && b_in == 0.0 {
+            if (wasm_f32_to_bits(a_in) & i64(0x80000000)) == i64(0) || (wasm_f32_to_bits(b_in) & i64(0x80000000)) == i64(0) { << 0.0 }
+            << -0.0
+        }
+        << math.max(a_in, b_in)
+    }
+    if sub == 0xEA {
+        if b_in < a_in { << b_in }
+        << a_in
+    }
+    if a_in < b_in { << b_in }
+    << a_in
+}
+
+fn simd_f64_op(sub int, a_in f64, b_in f64) f64 {
+    if sub == 0xEF {
+        if a_in == 0.0 { << a_in }
+        if a_in < 0.0 || math.is_nan(a_in) { << math.nan() }
+        << math.sqrt(a_in)
+    }
+    if sub == 0x74 {
+        if math.is_nan(a_in) || math.is_inf(a_in) || a_in == 0.0 { << a_in }
+        r := math.ceil(a_in)
+        if r == 0.0 && a_in < 0.0 { << -0.0 }
+        << r
+    }
+    if sub == 0x75 {
+        if math.is_nan(a_in) || math.is_inf(a_in) || a_in == 0.0 { << a_in }
+        << math.floor(a_in)
+    }
+    if sub == 0x7A {
+        if math.is_nan(a_in) || math.is_inf(a_in) || a_in == 0.0 { << a_in }
+        if a_in >= 0.0 { << math.floor(a_in) }
+        r := math.ceil(a_in)
+        if r == 0.0 { << -0.0 }
+        << r
+    }
+    if sub == 0x94 { << wasm_nearest(a_in) }
+    if sub == 0xF0 { << a_in + b_in }
+    if sub == 0xF1 { << a_in - b_in }
+    if sub == 0xF2 { << a_in * b_in }
+    if sub == 0xF3 { << a_in / b_in }
+    if sub == 0xF4 {
+        if math.is_nan(a_in) || math.is_nan(b_in) { << math.nan() }
+        if a_in == 0.0 && b_in == 0.0 {
+            if math.float64_bits(a_in) < 0 || math.float64_bits(b_in) < 0 { << -0.0 }
+            << 0.0
+        }
+        << math.min(a_in, b_in)
+    }
+    if sub == 0xF5 {
+        if math.is_nan(a_in) || math.is_nan(b_in) { << math.nan() }
+        if a_in == 0.0 && b_in == 0.0 {
+            if math.float64_bits(a_in) >= 0 || math.float64_bits(b_in) >= 0 { << 0.0 }
+            << -0.0
+        }
+        << math.max(a_in, b_in)
+    }
+    if sub == 0xF6 {
+        if b_in < a_in { << b_in }
+        << a_in
+    }
+    if a_in < b_in { << b_in }
+    << a_in
+}
+
+fn simd_trunc_sat_s32(a f64) i64 {
+    if math.is_nan(a) { << i64(0) }
+    $tr := a
+    if tr >= 0.0 { tr = math.floor(tr) } else { tr = math.ceil(tr) }
+    if tr <= -2147483648.0 { << i64(-2147483648) & i64(0xFFFFFFFF) }
+    if tr >= 2147483647.0 { << i64(2147483647) }
+    << i64(int(tr)) & i64(0xFFFFFFFF)
+}
+
+fn simd_trunc_sat_u32(a f64) i64 {
+    if math.is_nan(a) { << i64(0) }
+    $tr := a
+    if tr >= 0.0 { tr = math.floor(tr) } else { tr = math.ceil(tr) }
+    if tr <= 0.0 { << i64(0) }
+    if tr >= 4294967295.0 { << i64(0xFFFFFFFF) }
+    << i64(tr) & i64(0xFFFFFFFF)
+}
+
+fn wasm_exec_simd_op(
+    m &WasmModule,
+    inst $&WasmInstance,
+    meta u64,
+    imm i64,
+    lb_idx int,
+    sp $&int
+) {
+    sub := int((meta >> u64(8)) & u64(0xFFFFFF))
+    ext := int(meta >> u64(32))
+
+    if sub == WSIMD_V128_LOCAL_GET {
+        slot := int(imm)
+        lo := inst.vm_stk[lb_idx + slot]
+        hi := inst.vm_stk[lb_idx + slot + 1]
+        inst.vm_stk[*sp] = lo
+        inst.vm_stk[*sp + 1] = hi
+        *sp += 2
+        <<
+    }
+    if sub == WSIMD_V128_LOCAL_SET {
+        slot := int(imm)
+        *sp -= 2
+        lo := inst.vm_stk[*sp]
+        hi := inst.vm_stk[*sp + 1]
+        inst.vm_stk[lb_idx + slot] = lo
+        inst.vm_stk[lb_idx + slot + 1] = hi
+        <<
+    }
+    if sub == WSIMD_V128_LOCAL_TEE {
+        slot := int(imm)
+        lo := inst.vm_stk[*sp - 2]
+        hi := inst.vm_stk[*sp - 1]
+        inst.vm_stk[lb_idx + slot] = lo
+        inst.vm_stk[lb_idx + slot + 1] = hi
+        <<
+    }
+    if sub == WSIMD_V128_GLOBAL_GET {
+        slot := int(imm)
+        lo := inst.vm_globals[slot]
+        hi := inst.vm_globals[slot + 1]
+        inst.vm_stk[*sp] = lo
+        inst.vm_stk[*sp + 1] = hi
+        *sp += 2
+        <<
+    }
+    if sub == WSIMD_V128_GLOBAL_SET {
+        slot := int(imm)
+        *sp -= 2
+        lo := inst.vm_stk[*sp]
+        hi := inst.vm_stk[*sp + 1]
+        inst.vm_globals[slot] = lo
+        inst.vm_globals[slot + 1] = hi
+        <<
+    }
+    if sub == WSIMD_V128_SELECT {
+        *sp -= 3
+        cond := inst.vm_stk[*sp + 2] & i64(0xFFFFFFFF)
+        if cond == i64(0) {
+            v1_lo := inst.vm_stk[*sp]
+            v1_hi := inst.vm_stk[*sp + 1]
+            inst.vm_stk[*sp - 2] = v1_lo
+            inst.vm_stk[*sp - 1] = v1_hi
+        }
+        <<
+    }
+
+    if simd_is_memop(sub) {
+        $acc_sz := 16
+        if sub >= 0x01 && sub <= 0x06 { acc_sz = 8 }
+        else if sub == 0x07 || sub == 0x54 || sub == 0x58 { acc_sz = 1 }
+        else if sub == 0x08 || sub == 0x55 || sub == 0x59 { acc_sz = 2 }
+        else if sub == 0x09 || sub == 0x56 || sub == 0x5A || sub == 0x5C { acc_sz = 4 }
+        else if sub == 0x0A || sub == 0x57 || sub == 0x5B || sub == 0x5D { acc_sz = 8 }
+
+        if sub == 0x0B || (sub >= 0x58 && sub <= 0x5B) {
+            *sp -= 3
+            addr_v := inst.vm_stk[*sp]
+            lo := inst.vm_stk[*sp + 1]
+            hi := inst.vm_stk[*sp + 2]
+            ea64 := wasm_u32(addr_v) + wasm_u32(imm)
+            if ea64 < i64(0) || ea64 + i64(acc_sz) > i64(inst.mem.len) {
+                inst.err = "out of bounds memory access"
+                inst.halted = true
+                <<
+            }
+            ea := int(ea64)
+            if sub == 0x0B {
+                wasm_mem_write_u64(inst, ea, lo)
+                wasm_mem_write_u64(inst, ea + 8, hi)
+            } else if sub == 0x58 {
+                wasm_mem_write_u8(inst, ea, simd_get_u8(lo, hi, ext))
+            } else if sub == 0x59 {
+                sv := simd_get_u16(lo, hi, ext)
+                wasm_mem_write_u8(inst, ea, sv & 255)
+                wasm_mem_write_u8(inst, ea + 1, (sv >> 8) & 255)
+            } else if sub == 0x5A {
+                wasm_mem_write_u32(inst, ea, simd_get_u32(lo, hi, ext))
+            } else {
+                v := wasm_sel_i64(ext == 0, lo, hi)
+                wasm_mem_write_u64(inst, ea, v)
+            }
+            <<
+        }
+        if sub >= 0x54 && sub <= 0x57 {
+            *sp -= 1
+            addr_v := inst.vm_stk[*sp - 2]
+            $lo := inst.vm_stk[*sp - 1]
+            $hi := inst.vm_stk[*sp]
+            ea64 := wasm_u32(addr_v) + wasm_u32(imm)
+            if ea64 < i64(0) || ea64 + i64(acc_sz) > i64(inst.mem.len) {
+                inst.err = "out of bounds memory access"
+                inst.halted = true
+                <<
+            }
+            ea := int(ea64)
+            if sub == 0x54 {
+                simd_set_u8($&lo, $&hi, ext, int(inst.mem[ea]) & 255)
+            } else if sub == 0x55 {
+                v16 := (int(inst.mem[ea]) & 255) | ((int(inst.mem[ea + 1]) & 255) << 8)
+                simd_set_u16($&lo, $&hi, ext, v16)
+            } else if sub == 0x56 {
+                simd_set_u32($&lo, $&hi, ext, wasm_mem_read_u32(inst, ea))
+            } else {
+                v64 := wasm_mem_read_u64(inst, ea)
+                if ext == 0 { lo = v64 } else { hi = v64 }
+            }
+            inst.vm_stk[*sp - 2] = lo
+            inst.vm_stk[*sp - 1] = hi
+            <<
+        }
+        addr_v := inst.vm_stk[*sp - 1]
+        ea64 := wasm_u32(addr_v) + wasm_u32(imm)
+        if ea64 < i64(0) || ea64 + i64(acc_sz) > i64(inst.mem.len) {
+            inst.err = "out of bounds memory access"
+            inst.halted = true
+            <<
+        }
+        ea := int(ea64)
+        $r_lo := i64(0)
+        $r_hi := i64(0)
+        if sub == 0x00 {
+            r_lo = wasm_mem_read_u64(inst, ea)
+            r_hi = wasm_mem_read_u64(inst, ea + 8)
+        } else if sub == 0x01 || sub == 0x02 {
+            for li in 0:8 {
+                $v := int(inst.mem[ea + li]) & 255
+                if sub == 0x01 && v >= 128 { v -= 256 }
+                simd_set_u16($&r_lo, $&r_hi, li, v)
+            }
+        } else if sub == 0x03 || sub == 0x04 {
+            for li in 0:4 {
+                b0 := int(inst.mem[ea + li * 2]) & 255
+                b1 := int(inst.mem[ea + li * 2 + 1]) & 255
+                $v := b0 | (b1 << 8)
+                if sub == 0x03 && v >= 32768 { v -= 65536 }
+                simd_set_u32($&r_lo, $&r_hi, li, i64(v))
+            }
+        } else if sub == 0x05 || sub == 0x06 {
+            for li in 0:2 {
+                u := wasm_mem_read_u32(inst, ea + li * 4)
+                $v := u
+                if sub == 0x05 { v = wasm_sext32(u) }
+                if li == 0 { r_lo = v } else { r_hi = v }
+            }
+        } else if sub == 0x07 {
+            bv := int(inst.mem[ea]) & 255
+            for li in 0:16 { simd_set_u8($&r_lo, $&r_hi, li, bv) }
+        } else if sub == 0x08 {
+            sv := (int(inst.mem[ea]) & 255) | ((int(inst.mem[ea + 1]) & 255) << 8)
+            for li in 0:8 { simd_set_u16($&r_lo, $&r_hi, li, sv) }
+        } else if sub == 0x09 {
+            wv := wasm_mem_read_u32(inst, ea)
+            for li in 0:4 { simd_set_u32($&r_lo, $&r_hi, li, wv) }
+        } else if sub == 0x0A {
+            qv := wasm_mem_read_u64(inst, ea)
+            r_lo = qv
+            r_hi = qv
+        } else if sub == 0x5C {
+            simd_set_u32($&r_lo, $&r_hi, 0, wasm_mem_read_u32(inst, ea))
+        } else if sub == 0x5D {
+            r_lo = wasm_mem_read_u64(inst, ea)
+        }
+        inst.vm_stk[*sp - 1] = r_lo
+        inst.vm_stk[*sp] = r_hi
+        *sp += 1
+        <<
+    }
+
+    if sub == 0x0C {
+        off := int(imm)
+        r_lo := wasm_u64_le(&m.raw, off)
+        r_hi := wasm_u64_le(&m.raw, off + 8)
+        inst.vm_stk[*sp] = r_lo
+        inst.vm_stk[*sp + 1] = r_hi
+        *sp += 2
+        <<
+    }
+    if sub == 0x0D {
+        off := int(imm)
+        *sp -= 2
+        a_lo := inst.vm_stk[*sp - 2]
+        a_hi := inst.vm_stk[*sp - 1]
+        b_lo := inst.vm_stk[*sp]
+        b_hi := inst.vm_stk[*sp + 1]
+        $r_lo := i64(0)
+        $r_hi := i64(0)
+        for li in 0:16 {
+            sel := wasm_u8(&m.raw, off + li)
+            $bv := 0
+            if sel < 16 { bv = simd_get_u8(a_lo, a_hi, sel) }
+            else if sel < 32 { bv = simd_get_u8(b_lo, b_hi, sel - 16) }
+            simd_set_u8($&r_lo, $&r_hi, li, bv)
+        }
+        inst.vm_stk[*sp - 2] = r_lo
+        inst.vm_stk[*sp - 1] = r_hi
+        <<
+    }
+    if sub == 0x0E {
+        *sp -= 2
+        a_lo := inst.vm_stk[*sp - 2]
+        a_hi := inst.vm_stk[*sp - 1]
+        b_lo := inst.vm_stk[*sp]
+        b_hi := inst.vm_stk[*sp + 1]
+        $r_lo := i64(0)
+        $r_hi := i64(0)
+        for li in 0:16 {
+            sel := simd_get_u8(b_lo, b_hi, li)
+            if sel < 16 { simd_set_u8($&r_lo, $&r_hi, li, simd_get_u8(a_lo, a_hi, sel)) }
+        }
+        inst.vm_stk[*sp - 2] = r_lo
+        inst.vm_stk[*sp - 1] = r_hi
+        <<
+    }
+    if sub >= 0x0F && sub <= 0x14 {
+        v := inst.vm_stk[*sp - 1]
+        $r_lo := i64(0)
+        $r_hi := i64(0)
+        if sub == 0x0F {
+            bv := int(v) & 255
+            for li in 0:16 { simd_set_u8($&r_lo, $&r_hi, li, bv) }
+        } else if sub == 0x10 {
+            sv := int(v) & 0xFFFF
+            for li in 0:8 { simd_set_u16($&r_lo, $&r_hi, li, sv) }
+        } else if sub == 0x11 || sub == 0x13 {
+            wv := v & i64(0xFFFFFFFF)
+            for li in 0:4 { simd_set_u32($&r_lo, $&r_hi, li, wv) }
+        } else {
+            r_lo = v
+            r_hi = v
+        }
+        inst.vm_stk[*sp - 1] = r_lo
+        inst.vm_stk[*sp] = r_hi
+        *sp += 1
+        <<
+    }
+    if sub >= 0x15 && sub <= 0x22 {
+        is_rep := sub == 0x17 || sub == 0x1A || sub == 0x1C || sub == 0x1E || sub == 0x20 || sub == 0x22
+        if is_rep {
+            *sp -= 1
+            $a_lo := inst.vm_stk[*sp - 2]
+            $a_hi := inst.vm_stk[*sp - 1]
+            val := inst.vm_stk[*sp]
+            if sub == 0x17 { simd_set_u8($&a_lo, $&a_hi, ext, int(val) & 255) }
+            else if sub == 0x1A { simd_set_u16($&a_lo, $&a_hi, ext, int(val) & 0xFFFF) }
+            else if sub == 0x1C || sub == 0x20 { simd_set_u32($&a_lo, $&a_hi, ext, val) }
+            else {
+                if ext == 0 { a_lo = val } else { a_hi = val }
+            }
+            inst.vm_stk[*sp - 2] = a_lo
+            inst.vm_stk[*sp - 1] = a_hi
+            <<
+        }
+        *sp -= 1
+        a_lo := inst.vm_stk[*sp - 1]
+        a_hi := inst.vm_stk[*sp]
+        $res := i64(0)
+        if sub == 0x15 { res = i64(simd_get_s8(a_lo, a_hi, ext)) }
+        else if sub == 0x16 { res = i64(simd_get_u8(a_lo, a_hi, ext)) }
+        else if sub == 0x18 { res = i64(simd_get_s16(a_lo, a_hi, ext)) }
+        else if sub == 0x19 { res = i64(simd_get_u16(a_lo, a_hi, ext)) }
+        else if sub == 0x1B || sub == 0x1F { res = simd_get_s32(a_lo, a_hi, ext) }
+        else { res = wasm_sel_i64(ext == 0, a_lo, a_hi) }
+        inst.vm_stk[*sp - 1] = res
+        <<
+    }
+
+    if sub == 0x52 {
+        *sp -= 4
+        a_lo := inst.vm_stk[*sp - 2]
+        a_hi := inst.vm_stk[*sp - 1]
+        b_lo := inst.vm_stk[*sp]
+        b_hi := inst.vm_stk[*sp + 1]
+        c_lo := inst.vm_stk[*sp + 2]
+        c_hi := inst.vm_stk[*sp + 3]
+        inst.vm_stk[*sp - 2] = (a_lo & c_lo) | (b_lo & (c_lo ^ i64(-1)))
+        inst.vm_stk[*sp - 1] = (a_hi & c_hi) | (b_hi & (c_hi ^ i64(-1)))
+        <<
+    }
+
+    if sub == 0x53 || sub == 0x63 || sub == 0x64 || sub == 0x83 || sub == 0x84 || sub == 0xA3 || sub == 0xA4 || sub == 0xC3 || sub == 0xC4 {
+        *sp -= 1
+        a_lo := inst.vm_stk[*sp - 1]
+        a_hi := inst.vm_stk[*sp]
+        $res := i64(0)
+        if sub == 0x53 {
+            if a_lo != i64(0) || a_hi != i64(0) { res = i64(1) }
+        } else if sub == 0x63 {
+            res = i64(1)
+            for li in 0:16 { if simd_get_u8(a_lo, a_hi, li) == 0 { res = i64(0) } }
+        } else if sub == 0x64 {
+            for li in 0:16 { if simd_get_s8(a_lo, a_hi, li) < 0 { res = res | (i64(1) << i64(li)) } }
+        } else if sub == 0x83 {
+            res = i64(1)
+            for li in 0:8 { if simd_get_u16(a_lo, a_hi, li) == 0 { res = i64(0) } }
+        } else if sub == 0x84 {
+            for li in 0:8 { if simd_get_s16(a_lo, a_hi, li) < 0 { res = res | (i64(1) << i64(li)) } }
+        } else if sub == 0xA3 {
+            res = i64(1)
+            for li in 0:4 { if simd_get_u32(a_lo, a_hi, li) == i64(0) { res = i64(0) } }
+        } else if sub == 0xA4 {
+            for li in 0:4 { if simd_get_s32(a_lo, a_hi, li) < i64(0) { res = res | (i64(1) << i64(li)) } }
+        } else if sub == 0xC3 {
+            if a_lo != i64(0) && a_hi != i64(0) { res = i64(1) }
+        } else {
+            if a_lo < i64(0) { res = res | i64(1) }
+            if a_hi < i64(0) { res = res | i64(2) }
+        }
+        inst.vm_stk[*sp - 1] = res
+        <<
+    }
+
+    if (sub >= 0x6B && sub <= 0x6D) || (sub >= 0x8B && sub <= 0x8D) || (sub >= 0xAB && sub <= 0xAD) || (sub >= 0xCB && sub <= 0xCD) {
+        *sp -= 1
+        a_lo := inst.vm_stk[*sp - 2]
+        a_hi := inst.vm_stk[*sp - 1]
+        sh_in := int(inst.vm_stk[*sp])
+        $r_lo := i64(0)
+        $r_hi := i64(0)
+        if sub >= 0x6B && sub <= 0x6D {
+            sh := sh_in & 7
+            for li in 0:16 {
+                $v := 0
+                if sub == 0x6B { v = (simd_get_u8(a_lo, a_hi, li) << sh) & 255 }
+                else if sub == 0x6C { v = (simd_get_s8(a_lo, a_hi, li) >> sh) & 255 }
+                else { v = (simd_get_u8(a_lo, a_hi, li) >> sh) & 255 }
+                simd_set_u8($&r_lo, $&r_hi, li, v)
+            }
+        } else if sub >= 0x8B && sub <= 0x8D {
+            sh := sh_in & 15
+            for li in 0:8 {
+                $v := 0
+                if sub == 0x8B { v = (simd_get_u16(a_lo, a_hi, li) << sh) & 0xFFFF }
+                else if sub == 0x8C { v = (simd_get_s16(a_lo, a_hi, li) >> sh) & 0xFFFF }
+                else { v = (simd_get_u16(a_lo, a_hi, li) >> sh) & 0xFFFF }
+                simd_set_u16($&r_lo, $&r_hi, li, v)
+            }
+        } else if sub >= 0xAB && sub <= 0xAD {
+            sh := sh_in & 31
+            for li in 0:4 {
+                $v := i64(0)
+                if sub == 0xAB { v = (simd_get_u32(a_lo, a_hi, li) << sh) & i64(0xFFFFFFFF) }
+                else if sub == 0xAC { v = (simd_get_s32(a_lo, a_hi, li) >> sh) & i64(0xFFFFFFFF) }
+                else { v = i64(u64(simd_get_u32(a_lo, a_hi, li)) >> u64(sh)) & i64(0xFFFFFFFF) }
+                simd_set_u32($&r_lo, $&r_hi, li, v)
+            }
+        } else {
+            sh := sh_in & 63
+            if sub == 0xCB {
+                r_lo = i64(u64(a_lo) << u64(sh))
+                r_hi = i64(u64(a_hi) << u64(sh))
+            } else if sub == 0xCC {
+                r_lo = a_lo >> sh
+                r_hi = a_hi >> sh
+            } else {
+                r_lo = i64(u64(a_lo) >> u64(sh))
+                r_hi = i64(u64(a_hi) >> u64(sh))
+            }
+        }
+        inst.vm_stk[*sp - 2] = r_lo
+        inst.vm_stk[*sp - 1] = r_hi
+        <<
+    }
+
+    is_unary := sub == 0x4D || sub == 0x5E || sub == 0x5F || (sub >= 0x60 && sub <= 0x62) || (sub >= 0x67 && sub <= 0x6A) ||
+        sub == 0x74 || sub == 0x75 || sub == 0x7A || sub == 0x94 || (sub >= 0x7C && sub <= 0x81) ||
+        (sub >= 0x87 && sub <= 0x8A) || sub == 0xA0 || sub == 0xA1 || (sub >= 0xA7 && sub <= 0xAA) ||
+        sub == 0xC0 || sub == 0xC1 || (sub >= 0xC7 && sub <= 0xCA) ||
+        sub == 0xE0 || sub == 0xE1 || sub == 0xE3 || sub == 0xEC || sub == 0xED || sub == 0xEF ||
+        sub >= 0xF8
+
+    if is_unary {
+        a_lo := inst.vm_stk[*sp - 2]
+        a_hi := inst.vm_stk[*sp - 1]
+        $r_lo := i64(0)
+        $r_hi := i64(0)
+        if sub == 0x4D {
+            r_lo = a_lo ^ i64(-1)
+            r_hi = a_hi ^ i64(-1)
+        } else if sub == 0x5E {
+            f0 := wasm_f64_from_bits(a_lo)
+            f1 := wasm_f64_from_bits(a_hi)
+            simd_set_u32($&r_lo, $&r_hi, 0, wasm_f32_to_bits(f0))
+            simd_set_u32($&r_lo, $&r_hi, 1, wasm_f32_to_bits(f1))
+        } else if sub == 0x5F {
+            r_lo = wasm_f64_to_bits(wasm_f32_from_bits(simd_get_u32(a_lo, a_hi, 0)))
+            r_hi = wasm_f64_to_bits(wasm_f32_from_bits(simd_get_u32(a_lo, a_hi, 1)))
+        } else if sub == 0x60 || sub == 0x61 || sub == 0x62 {
+            for li in 0:16 {
+                $v := 0
+                if sub == 0x60 {
+                    sv := simd_get_s8(a_lo, a_hi, li)
+                    v = hcore.aq_sel_i(sv < 0, -sv, sv) & 255
+                } else if sub == 0x61 {
+                    v = (0 - simd_get_u8(a_lo, a_hi, li)) & 255
+                } else {
+                    uv := simd_get_u8(a_lo, a_hi, li)
+                    $c := 0
+                    for bi in 0:8 { if ((uv >> bi) & 1) != 0 { c += 1 } }
+                    v = c
+                }
+                simd_set_u8($&r_lo, $&r_hi, li, v)
+            }
+        } else if sub == 0x7C || sub == 0x7D {
+            for li in 0:8 {
+                a0 := hcore.aq_sel_i(sub == 0x7C, simd_get_s8(a_lo, a_hi, li * 2), simd_get_u8(a_lo, a_hi, li * 2))
+                a1 := hcore.aq_sel_i(sub == 0x7C, simd_get_s8(a_lo, a_hi, li * 2 + 1), simd_get_u8(a_lo, a_hi, li * 2 + 1))
+                simd_set_u16($&r_lo, $&r_hi, li, (a0 + a1) & 0xFFFF)
+            }
+        } else if sub == 0x7E || sub == 0x7F {
+            for li in 0:4 {
+                a0 := hcore.aq_sel_i(sub == 0x7E, simd_get_s16(a_lo, a_hi, li * 2), simd_get_u16(a_lo, a_hi, li * 2))
+                a1 := hcore.aq_sel_i(sub == 0x7E, simd_get_s16(a_lo, a_hi, li * 2 + 1), simd_get_u16(a_lo, a_hi, li * 2 + 1))
+                simd_set_u32($&r_lo, $&r_hi, li, i64(a0 + a1) & i64(0xFFFFFFFF))
+            }
+        } else if sub == 0x80 || sub == 0x81 {
+            for li in 0:8 {
+                $v := 0
+                if sub == 0x80 {
+                    sv := simd_get_s16(a_lo, a_hi, li)
+                    v = hcore.aq_sel_i(sv < 0, -sv, sv) & 0xFFFF
+                } else {
+                    v = (0 - simd_get_u16(a_lo, a_hi, li)) & 0xFFFF
+                }
+                simd_set_u16($&r_lo, $&r_hi, li, v)
+            }
+        } else if sub >= 0x87 && sub <= 0x8A {
+            base := hcore.aq_sel_i(sub == 0x88 || sub == 0x8A, 8, 0)
+            is_s := sub == 0x87 || sub == 0x88
+            for li in 0:8 {
+                v := hcore.aq_sel_i(is_s, simd_get_s8(a_lo, a_hi, base + li), simd_get_u8(a_lo, a_hi, base + li))
+                simd_set_u16($&r_lo, $&r_hi, li, v & 0xFFFF)
+            }
+        } else if sub == 0xA0 || sub == 0xA1 {
+            for li in 0:4 {
+                sv := simd_get_s32(a_lo, a_hi, li)
+                $v := i64(0)
+                if sub == 0xA0 { v = wasm_sel_i64(sv < i64(0), i64(0) - sv, sv) }
+                else { v = i64(0) - sv }
+                simd_set_u32($&r_lo, $&r_hi, li, v)
+            }
+        } else if sub >= 0xA7 && sub <= 0xAA {
+            base := hcore.aq_sel_i(sub == 0xA8 || sub == 0xAA, 4, 0)
+            is_s := sub == 0xA7 || sub == 0xA8
+            for li in 0:4 {
+                v := hcore.aq_sel_i(is_s, simd_get_s16(a_lo, a_hi, base + li), simd_get_u16(a_lo, a_hi, base + li))
+                simd_set_u32($&r_lo, $&r_hi, li, i64(v))
+            }
+        } else if sub == 0xC0 || sub == 0xC1 {
+            if sub == 0xC0 {
+                r_lo = wasm_sel_i64(a_lo < i64(0), i64(u64(0) - u64(a_lo)), a_lo)
+                r_hi = wasm_sel_i64(a_hi < i64(0), i64(u64(0) - u64(a_hi)), a_hi)
+            } else {
+                r_lo = i64(u64(0) - u64(a_lo))
+                r_hi = i64(u64(0) - u64(a_hi))
+            }
+        } else if sub >= 0xC7 && sub <= 0xCA {
+            base := hcore.aq_sel_i(sub == 0xC8 || sub == 0xCA, 2, 0)
+            is_s := sub == 0xC7 || sub == 0xC8
+            if is_s {
+                r_lo = simd_get_s32(a_lo, a_hi, base)
+                r_hi = simd_get_s32(a_lo, a_hi, base + 1)
+            } else {
+                r_lo = simd_get_u32(a_lo, a_hi, base)
+                r_hi = simd_get_u32(a_lo, a_hi, base + 1)
+            }
+        } else if sub == 0xE0 || sub == 0xE1 {
+            for li in 0:4 {
+                bits := simd_get_u32(a_lo, a_hi, li)
+                if sub == 0xE0 { simd_set_u32($&r_lo, $&r_hi, li, bits & i64(0x7FFFFFFF)) }
+                else { simd_set_u32($&r_lo, $&r_hi, li, bits ^ i64(0x80000000)) }
+            }
+        } else if sub == 0xEC || sub == 0xED {
+            sign_bit := i64(-9223372036854775807) - i64(1)
+            if sub == 0xEC {
+                r_lo = a_lo & i64(0x7FFFFFFFFFFFFFFF)
+                r_hi = a_hi & i64(0x7FFFFFFFFFFFFFFF)
+            } else {
+                r_lo = a_lo ^ sign_bit
+                r_hi = a_hi ^ sign_bit
+            }
+        } else if (sub >= 0x67 && sub <= 0x6A) || sub == 0xE3 {
+            for li in 0:4 {
+                fv := wasm_f32_from_bits(simd_get_u32(a_lo, a_hi, li))
+                simd_set_u32($&r_lo, $&r_hi, li, wasm_f32_to_bits(simd_f32_op(sub, fv, 0.0)))
+            }
+        } else if sub == 0x74 || sub == 0x75 || sub == 0x7A || sub == 0x94 || sub == 0xEF {
+            r_lo = wasm_f64_to_bits(simd_f64_op(sub, wasm_f64_from_bits(a_lo), 0.0))
+            r_hi = wasm_f64_to_bits(simd_f64_op(sub, wasm_f64_from_bits(a_hi), 0.0))
+        } else if sub == 0xF8 || sub == 0xF9 {
+            for li in 0:4 {
+                fv := wasm_f32_from_bits(simd_get_u32(a_lo, a_hi, li))
+                cv := wasm_sel_i64(sub == 0xF8, simd_trunc_sat_s32(fv), simd_trunc_sat_u32(fv))
+                simd_set_u32($&r_lo, $&r_hi, li, cv)
+            }
+        } else if sub == 0xFA || sub == 0xFB {
+            for li in 0:4 {
+                $dv := 0.0
+                if sub == 0xFA { dv = f64(simd_get_s32(a_lo, a_hi, li)) }
+                else { dv = f64(simd_get_u32(a_lo, a_hi, li)) }
+                simd_set_u32($&r_lo, $&r_hi, li, wasm_f32_to_bits(dv))
+            }
+        } else if sub == 0xFC || sub == 0xFD {
+            f0 := wasm_f64_from_bits(a_lo)
+            f1 := wasm_f64_from_bits(a_hi)
+            c0 := wasm_sel_i64(sub == 0xFC, simd_trunc_sat_s32(f0), simd_trunc_sat_u32(f0))
+            c1 := wasm_sel_i64(sub == 0xFC, simd_trunc_sat_s32(f1), simd_trunc_sat_u32(f1))
+            simd_set_u32($&r_lo, $&r_hi, 0, c0)
+            simd_set_u32($&r_lo, $&r_hi, 1, c1)
+        } else if sub == 0xFE || sub == 0xFF {
+            $d0 := 0.0
+            $d1 := 0.0
+            if sub == 0xFE {
+                d0 = f64(simd_get_s32(a_lo, a_hi, 0))
+                d1 = f64(simd_get_s32(a_lo, a_hi, 1))
+            } else {
+                d0 = f64(simd_get_u32(a_lo, a_hi, 0))
+                d1 = f64(simd_get_u32(a_lo, a_hi, 1))
+            }
+            r_lo = wasm_f64_to_bits(d0)
+            r_hi = wasm_f64_to_bits(d1)
+        }
+        inst.vm_stk[*sp - 2] = r_lo
+        inst.vm_stk[*sp - 1] = r_hi
+        <<
+    }
+
+    // Binary [v128, v128] -> [v128]
+    *sp -= 2
+    a_lo := inst.vm_stk[*sp - 2]
+    a_hi := inst.vm_stk[*sp - 1]
+    b_lo := inst.vm_stk[*sp]
+    b_hi := inst.vm_stk[*sp + 1]
+    $r_lo := i64(0)
+    $r_hi := i64(0)
+
+    if sub == 0x4E {
+        r_lo = a_lo & b_lo
+        r_hi = a_hi & b_hi
+    } else if sub == 0x4F {
+        r_lo = a_lo & (b_lo ^ i64(-1))
+        r_hi = a_hi & (b_hi ^ i64(-1))
+    } else if sub == 0x50 {
+        r_lo = a_lo | b_lo
+        r_hi = a_hi | b_hi
+    } else if sub == 0x51 {
+        r_lo = a_lo ^ b_lo
+        r_hi = a_hi ^ b_hi
+    } else if sub >= 0x23 && sub <= 0x2C {
+        for li in 0:16 {
+            sa := simd_get_s8(a_lo, a_hi, li)
+            sb := simd_get_s8(b_lo, b_hi, li)
+            ua := simd_get_u8(a_lo, a_hi, li)
+            ub := simd_get_u8(b_lo, b_hi, li)
+            $c := false
+            if sub == 0x23 { c = ua == ub }
+            else if sub == 0x24 { c = ua != ub }
+            else if sub == 0x25 { c = sa < sb }
+            else if sub == 0x26 { c = ua < ub }
+            else if sub == 0x27 { c = sa > sb }
+            else if sub == 0x28 { c = ua > ub }
+            else if sub == 0x29 { c = sa <= sb }
+            else if sub == 0x2A { c = ua <= ub }
+            else if sub == 0x2B { c = sa >= sb }
+            else { c = ua >= ub }
+            if c { simd_set_u8($&r_lo, $&r_hi, li, 0xFF) }
+        }
+    } else if sub >= 0x2D && sub <= 0x36 {
+        for li in 0:8 {
+            sa := simd_get_s16(a_lo, a_hi, li)
+            sb := simd_get_s16(b_lo, b_hi, li)
+            ua := simd_get_u16(a_lo, a_hi, li)
+            ub := simd_get_u16(b_lo, b_hi, li)
+            $c := false
+            if sub == 0x2D { c = ua == ub }
+            else if sub == 0x2E { c = ua != ub }
+            else if sub == 0x2F { c = sa < sb }
+            else if sub == 0x30 { c = ua < ub }
+            else if sub == 0x31 { c = sa > sb }
+            else if sub == 0x32 { c = ua > ub }
+            else if sub == 0x33 { c = sa <= sb }
+            else if sub == 0x34 { c = ua <= ub }
+            else if sub == 0x35 { c = sa >= sb }
+            else { c = ua >= ub }
+            if c { simd_set_u16($&r_lo, $&r_hi, li, 0xFFFF) }
+        }
+    } else if sub >= 0x37 && sub <= 0x40 {
+        for li in 0:4 {
+            sa := simd_get_s32(a_lo, a_hi, li)
+            sb := simd_get_s32(b_lo, b_hi, li)
+            ua := simd_get_u32(a_lo, a_hi, li)
+            ub := simd_get_u32(b_lo, b_hi, li)
+            $c := false
+            if sub == 0x37 { c = ua == ub }
+            else if sub == 0x38 { c = ua != ub }
+            else if sub == 0x39 { c = sa < sb }
+            else if sub == 0x3A { c = ua < ub }
+            else if sub == 0x3B { c = sa > sb }
+            else if sub == 0x3C { c = ua > ub }
+            else if sub == 0x3D { c = sa <= sb }
+            else if sub == 0x3E { c = ua <= ub }
+            else if sub == 0x3F { c = sa >= sb }
+            else { c = ua >= ub }
+            if c { simd_set_u32($&r_lo, $&r_hi, li, i64(0xFFFFFFFF)) }
+        }
+    } else if sub >= 0x41 && sub <= 0x46 {
+        for li in 0:4 {
+            fa := wasm_f32_from_bits(simd_get_u32(a_lo, a_hi, li))
+            fb := wasm_f32_from_bits(simd_get_u32(b_lo, b_hi, li))
+            $c := false
+            if sub == 0x41 { c = fa == fb }
+            else if sub == 0x42 { c = fa != fb }
+            else if sub == 0x43 { c = fa < fb }
+            else if sub == 0x44 { c = fa > fb }
+            else if sub == 0x45 { c = fa <= fb }
+            else { c = fa >= fb }
+            if c { simd_set_u32($&r_lo, $&r_hi, li, i64(0xFFFFFFFF)) }
+        }
+    } else if sub >= 0x47 && sub <= 0x4C {
+        for li in 0:2 {
+            fa := wasm_f64_from_bits(wasm_sel_i64(li == 0, a_lo, a_hi))
+            fb := wasm_f64_from_bits(wasm_sel_i64(li == 0, b_lo, b_hi))
+            $c := false
+            if sub == 0x47 { c = fa == fb }
+            else if sub == 0x48 { c = fa != fb }
+            else if sub == 0x49 { c = fa < fb }
+            else if sub == 0x4A { c = fa > fb }
+            else if sub == 0x4B { c = fa <= fb }
+            else { c = fa >= fb }
+            if c {
+                if li == 0 { r_lo = i64(-1) } else { r_hi = i64(-1) }
+            }
+        }
+    } else if sub == 0x65 || sub == 0x66 {
+        for li in 0:16 {
+            $sv := 0
+            if li < 8 { sv = simd_get_s16(a_lo, a_hi, li) }
+            else { sv = simd_get_s16(b_lo, b_hi, li - 8) }
+            res := hcore.aq_sel_i(sub == 0x65, simd_clamp_s8(sv), simd_clamp_u8(sv))
+            simd_set_u8($&r_lo, $&r_hi, li, res)
+        }
+    } else if (sub >= 0x6E && sub <= 0x73) || (sub >= 0x76 && sub <= 0x79) || sub == 0x7B {
+        for li in 0:16 {
+            sa := simd_get_s8(a_lo, a_hi, li)
+            sb := simd_get_s8(b_lo, b_hi, li)
+            ua := simd_get_u8(a_lo, a_hi, li)
+            ub := simd_get_u8(b_lo, b_hi, li)
+            $v := 0
+            if sub == 0x6E { v = (ua + ub) & 255 }
+            else if sub == 0x6F { v = simd_clamp_s8(sa + sb) & 255 }
+            else if sub == 0x70 { v = simd_clamp_u8(ua + ub) }
+            else if sub == 0x71 { v = (ua - ub) & 255 }
+            else if sub == 0x72 { v = simd_clamp_s8(sa - sb) & 255 }
+            else if sub == 0x73 { v = simd_clamp_u8(ua - ub) }
+            else if sub == 0x76 { v = hcore.aq_min_i(sa, sb) & 255 }
+            else if sub == 0x77 { v = hcore.aq_min_i(ua, ub) }
+            else if sub == 0x78 { v = hcore.aq_max_i(sa, sb) & 255 }
+            else if sub == 0x79 { v = hcore.aq_max_i(ua, ub) }
+            else { v = (ua + ub + 1) >> 1 }
+            simd_set_u8($&r_lo, $&r_hi, li, v)
+        }
+    } else if sub == 0x82 || (sub >= 0x8E && sub <= 0x93) || (sub >= 0x95 && sub <= 0x99) || sub == 0x9B {
+        for li in 0:8 {
+            sa := simd_get_s16(a_lo, a_hi, li)
+            sb := simd_get_s16(b_lo, b_hi, li)
+            ua := simd_get_u16(a_lo, a_hi, li)
+            ub := simd_get_u16(b_lo, b_hi, li)
+            $v := 0
+            if sub == 0x82 { v = simd_clamp_s16((sa * sb + 0x4000) >> 15) & 0xFFFF }
+            else if sub == 0x8E { v = (ua + ub) & 0xFFFF }
+            else if sub == 0x8F { v = simd_clamp_s16(sa + sb) & 0xFFFF }
+            else if sub == 0x90 { v = simd_clamp_u16(ua + ub) }
+            else if sub == 0x91 { v = (ua - ub) & 0xFFFF }
+            else if sub == 0x92 { v = simd_clamp_s16(sa - sb) & 0xFFFF }
+            else if sub == 0x93 { v = simd_clamp_u16(ua - ub) }
+            else if sub == 0x95 { v = (sa * sb) & 0xFFFF }
+            else if sub == 0x96 { v = hcore.aq_min_i(sa, sb) & 0xFFFF }
+            else if sub == 0x97 { v = hcore.aq_min_i(ua, ub) }
+            else if sub == 0x98 { v = hcore.aq_max_i(sa, sb) & 0xFFFF }
+            else if sub == 0x99 { v = hcore.aq_max_i(ua, ub) }
+            else { v = (ua + ub + 1) >> 1 }
+            simd_set_u16($&r_lo, $&r_hi, li, v)
+        }
+    } else if sub == 0x85 || sub == 0x86 {
+        for li in 0:8 {
+            $sv := i64(0)
+            if li < 4 { sv = simd_get_s32(a_lo, a_hi, li) }
+            else { sv = simd_get_s32(b_lo, b_hi, li - 4) }
+            $res := 0
+            if sub == 0x85 {
+                if sv < i64(-32768) { res = -32768 }
+                else if sv > i64(32767) { res = 32767 }
+                else { res = int(sv) }
+            } else {
+                if sv < i64(0) { res = 0 }
+                else if sv > i64(65535) { res = 65535 }
+                else { res = int(sv) }
+            }
+            simd_set_u16($&r_lo, $&r_hi, li, res & 0xFFFF)
+        }
+    } else if sub >= 0x9C && sub <= 0x9F {
+        base := hcore.aq_sel_i(sub == 0x9D || sub == 0x9F, 8, 0)
+        is_s := sub == 0x9C || sub == 0x9D
+        for li in 0:8 {
+            va := hcore.aq_sel_i(is_s, simd_get_s8(a_lo, a_hi, base + li), simd_get_u8(a_lo, a_hi, base + li))
+            vb := hcore.aq_sel_i(is_s, simd_get_s8(b_lo, b_hi, base + li), simd_get_u8(b_lo, b_hi, base + li))
+            simd_set_u16($&r_lo, $&r_hi, li, (va * vb) & 0xFFFF)
+        }
+    } else if sub == 0xAE || sub == 0xB1 || (sub >= 0xB5 && sub <= 0xBA) {
+        for li in 0:4 {
+            sa := simd_get_s32(a_lo, a_hi, li)
+            sb := simd_get_s32(b_lo, b_hi, li)
+            ua := simd_get_u32(a_lo, a_hi, li)
+            ub := simd_get_u32(b_lo, b_hi, li)
+            $v := i64(0)
+            if sub == 0xAE { v = (ua + ub) & i64(0xFFFFFFFF) }
+            else if sub == 0xB1 { v = (ua - ub) & i64(0xFFFFFFFF) }
+            else if sub == 0xB5 { v = (sa * sb) & i64(0xFFFFFFFF) }
+            else if sub == 0xB6 { v = wasm_min_i64(sa, sb) }
+            else if sub == 0xB7 { v = wasm_min_i64(ua, ub) }
+            else if sub == 0xB8 { v = wasm_max_i64(sa, sb) }
+            else if sub == 0xB9 { v = wasm_max_i64(ua, ub) }
+            else {
+                p0 := simd_get_s16(a_lo, a_hi, li * 2) * simd_get_s16(b_lo, b_hi, li * 2)
+                p1 := simd_get_s16(a_lo, a_hi, li * 2 + 1) * simd_get_s16(b_lo, b_hi, li * 2 + 1)
+                v = i64(p0 + p1) & i64(0xFFFFFFFF)
+            }
+            simd_set_u32($&r_lo, $&r_hi, li, v)
+        }
+    } else if sub >= 0xBC && sub <= 0xBF {
+        base := hcore.aq_sel_i(sub == 0xBD || sub == 0xBF, 4, 0)
+        is_s := sub == 0xBC || sub == 0xBD
+        for li in 0:4 {
+            va := i64(hcore.aq_sel_i(is_s, simd_get_s16(a_lo, a_hi, base + li), simd_get_u16(a_lo, a_hi, base + li)))
+            vb := i64(hcore.aq_sel_i(is_s, simd_get_s16(b_lo, b_hi, base + li), simd_get_u16(b_lo, b_hi, base + li)))
+            simd_set_u32($&r_lo, $&r_hi, li, (va * vb) & i64(0xFFFFFFFF))
+        }
+    } else if sub == 0xCE || sub == 0xD1 || sub == 0xD5 {
+        if sub == 0xCE {
+            r_lo = i64(u64(a_lo) + u64(b_lo))
+            r_hi = i64(u64(a_hi) + u64(b_hi))
+        } else if sub == 0xD1 {
+            r_lo = i64(u64(a_lo) - u64(b_lo))
+            r_hi = i64(u64(a_hi) - u64(b_hi))
+        } else {
+            r_lo = i64(u64(a_lo) * u64(b_lo))
+            r_hi = i64(u64(a_hi) * u64(b_hi))
+        }
+    } else if sub >= 0xD6 && sub <= 0xDB {
+        for li in 0:2 {
+            va := wasm_sel_i64(li == 0, a_lo, a_hi)
+            vb := wasm_sel_i64(li == 0, b_lo, b_hi)
+            $c := false
+            if sub == 0xD6 { c = va == vb }
+            else if sub == 0xD7 { c = va != vb }
+            else if sub == 0xD8 { c = va < vb }
+            else if sub == 0xD9 { c = va > vb }
+            else if sub == 0xDA { c = va <= vb }
+            else { c = va >= vb }
+            if c {
+                if li == 0 { r_lo = i64(-1) } else { r_hi = i64(-1) }
+            }
+        }
+    } else if sub >= 0xDC && sub <= 0xDF {
+        base := hcore.aq_sel_i(sub == 0xDD || sub == 0xDF, 2, 0)
+        is_s := sub == 0xDC || sub == 0xDD
+        for li in 0:2 {
+            $va := i64(0)
+            $vb := i64(0)
+            if is_s {
+                va = simd_get_s32(a_lo, a_hi, base + li)
+                vb = simd_get_s32(b_lo, b_hi, base + li)
+            } else {
+                va = simd_get_u32(a_lo, a_hi, base + li)
+                vb = simd_get_u32(b_lo, b_hi, base + li)
+            }
+            prod := i64(u64(va) * u64(vb))
+            if li == 0 { r_lo = prod } else { r_hi = prod }
+        }
+    } else if sub >= 0xE4 && sub <= 0xEB {
+        for li in 0:4 {
+            fa := wasm_f32_from_bits(simd_get_u32(a_lo, a_hi, li))
+            fb := wasm_f32_from_bits(simd_get_u32(b_lo, b_hi, li))
+            simd_set_u32($&r_lo, $&r_hi, li, wasm_f32_to_bits(simd_f32_op(sub, fa, fb)))
+        }
+    } else if sub >= 0xF0 && sub <= 0xF7 {
+        r_lo = wasm_f64_to_bits(simd_f64_op(sub, wasm_f64_from_bits(a_lo), wasm_f64_from_bits(b_lo)))
+        r_hi = wasm_f64_to_bits(simd_f64_op(sub, wasm_f64_from_bits(a_hi), wasm_f64_from_bits(b_hi)))
+    }
+    inst.vm_stk[*sp - 2] = r_lo
+    inst.vm_stk[*sp - 1] = r_hi
+}

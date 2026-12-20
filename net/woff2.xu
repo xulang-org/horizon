@@ -1,0 +1,694 @@
+@"github.com/xulang-org/horizon/net"
+
+hcore #"github.com/xulang-org/horizon/core"
+#compress/brotli
+
+fn br_w2_be_i16(s &string, off int) int {
+    v := br_be_u16(s, off)
+    if v >= 32768 { << v - 65536 }
+    << v
+}
+
+fn br_w2_push_i16(out $&string, v int) {
+    u := v & 0xFFFF
+    out.push_byte((u >> 8) & 255)
+    out.push_byte(u & 255)
+}
+
+fn br_w2_read_base128(s &string, pos $&int, out $&int) bool {
+    $p := *pos
+    if p < 0 || p >= s.len { << false }
+    if ((*s)[p] & 255) == 0x80 { << false }
+    $res := 0
+    for i in 0:5 {
+        if p >= s.len { << false }
+        b := (*s)[p] & 255
+        p += 1
+        if (res >> 25) != 0 { << false }
+        res = (res << 7) | (b & 0x7F)
+        if (b & 0x80) == 0 {
+            *pos = p
+            *out = res
+            << true
+        }
+        if i == 4 { << false }
+    }
+    << false
+}
+
+fn br_w2_read_255u16(s &string, pos $&int, out $&int) bool {
+    $p := *pos
+    if p < 0 || p >= s.len { << false }
+    code := (*s)[p] & 255
+    p += 1
+    if code == 253 {
+        if p + 2 > s.len { << false }
+        *out = (((*s)[p] & 255) << 8) | ((*s)[p + 1] & 255)
+        *pos = p + 2
+        << true
+    }
+    if code == 254 {
+        if p >= s.len { << false }
+        *out = 506 + ((*s)[p] & 255)
+        *pos = p + 1
+        << true
+    }
+    if code == 255 {
+        if p >= s.len { << false }
+        *out = 253 + ((*s)[p] & 255)
+        *pos = p + 1
+        << true
+    }
+    *out = code
+    *pos = p
+    << true
+}
+
+fn br_w2_known_tag(idx int) string {
+    tags := [
+        "cmap", "head", "hhea", "hmtx", "maxp", "name", "OS/2", "post",
+        "cvt ", "fpgm", "glyf", "loca", "prep", "CFF ", "VORG", "EBDT",
+        "EBLC", "gasp", "hdmx", "kern", "LTSH", "PCLT", "VDMX", "vhea",
+        "vmtx", "BASE", "GDEF", "GPOS", "GSUB", "EBSC", "JSTF", "MATH",
+        "CBDT", "CBLC", "COLR", "CPAL", "SVG ", "sbix", "acnt", "avar",
+        "bdat", "bloc", "bsln", "cvar", "fdsc", "feat", "fmtx", "fvar",
+        "gvar", "hsty", "just", "lcar", "mort", "morx", "opbd", "prop",
+        "trak", "Zapf", "Silf", "Glat", "Gloc", "Feat", "Sill"
+    ]
+    if idx >= 0 && idx < tags.len { << tags[idx] }
+    << ""
+}
+
+fn br_w2_tag_u32(t &string) u32 {
+    if t.len < 4 { << u32(0) }
+    << (u32((*t)[0] & 255) << u32(24)) |
+       (u32((*t)[1] & 255) << u32(16)) |
+       (u32((*t)[2] & 255) << u32(8)) |
+       u32((*t)[3] & 255)
+}
+
+fn br_w2_table_checksum(body &string) int {
+    $sum := 0
+    n4 := (body.len / 4) * 4
+    $i := 0
+    while i < n4 {
+        w := (((*body)[i] & 255) << 24) |
+             (((*body)[i + 1] & 255) << 16) |
+             (((*body)[i + 2] & 255) << 8) |
+             ((*body)[i + 3] & 255)
+        sum = (sum + w) & 0xFFFFFFFF
+        i += 4
+    }
+    rem := body.len - n4
+    if rem > 0 {
+        $w := 0
+        $r := 0
+        while r < rem {
+            w = w | (((*body)[n4 + r] & 255) << ((3 - r) * 8))
+            r += 1
+        }
+        sum = (sum + w) & 0xFFFFFFFF
+    }
+    << sum
+}
+
+fn br_w2_with_sign(flag int, baseval int) int {
+    if (flag & 1) != 0 { << baseval }
+    << -baseval
+}
+
+fn br_w2_reconstruct_glyf_loca(
+    graw &string,
+    out_glyf $&string,
+    out_loca $&string,
+    out_xmins $&[]int,
+    out_idx_fmt $&int
+) bool {
+    if graw.len < 36 { << false }
+    opt_flags := br_be_u16(graw, 2)
+    num_glyphs := br_be_u16(graw, 4)
+    index_fmt := br_be_u16(graw, 6)
+    if num_glyphs <= 0 || num_glyphs > 65535 || (index_fmt != 0 && index_fmt != 1) { << false }
+    *out_idx_fmt = index_fmt
+
+    s_ncont := br_be_u32(graw, 8)
+    s_npts := br_be_u32(graw, 12)
+    s_flag := br_be_u32(graw, 16)
+    s_glyph := br_be_u32(graw, 20)
+    s_comp := br_be_u32(graw, 24)
+    s_bbox := br_be_u32(graw, 28)
+    s_instr := br_be_u32(graw, 32)
+    has_ov := (opt_flags & 1) != 0
+    ov_len := hcore.aq_sel_i(has_ov, (num_glyphs + 7) >> 3, 0)
+
+    $off := 36
+    if s_ncont < 0 || off + s_ncont > graw.len { << false }
+    o_ncont := off
+    off += s_ncont
+    if s_npts < 0 || off + s_npts > graw.len { << false }
+    o_npts := off
+    off += s_npts
+    if s_flag < 0 || off + s_flag > graw.len { << false }
+    o_flag := off
+    off += s_flag
+    if s_glyph < 0 || off + s_glyph > graw.len { << false }
+    o_glyph := off
+    off += s_glyph
+    if s_comp < 0 || off + s_comp > graw.len { << false }
+    o_comp := off
+    off += s_comp
+    if s_bbox < 0 || off + s_bbox > graw.len { << false }
+    o_bbox := off
+    off += s_bbox
+    if s_instr < 0 || off + s_instr > graw.len { << false }
+    o_instr := off
+    off += s_instr
+    if off + ov_len > graw.len { << false }
+    o_ov := off
+
+    if s_ncont != num_glyphs * 2 { << false }
+    bbox_bm_len := ((num_glyphs + 31) >> 5) << 2
+    if s_bbox < bbox_bm_len { << false }
+
+    $p_npts := o_npts
+    $p_flag := o_flag
+    $p_glyph := o_glyph
+    $p_comp := o_comp
+    $p_bbox := o_bbox + bbox_bm_len
+    $p_instr := o_instr
+
+    npts_end := o_npts + s_npts
+    flag_end := o_flag + s_flag
+    glyph_end := o_glyph + s_glyph
+    comp_end := o_comp + s_comp
+    bbox_end := o_bbox + s_bbox
+    instr_end := o_instr + s_instr
+
+    $glyf := ""
+    $locs := []int{}
+    $xmins := []int{}
+    $total_pts := 0
+    max_glyf_bytes := hcore.aq_sel_i(xu_target_os() == 6, 2097152, 8388608)
+    locs.reserve(num_glyphs + 1)
+    xmins.reserve(num_glyphs)
+
+    for gid in 0:num_glyphs {
+        if glyf.len > max_glyf_bytes { << false }
+        locs.push(glyf.len)
+        nc := br_w2_be_i16(graw, o_ncont + gid * 2)
+        if nc > 1024 { << false }
+        have_bb := ((graw[o_bbox + (gid >> 3)] & 255) & (0x80 >> (gid & 7))) != 0
+
+        if nc == 0 {
+            if have_bb {
+                if p_bbox + 8 > bbox_end { << false }
+                xmins.push(br_w2_be_i16(graw, p_bbox))
+                p_bbox += 8
+            } else {
+                xmins.push(0)
+            }
+            ->
+        }
+
+        if nc < 0 {
+            if !have_bb || p_bbox + 8 > bbox_end { << false }
+            xmin := br_w2_be_i16(graw, p_bbox)
+            ymin := br_w2_be_i16(graw, p_bbox + 2)
+            xmax := br_w2_be_i16(graw, p_bbox + 4)
+            ymax := br_w2_be_i16(graw, p_bbox + 6)
+            p_bbox += 8
+            xmins.push(xmin)
+
+            $comp_buf := ""
+            $more := true
+            $has_instr := false
+            $comp_parts := 0
+            while more {
+                comp_parts += 1
+                if comp_parts > 1024 || p_comp + 4 > comp_end { << false }
+                cfl := br_be_u16(graw, p_comp)
+                cgid := br_be_u16(graw, p_comp + 2)
+                p_comp += 4
+                br_push_be_u16($&comp_buf, cfl)
+                br_push_be_u16($&comp_buf, cgid)
+                arg_sz := hcore.aq_sel_i((cfl & 0x0001) != 0, 4, 2)
+                $xf_sz := 0
+                if (cfl & 0x0008) != 0 { xf_sz = 2 }
+                else if (cfl & 0x0040) != 0 { xf_sz = 4 }
+                else if (cfl & 0x0080) != 0 { xf_sz = 8 }
+                if p_comp + arg_sz + xf_sz > comp_end { << false }
+                comp_buf.push_str((*graw)[p_comp : p_comp + arg_sz + xf_sz])
+                p_comp += arg_sz + xf_sz
+                if (cfl & 0x0100) != 0 { has_instr = true }
+                more = (cfl & 0x0020) != 0
+            }
+            $ilen := 0
+            $ibytes := ""
+            if has_instr {
+                if !br_w2_read_255u16(graw, $&p_glyph, $&ilen) || p_glyph > glyph_end { << false }
+                if ilen < 0 || p_instr + ilen > instr_end { << false }
+                if ilen > 0 { ibytes = (*graw)[p_instr : p_instr + ilen] }
+                p_instr += ilen
+            }
+            br_w2_push_i16($&glyf, -1)
+            br_w2_push_i16($&glyf, xmin)
+            br_w2_push_i16($&glyf, ymin)
+            br_w2_push_i16($&glyf, xmax)
+            br_w2_push_i16($&glyf, ymax)
+            glyf.push_str(comp_buf)
+            if has_instr {
+                br_push_be_u16($&glyf, ilen)
+                if ilen > 0 { glyf.push_str(ibytes) }
+            }
+            rem_c := glyf.len % 4
+            if rem_c > 0 {
+                for _ in 0:(4 - rem_c) { glyf.push_byte(0) }
+            }
+            ->
+        }
+
+        // Simple glyph (nc > 0)
+        $end_pts := []int{}
+        end_pts.reserve(nc)
+        $end_pt := -1
+        for _ in 0:nc {
+            $cnt := 0
+            if !br_w2_read_255u16(graw, $&p_npts, $&cnt) || p_npts > npts_end { << false }
+            if cnt < 0 || cnt > 16384 { << false }
+            end_pt += cnt
+            end_pts.push(end_pt)
+        }
+        n_pts := end_pt + 1
+        if n_pts <= 0 || n_pts > 16384 || p_flag + n_pts > flag_end { << false }
+        total_pts += n_pts
+        if total_pts > 262144 { << false }
+
+        $xs := []int{}
+        $ys := []int{}
+        $dxs := []int{}
+        $dys := []int{}
+        $tflags := []int{}
+        xs.reserve(n_pts)
+        ys.reserve(n_pts)
+        dxs.reserve(n_pts)
+        dys.reserve(n_pts)
+        tflags.reserve(n_pts)
+
+        $cx := 0
+        $cy := 0
+        $cmin_x := 0
+        $cmin_y := 0
+        $cmax_x := 0
+        $cmax_y := 0
+        ov_set := has_ov && (((*graw)[o_ov + (gid >> 3)] & 255) & (0x80 >> (gid & 7))) != 0
+
+        for pi in 0:n_pts {
+            fb := (*graw)[p_flag + pi] & 255
+            on_c := (fb >> 7) == 0
+            fl := fb & 0x7F
+            $dx := 0
+            $dy := 0
+            if fl < 10 {
+                if p_glyph + 1 > glyph_end { << false }
+                b0 := (*graw)[p_glyph] & 255
+                p_glyph += 1
+                dx = 0
+                dy = br_w2_with_sign(fl, ((fl & 14) << 7) + b0)
+            } else if fl < 20 {
+                if p_glyph + 1 > glyph_end { << false }
+                b0 := (*graw)[p_glyph] & 255
+                p_glyph += 1
+                dx = br_w2_with_sign(fl, (((fl - 10) & 14) << 7) + b0)
+                dy = 0
+            } else if fl < 84 {
+                if p_glyph + 1 > glyph_end { << false }
+                b1 := (*graw)[p_glyph] & 255
+                p_glyph += 1
+                b0 := fl - 20
+                dx = br_w2_with_sign(fl, 1 + (b0 & 0x30) + (b1 >> 4))
+                dy = br_w2_with_sign(fl >> 1, 1 + ((b0 & 0x0C) << 2) + (b1 & 0x0F))
+            } else if fl < 120 {
+                if p_glyph + 2 > glyph_end { << false }
+                b0 := fl - 84
+                t0 := (*graw)[p_glyph] & 255
+                t1 := (*graw)[p_glyph + 1] & 255
+                p_glyph += 2
+                dx = br_w2_with_sign(fl, 1 + ((b0 / 12) << 8) + t0)
+                dy = br_w2_with_sign(fl >> 1, 1 + (((b0 % 12) >> 2) << 8) + t1)
+            } else if fl < 124 {
+                if p_glyph + 3 > glyph_end { << false }
+                t0 := (*graw)[p_glyph] & 255
+                t1 := (*graw)[p_glyph + 1] & 255
+                t2 := (*graw)[p_glyph + 2] & 255
+                p_glyph += 3
+                dx = br_w2_with_sign(fl, (t0 << 4) + (t1 >> 4))
+                dy = br_w2_with_sign(fl >> 1, ((t1 & 0x0F) << 8) + t2)
+            } else {
+                if p_glyph + 4 > glyph_end { << false }
+                t0 := (*graw)[p_glyph] & 255
+                t1 := (*graw)[p_glyph + 1] & 255
+                t2 := (*graw)[p_glyph + 2] & 255
+                t3 := (*graw)[p_glyph + 3] & 255
+                p_glyph += 4
+                dx = br_w2_with_sign(fl, (t0 << 8) + t1)
+                dy = br_w2_with_sign(fl >> 1, (t2 << 8) + t3)
+            }
+            cx += dx
+            cy += dy
+            xs.push(cx)
+            ys.push(cy)
+            dxs.push(dx)
+            dys.push(dy)
+            $tf := hcore.aq_sel_i(on_c, 1, 0)
+            if pi == 0 && ov_set { tf = tf | 0x40 }
+            tflags.push(tf)
+            if pi == 0 {
+                cmin_x = cx
+                cmax_x = cx
+                cmin_y = cy
+                cmax_y = cy
+            } else {
+                if cx < cmin_x { cmin_x = cx }
+                if cx > cmax_x { cmax_x = cx }
+                if cy < cmin_y { cmin_y = cy }
+                if cy > cmax_y { cmax_y = cy }
+            }
+        }
+        p_flag += n_pts
+
+        $ilen_s := 0
+        if !br_w2_read_255u16(graw, $&p_glyph, $&ilen_s) || p_glyph > glyph_end { << false }
+        if ilen_s < 0 || p_instr + ilen_s > instr_end { << false }
+        $ibytes_s := ""
+        if ilen_s > 0 { ibytes_s = (*graw)[p_instr : p_instr + ilen_s] }
+        p_instr += ilen_s
+
+        if have_bb {
+            if p_bbox + 8 > bbox_end { << false }
+            cmin_x = br_w2_be_i16(graw, p_bbox)
+            cmin_y = br_w2_be_i16(graw, p_bbox + 2)
+            cmax_x = br_w2_be_i16(graw, p_bbox + 4)
+            cmax_y = br_w2_be_i16(graw, p_bbox + 6)
+            p_bbox += 8
+        }
+        xmins.push(cmin_x)
+
+        br_w2_push_i16($&glyf, nc)
+        br_w2_push_i16($&glyf, cmin_x)
+        br_w2_push_i16($&glyf, cmin_y)
+        br_w2_push_i16($&glyf, cmax_x)
+        br_w2_push_i16($&glyf, cmax_y)
+        for ei in 0:nc {
+            br_push_be_u16($&glyf, end_pts[ei])
+        }
+        br_push_be_u16($&glyf, ilen_s)
+        if ilen_s > 0 { glyf.push_str(ibytes_s) }
+        for pi in 0:n_pts { glyf.push_byte(tflags[pi] & 255) }
+        for pi in 0:n_pts { br_w2_push_i16($&glyf, dxs[pi]) }
+        for pi in 0:n_pts { br_w2_push_i16($&glyf, dys[pi]) }
+        rem_g := glyf.len % 4
+        if rem_g > 0 {
+            for _ in 0:(4 - rem_g) { glyf.push_byte(0) }
+        }
+        if glyf.len > max_glyf_bytes { << false }
+    }
+    locs.push(glyf.len)
+
+    $loca := ""
+    if index_fmt == 0 {
+        // Auto-upgrade if glyf > 131068
+        if glyf.len > 131068 {
+            *out_idx_fmt = 1
+            for li in 0:locs.len { br_push_be_u32($&loca, locs[li]) }
+        } else {
+            for li in 0:locs.len { br_push_be_u16($&loca, locs[li] >> 1) }
+        }
+    } else {
+        for li in 0:locs.len { br_push_be_u32($&loca, locs[li]) }
+    }
+
+    *out_glyf = glyf
+    *out_loca = loca
+    for xi in 0:xmins.len { out_xmins.push(xmins[xi]) }
+    << true
+}
+
+fn br_w2_reconstruct_hmtx(
+    hraw &string,
+    hhea &string,
+    maxp &string,
+    xmins &[]int,
+    out_hmtx $&string
+) bool {
+    if hraw.len < 1 || hhea.len < 36 || maxp.len < 6 { << false }
+    flags := (*hraw)[0] & 255
+    if (flags & 0xFC) != 0 { << false }
+    has_lsb := (flags & 1) == 0
+    has_left_sb := (flags & 2) == 0
+    if has_lsb && has_left_sb { << false }
+    num_glyphs := br_be_u16(maxp, 4)
+    $num_hm := br_be_u16(hhea, 34)
+    if num_glyphs <= 0 || num_hm <= 0 { << false }
+    if num_hm > num_glyphs { num_hm = num_glyphs }
+
+    $pos := 1
+    if pos + num_hm * 2 > hraw.len { << false }
+    $advs := []int{}
+    advs.reserve(num_hm)
+    for i in 0:num_hm {
+        advs.push(br_be_u16(hraw, pos))
+        pos += 2
+    }
+
+    $lsbs := []int{}
+    lsbs.reserve(num_hm)
+    if has_lsb {
+        if pos + num_hm * 2 > hraw.len { << false }
+        for i in 0:num_hm {
+            lsbs.push(br_w2_be_i16(hraw, pos))
+            pos += 2
+        }
+    } else {
+        for i in 0:num_hm {
+            if i < xmins.len { lsbs.push(xmins[i]) } else { lsbs.push(0) }
+        }
+    }
+
+    n_sb := num_glyphs - num_hm
+    $sbs := []int{}
+    sbs.reserve(n_sb)
+    if has_left_sb {
+        if pos + n_sb * 2 > hraw.len { << false }
+        for i in 0:n_sb {
+            sbs.push(br_w2_be_i16(hraw, pos))
+            pos += 2
+        }
+    } else {
+        for i in 0:n_sb {
+            gi := num_hm + i
+            if gi < xmins.len { sbs.push(xmins[gi]) } else { sbs.push(0) }
+        }
+    }
+
+    $hmtx := ""
+    for i in 0:num_hm {
+        br_push_be_u16($&hmtx, advs[i])
+        br_w2_push_i16($&hmtx, lsbs[i])
+    }
+    for i in 0:n_sb {
+        br_w2_push_i16($&hmtx, sbs[i])
+    }
+    *out_hmtx = hmtx
+    << true
+}
+
+pub fn br_woff2_to_ttf(raw &string) string {
+    if raw.len < 48 { << "" }
+    if br_be_u32(raw, 0) != 0x774F4632 { << "" }
+    flavor := br_be_u32(raw, 4)
+    // font.parse_ttf only supports TrueType (glyf/loca), not CFF ('OTTO')
+    if flavor != 0x00010000 && flavor != 0x74727565 { << "" }
+    num_tables := br_be_u16(raw, 12)
+    if num_tables <= 0 || num_tables > 128 { << "" }
+    tot_sfnt := br_be_u32(raw, 16)
+    tot_comp := br_be_u32(raw, 20)
+    if tot_sfnt <= 0 || tot_sfnt > 16777216 { << "" }
+    if tot_comp <= 0 || tot_comp > raw.len { << "" }
+
+    $tags := []string{}
+    $xforms := []int{}
+    $orig_lens := []int{}
+    $trans_lens := []int{}
+    $pos := 48
+    $sum_stream := 0
+    for _ in 0:num_tables {
+        if pos >= raw.len { << "" }
+        flags := (*raw)[pos] & 255
+        pos += 1
+        kidx := flags & 0x3F
+        $tag := ""
+        if kidx == 63 {
+            if pos + 4 > raw.len { << "" }
+            tag = (*raw)[pos : pos + 4]
+            pos += 4
+        } else {
+            tag = br_w2_known_tag(kidx)
+        }
+        if tag.len != 4 { << "" }
+        xf_ver := (flags >> 6) & 3
+        $orig_l := 0
+        if !br_w2_read_base128(raw, $&pos, $&orig_l) { << "" }
+        is_xf := ((tag == "glyf" || tag == "loca") && xf_ver == 0) ||
+                 (tag != "glyf" && tag != "loca" && xf_ver != 0)
+        $tr_l := orig_l
+        if is_xf {
+            if !br_w2_read_base128(raw, $&pos, $&tr_l) { << "" }
+        }
+        if orig_l < 0 || tr_l < 0 || sum_stream + tr_l > 16777216 { << "" }
+        sum_stream += tr_l
+        tags.push(tag)
+        xforms.push(hcore.aq_sel_i(is_xf, hcore.aq_sel_i(xf_ver == 0, 100, xf_ver), 0))
+        orig_lens.push(orig_l)
+        trans_lens.push(tr_l)
+    }
+    if pos + tot_comp > raw.len { << "" }
+    comp := (*raw)[pos : pos + tot_comp]
+    decomp := brotli.decompress_limit(&comp, 16777216) >>> (err) {
+        _ := err
+        << ""
+    }
+    if decomp.len < sum_stream { << "" }
+
+    $raw_bodies := []string{}
+    $dpos := 0
+    for i in 0:num_tables {
+        tl := trans_lens[i]
+        if dpos + tl > decomp.len { << "" }
+        if tl > 0 { raw_bodies.push(decomp[dpos : dpos + tl]) }
+        else { raw_bodies.push("") }
+        dpos += tl
+    }
+
+    $hhea_idx := -1
+    $maxp_idx := -1
+    $head_idx := -1
+    $glyf_idx := -1
+    $loca_idx := -1
+    $hmtx_idx := -1
+    for i in 0:num_tables {
+        if tags[i] == "hhea" { hhea_idx = i }
+        else if tags[i] == "maxp" { maxp_idx = i }
+        else if tags[i] == "head" { head_idx = i }
+        else if tags[i] == "glyf" { glyf_idx = i }
+        else if tags[i] == "loca" { loca_idx = i }
+        else if tags[i] == "hmtx" { hmtx_idx = i }
+    }
+
+    $xmins := []int{}
+    $new_idx_fmt := -1
+    if glyf_idx >= 0 && xforms[glyf_idx] != 0 {
+        $g_out := ""
+        $l_out := ""
+        if !br_w2_reconstruct_glyf_loca(&raw_bodies[glyf_idx], $&g_out, $&l_out, $&xmins, $&new_idx_fmt) {
+            << ""
+        }
+        raw_bodies[glyf_idx] = g_out
+        if loca_idx >= 0 { raw_bodies[loca_idx] = l_out }
+    } else if hmtx_idx >= 0 && xforms[hmtx_idx] != 0 {
+        << ""
+    }
+
+    if hmtx_idx >= 0 && xforms[hmtx_idx] != 0 {
+        if hhea_idx < 0 || maxp_idx < 0 { << "" }
+        $h_out := ""
+        if !br_w2_reconstruct_hmtx(&raw_bodies[hmtx_idx], &raw_bodies[hhea_idx], &raw_bodies[maxp_idx], &xmins, $&h_out) {
+            << ""
+        }
+        raw_bodies[hmtx_idx] = h_out
+    }
+
+    if head_idx >= 0 && raw_bodies[head_idx].len >= 54 {
+        hb := raw_bodies[head_idx]
+        $hb_new := hb[0:8]
+        br_push_be_u32($&hb_new, 0)
+        hb_new.push_str(hb[12:50])
+        if new_idx_fmt >= 0 {
+            br_push_be_u16($&hb_new, new_idx_fmt)
+        } else {
+            hb_new.push_str(hb[50:52])
+        }
+        if hb.len > 52 { hb_new.push_str(hb[52:hb.len]) }
+        raw_bodies[head_idx] = hb_new
+    }
+
+    // Sort table records by unsigned 32-bit tag
+    $order := []int{}
+    for i in 0:num_tables { order.push(i) }
+    for i in 1:num_tables {
+        key_idx := order[i]
+        key_tag := br_w2_tag_u32(&tags[key_idx])
+        $j := i - 1
+        while j >= 0 {
+            oj := order[j]
+            if br_w2_tag_u32(&tags[oj]) <= key_tag { <- }
+            order[j + 1] = oj
+            j -= 1
+        }
+        order[j + 1] = key_idx
+    }
+
+    $entry_sel := 0
+    $pow2 := 1
+    while pow2 * 2 <= num_tables {
+        pow2 *= 2
+        entry_sel += 1
+    }
+    search_range := pow2 * 16
+    range_shift := num_tables * 16 - search_range
+
+    $out := ""
+    br_push_be_u32($&out, flavor)
+    br_push_be_u16($&out, num_tables)
+    br_push_be_u16($&out, search_range)
+    br_push_be_u16($&out, entry_sel)
+    br_push_be_u16($&out, range_shift)
+
+    $body_off := 12 + num_tables * 16
+    $head_out_off := -1
+    for oi in 0:num_tables {
+        idx := order[oi]
+        tb := &raw_bodies[idx]
+        if tags[idx] == "head" { head_out_off = body_off }
+        cs := br_w2_table_checksum(tb)
+        out.push_str(tags[idx])
+        out.push_byte((cs >> 24) & 255)
+        out.push_byte((cs >> 16) & 255)
+        out.push_byte((cs >> 8) & 255)
+        out.push_byte(cs & 255)
+        br_push_be_u32($&out, body_off)
+        br_push_be_u32($&out, tb.len)
+        body_off += ((tb.len + 3) / 4) * 4
+    }
+    for oi in 0:num_tables {
+        idx := order[oi]
+        tb := &raw_bodies[idx]
+        out.push_str(*tb)
+        rem := tb.len % 4
+        if rem > 0 {
+            for _ in 0:(4 - rem) { out.push_byte(0) }
+        }
+    }
+
+    if head_out_off >= 0 && head_out_off + 12 <= out.len {
+        whole_cs := br_w2_table_checksum(&out)
+        adj := (0xB1B0AFBA - whole_cs) & 0xFFFFFFFF
+        $fixed := out[0 : head_out_off + 8]
+        fixed.push_byte((adj >> 24) & 255)
+        fixed.push_byte((adj >> 16) & 255)
+        fixed.push_byte((adj >> 8) & 255)
+        fixed.push_byte(adj & 255)
+        fixed.push_str(out[head_out_off + 12 : out.len])
+        out = fixed
+    }
+    << out
+}

@@ -1,0 +1,224 @@
+@"github.com/xulang-org/horizon/engine"
+
+hcore #"github.com/xulang-org/horizon/core"
+hplat #"github.com/xulang-org/horizon/platform"
+#strings
+
+pub fn eng_join_path(dir &string, name string) string {
+    if dir.len == 0 { << name + "" }
+    last := (*dir)[dir.len - 1] & 255
+    caps := hplat.platform_caps()
+    sep := hcore.aq_sel_s(caps.os_id == hplat.PLAT_WINDOWS, "\\", "/")
+    if last == 47 || last == 92 { << *dir + name }
+    << *dir + sep + name
+}
+
+pub fn eng_tsv_escape(s &string) string {
+    $out := ""
+    for i in 0:s.len {
+        c := (*s)[i] & 255
+        if c == 92 { out.push_str("\\\\") }
+        else if c == 9 { out.push_str("\\t") }
+        else if c == 10 { out.push_str("\\n") }
+        else if c == 13 { out.push_str("\\r") }
+        else { out.push_str((*s)[i : i + 1]) }
+    }
+    << out
+}
+
+pub fn eng_tsv_unescape(s &string) string {
+    $out := ""
+    $i := 0
+    while i < s.len {
+        c := (*s)[i] & 255
+        if c == 92 && i + 1 < s.len {
+            nc := (*s)[i + 1] & 255
+            if nc == 92 {
+                out.push_str("\\")
+                i += 2
+                ->
+            } else if nc == 116 {
+                out.push_str("\t")
+                i += 2
+                ->
+            } else if nc == 110 {
+                out.push_str("\n")
+                i += 2
+                ->
+            } else if nc == 114 {
+                out.push_str("\r")
+                i += 2
+                ->
+            }
+        }
+        out.push_str((*s)[i : i + 1])
+        i += 1
+    }
+    << out
+}
+
+pub fn eng_cookies_serialize(cookies &[]hcore.AqHttpCookie) string {
+    $out := ""
+    for i in 0:cookies.len {
+        c := &cookies[i]
+        if c.domain.len == 0 || c.name.len == 0 { -> }
+        $pth := c.path + ""
+        if pth.len == 0 { pth = "/" }
+        out = out +
+            eng_tsv_escape(&c.domain) + "\t" +
+            eng_tsv_escape(&pth) + "\t" +
+            eng_tsv_escape(&c.name) + "\t" +
+            eng_tsv_escape(&c.val) + "\t" +
+            hcore.aq_sel_s(c.secure, "1", "0") + "\t" +
+            hcore.aq_sel_s(c.http_only, "1", "0") + "\t" +
+            hcore.aq_sel_s(c.host_only, "1", "0") + "\t" +
+            str(c.expires_ms) + "\t" +
+            str(c.same_site) + "\n"
+    }
+    << out
+}
+
+pub fn eng_cookies_parse(raw &string) []hcore.AqHttpCookie {
+    $out := []hcore.AqHttpCookie{}
+    if raw.len == 0 { << out }
+    lines := strings.split(raw, "\n")
+    for li in 0:lines.len {
+        if out.len >= 1024 { <- }
+        ln := strings.trim_space(&lines[li])
+        if ln.len == 0 { -> }
+        parts := strings.split(&ln, "\t")
+        if parts.len < 7 { -> }
+        dom := eng_tsv_unescape(&parts[0])
+        $pth := eng_tsv_unescape(&parts[1])
+        if pth.len == 0 { pth = "/" }
+        nm := eng_tsv_unescape(&parts[2])
+        if dom.len == 0 || nm.len == 0 { -> }
+        val := eng_tsv_unescape(&parts[3])
+        sec := parts[4] == "1"
+        ho := parts[5] == "1"
+        hst := parts[6] == "1"
+        $exp_ms := i64(0)
+        $ss := 0
+        if parts.len >= 8 { exp_ms = i64(hcore.aq_parse_int(&parts[7])) }
+        if parts.len >= 9 { ss = hcore.aq_parse_int(&parts[8]) }
+        out.push(hcore.AqHttpCookie{
+            domain: dom,
+            path: pth,
+            name: nm,
+            val: val,
+            secure: sec,
+            http_only: ho,
+            host_only: hst,
+            expires_ms: exp_ms,
+            same_site: ss
+        })
+    }
+    << out
+}
+
+pub fn eng_cookies_save(path string, cookies &[]hcore.AqHttpCookie) bool {
+    << hplat.atomic_write_file(path + "", eng_cookies_serialize(cookies))
+}
+
+pub fn eng_cookies_load(path string) []hcore.AqHttpCookie {
+    raw := hplat.try_read(path + "", "")
+    << eng_cookies_parse(&raw)
+}
+
+pub fn eng_local_storage_serialize(keys &[]string, vals &[]string) string {
+    $out := ""
+    n := hcore.aq_min_i(keys.len, vals.len)
+    for i in 0:n {
+        if keys[i].len == 0 { -> }
+        out = out + eng_tsv_escape(&keys[i]) + "\t" + eng_tsv_escape(&vals[i]) + "\n"
+    }
+    << out
+}
+
+pub fn eng_local_storage_parse(raw &string, out_keys $&[]string, out_vals $&[]string) {
+    if raw.len == 0 { << }
+    lines := strings.split(raw, "\n")
+    for li in 0:lines.len {
+        if out_keys.len >= 512 { <- }
+        $ln := lines[li] + ""
+        if ln.len > 0 && (ln[ln.len - 1] & 255) == 13 { ln = ln[0 : ln.len - 1] }
+        if ln.len == 0 { -> }
+        tab := hcore.br_index_of(&ln, "\t", 0)
+        if tab <= 0 { -> }
+        k := eng_tsv_unescape(&ln[0:tab])
+        v := eng_tsv_unescape(&ln[tab + 1 : ln.len])
+        if k.len == 0 { -> }
+        out_keys.push(k)
+        out_vals.push(v)
+    }
+}
+
+pub fn eng_local_storage_save(path string, keys &[]string, vals &[]string) bool {
+    << hplat.atomic_write_file(path + "", eng_local_storage_serialize(keys, vals))
+}
+
+pub fn eng_local_storage_load(path string, out_keys $&[]string, out_vals $&[]string) int {
+    raw := hplat.try_read(path + "", "")
+    eng_local_storage_parse(&raw, out_keys, out_vals)
+    << out_keys.len
+}
+
+pub struct EnginePersistedExt {
+    pub root_dir string
+    pub enabled bool
+}
+
+pub fn eng_extensions_serialize(exts &[]EngineExtensionInfo) string {
+    $out := ""
+    for i in 0:exts.len {
+        e := &exts[i]
+        if e.root_dir.len == 0 { -> }
+        out = out + eng_tsv_escape(&e.root_dir) + "\t" + hcore.aq_sel_s(e.enabled, "1", "0") + "\n"
+    }
+    << out
+}
+
+pub fn eng_extensions_parse(raw &string) []EnginePersistedExt {
+    $out := []EnginePersistedExt{}
+    if raw.len == 0 { << out }
+    lines := strings.split(raw, "\n")
+    for li in 0:lines.len {
+        if out.len >= 64 { <- }
+        ln := strings.trim_space(&lines[li])
+        if ln.len == 0 { -> }
+        parts := strings.split(&ln, "\t")
+        dir := strings.trim_space(&eng_tsv_unescape(&parts[0]))
+        if dir.len == 0 || hcore.br_index_of(&dir, "..", 0) >= 0 { -> }
+        en := parts.len < 2 || parts[1] != "0"
+        out.push(EnginePersistedExt{
+            root_dir: dir,
+            enabled: en
+        })
+    }
+    << out
+}
+
+pub fn eng_extensions_save(path string, exts &[]EngineExtensionInfo) bool {
+    << hplat.atomic_write_file(path + "", eng_extensions_serialize(exts))
+}
+
+pub fn eng_extensions_load(path string) []EnginePersistedExt {
+    raw := hplat.try_read(path + "", "")
+    << eng_extensions_parse(&raw)
+}
+
+pub fn eng_mime_for_path(path &string) string {
+    low := hcore.br_to_lower_ascii(path)
+    if hcore.aq_ends_with(&low, ".html") || hcore.aq_ends_with(&low, ".htm") { << "text/html" }
+    if hcore.aq_ends_with(&low, ".css") { << "text/css" }
+    if hcore.aq_ends_with(&low, ".js") || hcore.aq_ends_with(&low, ".mjs") { << "application/javascript" }
+    if hcore.aq_ends_with(&low, ".json") { << "application/json" }
+    if hcore.aq_ends_with(&low, ".svg") { << "image/svg+xml" }
+    if hcore.aq_ends_with(&low, ".png") { << "image/png" }
+    if hcore.aq_ends_with(&low, ".jpg") || hcore.aq_ends_with(&low, ".jpeg") { << "image/jpeg" }
+    if hcore.aq_ends_with(&low, ".webp") { << "image/webp" }
+    if hcore.aq_ends_with(&low, ".gif") { << "image/gif" }
+    if hcore.aq_ends_with(&low, ".wasm") { << "application/wasm" }
+    if hcore.aq_ends_with(&low, ".xml") { << "application/xml" }
+    << "text/plain"
+}

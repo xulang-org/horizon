@@ -1,0 +1,397 @@
+@"github.com/xulang-org/horizon/engine"
+
+hcore #"github.com/xulang-org/horizon/core"
+hplat #"github.com/xulang-org/horizon/platform"
+himg #"github.com/xulang-org/horizon/img"
+hnet #"github.com/xulang-org/horizon/net"
+
+pub struct EngineContext {
+    pub profile_dir string
+    pub is_private bool
+    pub cookies []hcore.AqHttpCookie
+    pub http_cache hnet.BrHttpCache
+    pub net_rules []EngineNetPolicyRule
+    pub user_scripts []EngineUserScript
+    pub user_styles []EngineUserStyle
+    pub routes []EngineRouteRule
+    pub extensions []EngineExtensionInfo
+    pub views_spawned int
+}
+
+pub fn engine_context_new(profile_dir string, is_private bool) EngineContext {
+    $cks := []hcore.AqHttpCookie{}
+    if !is_private && profile_dir.len > 0 {
+        ck_p := eng_join_path(&profile_dir, "cookies.tsv")
+        cks = eng_cookies_load(ck_p + "")
+    }
+    $ctx := EngineContext{
+        profile_dir: profile_dir + "",
+        is_private: is_private,
+        cookies: cks,
+        http_cache: hnet.br_http_cache_new(64, 8388608),
+        net_rules: []EngineNetPolicyRule{},
+        user_scripts: []EngineUserScript{},
+        user_styles: []EngineUserStyle{},
+        routes: []EngineRouteRule{},
+        extensions: []EngineExtensionInfo{},
+        views_spawned: 0
+    }
+    if !is_private && profile_dir.len > 0 {
+        ext_p := eng_join_path(&profile_dir, "extensions.tsv")
+        pers := eng_extensions_load(ext_p + "")
+        for pei in 0:pers.len {
+            $ign := ""
+            if ctx.load_extension_dir(pers[pei].root_dir + "", $&ign) {
+                if !pers[pei].enabled && ctx.extensions.len > 0 {
+                    last_i := ctx.extensions.len - 1
+                    nm := ctx.extensions[last_i].name + ""
+                    _ := ctx.set_extension_enabled(nm, false, $&ign)
+                }
+            }
+        }
+    }
+    << ctx
+}
+
+pub fn (ctx $&EngineContext) add_net_policy(pattern string, action int, hdr_name string, hdr_val string) {
+    if pattern.len == 0 { << }
+    ctx.net_rules.push(EngineNetPolicyRule{
+        pattern: pattern + "",
+        action: action,
+        hdr_name: hdr_name + "",
+        hdr_val: hdr_val + "",
+        owner: ""
+    })
+}
+
+pub fn (ctx $&EngineContext) add_user_script(pattern string, code string, run_at int) {
+    if pattern.len == 0 || code.len == 0 { << }
+    ctx.user_scripts.push(EngineUserScript{
+        pattern: pattern + "",
+        code: code + "",
+        run_at: run_at,
+        owner: ""
+    })
+}
+
+pub fn (ctx $&EngineContext) add_user_style(pattern string, css string) {
+    if pattern.len == 0 || css.len == 0 { << }
+    ctx.user_styles.push(EngineUserStyle{
+        pattern: pattern + "",
+        css: css + "",
+        owner: ""
+    })
+}
+
+pub fn (ctx $&EngineContext) register_route(prefix string, mime string, body string) {
+    if prefix.len == 0 { << }
+    for i in 0:ctx.routes.len {
+        if ctx.routes[i].prefix == prefix {
+            ctx.routes[i].mime = mime + ""
+            ctx.routes[i].body = body + ""
+            ctx.routes[i].owner = ""
+            <<
+        }
+    }
+    ctx.routes.push(EngineRouteRule{prefix: prefix + "", mime: mime + "", body: body + "", owner: ""})
+}
+
+pub fn (ctx $&EngineContext) set_cookie(
+    domain string,
+    path string,
+    name string,
+    val string,
+    secure bool,
+    http_only bool
+) {
+    if domain.len == 0 || name.len == 0 { << }
+    $pth := path + ""
+    if pth.len == 0 { pth = "/" }
+    dom_l := hcore.br_to_lower_ascii(&domain)
+    for i in 0:ctx.cookies.len {
+        c := $&ctx.cookies[i]
+        if c.domain == dom_l && c.path == pth && c.name == name {
+            c.val = val + ""
+            c.secure = secure
+            c.http_only = http_only
+            <<
+        }
+    }
+    if ctx.cookies.len < 256 {
+        ctx.cookies.push(hcore.AqHttpCookie{
+            domain: dom_l,
+            path: pth,
+            name: name + "",
+            val: val + "",
+            secure: secure,
+            http_only: http_only,
+            host_only: true,
+            expires_ms: i64(0),
+            same_site: 0
+        })
+    }
+}
+
+pub fn (ctx $&EngineContext) clear_cookies() {
+    ctx.cookies = []hcore.AqHttpCookie{}
+}
+
+pub fn (ctx $&EngineContext) spawn_webview(base_cfg EngineConfig) WebView {
+    $cfg := base_cfg
+    if ctx.is_private {
+        cfg.is_private = true
+    }
+    $wv := webview_new(cfg)
+    for ri in 0:ctx.routes.len {
+        r := &ctx.routes[ri]
+        wv.routes.push(EngineRouteRule{
+            prefix: r.prefix + "",
+            mime: r.mime + "",
+            body: r.body + "",
+            owner: r.owner + ""
+        })
+        if r.prefix.len > 0 {
+            himg.br_cache_store_raw($&wv.img_cache, "raw:" + r.prefix, r.body + "")
+        }
+    }
+    for pi in 0:ctx.net_rules.len {
+        p := &ctx.net_rules[pi]
+        wv.net_rules.push(EngineNetPolicyRule{
+            pattern: p.pattern + "",
+            action: p.action,
+            hdr_name: p.hdr_name + "",
+            hdr_val: p.hdr_val + "",
+            owner: p.owner + ""
+        })
+    }
+    for si in 0:ctx.user_scripts.len {
+        s := &ctx.user_scripts[si]
+        wv.user_scripts.push(EngineUserScript{
+            pattern: s.pattern + "",
+            code: s.code + "",
+            run_at: s.run_at,
+            owner: s.owner + ""
+        })
+    }
+    for ui in 0:ctx.user_styles.len {
+        u := &ctx.user_styles[ui]
+        wv.user_styles.push(EngineUserStyle{
+            pattern: u.pattern + "",
+            css: u.css + "",
+            owner: u.owner + ""
+        })
+    }
+    for ci in 0:ctx.cookies.len {
+        c := &ctx.cookies[ci]
+        wv.set_cookie(c.domain + "", c.path + "", c.name + "", c.val + "", c.secure, c.http_only)
+    }
+    for ei in 0:ctx.extensions.len {
+        e := &ctx.extensions[ei]
+        wv.extensions.push(eng_clone_ext_info(e))
+    }
+    ctx.views_spawned += 1
+    << wv
+}
+
+fn eng_strip_ext_owned_from_ctx(ctx $&EngineContext, name &string) {
+    if name.len == 0 { << }
+    ctx.net_rules = eng_strip_net_rules_by_owner(&ctx.net_rules, name)
+    ctx.user_scripts = eng_strip_user_scripts_by_owner(&ctx.user_scripts, name)
+    ctx.user_styles = eng_strip_user_styles_by_owner(&ctx.user_styles, name)
+    if name.len > 0 {
+        $out_r := []EngineRouteRule{}
+        for i in 0:ctx.routes.len {
+            rt := &ctx.routes[i]
+            if rt.owner != *name {
+                out_r.push(EngineRouteRule{
+                    prefix: rt.prefix + "",
+                    mime: rt.mime + "",
+                    body: rt.body + "",
+                    owner: rt.owner + ""
+                })
+            }
+        }
+        ctx.routes = out_r
+    }
+}
+
+fn eng_apply_bundle_to_ctx(ctx $&EngineContext, bundle &EngineExtensionBundle) {
+    owner := bundle.info.name + ""
+    for ri in 0:bundle.net_rules.len {
+        r := &bundle.net_rules[ri]
+        ctx.net_rules.push(EngineNetPolicyRule{
+            pattern: r.pattern + "",
+            action: r.action,
+            hdr_name: r.hdr_name + "",
+            hdr_val: r.hdr_val + "",
+            owner: owner + ""
+        })
+    }
+    for si in 0:bundle.user_scripts.len {
+        s := &bundle.user_scripts[si]
+        ctx.user_scripts.push(EngineUserScript{
+            pattern: s.pattern + "",
+            code: s.code + "",
+            run_at: s.run_at,
+            owner: owner + ""
+        })
+    }
+    for ui in 0:bundle.user_styles.len {
+        u := &bundle.user_styles[ui]
+        ctx.user_styles.push(EngineUserStyle{
+            pattern: u.pattern + "",
+            css: u.css + "",
+            owner: owner + ""
+        })
+    }
+    for rti in 0:bundle.routes.len {
+        rt := &bundle.routes[rti]
+        if rt.prefix.len == 0 { -> }
+        ctx.routes.push(EngineRouteRule{
+            prefix: rt.prefix + "",
+            mime: rt.mime + "",
+            body: rt.body + "",
+            owner: owner + ""
+        })
+    }
+}
+
+pub fn (ctx $&EngineContext) load_extension_dir(dir string, out_err $&string) bool {
+    $ok := false
+    bundle := eng_load_extension_bundle(dir + "", $&ok, out_err)
+    if !ok { << false }
+    eng_strip_ext_owned_from_ctx(ctx, &bundle.info.name)
+    eng_apply_bundle_to_ctx(ctx, &bundle)
+    $replaced := false
+    for i in 0:ctx.extensions.len {
+        if ctx.extensions[i].name == bundle.info.name {
+            ctx.extensions[i] = eng_clone_ext_info(&bundle.info)
+            replaced = true
+            <-
+        }
+    }
+    if !replaced {
+        ctx.extensions.push(eng_clone_ext_info(&bundle.info))
+    }
+    << true
+}
+
+pub fn (ctx $&EngineContext) unload_extension(name string) bool {
+    if name.len == 0 { << false }
+    $idx := -1
+    for i in 0:ctx.extensions.len {
+        if ctx.extensions[i].name == name {
+            idx = i
+            <-
+        }
+    }
+    if idx < 0 { << false }
+    eng_strip_ext_owned_from_ctx(ctx, &name)
+    $next := []EngineExtensionInfo{}
+    for i in 0:ctx.extensions.len {
+        if i != idx {
+            next.push(eng_clone_ext_info(&ctx.extensions[i]))
+        }
+    }
+    ctx.extensions = next
+    << true
+}
+
+pub fn (ctx $&EngineContext) set_extension_enabled(name string, enabled bool, out_err $&string) bool {
+    *out_err = ""
+    if name.len == 0 {
+        *out_err = "missing extension name"
+        << false
+    }
+    $idx := -1
+    for i in 0:ctx.extensions.len {
+        if ctx.extensions[i].name == name {
+            idx = i
+            <-
+        }
+    }
+    if idx < 0 {
+        *out_err = "extension not found"
+        << false
+    }
+    if !enabled {
+        eng_strip_ext_owned_from_ctx(ctx, &name)
+        ctx.extensions[idx].enabled = false
+        << true
+    }
+    $ok := false
+    rdir := ctx.extensions[idx].root_dir + ""
+    bundle := eng_load_extension_bundle(rdir, $&ok, out_err)
+    if !ok { << false }
+    eng_strip_ext_owned_from_ctx(ctx, &name)
+    eng_apply_bundle_to_ctx(ctx, &bundle)
+    ctx.extensions[idx] = eng_clone_ext_info(&bundle.info)
+    ctx.extensions[idx].enabled = true
+    << true
+}
+
+pub fn (ctx $&EngineContext) reload_extension(name string, out_err $&string) bool {
+    *out_err = ""
+    if name.len == 0 {
+        *out_err = "missing extension name"
+        << false
+    }
+    $idx := -1
+    for i in 0:ctx.extensions.len {
+        if ctx.extensions[i].name == name {
+            idx = i
+            <-
+        }
+    }
+    if idx < 0 {
+        *out_err = "extension not found"
+        << false
+    }
+    was_enabled := ctx.extensions[idx].enabled
+    rdir := ctx.extensions[idx].root_dir + ""
+    $ok := false
+    bundle := eng_load_extension_bundle(rdir, $&ok, out_err)
+    if !ok { << false }
+    eng_strip_ext_owned_from_ctx(ctx, &name)
+    if was_enabled {
+        eng_apply_bundle_to_ctx(ctx, &bundle)
+    }
+    ctx.extensions[idx] = eng_clone_ext_info(&bundle.info)
+    ctx.extensions[idx].enabled = was_enabled
+    << true
+}
+
+pub fn (ctx $&EngineContext) sync_from_webview(wv &WebView) {
+    if ctx.is_private || wv.cfg.is_private { << }
+    for i in 0:wv.cookies.len {
+        c := &wv.cookies[i]
+        ctx.set_cookie(c.domain + "", c.path + "", c.name + "", c.val + "", c.secure, c.http_only)
+    }
+    _ := ctx.save_state()
+}
+
+pub fn (ctx &EngineContext) save_state() bool {
+    if ctx.is_private || ctx.profile_dir.len == 0 {
+        << true
+    }
+    if !hplat.platform_ensure_dir(ctx.profile_dir + "") {
+        << false
+    }
+    ck_p := eng_join_path(&ctx.profile_dir, "cookies.tsv")
+    ok_ck := eng_cookies_save(ck_p + "", &ctx.cookies)
+    ext_p := eng_join_path(&ctx.profile_dir, "extensions.tsv")
+    ok_ext := eng_extensions_save(ext_p + "", &ctx.extensions)
+    << ok_ck && ok_ext
+}
+
+pub fn (ctx &EngineContext) diagnostics_json() string {
+    pv := hcore.aq_sel_s(ctx.is_private, "true", "false")
+    << "{\"is_private\":" + pv + "," +
+        "\"cookie_count\":" + str(ctx.cookies.len) + "," +
+        "\"policy_count\":" + str(ctx.net_rules.len) + "," +
+        "\"script_count\":" + str(ctx.user_scripts.len) + "," +
+        "\"style_count\":" + str(ctx.user_styles.len) + "," +
+        "\"route_count\":" + str(ctx.routes.len) + "," +
+        "\"views_spawned\":" + str(ctx.views_spawned) + "," +
+        "\"cache_entries\":" + str(ctx.http_cache.entries.len) + "}"
+}

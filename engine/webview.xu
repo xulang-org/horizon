@@ -1,0 +1,2506 @@
+@"github.com/xulang-org/horizon/engine"
+
+hcore #"github.com/xulang-org/horizon/core"
+hplat #"github.com/xulang-org/horizon/platform"
+hgfx #"github.com/xulang-org/horizon/gfx"
+hdom #"github.com/xulang-org/horizon/dom"
+himg #"github.com/xulang-org/horizon/img"
+hmedia #"github.com/xulang-org/horizon/media"
+hwasm #"github.com/xulang-org/horizon/wasm"
+hnet #"github.com/xulang-org/horizon/net"
+hstyle #"github.com/xulang-org/horizon/style"
+hjs #"github.com/xulang-org/horizon/js"
+#strings
+#time
+#ui/font
+
+pub struct WebView {
+    pub cfg EngineConfig
+    pub url string
+    pub base_href string
+    pub title string
+    pub status_code int
+    pub remote_ip string
+    pub tls_verified bool
+    pub raw_html string
+    pub dom_html string
+    pub dom_html_dirty bool
+    pub js_vm hjs.JsVm
+    pub scroll_x int
+    pub scroll_y int
+    pub content_h int
+    pub lines []hstyle.AqDomLine
+    pub boxes []hstyle.AqDomBox
+    pub imgs []hstyle.AqDomImg
+    pub bars []hstyle.AqDomBar
+    pub anchor_ids []string
+    pub anchor_ys []int
+    pub keyframes []hstyle.BrKeyframeRule
+    pub motions []hstyle.BrMotionNode
+    pub motion_frames []hstyle.BrAnimFrameState
+    pub node_snaps []hstyle.BrNodeStyleSnap
+    pub layout_gen int
+    pub css_cache hstyle.AqCssCache
+    pub img_cache []himg.AqImgCacheEntry
+    pub cookies []hcore.AqHttpCookie
+    pub net_log []hcore.AqNetLogEntry
+    pub routes []EngineRouteRule
+    pub http_cache hnet.BrHttpCache
+    pub net_rules []EngineNetPolicyRule
+    pub user_scripts []EngineUserScript
+    pub user_styles []EngineUserStyle
+    pub extensions []EngineExtensionInfo
+    pub host_inbox []EngineHostMessage
+    pub host_log_cursor int
+    pub health_st EngineHealthState
+    pub touch_st EngineTouchState
+    pub focused_nid int
+    pub hist []string
+    pub hist_scrolls []int
+    pub hist_pos int
+    pub layout_dirty bool
+    pub page_dark bool
+    pub page_bg_rgb int
+    pub last_err string
+    pub webfonts EngineWebFonts
+    pub active_nid int
+    pub meta_refresh_url string
+    pub anim_ms int
+    pub preloaded_assets int
+    pub dirty_tiles_painted int
+    pub batch2d_draws int
+    pub canvas_gen int
+    pub display_list EngDisplayList
+    pub tile_cache EngTileCache
+    pub batcher2d hgfx.GfxBatcher2D
+}
+
+fn eng_norm_cfg(in_cfg EngineConfig) EngineConfig {
+    $c := in_cfg
+    if c.viewport_w < 64 { c.viewport_w = 1280 }
+    if c.viewport_h < 64 { c.viewport_h = 800 }
+    c.dpr = hcore.aq_clamp_i(c.dpr, 1, 2)
+    c.zoom_pct = hcore.aq_clamp_i(c.zoom_pct, 50, 200)
+    if c.user_agent.len == 0 { c.user_agent = "Horizon/0.2" }
+    if c.max_dom_nodes <= 0 { c.max_dom_nodes = 20000 }
+    if c.max_consecutive_errors <= 0 { c.max_consecutive_errors = 8 }
+    if c.max_nav_redirects <= 0 { c.max_nav_redirects = 6 }
+    c.max_nav_redirects = hcore.aq_clamp_i(c.max_nav_redirects, 1, 12)
+    if c.max_css_rules <= 0 { c.max_css_rules = 16384 }
+    if c.max_tree_depth <= 0 { c.max_tree_depth = 256 }
+    c.max_tree_depth = hcore.aq_clamp_i(c.max_tree_depth, 16, 256)
+    if c.max_img_cache_bytes <= 0 { c.max_img_cache_bytes = 33554432 }
+    if c.max_display_items <= 0 { c.max_display_items = 65536 }
+    if c.layout_budget_ms <= 0 { c.layout_budget_ms = 250 }
+    << c
+}
+
+pub fn webview_new(in_cfg EngineConfig) WebView {
+    cfg := eng_norm_cfg(in_cfg)
+    cfg_dark := cfg.dark_mode
+    cfg_max_display_items := cfg.max_display_items
+    blank := ""
+    $vm := hjs.js_vm_new_ex_quota("about:blank", &blank, cfg_dark, cfg.is_private, cfg.max_dom_nodes, cfg.max_tree_depth)
+    vm.block_private_net = cfg.block_private_net
+    vm.allow_file_urls = cfg.allow_file_urls
+    $css_c := hstyle.br_css_cache_new()
+    css_c.max_rules = cfg.max_css_rules
+    << WebView{
+        cfg: cfg,
+        url: "about:blank",
+        base_href: "about:blank",
+        title: "",
+        status_code: 200,
+        remote_ip: "about",
+        tls_verified: false,
+        raw_html: "",
+        dom_html: "",
+        dom_html_dirty: false,
+        js_vm: vm,
+        scroll_x: 0,
+        scroll_y: 0,
+        content_h: 0,
+        lines: []hstyle.AqDomLine{},
+        boxes: []hstyle.AqDomBox{},
+        imgs: []hstyle.AqDomImg{},
+        bars: []hstyle.AqDomBar{},
+        anchor_ids: []string{},
+        anchor_ys: []int{},
+        keyframes: []hstyle.BrKeyframeRule{},
+        motions: []hstyle.BrMotionNode{},
+        motion_frames: []hstyle.BrAnimFrameState{},
+        node_snaps: []hstyle.BrNodeStyleSnap{},
+        layout_gen: 0,
+        css_cache: css_c,
+        img_cache: []himg.AqImgCacheEntry{},
+        cookies: []hcore.AqHttpCookie{},
+        net_log: []hcore.AqNetLogEntry{},
+        routes: []EngineRouteRule{},
+        http_cache: hnet.br_http_cache_new(64, 8388608),
+        net_rules: []EngineNetPolicyRule{},
+        user_scripts: []EngineUserScript{},
+        user_styles: []EngineUserStyle{},
+        extensions: []EngineExtensionInfo{},
+        host_inbox: []EngineHostMessage{},
+        host_log_cursor: 0,
+        health_st: engine_health_new(),
+        touch_st: engine_touch_state_new(),
+        focused_nid: -1,
+        hist: []string{},
+        hist_scrolls: []int{},
+        hist_pos: -1,
+        layout_dirty: true,
+        page_dark: cfg_dark,
+        page_bg_rgb: -1,
+        last_err: "",
+        webfonts: eng_webfonts_new(),
+        active_nid: -1,
+        meta_refresh_url: "",
+        anim_ms: 0,
+        preloaded_assets: 0,
+        dirty_tiles_painted: 0,
+        batch2d_draws: 0,
+        canvas_gen: 0,
+        display_list: eng_display_list_empty(),
+        tile_cache: eng_tile_cache_new(),
+        batcher2d: hgfx.gfx_batcher2d_new(cfg_max_display_items)
+    }
+}
+
+pub fn (v $&WebView) close() {
+    hjs.js_vm_release($&v.js_vm)
+    v.img_cache = []himg.AqImgCacheEntry{}
+    v.css_cache = hstyle.br_css_cache_new()
+    v.cookies = []hcore.AqHttpCookie{}
+    v.net_log = []hcore.AqNetLogEntry{}
+    v.routes = []EngineRouteRule{}
+    hnet.br_http_cache_clear($&v.http_cache)
+    v.net_rules = []EngineNetPolicyRule{}
+    v.user_scripts = []EngineUserScript{}
+    v.user_styles = []EngineUserStyle{}
+    v.extensions = []EngineExtensionInfo{}
+    v.host_inbox = []EngineHostMessage{}
+    v.host_log_cursor = 0
+    v.health_st = engine_health_new()
+    v.touch_st = engine_touch_state_new()
+    v.focused_nid = -1
+    v.active_nid = -1
+    v.meta_refresh_url = ""
+    v.anim_ms = 0
+    v.webfonts = eng_webfonts_new()
+    v.webfonts.reset_pending = true
+    v.hist = []string{}
+    v.hist_scrolls = []int{}
+    v.hist_pos = -1
+    v.lines = []hstyle.AqDomLine{}
+    v.boxes = []hstyle.AqDomBox{}
+    v.imgs = []hstyle.AqDomImg{}
+    v.bars = []hstyle.AqDomBar{}
+    v.anchor_ids = []string{}
+    v.anchor_ys = []int{}
+    v.keyframes = []hstyle.BrKeyframeRule{}
+    v.motions = []hstyle.BrMotionNode{}
+    v.motion_frames = []hstyle.BrAnimFrameState{}
+    v.node_snaps = []hstyle.BrNodeStyleSnap{}
+}
+
+pub fn (v $&WebView) sync_webfonts(fstack $&font.FontStack) bool {
+    << eng_webfonts_sync($&v.webfonts, fstack, &v.img_cache)
+}
+
+fn eng_sync_mod_routes(v $&WebView) {
+    v.js_vm.mod_route_urls = []string{}
+    v.js_vm.mod_route_bodies = []string{}
+    for ri in 0:v.routes.len {
+        v.js_vm.mod_route_urls.push(v.routes[ri].prefix + "")
+        v.js_vm.mod_route_bodies.push(v.routes[ri].body + "")
+    }
+}
+
+pub fn (v $&WebView) register_route(prefix string, mime string, body string) {
+    if prefix.len == 0 { << }
+    for i in 0:v.routes.len {
+        if v.routes[i].prefix == prefix {
+            v.routes[i].mime = mime + ""
+            v.routes[i].body = body + ""
+            himg.br_cache_store_raw($&v.img_cache, "raw:" + prefix, body + "")
+            eng_sync_mod_routes(v)
+            <<
+        }
+    }
+    v.routes.push(EngineRouteRule{prefix: prefix + "", mime: mime + "", body: body + "", owner: ""})
+    himg.br_cache_store_raw($&v.img_cache, "raw:" + prefix, body + "")
+    eng_sync_mod_routes(v)
+}
+
+pub fn (v $&WebView) register_route_with_cache(prefix string, mime string, body string) {
+    v.register_route(prefix, mime, body)
+}
+
+pub fn (v $&WebView) clear_routes() {
+    v.routes = []EngineRouteRule{}
+    eng_sync_mod_routes(v)
+}
+
+pub fn (v $&WebView) register_route_file(url_prefix string, local_path string) bool {
+    if url_prefix.len == 0 || local_path.len == 0 { << false }
+    if hcore.br_index_of(&local_path, "..", 0) >= 0 { << false }
+    body := hplat.try_read(local_path + "", "__MISSING__")
+    if body == "__MISSING__" { << false }
+    mime := eng_mime_for_path(&local_path)
+    v.register_route(url_prefix + "", mime, body)
+    << true
+}
+
+pub fn (v $&WebView) set_cookie(
+    domain string,
+    path string,
+    name string,
+    val string,
+    secure bool,
+    http_only bool
+) {
+    if domain.len == 0 || name.len == 0 { << }
+    $pth := path + ""
+    if pth.len == 0 { pth = "/" }
+    dom_l := hcore.br_to_lower_ascii(&domain)
+    for i in 0:v.cookies.len {
+        c := $&v.cookies[i]
+        if c.domain == dom_l && c.path == pth && c.name == name {
+            c.val = val + ""
+            c.secure = secure
+            c.http_only = http_only
+            <<
+        }
+    }
+    if v.cookies.len < 256 {
+        v.cookies.push(hcore.AqHttpCookie{
+            domain: dom_l,
+            path: pth,
+            name: name + "",
+            val: val + "",
+            secure: secure,
+            http_only: http_only,
+            host_only: true,
+            expires_ms: i64(0),
+            same_site: 0
+        })
+    }
+}
+
+pub fn (v &WebView) cookie_count() int {
+    << v.cookies.len
+}
+
+pub fn (v $&WebView) clear_cookies() {
+    v.cookies = []hcore.AqHttpCookie{}
+}
+
+pub fn (v $&WebView) add_net_policy(pattern string, action int, hdr_name string, hdr_val string) {
+    if pattern.len == 0 { << }
+    v.net_rules.push(EngineNetPolicyRule{
+        pattern: pattern + "",
+        action: action,
+        hdr_name: hdr_name + "",
+        hdr_val: hdr_val + "",
+        owner: ""
+    })
+}
+
+pub fn (v $&WebView) clear_net_policies() {
+    v.net_rules = []EngineNetPolicyRule{}
+}
+
+pub fn (v $&WebView) add_user_script(pattern string, code string, run_at int) {
+    if pattern.len == 0 || code.len == 0 { << }
+    v.user_scripts.push(EngineUserScript{
+        pattern: pattern + "",
+        code: code + "",
+        run_at: run_at,
+        owner: ""
+    })
+}
+
+pub fn (v $&WebView) clear_user_scripts() {
+    v.user_scripts = []EngineUserScript{}
+}
+
+pub fn (v $&WebView) add_user_style(pattern string, css string) {
+    if pattern.len == 0 || css.len == 0 { << }
+    v.user_styles.push(EngineUserStyle{
+        pattern: pattern + "",
+        css: css + "",
+        owner: ""
+    })
+}
+
+pub fn (v $&WebView) clear_user_styles() {
+    v.user_styles = []EngineUserStyle{}
+}
+
+pub fn (v $&WebView) drain_host_messages() []EngineHostMessage {
+    $out := []EngineHostMessage{}
+    for i in 0:v.host_inbox.len {
+        m := &v.host_inbox[i]
+        out.push(EngineHostMessage{
+            channel: m.channel + "",
+            payload: m.payload + "",
+            origin: m.origin + ""
+        })
+    }
+    v.host_inbox = []EngineHostMessage{}
+    << out
+}
+
+pub fn (v $&WebView) emit_host_event(event_name string, payload_json string) {
+    if !v.cfg.enable_host_bridge || !v.cfg.enable_js { << }
+    if v.health_st.status == ENG_HEALTH_TRIPPED { << }
+    ev_q := eng_js_quote(&event_name)
+    pl_q := eng_js_quote(&payload_json)
+    js_code := "try { window.dispatchEvent(new CustomEvent(\"" + ev_q + "\", { detail: \"" + pl_q + "\" })); } catch (e) {}"
+    _ := v.eval_js_val(&js_code)
+}
+
+pub fn (v &WebView) health() EngineHealthState {
+    << EngineHealthState{
+        status: v.health_st.status,
+        consecutive_errors: v.health_st.consecutive_errors,
+        total_errors: v.health_st.total_errors,
+        trip_count: v.health_st.trip_count,
+        last_trip_reason: v.health_st.last_trip_reason + "",
+        soft_errors: v.health_st.soft_errors,
+        soft_truncated: v.health_st.soft_truncated
+    }
+}
+
+pub fn (v $&WebView) recover() bool {
+    eng_health_recover($&v.health_st)
+    v.last_err = ""
+    v.js_vm.last_err = ""
+    << true
+}
+
+fn eng_inject_host_bridge(v $&WebView) {
+    if !v.cfg.enable_js || !v.cfg.enable_host_bridge { << }
+    shim := "var horizon = { postMessage: function(ch, data) { __horizon_host_post(ch, data); }, applyBatch: function(ops) { return __horizon_apply_batch(ops); }, batchMutations: function(fn) { return document.batchMutations(fn); } }; window.horizon = horizon;"
+    _ := hjs.js_eval_script($&v.js_vm, &shim)
+}
+
+fn eng_collect_host_messages(v $&WebView) {
+    if !v.cfg.enable_host_bridge {
+        v.js_vm.host_msg_channels = []string{}
+        v.js_vm.host_msg_payloads = []string{}
+        v.host_log_cursor = v.js_vm.console_logs.len
+        <<
+    }
+    qn := hcore.aq_min_i(v.js_vm.host_msg_channels.len, v.js_vm.host_msg_payloads.len)
+    if qn > 0 {
+        for qi in 0:qn {
+            if v.host_inbox.len < 256 {
+                v.host_inbox.push(EngineHostMessage{
+                    channel: v.js_vm.host_msg_channels[qi] + "",
+                    payload: v.js_vm.host_msg_payloads[qi] + "",
+                    origin: v.url + ""
+                })
+            }
+        }
+        v.js_vm.host_msg_channels = []string{}
+        v.js_vm.host_msg_payloads = []string{}
+    }
+    pfx := "__HORIZON_HOST__:"
+    while v.host_log_cursor < v.js_vm.console_logs.len {
+        line := v.js_vm.console_logs[v.host_log_cursor]
+        v.host_log_cursor += 1
+        if hcore.aq_starts_with(&line, pfx) {
+            rest := line[pfx.len : line.len]
+            c1 := hcore.br_index_of(&rest, ":", 0)
+            if c1 > 0 {
+                len_s := rest[0:c1]
+                ch_len := hcore.aq_parse_int(&len_s)
+                ch_start := c1 + 1
+                ch_end := ch_start + ch_len
+                if ch_len >= 0 && ch_end + 1 <= rest.len {
+                    ch := rest[ch_start:ch_end]
+                    payload := rest[ch_end + 1 : rest.len]
+                    if v.host_inbox.len < 256 {
+                        v.host_inbox.push(EngineHostMessage{
+                            channel: ch,
+                            payload: payload,
+                            origin: v.url + ""
+                        })
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn eng_apply_user_styles(v $&WebView, base_url &string) {
+    $parent := v.js_vm.dom.head_id
+    if parent < 0 { parent = v.js_vm.dom.body_id }
+    if parent < 0 { parent = v.js_vm.dom.html_id }
+    if parent < 0 { << }
+    for si in 0:v.user_styles.len {
+        us := &v.user_styles[si]
+        if eng_url_matches_pattern(&us.pattern, base_url) && us.css.len > 0 {
+            st_id := hdom.js_dom_create_elem($&v.js_vm.dom, "style")
+            tx_id := hdom.js_dom_create_text($&v.js_vm.dom, us.css + "")
+            _ := hdom.js_dom_append_child($&v.js_vm.dom, st_id, tx_id)
+            _ := hdom.js_dom_append_child($&v.js_vm.dom, parent, st_id)
+            v.js_vm.dom.dirty = true
+        }
+    }
+}
+
+fn eng_run_matched_user_scripts(v $&WebView, base_url &string, phase int) {
+    for ui in 0:v.user_scripts.len {
+        sc := &v.user_scripts[ui]
+        if sc.run_at == phase && eng_url_matches_pattern(&sc.pattern, base_url) && sc.code.len > 0 {
+            _ := hjs.js_eval_script($&v.js_vm, &sc.code)
+        }
+    }
+}
+
+pub fn eng_match_route(routes &[]EngineRouteRule, clean_u &string) int {
+    $best_i := -1
+    $best_len := -1
+    for i in 0:routes.len {
+        pfx := &routes[i].prefix
+        if hcore.aq_starts_with(clean_u, *pfx + "") && pfx.len > best_len {
+            best_len = pfx.len
+            best_i = i
+        }
+    }
+    << best_i
+}
+
+fn eng_sync_title(v $&WebView) {
+    if v.js_vm.dom.head_id >= 0 {
+        for ni in 0:v.js_vm.dom.nodes.len {
+            if v.js_vm.dom.nodes[ni].tag == "title" {
+                t := strings.trim_space(&hdom.js_dom_get_text(&v.js_vm.dom, ni))
+                if t.len > 0 {
+                    v.title = t
+                    <<
+                }
+            }
+        }
+    }
+    if v.title.len == 0 {
+        v.title = v.url + ""
+    }
+}
+
+fn eng_push_history(v $&WebView, u string) {
+    if v.hist_pos >= 0 && v.hist_pos < v.hist.len && v.hist[v.hist_pos] == u {
+        <<
+    }
+    if v.hist_pos >= 0 && v.hist_pos + 1 < v.hist.len {
+        $nh := []string{}
+        $ns := []int{}
+        for i in 0:(v.hist_pos + 1) {
+            nh.push(v.hist[i] + "")
+            ns.push(v.hist_scrolls[i])
+        }
+        v.hist = nh
+        v.hist_scrolls = ns
+    }
+    v.hist.push(u + "")
+    v.hist_scrolls.push(0)
+    v.hist_pos = v.hist.len - 1
+}
+
+fn eng_run_scripts(v $&WebView, base_url &string) {
+    $sc_nids := []int{}
+    $sc_srcs := []string{}
+    $sc_bodies := []string{}
+    $sc_typs := []string{}
+    $sc_defers := []bool{}
+    for i in 0:v.js_vm.dom.scripts.len {
+        sc_nids.push(v.js_vm.dom.scripts[i].nid)
+        sc_srcs.push(v.js_vm.dom.scripts[i].src + "")
+        sc_bodies.push(v.js_vm.dom.scripts[i].body + "")
+        sc_typs.push(v.js_vm.dom.scripts[i].typ + "")
+        sc_defers.push(v.js_vm.dom.scripts[i].is_defer)
+    }
+    v.js_vm.dom.scripts = []hdom.JsScriptItem{}
+    v.js_vm.in_initial_load = true
+    v.js_vm.ready_state = 0
+    eng_sync_mod_routes(v)
+    eng_inject_host_bridge(v)
+    eng_run_matched_user_scripts(v, base_url, ENG_RUN_DOC_START)
+    for pass in 0:2 {
+        want_defer := pass == 1
+        for i in 0:sc_srcs.len {
+            if sc_defers[i] != want_defer { -> }
+            if i < sc_nids.len && hdom.js_dom_has_attr(&v.js_vm.dom, sc_nids[i], "nomodule") { -> }
+            tp := &sc_typs[i]
+            if tp.len > 0 && *tp != "text/javascript" && *tp != "application/javascript" && *tp != "module" { -> }
+            v.js_vm.cur_script_nid = sc_nids[i]
+            $code := ""
+            $src_eff := *base_url + ""
+            s_src := &sc_srcs[i]
+            if s_src.len > 0 {
+                if !hcore.js_should_fetch_script(s_src, base_url) {
+                    v.js_vm.cur_script_nid = -1
+                    ->
+                }
+                $res_u := hcore.br_resolve_url(base_url, s_src)
+                if res_u.len == 0 && eng_match_route(&v.routes, s_src) >= 0 {
+                    res_u = *s_src + ""
+                }
+                src_eff = res_u + ""
+                res_low := hcore.br_to_lower_ascii(&res_u)
+                if hcore.aq_starts_with(&res_low, "data:") {
+                    if hjs.js_vm_csp_allows_url(&v.js_vm, "script-src", &res_u) {
+                        code = hnet.br_decode_data_uri_asset(&res_u)
+                    }
+                } else {
+                    ri := eng_match_route(&v.routes, &res_u)
+                    if ri >= 0 {
+                        if hjs.js_vm_csp_allows_url(&v.js_vm, "script-src", &res_u) {
+                            code = v.routes[ri].body + ""
+                        }
+                    } else {
+                        $sc_hdrs := ""
+                        if !hjs.js_vm_csp_allows_url(&v.js_vm, "script-src", &res_u) || !eng_eval_net_policy(&v.net_rules, &res_u, $&sc_hdrs) {
+                            if !v.cfg.is_private {
+                                hnet.br_push_net_log($&v.net_log, hcore.AqNetLogEntry{
+                                    method: "GET", url: hnet.br_strip_url_userinfo(&res_u),
+                                    status: 403, remote_ip: "policy-blocked", bytes: 0,
+                                    hops: 0, set_ck_cnt: 0, has_auth: false, tls_verified: false
+                                })
+                            }
+                        } else if !hcore.br_is_allowed_target_url_sandbox(base_url, &res_u, v.cfg.block_private_net, v.cfg.allow_file_urls) {
+                            if !v.cfg.is_private {
+                                hnet.br_push_net_log($&v.net_log, hcore.AqNetLogEntry{
+                                    method: "GET", url: hnet.br_strip_url_userinfo(&res_u),
+                                    status: 403, remote_ip: "sandbox-blocked", bytes: 0,
+                                    hops: 0, set_ck_cnt: 0, has_auth: false, tls_verified: false
+                                })
+                            }
+                        } else if v.cfg.enable_net {
+                            sc_ck := "raw:" + res_u
+                            sc_hit := himg.br_cache_find(&v.img_cache, &sc_ck)
+                            if sc_hit >= 0 && v.img_cache[sc_hit].raw_body.len > 0 {
+                                code = v.img_cache[sc_hit].raw_body + ""
+                            } else {
+                                $sc_st := 0
+                                $sc_err := ""
+                                code = hnet.br_fetch_binary_asset_for(base_url, &res_u, $&sc_st, $&sc_err)
+                                if sc_st >= 200 && sc_st < 400 && code.len > 0 {
+                                    himg.br_cache_store_raw($&v.img_cache, sc_ck, code + "")
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                if hjs.js_vm_csp_allows_inline(&v.js_vm, "script-src") {
+                    code = sc_bodies[i] + ""
+                }
+            }
+            if code.len > 0 {
+                if *tp == "module" {
+                    _ := hjs.js_eval_module_ast($&v.js_vm, hjs.js_parse(&code), src_eff)
+                } else {
+                    _ := hjs.js_eval_script($&v.js_vm, &code)
+                }
+            }
+            v.js_vm.cur_script_nid = -1
+        }
+    }
+    eng_run_matched_user_scripts(v, base_url, ENG_RUN_DOC_END)
+    hjs.js_fire_dom_ready($&v.js_vm)
+    hjs.js_tick_raf($&v.js_vm, 2)
+    v.js_vm.ready_state = 2
+    v.js_vm.in_initial_load = false
+    eng_collect_host_messages(v)
+    if !v.cfg.is_private {
+        hjs.br_sync_vm_cookies_out($&v.js_vm, base_url, $&v.cookies)
+        hjs.br_sync_vm_net_logs_out($&v.js_vm, $&v.net_log)
+    }
+    hjs.br_sync_vm_imgs_out($&v.js_vm, $&v.img_cache)
+    if eng_sync_vm_canvases_changed($&v.js_vm, $&v.img_cache) { v.canvas_gen += 1 }
+    _ := eng_sync_vm_media($&v.js_vm, $&v.img_cache, false, !v.cfg.enable_net, v.anim_ms, &v.net_rules, &v.routes)
+}
+
+fn eng_preload_csp_dir(kind int) string {
+    if kind == hnet.BR_PRELOAD_STYLE { << "style-src" }
+    if kind == hnet.BR_PRELOAD_SCRIPT { << "script-src" }
+    if kind == hnet.BR_PRELOAD_FONT { << "font-src" }
+    << "img-src"
+}
+
+pub fn eng_preload_scan_html(v $&WebView, base_url &string, html &string) int {
+    items := hnet.br_scan_preload_items_ex(html, base_url, v.page_dark, v.cfg.enable_js, 32)
+    if items.len == 0 { << 0 }
+    $preloaded := 0
+    $fetch_urls := []string{}
+    for i in 0:items.len {
+        u := items[i].url + ""
+        if u.len == 0 { -> }
+        ck := "raw:" + u
+        if himg.br_cache_find(&v.img_cache, &ck) >= 0 { -> }
+        csp_dir := eng_preload_csp_dir(items[i].kind)
+        if !hjs.js_vm_csp_allows_url(&v.js_vm, csp_dir, &u) { -> }
+        ri := eng_match_route(&v.routes, &u)
+        if ri >= 0 {
+            himg.br_cache_store_raw($&v.img_cache, ck, v.routes[ri].body + "")
+            preloaded += 1
+            ->
+        }
+        $pol_h := ""
+        if !eng_eval_net_policy(&v.net_rules, &u, $&pol_h) { -> }
+        if !hcore.br_is_allowed_target_url_sandbox(base_url, &u, v.cfg.block_private_net, v.cfg.allow_file_urls) { -> }
+        if v.cfg.enable_net {
+            fetch_urls.push(u)
+        }
+    }
+    if fetch_urls.len > 0 && v.cfg.enable_net {
+        $out_u := []string{}
+        $out_b := []string{}
+        _ := hnet.br_fetch_batch_parallel_sandbox(
+            base_url, &fetch_urls, 4,
+            v.cfg.block_private_net, v.cfg.allow_file_urls,
+            $&out_u, $&out_b
+        )
+        for fi in 0:hcore.aq_min_i(out_u.len, out_b.len) {
+            if out_b[fi].len > 0 {
+                himg.br_cache_store_raw($&v.img_cache, "raw:" + out_u[fi], out_b[fi] + "")
+                preloaded += 1
+            }
+        }
+    }
+    << preloaded
+}
+
+fn eng_sync_subresources(v $&WebView, base_url &string) {
+    vw := hcore.aq_max_i(64, v.cfg.viewport_w)
+    vh := hcore.aq_max_i(64, v.cfg.viewport_h)
+    eng_sync_doc_stylesheets(
+        $&v.js_vm, base_url, &v.raw_html, v.page_dark, vw, vh,
+        !v.cfg.enable_net, v.cfg.is_private, v.cfg.enable_net,
+        $&v.img_cache, $&v.net_log, &v.net_rules, &v.routes
+    )
+    for ni in 0:v.js_vm.dom.nodes.len {
+        tag_l := hcore.br_to_lower_ascii(&v.js_vm.dom.nodes[ni].tag)
+        if tag_l == "img" {
+            src := strings.trim_space(&hdom.js_dom_get_attr(&v.js_vm.dom, ni, "src"))
+            if src.len == 0 { -> }
+            $res_u := hcore.br_resolve_url(base_url, &src)
+            if res_u.len == 0 && eng_match_route(&v.routes, &src) >= 0 {
+                res_u = src + ""
+            }
+            if res_u.len == 0 { -> }
+            ri := eng_match_route(&v.routes, &res_u)
+            if ri >= 0 {
+                himg.br_cache_store_raw($&v.img_cache, "raw:" + res_u, v.routes[ri].body + "")
+            } else if !hcore.br_is_allowed_target_url_sandbox(base_url, &res_u, v.cfg.block_private_net, v.cfg.allow_file_urls) {
+                himg.br_cache_store_raw($&v.img_cache, "raw:" + res_u, "")
+                if !v.cfg.is_private {
+                    hnet.br_push_net_log($&v.net_log, hcore.AqNetLogEntry{
+                        method: "GET", url: hnet.br_strip_url_userinfo(&res_u),
+                        status: 403, remote_ip: "sandbox-blocked", bytes: 0,
+                        hops: 0, set_ck_cnt: 0, has_auth: false, tls_verified: false
+                    })
+                }
+            } else if hcore.br_is_remote_url(&res_u) {
+                $im_hdrs := ""
+                if !hjs.js_vm_csp_allows_url(&v.js_vm, "img-src", &res_u) || !eng_eval_net_policy(&v.net_rules, &res_u, $&im_hdrs) {
+                    himg.br_cache_store_raw($&v.img_cache, "raw:" + res_u, "")
+                    if !v.cfg.is_private {
+                        hnet.br_push_net_log($&v.net_log, hcore.AqNetLogEntry{
+                            method: "GET", url: hnet.br_strip_url_userinfo(&res_u),
+                            status: 403, remote_ip: "policy-blocked", bytes: 0,
+                            hops: 0, set_ck_cnt: 0, has_auth: false, tls_verified: false
+                        })
+                    }
+                } else if !v.cfg.enable_net {
+                    himg.br_cache_store_raw($&v.img_cache, "raw:" + res_u, "")
+                }
+            }
+        }
+    }
+    himg.br_cache_evict_to_max_bytes($&v.img_cache, v.cfg.max_img_cache_bytes)
+}
+
+fn eng_load_html_internal_meta(v $&WebView, base_url string, html &string, push_hist bool, ct_hdr &string, csp_hdr &string) {
+    if v.hist_pos >= 0 && v.hist_pos < v.hist_scrolls.len {
+        v.hist_scrolls[v.hist_pos] = v.scroll_y
+    }
+    hjs.js_vm_release($&v.js_vm)
+    cs := hcore.br_sniff_html_charset(ct_hdr, html)
+    $decoded_h := *html + ""
+    has_bom := html.len >= 3 && ((*html)[0] & 255) == 0xEF && ((*html)[1] & 255) == 0xBB && ((*html)[2] & 255) == 0xBF
+    if cs != "utf-8" || has_bom {
+        decoded_h = hcore.br_decode_bytes_to_utf8(html, &cs, true)
+    }
+    v.url = base_url + ""
+    v.base_href = base_url + ""
+    v.raw_html = decoded_h + ""
+    v.scroll_x = 0
+    v.scroll_y = 0
+    v.last_err = ""
+    v.host_log_cursor = 0
+    v.touch_st = engine_touch_state_new()
+    v.focused_nid = -1
+    v.active_nid = -1
+    v.anim_ms = 0
+    v.page_dark = v.cfg.dark_mode
+    v.css_cache.max_rules = v.cfg.max_css_rules
+    v.css_cache.soft_truncated = false
+    v.preloaded_assets = 0
+    v.js_vm = hjs.js_vm_new_ex_quota(base_url + "", &decoded_h, v.page_dark, v.cfg.is_private, v.cfg.max_dom_nodes, v.cfg.max_tree_depth)
+    v.js_vm.block_private_net = v.cfg.block_private_net
+    v.js_vm.allow_file_urls = v.cfg.allow_file_urls
+    vid := eng_alloc_unique_vm_id(&base_url, decoded_h.len, &v.img_cache, v.net_log.len)
+    v.js_vm.vm_id = vid
+    v.js_vm.dom.vm_id = vid
+    v.js_vm.doc_charset = hcore.br_charset_display_name(&cs)
+    hjs.js_vm_set_user_agent($&v.js_vm, &v.cfg.user_agent)
+    if csp_hdr.len > 0 {
+        hjs.js_vm_add_csp($&v.js_vm, csp_hdr)
+    }
+    eng_vm_inject_cookies($&v.js_vm, &base_url, &v.cookies)
+    hjs.js_set_viewport_size($&v.js_vm, hcore.aq_max_i(64, v.cfg.viewport_w), hcore.aq_max_i(64, v.cfg.viewport_h))
+    hjs.js_set_dpr($&v.js_vm, f64(v.cfg.dpr))
+    v.preloaded_assets = eng_preload_scan_html(v, &base_url, &decoded_h)
+    eng_sync_subresources(v, &base_url)
+    eng_apply_user_styles(v, &base_url)
+    if v.cfg.enable_js && v.health_st.status != ENG_HEALTH_TRIPPED {
+        eng_run_scripts(v, &base_url)
+    } else {
+        if eng_sync_vm_canvases_changed($&v.js_vm, $&v.img_cache) { v.canvas_gen += 1 }
+        _ := eng_sync_vm_media($&v.js_vm, $&v.img_cache, false, !v.cfg.enable_net, v.anim_ms, &v.net_rules, &v.routes)
+    }
+    himg.br_cache_evict_to_max_bytes($&v.img_cache, v.cfg.max_img_cache_bytes)
+    v.meta_refresh_url = eng_extract_meta_refresh(&decoded_h, &base_url)
+    if v.js_vm.dom.dirty || v.js_vm.scripts_ran > 0 {
+        v.dom_html_dirty = true
+        v.dom_html = ""
+    } else {
+        v.dom_html_dirty = false
+        v.dom_html = decoded_h + ""
+    }
+    if v.js_vm.dom.soft_error_count > 0 || v.js_vm.dom.soft_truncated {
+        eng_health_record_soft_error($&v.health_st, v.js_vm.dom.soft_error_count, v.js_vm.dom.soft_truncated)
+    }
+    v.last_err = v.js_vm.last_err + ""
+    if v.js_vm.dom.nodes.len > v.cfg.max_dom_nodes + 64 {
+        v.last_err = "dom_node_budget_exceeded"
+        _ := eng_health_record_error($&v.health_st, &v.last_err, v.cfg.max_consecutive_errors)
+    } else if v.last_err.len > 0 {
+        _ := eng_health_record_error($&v.health_st, &v.last_err, v.cfg.max_consecutive_errors)
+    } else {
+        eng_health_record_ok($&v.health_st)
+    }
+    v.title = ""
+    eng_sync_title(v)
+    if push_hist {
+        eng_push_history(v, base_url)
+    }
+    v.layout_dirty = true
+}
+
+fn eng_load_html_internal(v $&WebView, base_url string, html &string, push_hist bool) {
+    eng_load_html_internal_meta(v, base_url, html, push_hist, &"", &"")
+}
+
+pub fn (v $&WebView) load_html(base_url string, html &string) {
+    u := hcore.aq_sel_s(base_url.len > 0, base_url + "", "about:blank")
+    v.status_code = 200
+    v.remote_ip = "inline"
+    v.tls_verified = false
+    eng_load_html_internal(v, u, html, true)
+}
+
+fn eng_wrap_plain_html(title &string, body &string) string {
+    t_esc := hcore.br_html_escape(title)
+    b_esc := hcore.br_html_escape(body)
+    << "<!doctype html><html><head><title>" + t_esc + "</title><style>body{margin:16px;font-family:monospace;white-space:pre-wrap;}</style></head><body><pre>" + b_esc + "</pre></body></html>"
+}
+
+fn eng_navigate_internal(v $&WebView, raw_url string, push_hist bool, check_from_script bool) bool {
+    if raw_url.len == 0 {
+        v.last_err = "empty url"
+        << false
+    }
+    if check_from_script && !hcore.br_is_allowed_target_url_sandbox(&v.url, &raw_url, v.cfg.block_private_net, v.cfg.allow_file_urls) {
+        v.status_code = 403
+        v.last_err = "blocked target url"
+        << false
+    }
+    $frag := ""
+    clean_u := hcore.br_split_frag(&raw_url, $&frag)
+    low_u := hcore.br_to_lower_ascii(&clean_u)
+
+    ri := eng_match_route(&v.routes, &clean_u)
+    if ri >= 0 {
+        r_mime := hcore.br_to_lower_ascii(&v.routes[ri].mime)
+        v.status_code = 200
+        v.remote_ip = "app-route"
+        v.tls_verified = false
+        if hcore.aq_starts_with(&r_mime, "text/plain") {
+            rbody := v.routes[ri].body + ""
+            wrapped := eng_wrap_plain_html(&clean_u, &rbody)
+            eng_load_html_internal(v, raw_url, &wrapped, push_hist)
+        } else {
+            rbody := v.routes[ri].body + ""
+            eng_load_html_internal(v, raw_url, &rbody, push_hist)
+        }
+        << true
+    }
+
+    if low_u == "about:blank" {
+        v.status_code = 200
+        v.remote_ip = "about"
+        v.tls_verified = false
+        blank_h := "<html><head><title>about:blank</title></head><body></body></html>"
+        eng_load_html_internal(v, "about:blank", &blank_h, push_hist)
+        << true
+    }
+
+    if hcore.aq_starts_with(&low_u, "data:") {
+        v.status_code = 200
+        v.remote_ip = "data-uri"
+        v.tls_verified = false
+        comma := hcore.br_index_of(&clean_u, ",", 5)
+        $mime := "text/plain"
+        if comma > 5 {
+            meta := low_u[5:comma]
+            semi := hcore.br_index_of(&meta, ";", 0)
+            $mraw := meta + ""
+            if semi >= 0 { mraw = meta[0:semi] }
+            mtrim := strings.trim_space(&mraw)
+            if mtrim.len > 0 { mime = mtrim }
+        }
+        decoded := hnet.br_decode_data_uri_asset(&clean_u)
+        if mime == "text/html" || mime == "application/xhtml+xml" || mime == "image/svg+xml" {
+            eng_load_html_internal(v, raw_url, &decoded, push_hist)
+        } else if hcore.aq_starts_with(&mime, "image/") {
+            u_esc := hcore.br_html_escape(&clean_u)
+            img_h := "<!doctype html><html><head><title>data:" + mime + "</title></head><body><img src=\"" + u_esc + "\"></body></html>"
+            eng_load_html_internal(v, raw_url, &img_h, push_hist)
+        } else {
+            wrapped := eng_wrap_plain_html(&("data:" + mime), &decoded)
+            eng_load_html_internal(v, raw_url, &wrapped, push_hist)
+        }
+        << true
+    }
+
+    if hcore.aq_starts_with(&low_u, "file://") {
+        if !v.cfg.allow_file_urls {
+            v.status_code = 403
+            v.remote_ip = "sandbox-blocked"
+            v.tls_verified = false
+            v.last_err = "file_urls_disabled"
+            << false
+        }
+        $fp := clean_u[7 : clean_u.len]
+        qm := hcore.br_index_of(&fp, "?", 0)
+        if qm >= 0 { fp = fp[0:qm] }
+        if !hcore.br_is_safe_file_url_path(&fp) {
+            v.status_code = 403
+            v.last_err = "unsafe file url path"
+            << false
+        }
+        body := hplat.try_read(fp + "", "__MISSING__")
+        if body == "__MISSING__" {
+            v.status_code = 404
+            v.last_err = "file not found"
+            << false
+        }
+        v.status_code = 200
+        v.remote_ip = "local-file"
+        v.tls_verified = false
+        if hwasm.wasm_is_binary(&body) {
+            whtml := hwasm.br_render_wasm_inspector_html(&clean_u, &body)
+            eng_load_html_internal(v, raw_url, &whtml, push_hist)
+        } else {
+            eng_load_html_internal(v, raw_url, &body, push_hist)
+        }
+        << true
+    }
+
+    hs := hcore.br_http_scheme()
+    hss := hcore.br_https_scheme()
+    if hcore.aq_starts_with(&low_u, hs + "") || hcore.aq_starts_with(&low_u, hss + "") {
+        $pre_pol_hdrs := ""
+        if !eng_eval_net_policy(&v.net_rules, &clean_u, $&pre_pol_hdrs) {
+            v.status_code = 403
+            v.remote_ip = "policy-blocked"
+            v.tls_verified = false
+            v.last_err = "blocked_by_policy"
+            << false
+        }
+        if !v.cfg.enable_net {
+            v.status_code = 0
+            v.last_err = "network disabled"
+            << false
+        }
+        $cur_u := clean_u + ""
+        $last_err := ""
+        $last_ip := "0.0.0.0"
+        $last_tv := false
+        init_auth := hnet.br_extract_url_basic_auth(&clean_u)
+        $init_host := ""
+        $init_tls := false
+        $init_port := 80
+        $hops_done := 0
+        $total_sc := 0
+        $used_auth := false
+        $max_hops := hcore.aq_clamp_i(v.cfg.max_nav_redirects, 1, 12)
+        if max_hops < 10 { max_hops = 10 }
+        for hop in 0:max_hops {
+            $policy_hdrs := ""
+            if !eng_eval_net_policy(&v.net_rules, &cur_u, $&policy_hdrs) {
+                v.status_code = 403
+                v.remote_ip = "policy-blocked"
+                v.tls_verified = false
+                v.last_err = "blocked_by_policy"
+                << false
+            }
+            $is_tls := false
+            $host := ""
+            $port := 80
+            $path_q := "/"
+            if !hcore.br_parse_net_url(&cur_u, $&is_tls, $&host, $&port, $&path_q) {
+                last_err = "invalid_url"
+                <-
+            }
+            host_low := hcore.br_to_lower_ascii(&host)
+            if v.cfg.block_private_net && (hcore.br_is_private_or_loopback_host(&host_low) || hnet.br_host_resolves_to_private(&host_low)) {
+                v.status_code = 403
+                v.remote_ip = "sandbox-blocked"
+                v.tls_verified = false
+                v.last_err = "private_network_blocked"
+                if !v.cfg.is_private {
+                    hnet.br_push_net_log($&v.net_log, hcore.AqNetLogEntry{
+                        method: "GET", url: hnet.br_strip_url_userinfo(&cur_u),
+                        status: 403, remote_ip: "sandbox-blocked", bytes: 0,
+                        hops: hops_done, set_ck_cnt: 0, has_auth: false, tls_verified: false
+                    })
+                }
+                << false
+            }
+            if hop == 0 {
+                init_host = host_low + ""
+                init_tls = is_tls
+                init_port = port
+            }
+            now_ms := int(time.now() / 1000000)
+            $cond_etag := ""
+            $cond_lm := ""
+            if v.cfg.enable_http_cache && !v.cfg.is_private {
+                $cache_hit := false
+                ce := hnet.br_http_cache_lookup($&v.http_cache, &cur_u, now_ms, $&cache_hit, $&cond_etag, $&cond_lm)
+                if cache_hit {
+                    v.status_code = ce.status
+                    v.remote_ip = "cache"
+                    v.tls_verified = is_tls
+                    final_c := hcore.aq_sel_s(frag.len > 0, cur_u + "#" + frag, cur_u + "")
+                    if hwasm.wasm_is_binary(&ce.body) {
+                        wh := hwasm.br_render_wasm_inspector_html(&cur_u, &ce.body)
+                        eng_load_html_internal(v, final_c, &wh, push_hist)
+                    } else {
+                        $has_cct := false
+                        cct := hnet.br_http_hdr_lookup(&ce.resp_hdrs, &"content-type", $&has_cct)
+                        $has_ccsp := false
+                        ccsp := hnet.br_http_hdr_lookup(&ce.resp_hdrs, &"content-security-policy", $&has_ccsp)
+                        eng_load_html_internal_meta(v, final_c, &ce.body, push_hist, &cct, &ccsp)
+                    }
+                    << true
+                }
+            }
+            $use_auth := ""
+            if init_auth.len > 0 && host_low == init_host && port == init_port && !(init_tls && !is_tls) {
+                use_auth = init_auth + ""
+                used_auth = true
+            }
+            $extra_req := policy_hdrs + ""
+            if v.cfg.user_agent.len > 0 && hcore.br_index_of_ci(&extra_req, "user-agent:", 0) < 0 {
+                san_ua := hcore.br_sanitize_hdr_part(&v.cfg.user_agent)
+                if san_ua.len > 0 {
+                    extra_req = "User-Agent: " + san_ua + "\r\n" + extra_req
+                }
+            }
+            if cond_etag.len > 0 {
+                extra_req = extra_req + "If-None-Match: " + cond_etag + "\r\n"
+            }
+            if cond_lm.len > 0 {
+                extra_req = extra_req + "If-Modified-Since: " + cond_lm + "\r\n"
+            }
+            $st := 0
+            $ip_s := "0.0.0.0"
+            $loc := ""
+            $err_s := ""
+            $tls_v := false
+            $resp_hdrs := ""
+            ck_hdr := hnet.br_cookie_header_for_req(&v.cookies, &host, &path_q, is_tls, false)
+            $set_cks := []string{}
+            empty_post := ""
+            $body := hnet.br_tcp_request_ex("GET", is_tls, &host, port, &path_q, &empty_post, &ck_hdr, &use_auth, &extra_req, $&set_cks, $&resp_hdrs, $&st, $&ip_s, $&loc, $&err_s, $&tls_v)
+            last_tv = tls_v
+            last_ip = ip_s + ""
+            hops_done += 1
+            total_sc += set_cks.len
+            if !v.cfg.is_private {
+                for sci in 0:set_cks.len {
+                    hnet.br_cookie_store_header_tls($&v.cookies, &host, &set_cks[sci], true, is_tls)
+                }
+            }
+            if st == 304 && v.cfg.enable_http_cache && !v.cfg.is_private && (cond_etag.len > 0 || cond_lm.len > 0) {
+                ce_r := hnet.br_http_cache_revalidate($&v.http_cache, &cur_u, &resp_hdrs, now_ms)
+                if ce_r.body.len > 0 {
+                    st = 200
+                    body = ce_r.body + ""
+                    ip_s = "cache-304"
+                }
+            }
+            if (st == 301 || st == 302 || st == 303 || st == 307 || st == 308) && loc.len > 0 {
+                next_u := hcore.br_resolve_url(&cur_u, &loc)
+                if next_u.len == 0 || !hcore.br_is_allowed_target_url_sandbox(&cur_u, &next_u, v.cfg.block_private_net, v.cfg.allow_file_urls) {
+                    if v.cfg.block_private_net || !v.cfg.allow_file_urls {
+                        v.status_code = 403
+                        v.remote_ip = "sandbox-blocked"
+                        v.tls_verified = false
+                        v.last_err = "blocked_redirect"
+                        << false
+                    }
+                    last_err = "blocked_redirect"
+                    <-
+                }
+                cur_u = next_u
+                ->
+            }
+            if st > 0 && (body.len > 0 || st == 204) {
+                if v.cfg.enable_http_cache && !v.cfg.is_private && st == 200 && ip_s != "cache-304" {
+                    hnet.br_http_cache_store($&v.http_cache, &cur_u, st, &resp_hdrs, &body, now_ms, v.cfg.is_private)
+                }
+                if !v.cfg.is_private {
+                    hnet.br_push_net_log($&v.net_log, hcore.AqNetLogEntry{
+                        method: "GET", url: hnet.br_strip_url_userinfo(&cur_u),
+                        status: st, remote_ip: ip_s + "", bytes: body.len,
+                        hops: hops_done, set_ck_cnt: total_sc,
+                        has_auth: used_auth, tls_verified: tls_v
+                    })
+                }
+                v.status_code = st
+                v.remote_ip = ip_s + ""
+                v.tls_verified = tls_v
+                final_u := hcore.aq_sel_s(frag.len > 0, cur_u + "#" + frag, cur_u + "")
+                if hwasm.wasm_is_binary(&body) {
+                    wh := hwasm.br_render_wasm_inspector_html(&cur_u, &body)
+                    eng_load_html_internal(v, final_u, &wh, push_hist)
+                } else {
+                    $has_ct := false
+                    ct_h := hnet.br_http_hdr_lookup(&resp_hdrs, &"content-type", $&has_ct)
+                    $has_csp := false
+                    csp_h := hnet.br_http_hdr_lookup(&resp_hdrs, &"content-security-policy", $&has_csp)
+                    eng_load_html_internal_meta(v, final_u, &body, push_hist, &ct_h, &csp_h)
+                }
+                << true
+            }
+            last_err = err_s
+            <-
+        }
+        v.status_code = 502
+        v.remote_ip = last_ip + ""
+        v.tls_verified = last_tv
+        v.last_err = hcore.aq_sel_s(last_err.len > 0, last_err + "", "fetch_failed")
+        << false
+    }
+
+    v.status_code = 400
+    v.last_err = "unsupported url scheme"
+    << false
+}
+
+pub fn (v $&WebView) navigate(raw_url string) bool {
+    << eng_navigate_internal(v, raw_url, true, false)
+}
+
+pub fn (v &WebView) can_go_back() bool {
+    << v.hist_pos > 0 && v.hist_pos < v.hist.len
+}
+
+pub fn (v &WebView) can_go_forward() bool {
+    << v.hist_pos >= 0 && v.hist_pos + 1 < v.hist.len
+}
+
+pub fn (v $&WebView) go_back() bool {
+    if !v.can_go_back() { << false }
+    target_idx := v.hist_pos - 1
+    u := v.hist[target_idx] + ""
+    sc := v.hist_scrolls[target_idx]
+    v.hist_pos = target_idx
+    if !eng_navigate_internal(v, u, false, false) { << false }
+    v.scroll_to(sc)
+    << true
+}
+
+pub fn (v $&WebView) go_forward() bool {
+    if !v.can_go_forward() { << false }
+    target_idx := v.hist_pos + 1
+    u := v.hist[target_idx] + ""
+    sc := v.hist_scrolls[target_idx]
+    v.hist_pos = target_idx
+    if !eng_navigate_internal(v, u, false, false) { << false }
+    v.scroll_to(sc)
+    << true
+}
+
+pub fn (v $&WebView) eval_js_val(code &string) hjs.JsVal {
+    if !v.cfg.enable_js {
+        << hjs.JsVal{kind: hjs.JS_UNDEF, b: false, n: 0.0, s: "", extra: "", id: 0, aux: 0}
+    }
+    if v.health_st.status == ENG_HEALTH_TRIPPED {
+        v.last_err = "circuit_breaker_tripped"
+        << hjs.JsVal{kind: hjs.JS_UNDEF, b: false, n: 0.0, s: "", extra: "", id: 0, aux: 0}
+    }
+    v.last_err = ""
+    res := hjs.js_eval_script($&v.js_vm, code)
+    eng_collect_host_messages(v)
+    if !v.cfg.is_private {
+        hjs.br_sync_vm_cookies_out($&v.js_vm, &v.url, $&v.cookies)
+        hjs.br_sync_vm_net_logs_out($&v.js_vm, $&v.net_log)
+    }
+    v.last_err = v.js_vm.last_err + ""
+    if v.last_err.len > 0 {
+        _ := eng_health_record_error($&v.health_st, &v.last_err, v.cfg.max_consecutive_errors)
+    } else if v.js_vm.dom.nodes.len > v.cfg.max_dom_nodes {
+        v.last_err = "dom_node_budget_exceeded"
+        _ := eng_health_record_error($&v.health_st, &v.last_err, v.cfg.max_consecutive_errors)
+    } else {
+        eng_health_record_ok($&v.health_st)
+    }
+    if v.js_vm.dom.dirty {
+        v.dom_html_dirty = true
+        v.js_vm.dom.dirty = false
+        v.layout_dirty = true
+        eng_sync_title(v)
+    }
+    if v.js_vm.has_pending_scroll {
+        psy := v.js_vm.pending_scroll_y
+        psx := v.js_vm.pending_scroll_x
+        v.js_vm.has_pending_scroll = false
+        v.scroll_to(psy)
+        hjs.js_set_scroll_pos($&v.js_vm, psx, v.scroll_y)
+    }
+    << res
+}
+
+pub fn (v $&WebView) eval_js(code &string) string {
+    rv := v.eval_js_val(code)
+    << hjs.js_to_str(&v.js_vm, &rv)
+}
+
+pub fn (v &WebView) current_url() string {
+    << v.url + ""
+}
+
+pub fn (v &WebView) page_title() string {
+    << v.title + ""
+}
+
+pub fn (v &WebView) html() string {
+    if v.dom_html_dirty && v.js_vm.dom.nodes.len > 0 {
+        << hdom.js_dom_serialize(&v.js_vm.dom)
+    }
+    if v.dom_html.len > 0 { << v.dom_html + "" }
+    << v.raw_html + ""
+}
+
+pub fn (v &WebView) text_content() string {
+    if v.js_vm.dom.nodes.len == 0 { << "" }
+    nid := hcore.aq_sel_i(v.js_vm.dom.body_id >= 0, v.js_vm.dom.body_id, 0)
+    << hdom.js_dom_get_text(&v.js_vm.dom, nid)
+}
+
+pub fn (v &WebView) diagnostics() EngineDiagSnapshot {
+    soft_errs := v.health_st.soft_errors + hcore.aq_sel_i(v.css_cache.soft_truncated, 1, 0)
+    soft_tr := v.health_st.soft_truncated || v.js_vm.dom.soft_truncated || v.css_cache.soft_truncated
+    disp_cnt := hcore.aq_sel_i(v.display_list.items.len > 0, v.display_list.items.len, v.boxes.len + v.bars.len + v.imgs.len + v.lines.len)
+    << EngineDiagSnapshot{
+        url: v.url + "",
+        title: v.title + "",
+        status_code: v.status_code,
+        remote_ip: v.remote_ip + "",
+        tls_verified: v.tls_verified,
+        dom_nodes: v.js_vm.dom.nodes.len,
+        scripts_ran: v.js_vm.scripts_ran,
+        boxes: v.boxes.len,
+        lines: v.lines.len,
+        imgs: v.imgs.len,
+        content_h: v.content_h,
+        last_err: v.last_err + "",
+        console_count: v.js_vm.console_logs.len,
+        media_count: v.js_vm.media_players.len,
+        webrtc_count: v.js_vm.rtc_peers.len,
+        img_cache_bytes: himg.br_cache_total_bytes(&v.img_cache),
+        soft_errors: soft_errs,
+        soft_truncated: soft_tr,
+        preloaded_assets: v.preloaded_assets,
+        bridge_batched_ops: v.js_vm.bridge_batched_ops,
+        display_items: disp_cnt,
+        dirty_tiles_painted: v.dirty_tiles_painted,
+        batch2d_draws: v.batch2d_draws
+    }
+}
+
+pub fn (v &WebView) diagnostics_json() string {
+    u_q := eng_json_escape(&v.url)
+    t_q := eng_json_escape(&v.title)
+    ip_q := eng_json_escape(&v.remote_ip)
+    err_q := eng_json_escape(&v.last_err)
+    h_name := engine_health_name(v.health_st.status)
+    tv_s := hcore.aq_sel_s(v.tls_verified, "true", "false")
+    ff_s := engine_form_factor_name(v.cfg.form_factor)
+    tc_s := hcore.aq_sel_s(v.cfg.touch_enabled, "true", "false")
+    soft_errs := v.health_st.soft_errors + hcore.aq_sel_i(v.css_cache.soft_truncated, 1, 0)
+    soft_tr := hcore.aq_sel_s(v.health_st.soft_truncated || v.js_vm.dom.soft_truncated || v.css_cache.soft_truncated, "true", "false")
+    disp_cnt := hcore.aq_sel_i(v.display_list.items.len > 0, v.display_list.items.len, v.boxes.len + v.bars.len + v.imgs.len + v.lines.len)
+    << "{\"url\":\"" + u_q + "\"," +
+        "\"title\":\"" + t_q + "\"," +
+        "\"status_code\":" + str(v.status_code) + "," +
+        "\"remote_ip\":\"" + ip_q + "\"," +
+        "\"tls_verified\":" + tv_s + "," +
+        "\"form_factor\":\"" + ff_s + "\"," +
+        "\"touch_enabled\":" + tc_s + "," +
+        "\"dom_nodes\":" + str(v.js_vm.dom.nodes.len) + "," +
+        "\"scripts_ran\":" + str(v.js_vm.scripts_ran) + "," +
+        "\"boxes\":" + str(v.boxes.len) + "," +
+        "\"lines\":" + str(v.lines.len) + "," +
+        "\"imgs\":" + str(v.imgs.len) + "," +
+        "\"content_h\":" + str(v.content_h) + "," +
+        "\"health\":\"" + h_name + "\"," +
+        "\"consecutive_errors\":" + str(v.health_st.consecutive_errors) + "," +
+        "\"total_errors\":" + str(v.health_st.total_errors) + "," +
+        "\"trip_count\":" + str(v.health_st.trip_count) + "," +
+        "\"soft_errors\":" + str(soft_errs) + "," +
+        "\"soft_truncated\":" + soft_tr + "," +
+        "\"preloaded_assets\":" + str(v.preloaded_assets) + "," +
+        "\"bridge_batched_ops\":" + str(v.js_vm.bridge_batched_ops) + "," +
+        "\"display_items\":" + str(disp_cnt) + "," +
+        "\"dirty_tiles_painted\":" + str(v.dirty_tiles_painted) + "," +
+        "\"batch2d_draws\":" + str(v.batch2d_draws) + "," +
+        "\"cache_hits\":" + str(v.http_cache.hits) + "," +
+        "\"cache_misses\":" + str(v.http_cache.misses) + "," +
+        "\"cache_revals\":" + str(v.http_cache.revals) + "," +
+        "\"cache_entries\":" + str(v.http_cache.entries.len) + "," +
+        "\"last_err\":\"" + err_q + "\"}"
+}
+
+pub fn (v $&WebView) resize(w int, h int, dpr int) {
+    nw := hcore.aq_max_i(64, w)
+    nh := hcore.aq_max_i(64, h)
+    ndpr := hcore.aq_clamp_i(dpr, 1, 2)
+    if nw == v.cfg.viewport_w && nh == v.cfg.viewport_h && ndpr == v.cfg.dpr { << }
+    v.cfg.viewport_w = nw
+    v.cfg.viewport_h = nh
+    v.cfg.dpr = ndpr
+    hjs.js_set_viewport_size($&v.js_vm, nw, nh)
+    hjs.js_set_dpr($&v.js_vm, f64(ndpr))
+    v.layout_dirty = true
+}
+
+pub fn (v $&WebView) set_dark_mode(dark bool) {
+    v.cfg.dark_mode = dark
+    v.page_dark = dark
+    v.layout_dirty = true
+}
+
+pub fn (v $&WebView) set_zoom(pct int) {
+    v.cfg.zoom_pct = hcore.aq_clamp_i(pct, 50, 200)
+    v.layout_dirty = true
+}
+
+pub fn (v $&WebView) send_wheel(vx int, vy int, dx int, dy int) bool {
+    _ := dx
+    v.layout()
+    if vx >= 0 && vy >= 0 && vx < v.cfg.viewport_w && vy < v.cfg.viewport_h && dy != 0 {
+        res := eng_hit_test_compiled_display_list(&v.display_list, &v.boxes, &v.bars, &v.imgs, &v.lines, &v.motion_frames, v.scroll_y, vx, vy + v.scroll_y, false)
+        $cur_nid := res.dom_nid
+        for _ in 0:64 {
+            if cur_nid < 0 || cur_nid >= v.js_vm.dom.nodes.len { <- }
+            $best_bi := -1
+            $best_key := -2147483647
+            for bi in 0:v.boxes.len {
+                bx := &v.boxes[bi]
+                if bx.dom_nid == cur_nid && (bx.scroll_y_able || bx.overscroll_contain) {
+                    pk := hstyle.br_paint_key(bx.paint_layer, bx.paint_sub)
+                    if best_bi < 0 || pk >= best_key {
+                        best_bi = bi
+                        best_key = pk
+                    }
+                }
+            }
+            if best_bi >= 0 {
+                if v.boxes[best_bi].scroll_y_able && v.boxes[best_bi].scroll_max_y > 0 {
+                    old_st := v.boxes[best_bi].scroll_top
+                    new_st := hcore.aq_clamp_i(old_st + dy, 0, v.boxes[best_bi].scroll_max_y)
+                    if new_st != old_st {
+                        scrolled_box := eng_scroll_container_inplace($&v.boxes, best_bi, new_st)
+                        v.js_vm.dom.nodes[cur_nid].scroll_top = v.boxes[best_bi].scroll_top
+                        if scrolled_box || v.boxes[best_bi].scroll_snap_type >= 3 { << true }
+                    }
+                }
+                if v.boxes[best_bi].overscroll_contain { << true }
+            }
+            cur_nid = v.js_vm.dom.nodes[cur_nid].parent
+        }
+    }
+    prev_y := v.scroll_y
+    v.scroll_by(dy)
+    << v.scroll_y != prev_y
+}
+
+pub fn (v $&WebView) send_mouse(kind int, vx int, vy int, btn int, mods int) bool {
+    _ := mods
+    v.layout()
+    nid := v.hit_test_nid(vx, vy)
+    prev_hov := v.js_vm.dom.hover_nid
+    prev_act := v.active_nid
+    prev_foc := v.focused_nid
+    v.js_vm.dom.hover_nid = nid
+    if kind == ENG_MOUSE_DOWN {
+        v.active_nid = nid
+        v.js_vm.dom.active_nid = nid
+        v.focused_nid = nid
+        v.js_vm.dom.focus_nid = nid
+        if v.cfg.enable_js && v.health_st.status != ENG_HEALTH_TRIPPED && nid >= 0 {
+            _ := hjs.js_dispatch_event($&v.js_vm, nid, "mousedown", "")
+        }
+        if v.js_vm.dom.hover_nid != prev_hov || v.active_nid != prev_act || v.focused_nid != prev_foc {
+            v.layout_dirty = true
+        }
+        << nid >= 0
+    }
+    if kind == ENG_MOUSE_MOVE {
+        if v.cfg.enable_js && v.health_st.status != ENG_HEALTH_TRIPPED && nid >= 0 {
+            _ := hjs.js_dispatch_event($&v.js_vm, nid, "mousemove", "")
+        }
+        if v.js_vm.dom.hover_nid != prev_hov {
+            v.layout_dirty = true
+        }
+        << nid >= 0
+    }
+    if kind == ENG_MOUSE_UP {
+        v.active_nid = -1
+        v.js_vm.dom.active_nid = -1
+        if v.cfg.enable_js && v.health_st.status != ENG_HEALTH_TRIPPED && nid >= 0 {
+            _ := hjs.js_dispatch_event($&v.js_vm, nid, "mouseup", "")
+        }
+        if v.js_vm.dom.hover_nid != prev_hov || v.active_nid != prev_act {
+            v.layout_dirty = true
+        }
+        if btn == 1 {
+            << v.click(vx, vy)
+        }
+    }
+    << nid >= 0
+}
+
+pub fn (v $&WebView) send_touch(phase int, touch_id int, vx int, vy int) bool {
+    if phase == ENG_TOUCH_START {
+        v.touch_st.active = true
+        v.touch_st.touch_id = touch_id
+        v.touch_st.start_x = vx
+        v.touch_st.start_y = vy
+        v.touch_st.last_x = vx
+        v.touch_st.last_y = vy
+        v.touch_st.moved = false
+        << true
+    }
+    if phase == ENG_TOUCH_CANCEL {
+        v.touch_st.active = false
+        << true
+    }
+    if !v.touch_st.active || v.touch_st.touch_id != touch_id {
+        << false
+    }
+    if phase == ENG_TOUCH_MOVE {
+        dy := v.touch_st.last_y - vy
+        dx_tot := vx - v.touch_st.start_x
+        dy_tot := vy - v.touch_st.start_y
+        if dx_tot > 8 || dx_tot < -8 || dy_tot > 8 || dy_tot < -8 {
+            v.touch_st.moved = true
+        }
+        v.touch_st.last_x = vx
+        v.touch_st.last_y = vy
+        v.layout()
+        v.scroll_by(dy)
+        << true
+    }
+    if phase == ENG_TOUCH_END {
+        was_moved := v.touch_st.moved
+        v.touch_st.active = false
+        if !was_moved {
+            << v.click(vx, vy)
+        }
+        << true
+    }
+    << false
+}
+
+pub fn (v $&WebView) send_key(key string, mods int) bool {
+    $prev := false
+    $dom_changed := false
+    $navigated := false
+    if v.cfg.enable_js && v.health_st.status != ENG_HEALTH_TRIPPED {
+        $target_nid := v.focused_nid
+        if target_nid < 0 || target_nid >= v.js_vm.dom.nodes.len {
+            target_nid = v.js_vm.dom.body_id
+        }
+        if target_nid < 0 && v.js_vm.dom.nodes.len > 0 {
+            target_nid = 0
+        }
+        prev = hjs.js_dispatch_keydown_ex(
+            $&v.js_vm,
+            target_nid,
+            key + "",
+            (mods & hcore.AQ_MOD_CTRL) != 0,
+            (mods & hcore.AQ_MOD_SHIFT) != 0,
+            (mods & hcore.AQ_MOD_ALT) != 0,
+            (mods & hcore.AQ_MOD_CMD) != 0
+        )
+        eng_collect_host_messages(v)
+        if v.js_vm.last_err.len > 0 {
+            v.last_err = v.js_vm.last_err + ""
+            _ := eng_health_record_error($&v.health_st, &v.last_err, v.cfg.max_consecutive_errors)
+        }
+        if v.js_vm.dom.dirty {
+            v.dom_html_dirty = true
+            v.js_vm.dom.dirty = false
+            v.layout_dirty = true
+            eng_sync_title(v)
+            dom_changed = true
+        }
+        if v.js_vm.has_pending_scroll {
+            psy_t := v.js_vm.pending_scroll_y
+            psx_t := v.js_vm.pending_scroll_x
+            v.js_vm.has_pending_scroll = false
+            v.scroll_to(psy_t)
+            hjs.js_set_scroll_pos($&v.js_vm, psx_t, v.scroll_y)
+        }
+        if v.js_vm.pending_nav.len > 0 {
+            pnav := v.js_vm.pending_nav + ""
+            v.js_vm.pending_nav = ""
+            res_p := hcore.br_resolve_url(&v.url, &pnav)
+            if res_p.len > 0 && hcore.br_is_allowed_target_url(&v.url, &res_p) {
+                navigated = eng_navigate_internal(v, res_p, true, true)
+            }
+        }
+    }
+    $scrolled := false
+    if !prev && !navigated && v.cfg.enable_js && v.health_st.status != ENG_HEALTH_TRIPPED &&
+       v.focused_nid >= 0 && v.focused_nid < v.js_vm.dom.nodes.len &&
+       hdom.js_dom_is_editable(&v.js_vm.dom, v.focused_nid) &&
+       (mods & (hcore.AQ_MOD_CTRL | hcore.AQ_MOD_CMD | hcore.AQ_MOD_ALT)) == 0 {
+        if hjs.js_edit_contenteditable_key($&v.js_vm, v.focused_nid, key + "") {
+            if v.js_vm.dom.dirty {
+                v.dom_html_dirty = true
+                v.js_vm.dom.dirty = false
+                v.layout_dirty = true
+                eng_sync_title(v)
+                dom_changed = true
+            }
+            scrolled = true
+        }
+    }
+    if !prev && !navigated && !scrolled {
+        v.layout()
+        prev_y := v.scroll_y
+        page_step := hcore.aq_max_i(80, (v.cfg.viewport_h * 8) / 10)
+        if key == "PageDown" || key == " " {
+            v.scroll_by(page_step)
+        } else if key == "PageUp" {
+            v.scroll_by(-page_step)
+        } else if key == "ArrowDown" {
+            v.scroll_by(48)
+        } else if key == "ArrowUp" {
+            v.scroll_by(-48)
+        } else if key == "Home" {
+            v.scroll_to(0)
+        } else if key == "End" {
+            v.scroll_to(v.content_h)
+        }
+        scrolled = v.scroll_y != prev_y
+        if !scrolled && key == "Enter" && v.focused_nid >= 0 && v.focused_nid < v.js_vm.dom.nodes.len {
+            fnid := v.focused_nid
+            ftag := hcore.br_to_lower_ascii(&v.js_vm.dom.nodes[fnid].tag)
+            if ftag == "a" || ftag == "button" || ftag == "summary" || ftag == "input" {
+                $sel_f := ""
+                if ftag == "a" && hdom.js_dom_has_attr(&v.js_vm.dom, v.focused_nid, "href") {
+                    sel_f = "a"
+                }
+                $kprev := false
+                if v.cfg.enable_js && v.health_st.status != ENG_HEALTH_TRIPPED {
+                    kprev = hjs.js_dispatch_click($&v.js_vm, v.focused_nid)
+                    if v.js_vm.dom.dirty {
+                        v.dom_html_dirty = true
+                        v.js_vm.dom.dirty = false
+                        v.layout_dirty = true
+                        eng_sync_title(v)
+                        dom_changed = true
+                    }
+                    if v.js_vm.pending_nav.len > 0 {
+                        pnav2 := v.js_vm.pending_nav + ""
+                        v.js_vm.pending_nav = ""
+                        res_p2 := hcore.br_resolve_url(&v.url, &pnav2)
+                        if res_p2.len > 0 && hcore.br_is_allowed_target_url(&v.url, &res_p2) {
+                            navigated = eng_navigate_internal(v, res_p2, true, true)
+                        }
+                    }
+                }
+                if !kprev && !navigated && sel_f.len > 0 {
+                    href_k := hdom.js_dom_get_attr(&v.js_vm.dom, v.focused_nid, "href")
+                    res_k := hcore.br_resolve_url(&v.url, &href_k)
+                    if res_k.len > 0 { navigated = eng_navigate_internal(v, res_k, true, true) }
+                }
+                scrolled = true
+            }
+        } else if !scrolled && !dom_changed && key == "Escape" && (v.focused_nid >= 0 || v.active_nid >= 0) {
+            v.focused_nid = -1
+            v.active_nid = -1
+            v.js_vm.dom.focus_nid = -1
+            v.js_vm.dom.active_nid = -1
+            v.layout_dirty = true
+            dom_changed = true
+        }
+    }
+    << prev || dom_changed || navigated || scrolled
+}
+
+pub fn (v $&WebView) scroll_to(y int) {
+    prev_y := v.scroll_y
+    max_sc := hcore.aq_max_i(0, v.content_h - v.cfg.viewport_h)
+    $new_y := hcore.aq_clamp_i(y, 0, max_sc)
+    for bi in 0:v.boxes.len {
+        if !v.boxes[bi].scroll_y_able && v.boxes[bi].scroll_snap_type >= 3 && v.boxes[bi].scroll_snap_points.len > 0 {
+            new_y = eng_snap_scroll_target(v.boxes[bi].scroll_snap_type, v.cfg.viewport_h, max_sc, &v.boxes[bi].scroll_snap_points, new_y)
+            <-
+        }
+    }
+    v.scroll_y = new_y
+    sc_x := v.js_vm.scroll_x
+    hjs.js_set_scroll_pos($&v.js_vm, sc_x, new_y)
+    if new_y != prev_y && v.cfg.enable_js && v.health_st.status != ENG_HEALTH_TRIPPED {
+        hjs.js_dispatch_scroll_event($&v.js_vm)
+        _ := hjs.js_observers_tick($&v.js_vm)
+    }
+}
+
+pub fn (v $&WebView) scroll_by(dy int) {
+    v.scroll_to(v.scroll_y + dy)
+}
+
+pub fn (v $&WebView) send_key_up(key string, mods int) bool {
+    if !v.cfg.enable_js || v.health_st.status == ENG_HEALTH_TRIPPED { << false }
+    $nid := v.js_vm.active_nid
+    if nid < 0 || nid >= v.js_vm.dom.nodes.len {
+        nid = eng_dom_root_id(v)
+        if nid < 0 { nid = 0 }
+    }
+    res := hjs.js_dispatch_keyup_ex($&v.js_vm, nid, key, (mods & hcore.AQ_MOD_CTRL) != 0, (mods & hcore.AQ_MOD_SHIFT) != 0, (mods & hcore.AQ_MOD_ALT) != 0, (mods & hcore.AQ_MOD_CMD) != 0)
+    eng_collect_host_messages(v)
+    if v.js_vm.dom.dirty {
+        v.dom_html_dirty = true
+        v.js_vm.dom.dirty = false
+        v.layout_dirty = true
+        eng_sync_title(v)
+    }
+    << res
+}
+
+pub fn (v $&WebView) tick(dt_ms int) bool {
+    $changed := false
+    step_ms := hcore.aq_max_i(1, dt_ms)
+    v.anim_ms += step_ms
+    if v.cfg.enable_js && v.health_st.status != ENG_HEALTH_TRIPPED {
+        if hjs.js_async_net_tick($&v.js_vm) { changed = true }
+        if hjs.js_es_tick($&v.js_vm) { changed = true }
+        if hjs.js_drain_timers_budget($&v.js_vm, f64(step_ms), 16) { changed = true }
+        if hjs.js_rtc_tick($&v.js_vm, step_ms) { changed = true }
+        if hjs.js_ws_tick($&v.js_vm) { changed = true }
+        if hjs.js_observers_tick($&v.js_vm) { changed = true }
+        raf_frames := hcore.aq_clamp_i(hcore.aq_max_i(1, step_ms / 16), 1, 4)
+        hjs.js_tick_raf($&v.js_vm, raf_frames)
+        eng_collect_host_messages(v)
+        if v.js_vm.last_err.len > 0 {
+            v.last_err = v.js_vm.last_err + ""
+            _ := eng_health_record_error($&v.health_st, &v.last_err, v.cfg.max_consecutive_errors)
+        }
+    }
+    $media_active := false
+    $m_nids := []int{}
+    $m_masks := []int{}
+    for mi in 0:v.js_vm.media_players.len {
+        ev := hmedia.br_media_tick($&v.js_vm.media_players[mi], step_ms)
+        if !v.js_vm.media_players[mi].paused && !v.js_vm.media_players[mi].ended {
+            media_active = true
+        }
+        if ev != 0 {
+            changed = true
+            m_nids.push(v.js_vm.media_players[mi].nid)
+            m_masks.push(ev)
+        }
+    }
+    for mk in 0:m_nids.len {
+        nid_m := m_nids[mk]
+        mask_m := m_masks[mk]
+        if (mask_m & 1) != 0 { _ := hjs.js_dispatch_event($&v.js_vm, nid_m, "timeupdate", "") }
+        if (mask_m & 2) != 0 { _ := hjs.js_dispatch_event($&v.js_vm, nid_m, "ended", "") }
+    }
+    if media_active || m_nids.len > 0 {
+        if eng_sync_vm_media($&v.js_vm, $&v.img_cache, false, !v.cfg.enable_net, v.anim_ms, &v.net_rules, &v.routes) {
+            v.layout_dirty = true
+        }
+    }
+    if himg.br_img_cache_tick_gifs($&v.img_cache, int(time.now() / 1000000)) {
+        changed = true
+    }
+    if eng_sync_vm_canvases_changed($&v.js_vm, $&v.img_cache) { v.canvas_gen += 1 }
+    if v.js_vm.dom.dirty {
+        v.dom_html_dirty = true
+        v.js_vm.dom.dirty = false
+        v.layout_dirty = true
+        eng_sync_title(v)
+        changed = true
+    }
+    if v.js_vm.has_pending_scroll {
+        psy_t := v.js_vm.pending_scroll_y
+        psx_t := v.js_vm.pending_scroll_x
+        v.js_vm.has_pending_scroll = false
+        v.scroll_to(psy_t)
+        hjs.js_set_scroll_pos($&v.js_vm, psx_t, v.scroll_y)
+        changed = true
+    }
+    if v.js_vm.pending_nav.len > 0 {
+        pnav := v.js_vm.pending_nav + ""
+        v.js_vm.pending_nav = ""
+        res := hcore.br_resolve_url(&v.url, &pnav)
+        if res.len > 0 && hcore.br_is_allowed_target_url(&v.url, &res) {
+            _ := eng_navigate_internal(v, res, true, true)
+            changed = true
+        }
+    }
+    if v.meta_refresh_url.len > 0 {
+        mr := v.meta_refresh_url + ""
+        v.meta_refresh_url = ""
+        if eng_navigate_internal(v, mr, true, true) {
+            changed = true
+        }
+    }
+    << changed
+}
+
+pub fn (v $&WebView) layout() {
+    if !v.layout_dirty { << }
+    if eng_sync_vm_canvases_changed($&v.js_vm, $&v.img_cache) { v.canvas_gen += 1 }
+    _ := eng_sync_vm_media($&v.js_vm, $&v.img_cache, false, !v.cfg.enable_net, v.anim_ms, &v.net_rules, &v.routes)
+    vw := hcore.aq_max_i(64, v.cfg.viewport_w)
+    vh := hcore.aq_max_i(64, v.cfg.viewport_h)
+    zp := hcore.aq_clamp_i(v.cfg.zoom_pct, 50, 200)
+    $out_ttl := v.title + ""
+    $out_base := v.base_href + ""
+    $out_bg := -1
+    v.lines = []hstyle.AqDomLine{}
+    v.boxes = []hstyle.AqDomBox{}
+    v.imgs = []hstyle.AqDomImg{}
+    v.bars = []hstyle.AqDomBar{}
+    v.anchor_ids = []string{}
+    v.anchor_ys = []int{}
+    v.keyframes = []hstyle.BrKeyframeRule{}
+    v.motions = []hstyle.BrMotionNode{}
+    v.motion_frames = []hstyle.BrAnimFrameState{}
+    v.node_snaps = []hstyle.BrNodeStyleSnap{}
+    hov_id := v.js_vm.dom.hover_nid
+    ch := hstyle.br_layout_live_dom_vh(
+        $&v.js_vm.dom,
+        &v.url,
+        v.url + "",
+        vw,
+        vh,
+        v.page_dark,
+        zp,
+        $&v.img_cache,
+        $&v.css_cache,
+        $&out_ttl,
+        $&out_base,
+        $&v.lines,
+        $&v.boxes,
+        $&v.imgs,
+        $&v.bars,
+        $&v.anchor_ids,
+        $&v.anchor_ys,
+        $&out_bg,
+        hov_id,
+        v.active_nid,
+        v.focused_nid,
+        $&v.keyframes,
+        $&v.motions
+    )
+    v.title = out_ttl
+    v.base_href = out_base
+    v.page_bg_rgb = out_bg
+    v.content_h = hcore.aq_max_i(0, ch)
+    v.layout_gen += 1
+    v.display_list = eng_build_display_list(&v.boxes, &v.bars, &v.imgs, &v.lines, v.cfg.max_display_items, v.layout_gen)
+    if v.display_list.truncated {
+        v.health_st.soft_truncated = true
+        v.health_st.soft_errors += 1
+    }
+    if v.motions.len > 0 {
+        $mframes := []hstyle.BrAnimFrameState{}
+        $snaps := []hstyle.BrNodeStyleSnap{}
+        $evs := []hstyle.BrMotionEvent{}
+        _ := hstyle.br_motion_eval_all(&v.motions, &v.keyframes, $&snaps, $&mframes, v.anim_ms, $&evs)
+        v.motion_frames = mframes
+        v.node_snaps = snaps
+    }
+    v.layout_dirty = false
+    eng_sync_layout_rects($&v.js_vm, &v.boxes, &v.imgs, &v.bars, &v.lines, vw, vh)
+    if v.cfg.enable_js && v.health_st.status != ENG_HEALTH_TRIPPED {
+        _ := hjs.js_observers_tick($&v.js_vm)
+    }
+    v.scroll_to(v.scroll_y)
+}
+
+pub fn (v &WebView) hit_test_href(vx int, vy int) string {
+    if vx < 0 || vy < 0 || vx >= v.cfg.viewport_w || vy >= v.cfg.viewport_h { << "" }
+    res := eng_hit_test_compiled_display_list(&v.display_list, &v.boxes, &v.bars, &v.imgs, &v.lines, &v.motion_frames, v.scroll_y, vx, vy + v.scroll_y, false)
+    << res.href
+}
+
+pub fn (v $&WebView) hit_test_nid(vx int, vy int) int {
+    v.layout()
+    if vx < 0 || vy < 0 || vx >= v.cfg.viewport_w || vy >= v.cfg.viewport_h { << -1 }
+    res := eng_hit_test_compiled_display_list(&v.display_list, &v.boxes, &v.bars, &v.imgs, &v.lines, &v.motion_frames, v.scroll_y, vx, vy + v.scroll_y, false)
+    << res.dom_nid
+}
+
+fn eng_resolve_label_target(v $&WebView, raw_nid int) int {
+    $nid := raw_nid
+    if nid >= 0 && nid < v.js_vm.dom.nodes.len {
+        $lbl_cur := nid
+        for _ in 0:4 {
+            if lbl_cur < 0 || lbl_cur >= v.js_vm.dom.nodes.len { <- }
+            c_idx := lbl_cur
+            if hcore.br_to_lower_ascii(&v.js_vm.dom.nodes[c_idx].tag) == "label" {
+                for_id := strings.trim_space(&hdom.js_dom_get_attr(&v.js_vm.dom, c_idx, "for"))
+                if for_id.len > 0 {
+                    tid := v.query_selector_nid(&("#" + for_id))
+                    if tid >= 0 {
+                        nid = tid
+                        v.focused_nid = tid
+                        v.js_vm.dom.focus_nid = tid
+                    }
+                }
+                <-
+            }
+            lbl_cur = v.js_vm.dom.nodes[c_idx].parent
+        }
+    }
+    << nid
+}
+
+pub fn (v $&WebView) click(vx int, vy int) bool {
+    v.layout()
+    raw_nid := v.hit_test_nid(vx, vy)
+    href := v.hit_test_href(vx, vy)
+    $nid := eng_resolve_label_target(v, raw_nid)
+    if v.cfg.enable_js && nid >= 0 && nid < v.js_vm.dom.nodes.len && hdom.js_dom_is_editable(&v.js_vm.dom, nid) {
+        v.focused_nid = nid
+        v.js_vm.dom.focus_nid = nid
+        v.layout_dirty = true
+    }
+    $prevented := false
+    if v.cfg.enable_js && nid >= 0 {
+        prevented = hjs.js_dispatch_click($&v.js_vm, nid)
+        if !prevented && nid < v.js_vm.dom.nodes.len {
+            ctag := hcore.br_to_lower_ascii(&v.js_vm.dom.nodes[nid].tag)
+            if ctag == "summary" || ctag == "details" {
+                $det_id := nid
+                if ctag == "summary" { det_id = v.js_vm.dom.nodes[nid].parent }
+                if det_id >= 0 && det_id < v.js_vm.dom.nodes.len && hcore.br_to_lower_ascii(&v.js_vm.dom.nodes[det_id].tag) == "details" {
+                    if hdom.js_dom_has_attr(&v.js_vm.dom, det_id, "open") {
+                        hdom.js_dom_remove_attr($&v.js_vm.dom, det_id, "open")
+                    } else {
+                        hdom.js_dom_set_attr($&v.js_vm.dom, det_id, "open", "")
+                    }
+                    v.js_vm.dom.dirty = true
+                }
+            } else if ctag == "video" || ctag == "audio" {
+                for mi in 0:v.js_vm.media_players.len {
+                    if v.js_vm.media_players[mi].nid == nid {
+                        if v.js_vm.media_players[mi].paused {
+                            v.js_vm.media_players[mi].paused = false
+                            v.js_vm.media_players[mi].ended = false
+                        } else {
+                            v.js_vm.media_players[mi].paused = true
+                        }
+                        v.js_vm.media_players[mi].dirty = true
+                        _ := eng_sync_vm_media($&v.js_vm, $&v.img_cache, false, !v.cfg.enable_net, v.anim_ms, &v.net_rules, &v.routes)
+                        v.layout_dirty = true
+                        <-
+                    }
+                }
+            }
+        }
+        if v.js_vm.dom.dirty {
+            v.dom_html_dirty = true
+            v.js_vm.dom.dirty = false
+            v.layout_dirty = true
+            eng_sync_title(v)
+        }
+        if v.js_vm.has_pending_scroll {
+            psy_t := v.js_vm.pending_scroll_y
+            psx_t := v.js_vm.pending_scroll_x
+            v.js_vm.has_pending_scroll = false
+            v.scroll_to(psy_t)
+            hjs.js_set_scroll_pos($&v.js_vm, psx_t, v.scroll_y)
+        }
+        if v.js_vm.pending_nav.len > 0 {
+            pnav := v.js_vm.pending_nav + ""
+            v.js_vm.pending_nav = ""
+            res_p := hcore.br_resolve_url(&v.url, &pnav)
+            if res_p.len > 0 && hcore.br_is_allowed_target_url(&v.url, &res_p) {
+                << eng_navigate_internal(v, res_p, true, true)
+            }
+        }
+    } else if nid >= 0 && nid < v.js_vm.dom.nodes.len {
+        ctag := hcore.br_to_lower_ascii(&v.js_vm.dom.nodes[nid].tag)
+        if ctag == "input" {
+            t_low := hcore.br_to_lower_ascii(&hdom.js_dom_get_attr(&v.js_vm.dom, nid, "type"))
+            if t_low == "checkbox" {
+                is_chk := !hdom.js_dom_is_checked(&v.js_vm.dom, nid)
+                hdom.js_dom_set_checked($&v.js_vm.dom, nid, is_chk)
+                v.layout_dirty = true
+            }
+        } else if ctag == "summary" || ctag == "details" {
+            $det_id := nid
+            if ctag == "summary" { det_id = v.js_vm.dom.nodes[nid].parent }
+            if det_id >= 0 && det_id < v.js_vm.dom.nodes.len && hcore.br_to_lower_ascii(&v.js_vm.dom.nodes[det_id].tag) == "details" {
+                if hdom.js_dom_has_attr(&v.js_vm.dom, det_id, "open") {
+                    hdom.js_dom_remove_attr($&v.js_vm.dom, det_id, "open")
+                } else {
+                    hdom.js_dom_set_attr($&v.js_vm.dom, det_id, "open", "")
+                }
+                v.layout_dirty = true
+            }
+        } else if ctag == "video" || ctag == "audio" {
+            for mi in 0:v.js_vm.media_players.len {
+                if v.js_vm.media_players[mi].nid == nid {
+                    if v.js_vm.media_players[mi].paused {
+                        v.js_vm.media_players[mi].paused = false
+                        v.js_vm.media_players[mi].ended = false
+                    } else {
+                        v.js_vm.media_players[mi].paused = true
+                    }
+                    v.js_vm.media_players[mi].dirty = true
+                    _ := eng_sync_vm_media($&v.js_vm, $&v.img_cache, false, !v.cfg.enable_net, v.anim_ms, &v.net_rules, &v.routes)
+                    v.layout_dirty = true
+                    <-
+                }
+            }
+        }
+    }
+    if !prevented && href.len > 0 {
+        if hcore.aq_starts_with(&href, "#") {
+            target_id := href[1:href.len]
+            for ai in 0:v.anchor_ids.len {
+                if v.anchor_ids[ai] == target_id {
+                    v.scroll_to(v.anchor_ys[ai])
+                    << true
+                }
+            }
+            << true
+        }
+        ri := eng_match_route(&v.routes, &href)
+        if ri >= 0 {
+            << eng_navigate_internal(v, href, true, true)
+        }
+        resolved := hcore.br_resolve_url(&v.url, &href)
+        if resolved.len > 0 {
+            << eng_navigate_internal(v, resolved, true, true)
+        }
+    }
+    << nid >= 0
+}
+
+fn eng_dom_root_id(v &WebView) int {
+    if v.js_vm.dom.nodes.len == 0 { << -1 }
+    if v.js_vm.dom.doc_id >= 0 { << v.js_vm.dom.doc_id }
+    if v.js_vm.dom.html_id >= 0 { << v.js_vm.dom.html_id }
+    << 0
+}
+
+pub fn (v &WebView) query_selector_nid(sel &string) int {
+    if sel.len == 0 { << -1 }
+    root_id := eng_dom_root_id(v)
+    if root_id < 0 { << -1 }
+    << hdom.js_dom_query_one(&v.js_vm.dom, root_id, sel)
+}
+
+pub fn (v &WebView) query_selector_exists(sel &string) bool {
+    << v.query_selector_nid(sel) >= 0
+}
+
+pub fn (v &WebView) query_selector_text(sel &string) string {
+    nid := v.query_selector_nid(sel)
+    if nid < 0 || nid >= v.js_vm.dom.nodes.len { << "" }
+    << hdom.js_dom_get_text(&v.js_vm.dom, nid)
+}
+
+pub fn (v &WebView) query_selector_attr(sel &string, attr &string) string {
+    nid := v.query_selector_nid(sel)
+    if nid < 0 || nid >= v.js_vm.dom.nodes.len || attr.len == 0 { << "" }
+    << hdom.js_dom_get_attr(&v.js_vm.dom, nid, *attr + "")
+}
+
+pub fn (v &WebView) query_selector_count(sel &string) int {
+    if sel.len == 0 { << 0 }
+    root_id := eng_dom_root_id(v)
+    if root_id < 0 { << 0 }
+    hits := hdom.js_dom_query_all(&v.js_vm.dom, root_id, sel)
+    << hits.len
+}
+
+pub fn (v $&WebView) wait_for_selector(sel &string, max_ticks int, step_ms int) bool {
+    if v.query_selector_exists(sel) { << true }
+    $limit := max_ticks
+    if limit <= 0 { limit = 1 }
+    if limit > 500 { limit = 500 }
+    $dt := step_ms
+    if dt <= 0 { dt = 16 }
+    for _ in 0:limit {
+        _ := v.tick(dt)
+        if v.query_selector_exists(sel) { << true }
+    }
+    << false
+}
+
+pub fn (v &WebView) export_har_json() string {
+    $entries := ""
+    for i in 0:v.net_log.len {
+        e := &v.net_log[i]
+        if i > 0 { entries.push_str(",") }
+        entries = entries + "{\"request\":{\"method\":\"" + eng_json_escape(&e.method) + "\"," +
+            "\"url\":\"" + eng_json_escape(&e.url) + "\"}," +
+            "\"response\":{\"status\":" + str(e.status) + "," +
+            "\"bodySize\":" + str(e.bytes) + "}," +
+            "\"serverIPAddress\":\"" + eng_json_escape(&e.remote_ip) + "\"," +
+            "\"_hops\":" + str(e.hops) + "," +
+            "\"_setCookieCount\":" + str(e.set_ck_cnt) + "," +
+            "\"_tlsVerified\":" + hcore.aq_sel_s(e.tls_verified, "true", "false") + "}"
+    }
+    << "{\"log\":{\"version\":\"1.2\",\"creator\":{\"name\":\"Horizon\",\"version\":\"0.2.0\"},\"entries\":[" + entries + "]}}"
+}
+
+pub fn (v $&WebView) reload() bool {
+    if v.url.len == 0 { << false }
+    << eng_navigate_internal(v, v.url + "", false, false)
+}
+
+pub fn (v $&WebView) set_form_factor(preset &string) bool {
+    p_trim := strings.trim_space(preset)
+    p_low := hcore.br_to_lower_ascii(&p_trim)
+    if p_low == "desktop" {
+        v.cfg.form_factor = ENG_FORM_DESKTOP
+        v.cfg.touch_enabled = false
+        v.resize(1280, 800, 1)
+        << true
+    }
+    if p_low == "mobile" {
+        v.cfg.form_factor = ENG_FORM_MOBILE
+        v.cfg.touch_enabled = true
+        v.resize(390, 844, 2)
+        << true
+    }
+    if p_low == "tablet" {
+        v.cfg.form_factor = ENG_FORM_TABLET
+        v.cfg.touch_enabled = true
+        v.resize(820, 1180, 2)
+        << true
+    }
+    if p_low == "headless" || p_low == "embedded" {
+        v.cfg.form_factor = ENG_FORM_EMBEDDED
+        v.cfg.touch_enabled = false
+        v.resize(1280, 800, 1)
+        << true
+    }
+    << false
+}
+
+pub fn (v $&WebView) click_selector(sel &string) bool {
+    raw_nid := v.query_selector_nid(sel)
+    if raw_nid < 0 || raw_nid >= v.js_vm.dom.nodes.len { << false }
+    nid := eng_resolve_label_target(v, raw_nid)
+    if nid < 0 || nid >= v.js_vm.dom.nodes.len { << false }
+    tag_l := hcore.br_to_lower_ascii(&v.js_vm.dom.nodes[nid].tag)
+    if !v.cfg.enable_js && tag_l == "input" {
+        type_raw := hdom.js_dom_get_attr(&v.js_vm.dom, nid, "type")
+        type_l := hcore.br_to_lower_ascii(&type_raw)
+        if type_l == "checkbox" {
+            is_chk := !hdom.js_dom_is_checked(&v.js_vm.dom, nid)
+            hdom.js_dom_set_checked($&v.js_vm.dom, nid, is_chk)
+            v.js_vm.dom.dirty = true
+        }
+    }
+    $href := ""
+    $cur_id := nid
+    for _ in 0:6 {
+        if cur_id < 0 || cur_id >= v.js_vm.dom.nodes.len { <- }
+        ct_l := hcore.br_to_lower_ascii(&v.js_vm.dom.nodes[cur_id].tag)
+        if ct_l == "a" && hdom.js_dom_has_attr(&v.js_vm.dom, cur_id, "href") {
+            href = hdom.js_dom_get_attr(&v.js_vm.dom, cur_id, "href")
+            <-
+        }
+        cur_id = v.js_vm.dom.nodes[cur_id].parent
+    }
+    $prevented := false
+    if v.cfg.enable_js && v.health_st.status != ENG_HEALTH_TRIPPED {
+        v.last_err = ""
+        prevented = hjs.js_dispatch_click($&v.js_vm, nid)
+        if tag_l == "input" && hcore.br_to_lower_ascii(&hdom.js_dom_get_attr(&v.js_vm.dom, nid, "type")) == "checkbox" {
+            if hdom.js_dom_is_checked(&v.js_vm.dom, nid) {
+                hdom.js_dom_set_attr($&v.js_vm.dom, nid, "checked", "checked")
+            } else {
+                hdom.js_dom_remove_attr($&v.js_vm.dom, nid, "checked")
+            }
+        }
+        eng_collect_host_messages(v)
+        v.last_err = v.js_vm.last_err + ""
+        if v.last_err.len > 0 {
+            _ := eng_health_record_error($&v.health_st, &v.last_err, v.cfg.max_consecutive_errors)
+        } else if v.js_vm.dom.nodes.len > v.cfg.max_dom_nodes {
+            v.last_err = "dom_node_budget_exceeded"
+            _ := eng_health_record_error($&v.health_st, &v.last_err, v.cfg.max_consecutive_errors)
+        } else {
+            eng_health_record_ok($&v.health_st)
+        }
+        if v.js_vm.dom.dirty {
+            v.dom_html_dirty = true
+            v.js_vm.dom.dirty = false
+            v.layout_dirty = true
+            eng_sync_title(v)
+        }
+        if v.js_vm.has_pending_scroll {
+            psy_t := v.js_vm.pending_scroll_y
+            psx_t := v.js_vm.pending_scroll_x
+            v.js_vm.has_pending_scroll = false
+            v.scroll_to(psy_t)
+            hjs.js_set_scroll_pos($&v.js_vm, psx_t, v.scroll_y)
+        }
+        if v.js_vm.pending_nav.len > 0 {
+            pnav := v.js_vm.pending_nav + ""
+            v.js_vm.pending_nav = ""
+            res_p := hcore.br_resolve_url(&v.url, &pnav)
+            if res_p.len > 0 && hcore.br_is_allowed_target_url(&v.url, &res_p) {
+                << eng_navigate_internal(v, res_p, true, true)
+            }
+        }
+    } else if v.js_vm.dom.dirty {
+        v.dom_html_dirty = true
+        v.js_vm.dom.dirty = false
+        v.layout_dirty = true
+    }
+    if !prevented && href.len > 0 {
+        if hcore.aq_starts_with(&href, "#") {
+            v.layout()
+            target_id := href[1:href.len]
+            for ai in 0:v.anchor_ids.len {
+                if v.anchor_ids[ai] == target_id {
+                    v.scroll_to(v.anchor_ys[ai])
+                    << true
+                }
+            }
+            << true
+        }
+        if eng_match_route(&v.routes, &href) >= 0 {
+            << eng_navigate_internal(v, href, true, true)
+        }
+        resolved := hcore.br_resolve_url(&v.url, &href)
+        if resolved.len > 0 {
+            << eng_navigate_internal(v, resolved, true, true)
+        }
+    }
+    << true
+}
+
+pub fn (v $&WebView) fill_selector(sel &string, val &string) bool {
+    nid := v.query_selector_nid(sel)
+    if nid < 0 || nid >= v.js_vm.dom.nodes.len { << false }
+    tag_l := hcore.br_to_lower_ascii(&v.js_vm.dom.nodes[nid].tag)
+    editable := tag_l == "input" || tag_l == "textarea" || tag_l == "select" || hdom.js_dom_is_editable(&v.js_vm.dom, nid)
+    if !editable { << false }
+    is_ce := tag_l != "input" && tag_l != "textarea" && tag_l != "select"
+    if is_ce {
+        hdom.js_dom_set_text($&v.js_vm.dom, nid, *val + "")
+    } else {
+        hdom.js_dom_set_attr($&v.js_vm.dom, nid, "value", *val + "")
+    }
+    if v.cfg.enable_js && v.health_st.status != ENG_HEALTH_TRIPPED {
+        v.last_err = ""
+        if is_ce {
+            _ := hjs.js_dispatch_event($&v.js_vm, nid, "input", "")
+        } else {
+            hjs.js_dispatch_input($&v.js_vm, nid, *val + "")
+        }
+        _ := hjs.js_dispatch_event($&v.js_vm, nid, "change", "")
+        eng_collect_host_messages(v)
+        v.last_err = v.js_vm.last_err + ""
+        if v.last_err.len > 0 {
+            _ := eng_health_record_error($&v.health_st, &v.last_err, v.cfg.max_consecutive_errors)
+        } else if v.js_vm.dom.nodes.len > v.cfg.max_dom_nodes {
+            v.last_err = "dom_node_budget_exceeded"
+            _ := eng_health_record_error($&v.health_st, &v.last_err, v.cfg.max_consecutive_errors)
+        } else {
+            eng_health_record_ok($&v.health_st)
+        }
+    }
+    v.dom_html_dirty = true
+    v.js_vm.dom.dirty = false
+    v.layout_dirty = true
+    eng_sync_title(v)
+    << true
+}
+
+pub fn (v &WebView) query_selector_all_json(sel &string, limit int) string {
+    if sel.len == 0 { << "[]" }
+    root_id := eng_dom_root_id(v)
+    if root_id < 0 { << "[]" }
+    hits := hdom.js_dom_query_all(&v.js_vm.dom, root_id, sel)
+    cap := hcore.aq_clamp_i(hcore.aq_sel_i(limit <= 0, 50, limit), 1, 200)
+    n := hcore.aq_min_i(hits.len, cap)
+    $arr := ""
+    for i in 0:n {
+        nid := hits[i]
+        if nid < 0 || nid >= v.js_vm.dom.nodes.len { -> }
+        if arr.len > 0 { arr.push_str(",") }
+        tag_s := v.js_vm.dom.nodes[nid].tag + ""
+        id_s := hdom.js_dom_get_attr(&v.js_vm.dom, nid, "id")
+        cls_s := hdom.js_dom_get_attr(&v.js_vm.dom, nid, "class")
+        txt_s := hdom.js_dom_get_text(&v.js_vm.dom, nid)
+        href_s := hdom.js_dom_get_attr(&v.js_vm.dom, nid, "href")
+        val_s := hdom.js_dom_get_attr(&v.js_vm.dom, nid, "value")
+        arr = arr + "{\"tag\":\"" + eng_json_escape(&tag_s) + "\"," +
+            "\"id\":\"" + eng_json_escape(&id_s) + "\"," +
+            "\"class\":\"" + eng_json_escape(&cls_s) + "\"," +
+            "\"text\":\"" + eng_json_escape(&txt_s) + "\"," +
+            "\"href\":\"" + eng_json_escape(&href_s) + "\"," +
+            "\"value\":\"" + eng_json_escape(&val_s) + "\"}"
+    }
+    << "[" + arr + "]"
+}
+
+pub fn (v &WebView) console_logs_json(limit int) string {
+    cap := hcore.aq_clamp_i(hcore.aq_sel_i(limit <= 0, 100, limit), 1, 500)
+    $filtered := []string{}
+    for i in 0:v.js_vm.console_logs.len {
+        ln := &v.js_vm.console_logs[i]
+        if hcore.aq_starts_with(ln, "__HORIZON_BRIDGE__:") { -> }
+        filtered.push(*ln + "")
+    }
+    start := hcore.aq_max_i(0, filtered.len - cap)
+    $arr := ""
+    for i in start:filtered.len {
+        if arr.len > 0 { arr.push_str(",") }
+        s := filtered[i] + ""
+        arr = arr + "\"" + eng_json_escape(&s) + "\""
+    }
+    << "[" + arr + "]"
+}
+
+pub fn (v $&WebView) clear_console_logs() {
+    v.js_vm.console_logs = []string{}
+    v.host_log_cursor = 0
+}
+
+pub fn (v &WebView) cookies_json() string {
+    $arr := ""
+    for i in 0:v.cookies.len {
+        c := &v.cookies[i]
+        if c.domain.len == 0 || c.name.len == 0 { -> }
+        if arr.len > 0 { arr.push_str(",") }
+        arr = arr + "{\"domain\":\"" + eng_json_escape(&c.domain) + "\"," +
+            "\"path\":\"" + eng_json_escape(&c.path) + "\"," +
+            "\"name\":\"" + eng_json_escape(&c.name) + "\"," +
+            "\"value\":\"" + eng_json_escape(&c.val) + "\"," +
+            "\"secure\":" + hcore.aq_sel_s(c.secure, "true", "false") + "," +
+            "\"http_only\":" + hcore.aq_sel_s(c.http_only, "true", "false") + "," +
+            "\"host_only\":" + hcore.aq_sel_s(c.host_only, "true", "false") + "}"
+    }
+    << "[" + arr + "]"
+}
+
+pub fn (v &WebView) local_storage_json() string {
+    n := hcore.aq_min_i(v.js_vm.ls_keys.len, v.js_vm.ls_vals.len)
+    $arr := ""
+    for i in 0:n {
+        if v.js_vm.ls_keys[i].len == 0 { -> }
+        if arr.len > 0 { arr.push_str(",") }
+        k := v.js_vm.ls_keys[i] + ""
+        val := v.js_vm.ls_vals[i] + ""
+        arr = arr + "{\"key\":\"" + eng_json_escape(&k) + "\",\"value\":\"" + eng_json_escape(&val) + "\"}"
+    }
+    << "[" + arr + "]"
+}
+
+pub fn (v $&WebView) set_local_storage(key string, val string) bool {
+    if key.len == 0 { << false }
+    $found := false
+    for i in 0:v.js_vm.ls_keys.len {
+        if v.js_vm.ls_keys[i] == key {
+            v.js_vm.ls_vals[i] = val + ""
+            found = true
+            <-
+        }
+    }
+    if !found {
+        if v.js_vm.ls_keys.len >= 256 { << false }
+        v.js_vm.ls_keys.push(key + "")
+        v.js_vm.ls_vals.push(val + "")
+    }
+    v.js_vm.ls_dirty = true
+    if !v.cfg.is_private {
+        ls_orig := hcore.br_host_from_url(&v.url)
+        if ls_orig.len > 0 {
+            hnet.br_ls_save_origin(&ls_orig, &v.js_vm.ls_keys, &v.js_vm.ls_vals)
+        }
+    }
+    << true
+}
+
+pub fn (v $&WebView) clear_local_storage() {
+    v.js_vm.ls_keys = []string{}
+    v.js_vm.ls_vals = []string{}
+    v.js_vm.ls_dirty = true
+    if !v.cfg.is_private {
+        ls_orig := hcore.br_host_from_url(&v.url)
+        if ls_orig.len > 0 {
+            hnet.br_ls_save_origin(&ls_orig, &v.js_vm.ls_keys, &v.js_vm.ls_vals)
+        }
+    }
+}
+
+pub fn (v $&WebView) wait_for_js(expr &string, max_ticks int, step_ms int) bool {
+    if !v.cfg.enable_js || expr.len == 0 || v.health_st.status == ENG_HEALTH_TRIPPED {
+        << false
+    }
+    rv0 := v.eval_js_val(expr)
+    if v.last_err.len == 0 && hjs.js_to_bool(&rv0) {
+        << true
+    }
+    limit := hcore.aq_clamp_i(max_ticks, 1, 500)
+    dt := hcore.aq_sel_i(step_ms <= 0, 16, step_ms)
+    for _ in 0:limit {
+        if v.health_st.status == ENG_HEALTH_TRIPPED { << false }
+        _ := v.tick(dt)
+        rv := v.eval_js_val(expr)
+        if v.last_err.len == 0 && hjs.js_to_bool(&rv) {
+            << true
+        }
+    }
+    << false
+}
+
+pub fn eng_strip_routes_by_owner(
+    routes &[]EngineRouteRule,
+    img_cache $&[]himg.AqImgCacheEntry,
+    owner &string
+) []EngineRouteRule {
+    $out := []EngineRouteRule{}
+    for i in 0:routes.len {
+        rt := &routes[i]
+        if owner.len > 0 && rt.owner == *owner {
+            rkey := "raw:" + rt.prefix
+            hit := himg.br_cache_find(img_cache, &rkey)
+            if hit >= 0 {
+                img_cache[hit].key = ""
+                img_cache[hit].w = 0
+                img_cache[hit].h = 0
+                img_cache[hit].ok = false
+                img_cache[hit].is_opaque = false
+                img_cache[hit].pixels = []u32{}
+                img_cache[hit].raw_body = ""
+            }
+        } else {
+            out.push(EngineRouteRule{
+                prefix: rt.prefix + "",
+                mime: rt.mime + "",
+                body: rt.body + "",
+                owner: rt.owner + ""
+            })
+        }
+    }
+    << out
+}
+
+fn eng_strip_ext_owned_from_webview(v $&WebView, name &string) {
+    if name.len == 0 { << }
+    v.net_rules = eng_strip_net_rules_by_owner(&v.net_rules, name)
+    v.user_scripts = eng_strip_user_scripts_by_owner(&v.user_scripts, name)
+    v.user_styles = eng_strip_user_styles_by_owner(&v.user_styles, name)
+    v.routes = eng_strip_routes_by_owner(&v.routes, $&v.img_cache, name)
+    eng_sync_mod_routes(v)
+}
+
+fn eng_apply_bundle_to_webview(v $&WebView, bundle &EngineExtensionBundle) {
+    owner := bundle.info.name + ""
+    for ri in 0:bundle.net_rules.len {
+        r := &bundle.net_rules[ri]
+        v.net_rules.push(EngineNetPolicyRule{
+            pattern: r.pattern + "",
+            action: r.action,
+            hdr_name: r.hdr_name + "",
+            hdr_val: r.hdr_val + "",
+            owner: owner + ""
+        })
+    }
+    for si in 0:bundle.user_scripts.len {
+        s := &bundle.user_scripts[si]
+        v.user_scripts.push(EngineUserScript{
+            pattern: s.pattern + "",
+            code: s.code + "",
+            run_at: s.run_at,
+            owner: owner + ""
+        })
+    }
+    for ui in 0:bundle.user_styles.len {
+        u := &bundle.user_styles[ui]
+        v.user_styles.push(EngineUserStyle{
+            pattern: u.pattern + "",
+            css: u.css + "",
+            owner: owner + ""
+        })
+    }
+    for rti in 0:bundle.routes.len {
+        rt := &bundle.routes[rti]
+        if rt.prefix.len == 0 { -> }
+        v.routes.push(EngineRouteRule{
+            prefix: rt.prefix + "",
+            mime: rt.mime + "",
+            body: rt.body + "",
+            owner: owner + ""
+        })
+        himg.br_cache_store_raw($&v.img_cache, "raw:" + rt.prefix, rt.body + "")
+    }
+    eng_sync_mod_routes(v)
+}
+
+pub fn (v $&WebView) load_extension_dir(dir string, out_err $&string) bool {
+    $ok := false
+    bundle := eng_load_extension_bundle(dir + "", $&ok, out_err)
+    if !ok { << false }
+    eng_strip_ext_owned_from_webview(v, &bundle.info.name)
+    eng_apply_bundle_to_webview(v, &bundle)
+    $replaced := false
+    for i in 0:v.extensions.len {
+        if v.extensions[i].name == bundle.info.name {
+            v.extensions[i] = eng_clone_ext_info(&bundle.info)
+            replaced = true
+            <-
+        }
+    }
+    if !replaced {
+        v.extensions.push(eng_clone_ext_info(&bundle.info))
+    }
+    << true
+}
+
+pub fn (v $&WebView) unload_extension(name string) bool {
+    if name.len == 0 { << false }
+    $idx := -1
+    for i in 0:v.extensions.len {
+        if v.extensions[i].name == name {
+            idx = i
+            <-
+        }
+    }
+    if idx < 0 { << false }
+    eng_strip_ext_owned_from_webview(v, &name)
+    $next := []EngineExtensionInfo{}
+    for i in 0:v.extensions.len {
+        if i != idx {
+            next.push(eng_clone_ext_info(&v.extensions[i]))
+        }
+    }
+    v.extensions = next
+    << true
+}
+
+pub fn (v $&WebView) set_extension_enabled(name string, enabled bool, out_err $&string) bool {
+    *out_err = ""
+    if name.len == 0 {
+        *out_err = "missing extension name"
+        << false
+    }
+    $idx := -1
+    for i in 0:v.extensions.len {
+        if v.extensions[i].name == name {
+            idx = i
+            <-
+        }
+    }
+    if idx < 0 {
+        *out_err = "extension not found"
+        << false
+    }
+    if !enabled {
+        eng_strip_ext_owned_from_webview(v, &name)
+        v.extensions[idx].enabled = false
+        << true
+    }
+    $ok := false
+    rdir := v.extensions[idx].root_dir + ""
+    bundle := eng_load_extension_bundle(rdir, $&ok, out_err)
+    if !ok { << false }
+    eng_strip_ext_owned_from_webview(v, &name)
+    eng_apply_bundle_to_webview(v, &bundle)
+    v.extensions[idx] = eng_clone_ext_info(&bundle.info)
+    v.extensions[idx].enabled = true
+    << true
+}
+
+pub fn (v $&WebView) reload_extension(name string, out_err $&string) bool {
+    *out_err = ""
+    if name.len == 0 {
+        *out_err = "missing extension name"
+        << false
+    }
+    $idx := -1
+    for i in 0:v.extensions.len {
+        if v.extensions[i].name == name {
+            idx = i
+            <-
+        }
+    }
+    if idx < 0 {
+        *out_err = "extension not found"
+        << false
+    }
+    was_enabled := v.extensions[idx].enabled
+    rdir := v.extensions[idx].root_dir + ""
+    $ok := false
+    bundle := eng_load_extension_bundle(rdir, $&ok, out_err)
+    if !ok { << false }
+    eng_strip_ext_owned_from_webview(v, &name)
+    if was_enabled {
+        eng_apply_bundle_to_webview(v, &bundle)
+    }
+    v.extensions[idx] = eng_clone_ext_info(&bundle.info)
+    v.extensions[idx].enabled = was_enabled
+    << true
+}
+
+pub fn (v &WebView) extensions_json() string {
+    $arr := ""
+    for i in 0:v.extensions.len {
+        if i > 0 { arr.push_str(",") }
+        arr = arr + eng_ext_info_json(&v.extensions[i])
+    }
+    << "[" + arr + "]"
+}

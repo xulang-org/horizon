@@ -1,0 +1,95 @@
+@"github.com/xulang-org/horizon/engine"
+// Horizon WebView Zero-Copy Multimodal Perception Exporter (`horizon/engine/perception_view.xu`).
+//
+// Publishes Horizon's rendered RGBA8 viewport buffer, flattened layout/DOM
+// accessibility & hit-test box tree, WebAudio PCM samples, and live pointer/touch
+// `EngineTouchState` directly into an `#xacp` `PerceptionArena` (`XUPERCP1` ring)
+// without PNG Base64 encoding or JSON DOM serialization.
+
+#errors
+#xacp
+
+pub const HZ_ROLE_DOCUMENT = 1
+pub const HZ_ROLE_CONTAINER = 2
+pub const HZ_ROLE_BUTTON = 3
+pub const HZ_ROLE_INPUT = 4
+pub const HZ_ROLE_LINK = 5
+pub const HZ_ROLE_TEXT = 6
+pub const HZ_ROLE_CANVAS = 7
+
+pub struct HorizonLayoutBox {
+    pub node_id int
+    pub parent_idx int
+    pub role_kind int
+    pub visible bool
+    pub interactive bool
+    pub focused bool
+    pub label string
+    pub x int
+    pub y int
+    pub w int
+    pub h int
+}
+
+pub fn publish_horizon_perception_frame(
+    arena $&xacp.PerceptionArena,
+    timestamp_ns int,
+    viewport_w int,
+    viewport_h int,
+    rgba_pixels &[]u8,
+    layout_boxes &[]HorizonLayoutBox,
+    audio_pcm &[]f64,
+    audio_rate int,
+    touch &EngineTouchState
+) int {
+    slot := arena.begin_write_slot(xacp.PERCEPTION_SRC_HORIZON, timestamp_ns)
+    _ := arena.write_visual_plane(slot, viewport_w, viewport_h, xacp.PIXEL_FMT_RGBA8, viewport_w * 4, rgba_pixels) >>>
+
+    $dnodes := []xacp.PerceptionDomNode{}
+    dnodes.reserve(layout_boxes.len)
+    for i in 0:layout_boxes.len {
+        b := &layout_boxes[i]
+        $fl := 0
+        if b.visible { fl = fl | xacp.DOM_FLAG_VISIBLE }
+        if b.interactive { fl = fl | xacp.DOM_FLAG_INTERACTIVE }
+        if b.focused { fl = fl | xacp.DOM_FLAG_FOCUSED }
+        dnodes.push(xacp.PerceptionDomNode{
+            node_id: b.node_id,
+            parent_idx: b.parent_idx,
+            role_kind: b.role_kind,
+            flags: fl,
+            text_hash: xacp.perception_hash_text(&b.label),
+            bbox_x: b.x,
+            bbox_y: b.y,
+            bbox_w: b.w,
+            bbox_h: b.h
+        })
+    }
+    _ := arena.write_dom_nodes(slot, &dnodes) >>>
+
+    if audio_pcm.len > 0 {
+        $sr := audio_rate
+        if sr <= 0 { sr = 48000 }
+        _ := arena.write_audio_pcm(slot, sr, 2, audio_pcm) >>>
+    }
+
+    $sensors := []xacp.PerceptionSensorSample{}
+    if touch.active {
+        $mv := 0.0
+        if touch.moved { mv = 1.0 }
+        sensors.push(xacp.PerceptionSensorSample{
+            kind: xacp.SENSOR_KIND_TOUCH,
+            device_id: touch.touch_id,
+            ts_offset_us: 0,
+            v0: f64(touch.last_x),
+            v1: f64(touch.last_y),
+            v2: f64(touch.last_x - touch.start_x),
+            v3: mv
+        })
+    }
+    if sensors.len > 0 {
+        _ := arena.write_sensor_stream(slot, &sensors) >>>
+    }
+
+    << arena.commit_write_slot(slot) >>>
+}

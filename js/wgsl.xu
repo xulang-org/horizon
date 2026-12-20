@@ -1,0 +1,2500 @@
+@"github.com/xulang-org/horizon/js"
+
+hcore #"github.com/xulang-org/horizon/core"
+#math
+
+// ============================================================================
+// Pure-Xu WGSL Lexer, AST, Parser, Layout Engine & Software Evaluator
+// ============================================================================
+
+// WGSL Value / Type Kinds
+const WT_VOID = 0
+const WT_F32 = 1
+const WT_I32 = 2
+const WT_U32 = 3
+const WT_BOOL = 4
+const WT_VEC2F = 5
+const WT_VEC3F = 6
+const WT_VEC4F = 7
+const WT_VEC2I = 8
+const WT_VEC3I = 9
+const WT_VEC4I = 10
+const WT_VEC2U = 11
+const WT_VEC3U = 12
+const WT_VEC4U = 13
+const WT_VEC2B = 14
+const WT_VEC3B = 15
+const WT_VEC4B = 16
+const WT_MAT2F = 17
+const WT_MAT3F = 18
+const WT_MAT4F = 19
+const WT_ARRAY = 20
+const WT_STRUCT = 21
+const WT_TEX2D = 22
+const WT_SAMPLER = 23
+const WT_ATOMIC_U32 = 24
+const WT_ATOMIC_I32 = 25
+
+// WGSL Address Spaces & Stages
+const WADDR_UNIFORM = 1
+const WADDR_STORAGE_R = 2
+const WADDR_STORAGE_RW = 3
+const WADDR_HANDLE = 4
+
+const WSTG_NONE = 0
+const WSTG_VERTEX = 1
+const WSTG_FRAGMENT = 2
+const WSTG_COMPUTE = 3
+
+// Expression Node Kinds
+const WE_NUM = 1
+const WE_INT = 2
+const WE_UINT = 3
+const WE_BOOL = 4
+const WE_VAR = 5
+const WE_UNARY = 6
+const WE_BIN = 7
+const WE_FIELD = 8
+const WE_INDEX = 9
+const WE_CALL = 10
+
+// Statement Node Kinds
+const WS_BLOCK = 1
+const WS_LET = 2
+const WS_VAR = 3
+const WS_ASSIGN = 4
+const WS_EXPR = 5
+const WS_IF = 6
+const WS_FOR = 7
+const WS_WHILE = 8
+const WS_LOOP = 9
+const WS_RETURN = 10
+const WS_BREAK = 11
+const WS_CONTINUE = 12
+const WS_DISCARD = 13
+const WS_SWITCH = 14
+const WS_BARRIER = 15
+
+pub struct WgslType {
+    pub kind int
+    pub elem_kind int
+    pub elem_struct int
+    pub arr_len int
+    pub struct_idx int
+}
+
+pub struct WgslStructField {
+    pub name string
+    pub typ WgslType
+    pub loc int
+    pub builtin string
+    pub byte_off int
+    pub byte_size int
+}
+
+pub struct WgslStructDef {
+    pub name string
+    pub fields []WgslStructField
+    pub byte_size int
+    pub align int
+}
+
+pub struct WgslBindingDecl {
+    pub name string
+    pub group int
+    pub binding int
+    pub addr_space int
+    pub typ WgslType
+}
+
+pub struct WgslWorkgroupVar {
+    pub name string
+    pub typ WgslType
+    pub byte_size int
+}
+
+pub struct WgslConstDecl {
+    pub name string
+    pub typ WgslType
+    pub expr_id int
+}
+
+pub struct WgslParam {
+    pub name string
+    pub typ WgslType
+    pub loc int
+    pub builtin string
+}
+
+pub struct WgslFn {
+    pub name string
+    pub stage int
+    pub wg_x int
+    pub wg_y int
+    pub wg_z int
+    pub params []WgslParam
+    pub ret_typ WgslType
+    pub ret_loc int
+    pub ret_builtin string
+    pub body_sid int
+}
+
+pub struct WgslExpr {
+    pub kind int
+    pub op string
+    pub fnum f64
+    pub inum i64
+    pub a int
+    pub b int
+    pub args []int
+}
+
+pub struct WgslStmt {
+    pub kind int
+    pub name string
+    pub op string
+    pub typ WgslType
+    pub e int
+    pub s1 int
+    pub s2 int
+    pub s3 int
+    pub kids []int
+    pub case_vals []i64
+}
+
+pub struct WgslModule {
+    pub src string
+    pub ok bool
+    pub err string
+    pub structs []WgslStructDef
+    pub bindings []WgslBindingDecl
+    pub wg_vars []WgslWorkgroupVar
+    pub consts []WgslConstDecl
+    pub funcs []WgslFn
+    pub exprs []WgslExpr
+    pub stmts []WgslStmt
+}
+
+pub struct WgslVal {
+    pub kind int
+    pub x f64
+    pub y f64
+    pub z f64
+    pub w f64
+    pub m []f64
+    pub struct_idx int
+    pub f_start int
+    pub f_len int
+    pub ref_kind int    // 0=inline value, 1=storage/uniform bind, 2=workgroup mem
+    pub ref_idx int     // bind index (in bindings[]) or wg_vars index
+    pub ref_off int     // byte offset within buffer
+    pub ref_typ WgslType
+}
+
+pub struct WgslExecEnv {
+    pub names []string
+    pub vals []WgslVal
+    pub pool_names []string
+    pub pool_vals []WgslVal
+    pub returned bool
+    pub discarded bool
+    pub break_hit bool
+    pub cont_hit bool
+    pub ret_val WgslVal
+}
+
+fn wgsl_basic_type(k int) WgslType {
+    << WgslType{kind: k, elem_kind: 0, elem_struct: -1, arr_len: 0, struct_idx: -1}
+}
+
+fn wgsl_clone_type(t &WgslType) WgslType {
+    << WgslType{kind: t.kind, elem_kind: t.elem_kind, elem_struct: t.elem_struct, arr_len: t.arr_len, struct_idx: t.struct_idx}
+}
+
+fn wgsl_clone_val(v &WgslVal) WgslVal {
+    $mc := []f64{}
+    for i in 0:v.m.len { mc.push(v.m[i]) }
+    << WgslVal{
+        kind: v.kind, x: v.x, y: v.y, z: v.z, w: v.w, m: mc,
+        struct_idx: v.struct_idx, f_start: v.f_start, f_len: v.f_len,
+        ref_kind: v.ref_kind, ref_idx: v.ref_idx, ref_off: v.ref_off,
+        ref_typ: wgsl_clone_type(&v.ref_typ)
+    }
+}
+
+fn wgsl_val_f32(x f64) WgslVal {
+    << WgslVal{kind: WT_F32, x: x, y: 0.0, z: 0.0, w: 0.0, m: []f64{}, struct_idx: -1, f_start: 0, f_len: 0, ref_kind: 0, ref_idx: -1, ref_off: 0, ref_typ: wgsl_basic_type(WT_F32)}
+}
+
+fn wgsl_val_i32(x i64) WgslVal {
+    << WgslVal{kind: WT_I32, x: f64(i64(i32(x))), y: 0.0, z: 0.0, w: 0.0, m: []f64{}, struct_idx: -1, f_start: 0, f_len: 0, ref_kind: 0, ref_idx: -1, ref_off: 0, ref_typ: wgsl_basic_type(WT_I32)}
+}
+
+fn wgsl_val_u32(x i64) WgslVal {
+    << WgslVal{kind: WT_U32, x: f64(x & i64(0xFFFFFFFF)), y: 0.0, z: 0.0, w: 0.0, m: []f64{}, struct_idx: -1, f_start: 0, f_len: 0, ref_kind: 0, ref_idx: -1, ref_off: 0, ref_typ: wgsl_basic_type(WT_U32)}
+}
+
+fn wgsl_val_bool(b bool) WgslVal {
+    << WgslVal{kind: WT_BOOL, x: gl_sel_f64(b, 1.0, 0.0), y: 0.0, z: 0.0, w: 0.0, m: []f64{}, struct_idx: -1, f_start: 0, f_len: 0, ref_kind: 0, ref_idx: -1, ref_off: 0, ref_typ: wgsl_basic_type(WT_BOOL)}
+}
+
+fn wgsl_val_vec4f(x f64, y f64, z f64, w f64) WgslVal {
+    << WgslVal{kind: WT_VEC4F, x: x, y: y, z: z, w: w, m: []f64{}, struct_idx: -1, f_start: 0, f_len: 0, ref_kind: 0, ref_idx: -1, ref_off: 0, ref_typ: wgsl_basic_type(WT_VEC4F)}
+}
+
+fn wgsl_val_vec3f(x f64, y f64, z f64) WgslVal {
+    << WgslVal{kind: WT_VEC3F, x: x, y: y, z: z, w: 0.0, m: []f64{}, struct_idx: -1, f_start: 0, f_len: 0, ref_kind: 0, ref_idx: -1, ref_off: 0, ref_typ: wgsl_basic_type(WT_VEC3F)}
+}
+
+fn wgsl_val_vec2f(x f64, y f64) WgslVal {
+    << WgslVal{kind: WT_VEC2F, x: x, y: y, z: 0.0, w: 0.0, m: []f64{}, struct_idx: -1, f_start: 0, f_len: 0, ref_kind: 0, ref_idx: -1, ref_off: 0, ref_typ: wgsl_basic_type(WT_VEC2F)}
+}
+
+fn wgsl_vec_len(k int) int {
+    if k == WT_VEC2F || k == WT_VEC2I || k == WT_VEC2U || k == WT_VEC2B { << 2 }
+    if k == WT_VEC3F || k == WT_VEC3I || k == WT_VEC3U || k == WT_VEC3B { << 3 }
+    if k == WT_VEC4F || k == WT_VEC4I || k == WT_VEC4U || k == WT_VEC4B { << 4 }
+    << 1
+}
+
+fn wgsl_elem_kind(k int) int {
+    if k == WT_I32 || k == WT_VEC2I || k == WT_VEC3I || k == WT_VEC4I || k == WT_ATOMIC_I32 { << WT_I32 }
+    if k == WT_U32 || k == WT_VEC2U || k == WT_VEC3U || k == WT_VEC4U || k == WT_ATOMIC_U32 { << WT_U32 }
+    if k == WT_BOOL || k == WT_VEC2B || k == WT_VEC3B || k == WT_VEC4B { << WT_BOOL }
+    << WT_F32
+}
+
+fn wgsl_vec_kind_for(ek int, ln int) int {
+    if ek == WT_I32 {
+        if ln == 2 { << WT_VEC2I }
+        if ln == 3 { << WT_VEC3I }
+        if ln == 4 { << WT_VEC4I }
+        << WT_I32
+    }
+    if ek == WT_U32 {
+        if ln == 2 { << WT_VEC2U }
+        if ln == 3 { << WT_VEC3U }
+        if ln == 4 { << WT_VEC4U }
+        << WT_U32
+    }
+    if ek == WT_BOOL {
+        if ln == 2 { << WT_VEC2B }
+        if ln == 3 { << WT_VEC3B }
+        if ln == 4 { << WT_VEC4B }
+        << WT_BOOL
+    }
+    if ln == 2 { << WT_VEC2F }
+    if ln == 3 { << WT_VEC3F }
+    if ln == 4 { << WT_VEC4F }
+    << WT_F32
+}
+
+fn wgsl_default_for_kind(k int) WgslVal {
+    if k == WT_MAT2F { << WgslVal{kind: WT_MAT2F, x: 0.0, y: 0.0, z: 0.0, w: 0.0, m: [1.0, 0.0, 0.0, 1.0], struct_idx: -1, f_start: 0, f_len: 0, ref_kind: 0, ref_idx: -1, ref_off: 0, ref_typ: wgsl_basic_type(k)} }
+    if k == WT_MAT3F { << WgslVal{kind: WT_MAT3F, x: 0.0, y: 0.0, z: 0.0, w: 0.0, m: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], struct_idx: -1, f_start: 0, f_len: 0, ref_kind: 0, ref_idx: -1, ref_off: 0, ref_typ: wgsl_basic_type(k)} }
+    if k == WT_MAT4F { << WgslVal{kind: WT_MAT4F, x: 0.0, y: 0.0, z: 0.0, w: 0.0, m: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0], struct_idx: -1, f_start: 0, f_len: 0, ref_kind: 0, ref_idx: -1, ref_off: 0, ref_typ: wgsl_basic_type(k)} }
+    << WgslVal{kind: k, x: 0.0, y: 0.0, z: 0.0, w: 0.0, m: []f64{}, struct_idx: -1, f_start: 0, f_len: 0, ref_kind: 0, ref_idx: -1, ref_off: 0, ref_typ: wgsl_basic_type(k)}
+}
+
+fn wgsl_comp_at(v &WgslVal, i int) f64 {
+    if i == 0 { << v.x }
+    if i == 1 { << v.y }
+    if i == 2 { << v.z }
+    if i == 3 { << v.w }
+    << 0.0
+}
+
+fn wgsl_set_comp(v $&WgslVal, i int, x f64) {
+    if i == 0 { v.x = x }
+    else if i == 1 { v.y = x }
+    else if i == 2 { v.z = x }
+    else if i == 3 { v.w = x }
+}
+
+fn wgsl_alloc_struct_val(mod &WgslModule, env $&WgslExecEnv, sidx int, fvals &[]WgslVal) WgslVal {
+    if sidx < 0 || sidx >= mod.structs.len { << wgsl_val_f32(0.0) }
+    sd := &mod.structs[sidx]
+    st := env.pool_vals.len
+    for fi in 0:sd.fields.len {
+        env.pool_names.push(sd.fields[fi].name + "")
+        if fi < fvals.len {
+            env.pool_vals.push(wgsl_clone_val(&fvals[fi]))
+        } else {
+            env.pool_vals.push(wgsl_default_for_kind(sd.fields[fi].typ.kind))
+        }
+    }
+    << WgslVal{
+        kind: WT_STRUCT, x: 0.0, y: 0.0, z: 0.0, w: 0.0, m: []f64{},
+        struct_idx: sidx, f_start: st, f_len: sd.fields.len,
+        ref_kind: 0, ref_idx: -1, ref_off: 0, ref_typ: WgslType{kind: WT_STRUCT, elem_kind: 0, elem_struct: -1, arr_len: 0, struct_idx: sidx}
+    }
+}
+
+fn wgsl_coerce_scalar(x f64, ek int) f64 {
+    if ek == WT_U32 { << f64(i64(x) & i64(0xFFFFFFFF)) }
+    if ek == WT_I32 { << f64(i64(i32(i64(x)))) }
+    if ek == WT_BOOL { << gl_sel_f64(x != 0.0, 1.0, 0.0) }
+    << x
+}
+
+fn wgsl_coerce_val(v &WgslVal, tk int) WgslVal {
+    if tk == WT_VOID || tk == v.kind || tk == WT_ARRAY || tk == WT_STRUCT { << wgsl_clone_val(v) }
+    if tk == WT_MAT2F || tk == WT_MAT3F || tk == WT_MAT4F {
+        if v.kind == tk { << wgsl_clone_val(v) }
+        << wgsl_default_for_kind(tk)
+    }
+    ln_d := wgsl_vec_len(tk)
+    ln_s := wgsl_vec_len(v.kind)
+    ek := wgsl_elem_kind(tk)
+    $out := wgsl_default_for_kind(tk)
+    for i in 0:ln_d {
+        $c := 0.0
+        if ln_s == 1 { c = v.x }
+        else if i < ln_s { c = wgsl_comp_at(v, i) }
+        wgsl_set_comp($&out, i, wgsl_coerce_scalar(c, ek))
+    }
+    << out
+}
+
+// ============================================================================
+// WGSL Layout Calculator (Host-Shareable / Alignment & Size)
+// ============================================================================
+
+fn wgsl_type_align(mod &WgslModule, t &WgslType) int {
+    k := t.kind
+    if k == WT_VEC2F || k == WT_VEC2I || k == WT_VEC2U || k == WT_VEC2B { << 8 }
+    if k == WT_VEC3F || k == WT_VEC3I || k == WT_VEC3U || k == WT_VEC3B ||
+       k == WT_VEC4F || k == WT_VEC4I || k == WT_VEC4U || k == WT_VEC4B { << 16 }
+    if k == WT_MAT2F { << 8 }
+    if k == WT_MAT3F || k == WT_MAT4F { << 16 }
+    if k == WT_STRUCT && t.struct_idx >= 0 && t.struct_idx < mod.structs.len {
+        << hcore.aq_max_i(4, mod.structs[t.struct_idx].align)
+    }
+    if k == WT_ARRAY {
+        et := WgslType{kind: t.elem_kind, elem_kind: 0, elem_struct: -1, arr_len: 0, struct_idx: t.elem_struct}
+        << wgsl_type_align(mod, &et)
+    }
+    << 4
+}
+
+fn wgsl_type_size(mod &WgslModule, t &WgslType) int {
+    k := t.kind
+    if k == WT_VEC2F || k == WT_VEC2I || k == WT_VEC2U || k == WT_VEC2B { << 8 }
+    if k == WT_VEC3F || k == WT_VEC3I || k == WT_VEC3U || k == WT_VEC3B { << 12 }
+    if k == WT_VEC4F || k == WT_VEC4I || k == WT_VEC4U || k == WT_VEC4B { << 16 }
+    if k == WT_MAT2F { << 16 }
+    if k == WT_MAT3F { << 48 }
+    if k == WT_MAT4F { << 64 }
+    if k == WT_STRUCT && t.struct_idx >= 0 && t.struct_idx < mod.structs.len {
+        << hcore.aq_max_i(4, mod.structs[t.struct_idx].byte_size)
+    }
+    if k == WT_ARRAY {
+        et := WgslType{kind: t.elem_kind, elem_kind: 0, elem_struct: -1, arr_len: 0, struct_idx: t.elem_struct}
+        al := wgsl_type_align(mod, &et)
+        sz := wgsl_type_size(mod, &et)
+        stride := ((sz + al - 1) / al) * al
+        cnt := hcore.aq_max_i(1, t.arr_len)
+        << stride * cnt
+    }
+    << 4
+}
+
+fn wgsl_array_stride(mod &WgslModule, t &WgslType) int {
+    et := WgslType{kind: t.elem_kind, elem_kind: 0, elem_struct: -1, arr_len: 0, struct_idx: t.elem_struct}
+    al := hcore.aq_max_i(1, wgsl_type_align(mod, &et))
+    sz := hcore.aq_max_i(4, wgsl_type_size(mod, &et))
+    << ((sz + al - 1) / al) * al
+}
+
+fn wgsl_compute_struct_layout(mod $&WgslModule, sidx int) {
+    if sidx < 0 || sidx >= mod.structs.len { << }
+    $off := 0
+    $max_al := 4
+    n := mod.structs[sidx].fields.len
+    for fi in 0:n {
+        ft := wgsl_clone_type(&mod.structs[sidx].fields[fi].typ)
+        al := wgsl_type_align(mod, &ft)
+        sz := wgsl_type_size(mod, &ft)
+        if al > max_al { max_al = al }
+        rem := off % al
+        if rem != 0 { off += al - rem }
+        mod.structs[sidx].fields[fi].byte_off = off
+        mod.structs[sidx].fields[fi].byte_size = sz
+        off += sz
+    }
+    rem2 := off % max_al
+    if rem2 != 0 { off += max_al - rem2 }
+    mod.structs[sidx].align = max_al
+    mod.structs[sidx].byte_size = hcore.aq_max_i(4, off)
+}
+
+// ============================================================================
+// WGSL Lexer & Recursive Descent Parser
+// ============================================================================
+
+struct WgslTok {
+    pub kind int // 1=ident, 2=num, 3=sym
+    pub text string
+    pub is_f bool
+    pub is_i bool
+    pub is_u bool
+    pub fnum f64
+    pub inum i64
+}
+
+fn wgsl_is_ident_ch(c int) bool {
+    << (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
+}
+
+fn wgsl_is_hex_ch(c int) int {
+    if c >= 48 && c <= 57 { << c - 48 }
+    if c >= 65 && c <= 70 { << c - 55 }
+    if c >= 97 && c <= 102 { << c - 87 }
+    << -1
+}
+
+fn wgsl_strip_comments(src &string) string {
+    $out := ""
+    n := src.len
+    $i := 0
+    $blk_depth := 0
+    while i < n {
+        ch := (*src)[i] & 255
+        if blk_depth > 0 {
+            if ch == 47 && i + 1 < n && ((*src)[i + 1] & 255) == 42 {
+                blk_depth += 1
+                i += 2
+                ->
+            }
+            if ch == 42 && i + 1 < n && ((*src)[i + 1] & 255) == 47 {
+                blk_depth -= 1
+                i += 2
+                ->
+            }
+            if ch == 10 { out.push_byte(10) }
+            i += 1
+            ->
+        }
+        if ch == 47 && i + 1 < n {
+            nx := (*src)[i + 1] & 255
+            if nx == 47 {
+                i += 2
+                while i < n && ((*src)[i] & 255) != 10 { i += 1 }
+                ->
+            }
+            if nx == 42 {
+                blk_depth = 1
+                i += 2
+                ->
+            }
+        }
+        out.push_byte(ch)
+        i += 1
+    }
+    << out
+}
+
+fn wgsl_lex(src_in &string, out_err $&string) []WgslTok {
+    *out_err = ""
+    src := wgsl_strip_comments(src_in)
+    $toks := []WgslTok{}
+    $i := 0
+    n := src.len
+    while i < n {
+        ch := src[i] & 255
+        if ch <= 32 {
+            i += 1
+            ->
+        }
+        if ch == 48 && i + 1 < n && ((src[i + 1] & 255) == 120 || (src[i + 1] & 255) == 88) {
+            i += 2
+            $hv := i64(0)
+            while i < n {
+                hd := wgsl_is_hex_ch(src[i] & 255)
+                if hd < 0 { <- }
+                hv = (hv << i64(4)) | i64(hd)
+                i += 1
+            }
+            $is_u := false
+            $is_i := false
+            if i < n && ((src[i] & 255) == 117 || (src[i] & 255) == 85) { is_u = true
+            i += 1 }
+            else if i < n && ((src[i] & 255) == 105 || (src[i] & 255) == 73) { is_i = true
+            i += 1 }
+            toks.push(WgslTok{kind: 2, text: "0x", is_f: false, is_i: is_i, is_u: is_u, fnum: f64(hv), inum: hv})
+            ->
+        }
+        if (ch >= 48 && ch <= 57) || (ch == 46 && i + 1 < n && (src[i + 1] & 255) >= 48 && (src[i + 1] & 255) <= 57) {
+            p0 := i
+            $has_dot := false
+            while i < n {
+                d := src[i] & 255
+                if d == 46 { has_dot = true }
+                if (d >= 48 && d <= 57) || d == 46 || d == 101 || d == 69 ||
+                   ((d == 43 || d == 45) && i > p0 && ((src[i - 1] & 255) == 101 || (src[i - 1] & 255) == 69)) {
+                    i += 1
+                } else { <- }
+            }
+            ns := src[p0:i]
+            $is_f := has_dot
+            $is_i := false
+            $is_u := false
+            if i < n {
+                sf := src[i] & 255
+                if sf == 102 || sf == 70 { is_f = true
+                i += 1 }
+                else if sf == 105 || sf == 73 { is_i = true
+                i += 1 }
+                else if sf == 117 || sf == 85 { is_u = true
+                i += 1 }
+            }
+            $fv := 0.0
+            $iv := i64(0)
+            if is_f || has_dot {
+                fv = js_parse_f64_str(&ns)
+                iv = i64(fv)
+            } else {
+                iv = i64(js_parse_f64_str(&ns))
+                fv = f64(iv)
+            }
+            toks.push(WgslTok{kind: 2, text: ns, is_f: is_f, is_i: is_i, is_u: is_u, fnum: fv, inum: iv})
+            ->
+        }
+        if wgsl_is_ident_ch(ch) {
+            p0 := i
+            while i < n && wgsl_is_ident_ch(src[i] & 255) { i += 1 }
+            toks.push(WgslTok{kind: 1, text: src[p0:i], is_f: false, is_i: false, is_u: false, fnum: 0.0, inum: 0})
+            ->
+        }
+        if i + 2 < n {
+            s3 := src[i : i + 3]
+            if s3 == "<<=" || s3 == ">>=" {
+                toks.push(WgslTok{kind: 3, text: s3, is_f: false, is_i: false, is_u: false, fnum: 0.0, inum: 0})
+                i += 3
+                ->
+            }
+        }
+        if i + 1 < n {
+            s2 := src[i : i + 2]
+            if s2 == "->" || s2 == "++" || s2 == "--" || s2 == "+=" || s2 == "-=" || s2 == "*=" || s2 == "/=" ||
+               s2 == "%=" || s2 == "&=" || s2 == "|=" || s2 == "^=" || s2 == "==" || s2 == "!=" || s2 == "<=" ||
+               s2 == ">=" || s2 == "&&" || s2 == "||" || s2 == "<<" || s2 == ">>" {
+                toks.push(WgslTok{kind: 3, text: s2, is_f: false, is_i: false, is_u: false, fnum: 0.0, inum: 0})
+                i += 2
+                ->
+            }
+        }
+        toks.push(WgslTok{kind: 3, text: src[i : i + 1], is_f: false, is_i: false, is_u: false, fnum: 0.0, inum: 0})
+        i += 1
+    }
+    << toks
+}
+
+struct WgslParser {
+    pub toks []WgslTok
+    pub pos int
+    pub err string
+    pub alias_names []string
+    pub alias_types []WgslType
+}
+
+fn wp_cur(p &WgslParser) WgslTok {
+    if p.pos < p.toks.len { << p.toks[p.pos] }
+    << WgslTok{kind: 0, text: "", is_f: false, is_i: false, is_u: false, fnum: 0.0, inum: 0}
+}
+
+fn wp_eat(p $&WgslParser, t string) bool {
+    if p.pos < p.toks.len && p.toks[p.pos].text == t {
+        p.pos += 1
+        << true
+    }
+    << false
+}
+
+fn wp_eat_gt(p $&WgslParser) bool {
+    if p.pos < p.toks.len {
+        if p.toks[p.pos].text == ">" {
+            p.pos += 1
+            << true
+        }
+        if p.toks[p.pos].text == ">>" {
+            p.toks[p.pos].text = ">"
+            << true
+        }
+        if p.toks[p.pos].text == ">>=" {
+            p.toks[p.pos].text = ">="
+            << true
+        }
+        if p.toks[p.pos].text == ">=" {
+            p.toks[p.pos].text = "="
+            << true
+        }
+    }
+    << false
+}
+
+fn wp_find_struct(m &WgslModule, nm &string) int {
+    for i in 0:m.structs.len {
+        if m.structs[i].name == *nm { << i }
+    }
+    << -1
+}
+
+fn wp_find_alias(p &WgslParser, nm &string) int {
+    for i in 0:p.alias_names.len {
+        if p.alias_names[i] == *nm { << i }
+    }
+    << -1
+}
+
+fn wp_add_expr(m $&WgslModule, e WgslExpr) int {
+    id := m.exprs.len
+    m.exprs.push(e)
+    << id
+}
+
+fn wp_add_stmt(m $&WgslModule, s WgslStmt) int {
+    id := m.stmts.len
+    m.stmts.push(s)
+    << id
+}
+
+fn wp_parse_type(p $&WgslParser, m &WgslModule) WgslType {
+    t := wp_cur(p)
+    if t.kind != 1 { << wgsl_basic_type(-1) }
+    nm := t.text + ""
+    p.pos += 1
+    if nm == "f32" || nm == "f16" { << wgsl_basic_type(WT_F32) }
+    if nm == "i32" { << wgsl_basic_type(WT_I32) }
+    if nm == "u32" { << wgsl_basic_type(WT_U32) }
+    if nm == "bool" { << wgsl_basic_type(WT_BOOL) }
+    if nm == "vec2f" { << wgsl_basic_type(WT_VEC2F) }
+    if nm == "vec3f" { << wgsl_basic_type(WT_VEC3F) }
+    if nm == "vec4f" { << wgsl_basic_type(WT_VEC4F) }
+    if nm == "vec2i" { << wgsl_basic_type(WT_VEC2I) }
+    if nm == "vec3i" { << wgsl_basic_type(WT_VEC3I) }
+    if nm == "vec4i" { << wgsl_basic_type(WT_VEC4I) }
+    if nm == "vec2u" { << wgsl_basic_type(WT_VEC2U) }
+    if nm == "vec3u" { << wgsl_basic_type(WT_VEC3U) }
+    if nm == "vec4u" { << wgsl_basic_type(WT_VEC4U) }
+    if nm == "vec2b" { << wgsl_basic_type(WT_VEC2B) }
+    if nm == "vec3b" { << wgsl_basic_type(WT_VEC3B) }
+    if nm == "vec4b" { << wgsl_basic_type(WT_VEC4B) }
+    if nm == "mat2x2f" { << wgsl_basic_type(WT_MAT2F) }
+    if nm == "mat3x3f" { << wgsl_basic_type(WT_MAT3F) }
+    if nm == "mat4x4f" { << wgsl_basic_type(WT_MAT4F) }
+    if nm == "sampler" || nm == "sampler_comparison" { << wgsl_basic_type(WT_SAMPLER) }
+
+    if nm == "vec2" || nm == "vec3" || nm == "vec4" {
+        $ek := WT_F32
+        if wp_eat(p, "<") {
+            sub := wp_parse_type(p, m)
+            ek = sub.kind
+            _ := wp_eat_gt(p)
+        }
+        ln := hcore.aq_sel_i(nm == "vec2", 2, hcore.aq_sel_i(nm == "vec3", 3, 4))
+        << wgsl_basic_type(wgsl_vec_kind_for(ek, ln))
+    }
+    if nm == "mat2x2" || nm == "mat3x3" || nm == "mat4x4" {
+        if wp_eat(p, "<") {
+            _ := wp_parse_type(p, m)
+            _ := wp_eat_gt(p)
+        }
+        if nm == "mat2x2" { << wgsl_basic_type(WT_MAT2F) }
+        if nm == "mat3x3" { << wgsl_basic_type(WT_MAT3F) }
+        << wgsl_basic_type(WT_MAT4F)
+    }
+    if nm == "atomic" {
+        $ak := WT_ATOMIC_U32
+        if wp_eat(p, "<") {
+            sub := wp_parse_type(p, m)
+            if sub.kind == WT_I32 { ak = WT_ATOMIC_I32 }
+            _ := wp_eat_gt(p)
+        }
+        << wgsl_basic_type(ak)
+    }
+    if nm == "texture_2d" || nm == "texture_depth_2d" || nm == "texture_storage_2d" {
+        if wp_eat(p, "<") {
+            $d := 1
+            while p.pos < p.toks.len && d > 0 {
+                if wp_cur(p).text == "<" {
+                    d += 1
+                    p.pos += 1
+                } else if wp_eat_gt(p) {
+                    d -= 1
+                } else {
+                    p.pos += 1
+                }
+            }
+        }
+        << wgsl_basic_type(WT_TEX2D)
+    }
+    if nm == "array" {
+        $et := wgsl_basic_type(WT_F32)
+        $alen := 0
+        if wp_eat(p, "<") {
+            et = wp_parse_type(p, m)
+            if wp_eat(p, ",") {
+                lt := wp_cur(p)
+                if lt.kind == 2 { alen = int(lt.inum)
+                p.pos += 1 }
+                else if lt.kind == 1 {
+                    for ci in 0:m.consts.len {
+                        if m.consts[ci].name == lt.text {
+                            eid := m.consts[ci].expr_id
+                            if eid >= 0 && eid < m.exprs.len { alen = int(m.exprs[eid].inum) }
+                        }
+                    }
+                    p.pos += 1
+                }
+            }
+            _ := wp_eat_gt(p)
+        }
+        << WgslType{kind: WT_ARRAY, elem_kind: et.kind, elem_struct: et.struct_idx, arr_len: alen, struct_idx: -1}
+    }
+    if nm == "ptr" {
+        if wp_eat(p, "<") {
+            _ := wp_cur(p)
+            p.pos += 1 // address space
+            if wp_eat(p, ",") {
+                sub := wp_parse_type(p, m)
+                if wp_eat(p, ",") { p.pos += 1 }
+                _ := wp_eat_gt(p)
+                << sub
+            }
+            _ := wp_eat_gt(p)
+        }
+        << wgsl_basic_type(WT_U32)
+    }
+    si := wp_find_struct(m, &nm)
+    if si >= 0 {
+        << WgslType{kind: WT_STRUCT, elem_kind: 0, elem_struct: -1, arr_len: 0, struct_idx: si}
+    }
+    ai := wp_find_alias(p, &nm)
+    if ai >= 0 {
+        << wgsl_clone_type(&p.alias_types[ai])
+    }
+    << wgsl_basic_type(-1)
+}
+
+fn wp_type_name_to_kind(nm &string) int {
+    if *nm == "f32" || *nm == "f16" { << WT_F32 }
+    if *nm == "i32" { << WT_I32 }
+    if *nm == "u32" { << WT_U32 }
+    if *nm == "bool" { << WT_BOOL }
+    if *nm == "vec2f" || *nm == "vec2" { << WT_VEC2F }
+    if *nm == "vec3f" || *nm == "vec3" { << WT_VEC3F }
+    if *nm == "vec4f" || *nm == "vec4" { << WT_VEC4F }
+    if *nm == "vec2i" { << WT_VEC2I }
+    if *nm == "vec3i" { << WT_VEC3I }
+    if *nm == "vec4i" { << WT_VEC4I }
+    if *nm == "vec2u" { << WT_VEC2U }
+    if *nm == "vec3u" { << WT_VEC3U }
+    if *nm == "vec4u" { << WT_VEC4U }
+    if *nm == "vec2b" { << WT_VEC2B }
+    if *nm == "vec3b" { << WT_VEC3B }
+    if *nm == "vec4b" { << WT_VEC4B }
+    if *nm == "mat2x2f" || *nm == "mat2x2" { << WT_MAT2F }
+    if *nm == "mat3x3f" || *nm == "mat3x3" { << WT_MAT3F }
+    if *nm == "mat4x4f" || *nm == "mat4x4" { << WT_MAT4F }
+    << -1
+}
+
+fn wp_parse_expr(p $&WgslParser, m $&WgslModule, depth int) int {
+    if depth > 64 { << -1 }
+    << wp_parse_bin(p, m, 0, depth)
+}
+
+fn wp_parse_primary(p $&WgslParser, m $&WgslModule, depth int) int {
+    t := wp_cur(p)
+    if t.kind == 2 {
+        p.pos += 1
+        if t.is_u { << wp_add_expr(m, WgslExpr{kind: WE_UINT, op: t.text + "", fnum: f64(t.inum), inum: t.inum, a: -1, b: -1, args: []int{}}) }
+        if t.is_i || !t.is_f { << wp_add_expr(m, WgslExpr{kind: WE_INT, op: t.text + "", fnum: t.fnum, inum: t.inum, a: -1, b: -1, args: []int{}}) }
+        << wp_add_expr(m, WgslExpr{kind: WE_NUM, op: t.text + "", fnum: t.fnum, inum: t.inum, a: -1, b: -1, args: []int{}})
+    }
+    if wp_eat(p, "(") {
+        e := wp_parse_expr(p, m, depth + 1)
+        _ := wp_eat(p, ")")
+        << e
+    }
+    if t.kind == 1 {
+        if t.text == "true" || t.text == "false" {
+            p.pos += 1
+            << wp_add_expr(m, WgslExpr{kind: WE_BOOL, op: t.text + "", fnum: gl_sel_f64(t.text == "true", 1.0, 0.0), inum: hcore.aq_sel_i(t.text == "true", 1, 0), a: -1, b: -1, args: []int{}})
+        }
+        nm := t.text + ""
+        p.pos += 1
+        // Handle generic constructor like vec4<f32>(...) or mat4x4<f32>(...) or array<f32, 4>(...)
+        $call_nm := nm + ""
+        if (nm == "vec2" || nm == "vec3" || nm == "vec4" || nm == "mat2x2" || nm == "mat3x3" || nm == "mat4x4" || nm == "array") && wp_cur(p).text == "<" {
+            p.pos -= 1
+            gt := wp_parse_type(p, m)
+            if gt.kind == WT_VEC2F { call_nm = "vec2f" }
+            else if gt.kind == WT_VEC3F { call_nm = "vec3f" }
+            else if gt.kind == WT_VEC4F { call_nm = "vec4f" }
+            else if gt.kind == WT_VEC2I { call_nm = "vec2i" }
+            else if gt.kind == WT_VEC3I { call_nm = "vec3i" }
+            else if gt.kind == WT_VEC4I { call_nm = "vec4i" }
+            else if gt.kind == WT_VEC2U { call_nm = "vec2u" }
+            else if gt.kind == WT_VEC3U { call_nm = "vec3u" }
+            else if gt.kind == WT_VEC4U { call_nm = "vec4u" }
+            else if gt.kind == WT_VEC2B { call_nm = "vec2b" }
+            else if gt.kind == WT_VEC3B { call_nm = "vec3b" }
+            else if gt.kind == WT_VEC4B { call_nm = "vec4b" }
+            else if gt.kind == WT_MAT2F { call_nm = "mat2x2f" }
+            else if gt.kind == WT_MAT3F { call_nm = "mat3x3f" }
+            else if gt.kind == WT_MAT4F { call_nm = "mat4x4f" }
+        }
+        if wp_eat(p, "(") {
+            $args := []int{}
+            if !wp_eat(p, ")") {
+                for _ in 0:64 {
+                    args.push(wp_parse_expr(p, m, depth + 1))
+                    if !wp_eat(p, ",") { <- }
+                    if wp_cur(p).text == ")" { <- }
+                }
+                _ := wp_eat(p, ")")
+            }
+            << wp_add_expr(m, WgslExpr{kind: WE_CALL, op: call_nm, fnum: 0.0, inum: 0, a: -1, b: -1, args: args})
+        }
+        << wp_add_expr(m, WgslExpr{kind: WE_VAR, op: nm, fnum: 0.0, inum: 0, a: -1, b: -1, args: []int{}})
+    }
+    << -1
+}
+
+fn wp_parse_postfix(p $&WgslParser, m $&WgslModule, depth int) int {
+    $e := wp_parse_primary(p, m, depth)
+    for _ in 0:32 {
+        if wp_eat(p, ".") {
+            fn_t := wp_cur(p)
+            if fn_t.kind == 1 {
+                p.pos += 1
+                e = wp_add_expr(m, WgslExpr{kind: WE_FIELD, op: fn_t.text + "", fnum: 0.0, inum: 0, a: e, b: -1, args: []int{}})
+            } else { <- }
+        } else if wp_eat(p, "[") {
+            idx := wp_parse_expr(p, m, depth + 1)
+            _ := wp_eat(p, "]")
+            e = wp_add_expr(m, WgslExpr{kind: WE_INDEX, op: "[]", fnum: 0.0, inum: 0, a: e, b: idx, args: []int{}})
+        } else if wp_eat(p, "++") {
+            e = wp_add_expr(m, WgslExpr{kind: WE_UNARY, op: "post++", fnum: 0.0, inum: 0, a: e, b: -1, args: []int{}})
+        } else if wp_eat(p, "--") {
+            e = wp_add_expr(m, WgslExpr{kind: WE_UNARY, op: "post--", fnum: 0.0, inum: 0, a: e, b: -1, args: []int{}})
+        } else { <- }
+    }
+    << e
+}
+
+fn wp_parse_unary(p $&WgslParser, m $&WgslModule, depth int) int {
+    t := wp_cur(p)
+    if t.text == "-" || t.text == "!" || t.text == "&" || t.text == "*" || (t.text.len == 1 && (t.text[0] & 255) == 126) {
+        p.pos += 1
+        sub := wp_parse_unary(p, m, depth + 1)
+        << wp_add_expr(m, WgslExpr{kind: WE_UNARY, op: t.text + "", fnum: 0.0, inum: 0, a: sub, b: -1, args: []int{}})
+    }
+    << wp_parse_postfix(p, m, depth)
+}
+
+fn wp_bin_prec(op &string) int {
+    if *op == "||" { << 1 }
+    if *op == "&&" { << 2 }
+    if *op == "|" { << 3 }
+    if *op == "^" { << 4 }
+    if *op == "&" { << 5 }
+    if *op == "==" || *op == "!=" { << 6 }
+    if *op == "<" || *op == ">" || *op == "<=" || *op == ">=" { << 7 }
+    if *op == "<<" || *op == ">>" { << 8 }
+    if *op == "+" || *op == "-" { << 9 }
+    if *op == "*" || *op == "/" || *op == "%" { << 10 }
+    << -1
+}
+
+fn wp_parse_bin(p $&WgslParser, m $&WgslModule, min_p int, depth int) int {
+    $lhs := wp_parse_unary(p, m, depth)
+    for _ in 0:64 {
+        op := wp_cur(p).text + ""
+        pr := wp_bin_prec(&op)
+        if pr < min_p { <- }
+        p.pos += 1
+        rhs := wp_parse_bin(p, m, pr + 1, depth + 1)
+        lhs = wp_add_expr(m, WgslExpr{kind: WE_BIN, op: op, fnum: 0.0, inum: 0, a: lhs, b: rhs, args: []int{}})
+    }
+    << lhs
+}
+
+fn wp_is_assign_op(op &string) bool {
+    << *op == "=" || *op == "+=" || *op == "-=" || *op == "*=" || *op == "/=" ||
+       *op == "%=" || *op == "&=" || *op == "|=" || *op == "^=" || *op == "<<=" || *op == ">>="
+}
+
+fn wp_parse_stmt(p $&WgslParser, m $&WgslModule, depth int) int {
+    if depth > 64 { << -1 }
+    t := wp_cur(p)
+    if wp_eat(p, "{") {
+        $kids := []int{}
+        while p.pos < p.toks.len && wp_cur(p).text != "}" {
+            s := wp_parse_stmt(p, m, depth + 1)
+            if s >= 0 { kids.push(s) }
+            else { p.pos += 1 }
+        }
+        _ := wp_eat(p, "}")
+        << wp_add_stmt(m, WgslStmt{kind: WS_BLOCK, name: "", op: "", typ: wgsl_basic_type(WT_VOID), e: -1, s1: -1, s2: -1, s3: -1, kids: kids, case_vals: []i64{}})
+    }
+    if wp_eat(p, ";") {
+        << wp_add_stmt(m, WgslStmt{kind: WS_BLOCK, name: "", op: "", typ: wgsl_basic_type(WT_VOID), e: -1, s1: -1, s2: -1, s3: -1, kids: []int{}, case_vals: []i64{}})
+    }
+    if wp_eat(p, "return") {
+        $e := -1
+        if wp_cur(p).text != ";" { e = wp_parse_expr(p, m, 0) }
+        _ := wp_eat(p, ";")
+        << wp_add_stmt(m, WgslStmt{kind: WS_RETURN, name: "", op: "", typ: wgsl_basic_type(WT_VOID), e: e, s1: -1, s2: -1, s3: -1, kids: []int{}, case_vals: []i64{}})
+    }
+    if wp_eat(p, "discard") {
+        _ := wp_eat(p, ";")
+        << wp_add_stmt(m, WgslStmt{kind: WS_DISCARD, name: "", op: "", typ: wgsl_basic_type(WT_VOID), e: -1, s1: -1, s2: -1, s3: -1, kids: []int{}, case_vals: []i64{}})
+    }
+    if wp_eat(p, "break") {
+        _ := wp_eat(p, ";")
+        << wp_add_stmt(m, WgslStmt{kind: WS_BREAK, name: "", op: "", typ: wgsl_basic_type(WT_VOID), e: -1, s1: -1, s2: -1, s3: -1, kids: []int{}, case_vals: []i64{}})
+    }
+    if wp_eat(p, "continue") {
+        _ := wp_eat(p, ";")
+        << wp_add_stmt(m, WgslStmt{kind: WS_CONTINUE, name: "", op: "", typ: wgsl_basic_type(WT_VOID), e: -1, s1: -1, s2: -1, s3: -1, kids: []int{}, case_vals: []i64{}})
+    }
+    if t.text == "workgroupBarrier" || t.text == "storageBarrier" {
+        p.pos += 1
+        _ := wp_eat(p, "(")
+        _ := wp_eat(p, ")")
+        _ := wp_eat(p, ";")
+        << wp_add_stmt(m, WgslStmt{kind: WS_BARRIER, name: t.text + "", op: "", typ: wgsl_basic_type(WT_VOID), e: -1, s1: -1, s2: -1, s3: -1, kids: []int{}, case_vals: []i64{}})
+    }
+    if wp_eat(p, "if") {
+        _ := wp_eat(p, "(")
+        ce := wp_parse_expr(p, m, 0)
+        _ := wp_eat(p, ")")
+        s1 := wp_parse_stmt(p, m, depth + 1)
+        $s2 := -1
+        if wp_eat(p, "else") { s2 = wp_parse_stmt(p, m, depth + 1) }
+        << wp_add_stmt(m, WgslStmt{kind: WS_IF, name: "", op: "", typ: wgsl_basic_type(WT_VOID), e: ce, s1: s1, s2: s2, s3: -1, kids: []int{}, case_vals: []i64{}})
+    }
+    if wp_eat(p, "while") {
+        _ := wp_eat(p, "(")
+        ce := wp_parse_expr(p, m, 0)
+        _ := wp_eat(p, ")")
+        b := wp_parse_stmt(p, m, depth + 1)
+        << wp_add_stmt(m, WgslStmt{kind: WS_WHILE, name: "", op: "", typ: wgsl_basic_type(WT_VOID), e: ce, s1: b, s2: -1, s3: -1, kids: []int{}, case_vals: []i64{}})
+    }
+    if wp_eat(p, "loop") {
+        b := wp_parse_stmt(p, m, depth + 1)
+        << wp_add_stmt(m, WgslStmt{kind: WS_LOOP, name: "", op: "", typ: wgsl_basic_type(WT_VOID), e: -1, s1: b, s2: -1, s3: -1, kids: []int{}, case_vals: []i64{}})
+    }
+    if wp_eat(p, "for") {
+        _ := wp_eat(p, "(")
+        $init_s := -1
+        if !wp_eat(p, ";") { init_s = wp_parse_stmt(p, m, depth + 1) }
+        $ce := -1
+        if !wp_eat(p, ";") {
+            ce = wp_parse_expr(p, m, 0)
+            _ := wp_eat(p, ";")
+        }
+        $upd_s := -1
+        if !wp_eat(p, ")") {
+            lhs := wp_parse_unary(p, m, 0)
+            aop := wp_cur(p).text + ""
+            if wp_is_assign_op(&aop) {
+                p.pos += 1
+                rhs := wp_parse_expr(p, m, 0)
+                upd_s = wp_add_stmt(m, WgslStmt{kind: WS_ASSIGN, name: "", op: aop, typ: wgsl_basic_type(WT_VOID), e: lhs, s1: rhs, s2: -1, s3: -1, kids: []int{}, case_vals: []i64{}})
+            } else {
+                upd_s = wp_add_stmt(m, WgslStmt{kind: WS_EXPR, name: "", op: "", typ: wgsl_basic_type(WT_VOID), e: lhs, s1: -1, s2: -1, s3: -1, kids: []int{}, case_vals: []i64{}})
+            }
+            _ := wp_eat(p, ")")
+        }
+        body := wp_parse_stmt(p, m, depth + 1)
+        << wp_add_stmt(m, WgslStmt{kind: WS_FOR, name: "", op: "", typ: wgsl_basic_type(WT_VOID), e: ce, s1: init_s, s2: upd_s, s3: body, kids: []int{}, case_vals: []i64{}})
+    }
+    if wp_eat(p, "let") || wp_eat(p, "var") || wp_eat(p, "const") {
+        is_var := t.text == "var"
+        vn := wp_cur(p)
+        if vn.kind != 1 { << -1 }
+        p.pos += 1
+        $vt := wgsl_basic_type(-1)
+        if wp_eat(p, ":") { vt = wp_parse_type(p, m) }
+        $ie := -1
+        if wp_eat(p, "=") { ie = wp_parse_expr(p, m, 0) }
+        _ := wp_eat(p, ";")
+        sk := hcore.aq_sel_i(is_var, WS_VAR, WS_LET)
+        << wp_add_stmt(m, WgslStmt{kind: sk, name: vn.text + "", op: "", typ: vt, e: ie, s1: -1, s2: -1, s3: -1, kids: []int{}, case_vals: []i64{}})
+    }
+    // Assignment or expression statement
+    lhs := wp_parse_unary(p, m, 0)
+    aop := wp_cur(p).text + ""
+    if wp_is_assign_op(&aop) {
+        p.pos += 1
+        rhs := wp_parse_expr(p, m, 0)
+        _ := wp_eat(p, ";")
+        << wp_add_stmt(m, WgslStmt{kind: WS_ASSIGN, name: "", op: aop, typ: wgsl_basic_type(WT_VOID), e: lhs, s1: rhs, s2: -1, s3: -1, kids: []int{}, case_vals: []i64{}})
+    }
+    _ := wp_eat(p, ";")
+    << wp_add_stmt(m, WgslStmt{kind: WS_EXPR, name: "", op: "", typ: wgsl_basic_type(WT_VOID), e: lhs, s1: -1, s2: -1, s3: -1, kids: []int{}, case_vals: []i64{}})
+}
+
+struct WgslAttrs {
+    pub group int
+    pub binding int
+    pub loc int
+    pub builtin string
+    pub stage int
+    pub wg_x int
+    pub wg_y int
+    pub wg_z int
+}
+
+fn wp_parse_attrs(p $&WgslParser) WgslAttrs {
+    $a := WgslAttrs{group: -1, binding: -1, loc: -1, builtin: "", stage: WSTG_NONE, wg_x: 1, wg_y: 1, wg_z: 1}
+    while wp_eat(p, "@") {
+        at := wp_cur(p)
+        if at.kind != 1 { <- }
+        an := at.text + ""
+        p.pos += 1
+        if an == "vertex" {
+            a.stage = WSTG_VERTEX
+            ->
+        }
+        if an == "fragment" {
+            a.stage = WSTG_FRAGMENT
+            ->
+        }
+        if an == "compute" {
+            a.stage = WSTG_COMPUTE
+            ->
+        }
+        if wp_eat(p, "(") {
+            if an == "group" {
+                a.group = int(wp_cur(p).inum)
+                p.pos += 1
+            } else if an == "binding" {
+                a.binding = int(wp_cur(p).inum)
+                p.pos += 1
+            } else if an == "location" {
+                a.loc = int(wp_cur(p).inum)
+                p.pos += 1
+            } else if an == "builtin" {
+                a.builtin = wp_cur(p).text + ""
+                p.pos += 1
+            } else if an == "workgroup_size" {
+                if wp_cur(p).kind == 2 {
+                    a.wg_x = hcore.aq_max_i(1, int(wp_cur(p).inum))
+                    p.pos += 1
+                }
+                if wp_eat(p, ",") && wp_cur(p).kind == 2 {
+                    a.wg_y = hcore.aq_max_i(1, int(wp_cur(p).inum))
+                    p.pos += 1
+                }
+                if wp_eat(p, ",") && wp_cur(p).kind == 2 {
+                    a.wg_z = hcore.aq_max_i(1, int(wp_cur(p).inum))
+                    p.pos += 1
+                }
+            }
+            while p.pos < p.toks.len && wp_cur(p).text != ")" { p.pos += 1 }
+            _ := wp_eat(p, ")")
+        }
+    }
+    << a
+}
+
+pub fn wgsl_compile_module(src &string) WgslModule {
+    $err := ""
+    toks := wgsl_lex(src, $&err)
+    $mod := WgslModule{
+        src: *src + "", ok: false, err: "",
+        structs: []WgslStructDef{}, bindings: []WgslBindingDecl{},
+        wg_vars: []WgslWorkgroupVar{}, consts: []WgslConstDecl{},
+        funcs: []WgslFn{}, exprs: []WgslExpr{}, stmts: []WgslStmt{}
+    }
+    if err.len > 0 {
+        mod.err = err
+        << mod
+    }
+    $p := WgslParser{
+        toks: toks, pos: 0, err: "",
+        alias_names: []string{}, alias_types: []WgslType{}
+    }
+    while p.pos < p.toks.len && p.err.len == 0 {
+        if wp_eat($&p, ";") { -> }
+        attrs := wp_parse_attrs($&p)
+        t := wp_cur(&p)
+        if t.kind != 1 {
+            p.err = "WGSL syntax error near '" + t.text + "'"
+            <-
+        }
+        if t.text == "struct" {
+            p.pos += 1
+            sn := wp_cur(&p)
+            if sn.kind != 1 { p.err = "WGSL expected struct name"
+                <- }
+            sname := sn.text + ""
+            p.pos += 1
+            if !wp_eat($&p, "{") { p.err = "WGSL expected '{' in struct " + sname
+                <- }
+            $fields := []WgslStructField{}
+            while p.pos < p.toks.len && wp_cur(&p).text != "}" {
+                fa := wp_parse_attrs($&p)
+                fn_t := wp_cur(&p)
+                if fn_t.kind != 1 { <- }
+                p.pos += 1
+                _ := wp_eat($&p, ":")
+                ft := wp_parse_type($&p, &mod)
+                fields.push(WgslStructField{name: fn_t.text + "", typ: ft, loc: fa.loc, builtin: fa.builtin + "", byte_off: 0, byte_size: 4})
+                _ := wp_eat($&p, ",")
+            }
+            if !wp_eat($&p, "}") { p.err = "WGSL expected '}' for struct " + sname
+                <- }
+            _ := wp_eat($&p, ";")
+            sidx := mod.structs.len
+            mod.structs.push(WgslStructDef{name: sname, fields: fields, byte_size: 4, align: 4})
+            wgsl_compute_struct_layout($&mod, sidx)
+            ->
+        }
+        if t.text == "alias" {
+            p.pos += 1
+            an := wp_cur(&p).text + ""
+            p.pos += 1
+            _ := wp_eat($&p, "=")
+            at := wp_parse_type($&p, &mod)
+            _ := wp_eat($&p, ";")
+            p.alias_names.push(an)
+            p.alias_types.push(at)
+            ->
+        }
+        if t.text == "const" || t.text == "override" {
+            p.pos += 1
+            cn := wp_cur(&p).text + ""
+            p.pos += 1
+            $ct := wgsl_basic_type(-1)
+            if wp_eat($&p, ":") { ct = wp_parse_type($&p, &mod) }
+            $ce := -1
+            if wp_eat($&p, "=") { ce = wp_parse_expr($&p, $&mod, 0) }
+            _ := wp_eat($&p, ";")
+            mod.consts.push(WgslConstDecl{name: cn, typ: ct, expr_id: ce})
+            ->
+        }
+        if t.text == "var" {
+            p.pos += 1
+            $addr_sp := WADDR_HANDLE
+            if wp_eat($&p, "<") {
+                sp1 := wp_cur(&p).text + ""
+                p.pos += 1
+                if sp1 == "uniform" { addr_sp = WADDR_UNIFORM }
+                else if sp1 == "storage" {
+                    addr_sp = WADDR_STORAGE_R
+                    if wp_eat($&p, ",") {
+                        sp2 := wp_cur(&p).text + ""
+                        p.pos += 1
+                        if sp2 == "read_write" { addr_sp = WADDR_STORAGE_RW }
+                    }
+                } else if sp1 == "workgroup" { addr_sp = 99 }
+                while p.pos < p.toks.len && wp_cur(&p).text != ">" && wp_cur(&p).text != ">>" && wp_cur(&p).text != ">=" { p.pos += 1 }
+                _ := wp_eat_gt($&p)
+            }
+            vn := wp_cur(&p).text + ""
+            p.pos += 1
+            $vt := wgsl_basic_type(-1)
+            if wp_eat($&p, ":") { vt = wp_parse_type($&p, &mod) }
+            $ie := -1
+            if wp_eat($&p, "=") { ie = wp_parse_expr($&p, $&mod, 0) }
+            _ := wp_eat($&p, ";")
+            if addr_sp == 99 {
+                bsz := wgsl_type_size(&mod, &vt)
+                mod.wg_vars.push(WgslWorkgroupVar{name: vn, typ: vt, byte_size: hcore.aq_max_i(4, bsz)})
+            } else if attrs.binding >= 0 {
+                g := hcore.aq_max_i(0, attrs.group)
+                mod.bindings.push(WgslBindingDecl{name: vn, group: g, binding: attrs.binding, addr_space: addr_sp, typ: vt})
+            } else {
+                mod.consts.push(WgslConstDecl{name: vn, typ: vt, expr_id: ie})
+            }
+            ->
+        }
+        if t.text == "fn" {
+            p.pos += 1
+            fn_t := wp_cur(&p)
+            if fn_t.kind != 1 { p.err = "WGSL expected function name"
+                <- }
+            fname := fn_t.text + ""
+            p.pos += 1
+            if !wp_eat($&p, "(") { p.err = "WGSL expected '(' in fn " + fname
+                <- }
+            $params := []WgslParam{}
+            while p.pos < p.toks.len && wp_cur(&p).text != ")" {
+                pa := wp_parse_attrs($&p)
+                pn := wp_cur(&p).text + ""
+                p.pos += 1
+                _ := wp_eat($&p, ":")
+                pt := wp_parse_type($&p, &mod)
+                params.push(WgslParam{name: pn, typ: pt, loc: pa.loc, builtin: pa.builtin + ""})
+                _ := wp_eat($&p, ",")
+            }
+            if !wp_eat($&p, ")") { p.err = "WGSL expected ')' in fn " + fname
+                <- }
+            $rt := wgsl_basic_type(WT_VOID)
+            $rloc := -1
+            $rbi := ""
+            if wp_eat($&p, "->") {
+                ra := wp_parse_attrs($&p)
+                rloc = ra.loc
+                rbi = ra.builtin + ""
+                rt = wp_parse_type($&p, &mod)
+            }
+            body := wp_parse_stmt($&p, $&mod, 0)
+            mod.funcs.push(WgslFn{
+                name: fname, stage: attrs.stage,
+                wg_x: attrs.wg_x, wg_y: attrs.wg_y, wg_z: attrs.wg_z,
+                params: params, ret_typ: rt, ret_loc: rloc, ret_builtin: rbi, body_sid: body
+            })
+            ->
+        }
+        p.err = "WGSL unexpected top-level token: " + t.text
+        <-
+    }
+    mod.err = p.err + ""
+    mod.ok = p.err.len == 0
+    << mod
+}
+
+// ============================================================================
+// Buffer Serialization (read/write WGSL types to byte buffers)
+// ============================================================================
+
+fn wgsl_read_from_bytes(mod &WgslModule, buf &[]u8, off int, typ &WgslType, env $&WgslExecEnv) WgslVal {
+    k := typ.kind
+    if k == WT_F32 {
+        if off >= 0 && off + 4 <= buf.len { << wgsl_val_f32(js_buf_read_val(buf, TA_F32, off, true).n) }
+        << wgsl_val_f32(0.0)
+    }
+    if k == WT_I32 || k == WT_ATOMIC_I32 {
+        if off >= 0 && off + 4 <= buf.len { << wgsl_val_i32(i64(js_buf_read_val(buf, TA_I32, off, true).n)) }
+        << wgsl_val_i32(0)
+    }
+    if k == WT_U32 || k == WT_ATOMIC_U32 {
+        if off >= 0 && off + 4 <= buf.len { << wgsl_val_u32(i64(js_buf_read_val(buf, TA_U32, off, true).n)) }
+        << wgsl_val_u32(0)
+    }
+    if k == WT_BOOL {
+        if off >= 0 && off + 4 <= buf.len { << wgsl_val_bool(js_buf_read_val(buf, TA_U32, off, true).n != 0.0) }
+        << wgsl_val_bool(false)
+    }
+    if k == WT_MAT2F || k == WT_MAT3F || k == WT_MAT4F {
+        cols := hcore.aq_sel_i(k == WT_MAT4F, 4, hcore.aq_sel_i(k == WT_MAT3F, 3, 2))
+        col_stride := hcore.aq_sel_i(k == WT_MAT2F, 8, 16)
+        $m := []f64{}
+        for c in 0:cols {
+            for r in 0:cols {
+                mo := off + c * col_stride + r * 4
+                $fv := 0.0
+                if mo >= 0 && mo + 4 <= buf.len { fv = js_buf_read_val(buf, TA_F32, mo, true).n }
+                m.push(fv)
+            }
+        }
+        << WgslVal{kind: k, x: 0.0, y: 0.0, z: 0.0, w: 0.0, m: m, struct_idx: -1, f_start: 0, f_len: 0, ref_kind: 0, ref_idx: -1, ref_off: 0, ref_typ: wgsl_clone_type(typ)}
+    }
+    if k == WT_STRUCT && typ.struct_idx >= 0 && typ.struct_idx < mod.structs.len {
+        sidx := typ.struct_idx
+        sd := &mod.structs[sidx]
+        $fvs := []WgslVal{}
+        for fi in 0:sd.fields.len {
+            fv := wgsl_read_from_bytes(mod, buf, off + sd.fields[fi].byte_off, &sd.fields[fi].typ, env)
+            fvs.push(fv)
+        }
+        << wgsl_alloc_struct_val(mod, env, typ.struct_idx, &fvs)
+    }
+    ln := wgsl_vec_len(k)
+    ek := wgsl_elem_kind(k)
+    $out := wgsl_default_for_kind(k)
+    for ci in 0:ln {
+        co := off + ci * 4
+        if co >= 0 && co + 4 <= buf.len {
+            if ek == WT_U32 { wgsl_set_comp($&out, ci, js_buf_read_val(buf, TA_U32, co, true).n) }
+            else if ek == WT_I32 { wgsl_set_comp($&out, ci, js_buf_read_val(buf, TA_I32, co, true).n) }
+            else if ek == WT_BOOL { wgsl_set_comp($&out, ci, gl_sel_f64(js_buf_read_val(buf, TA_U32, co, true).n != 0.0, 1.0, 0.0)) }
+            else { wgsl_set_comp($&out, ci, js_buf_read_val(buf, TA_F32, co, true).n) }
+        }
+    }
+    << out
+}
+
+fn wgsl_write_scalar_bytes(buf $&[]u8, off int, ek int, v f64) {
+    if off < 0 || off + 4 > buf.len { << }
+    if ek == WT_U32 || ek == WT_ATOMIC_U32 {
+        js_buf_write_u(buf, off, 4, u64(i64(v) & i64(0xFFFFFFFF)), true)
+    } else if ek == WT_I32 || ek == WT_ATOMIC_I32 {
+        js_buf_write_u(buf, off, 4, u64(i64(i32(i64(v))) & i64(0xFFFFFFFF)), true)
+    } else if ek == WT_BOOL {
+        js_buf_write_u(buf, off, 4, u64(hcore.aq_sel_i(v != 0.0, 1, 0)), true)
+    } else {
+        bits := math.float32_bits(v)
+        js_buf_write_u(buf, off, 4, u64(i64(bits) & i64(0xFFFFFFFF)), true)
+    }
+}
+
+fn wgsl_write_to_bytes(mod &WgslModule, buf $&[]u8, off int, typ &WgslType, val &WgslVal, env &WgslExecEnv) {
+    k := typ.kind
+    if k == WT_MAT2F || k == WT_MAT3F || k == WT_MAT4F {
+        cols := hcore.aq_sel_i(k == WT_MAT4F, 4, hcore.aq_sel_i(k == WT_MAT3F, 3, 2))
+        col_stride := hcore.aq_sel_i(k == WT_MAT2F, 8, 16)
+        for c in 0:cols {
+            for r in 0:cols {
+                idx := c * cols + r
+                $fv := 0.0
+                if idx < val.m.len { fv = val.m[idx] }
+                wgsl_write_scalar_bytes(buf, off + c * col_stride + r * 4, WT_F32, fv)
+            }
+        }
+        <<
+    }
+    if k == WT_STRUCT && typ.struct_idx >= 0 && typ.struct_idx < mod.structs.len {
+        sidx := typ.struct_idx
+        sd := &mod.structs[sidx]
+        for fi in 0:sd.fields.len {
+            pvi := val.f_start + fi
+            if fi < val.f_len && pvi < env.pool_vals.len {
+                wgsl_write_to_bytes(mod, buf, off + sd.fields[fi].byte_off, &sd.fields[fi].typ, &env.pool_vals[pvi], env)
+            }
+        }
+        <<
+    }
+    ln := wgsl_vec_len(k)
+    ek := wgsl_elem_kind(k)
+    for ci in 0:ln {
+        wgsl_write_scalar_bytes(buf, off + ci * 4, ek, wgsl_comp_at(val, ci))
+    }
+}
+
+// ============================================================================
+// Execution Context & Storage Buffer Bridge (connects to JsGpuDevice)
+// ============================================================================
+
+struct WgslWorkgroupMem {
+    pub bufs [][]u8
+}
+
+struct WgslExecCtx {
+    pub dev_id int
+    pub bg_ids []int
+    pub wg_mem WgslWorkgroupMem
+}
+
+fn wgsl_env_find(env &WgslExecEnv, nm &string) int {
+    for i in 0:env.names.len {
+        if env.names[i] == *nm { << i }
+    }
+    << -1
+}
+
+fn wgsl_env_set(env $&WgslExecEnv, nm &string, v WgslVal) {
+    id := wgsl_env_find(env, nm)
+    if id >= 0 {
+        env.vals[id] = v
+        <<
+    }
+    env.names.push(*nm + "")
+    env.vals.push(v)
+}
+
+fn wgsl_find_bound_buf(vm &JsVm, ctx &WgslExecCtx, mod &WgslModule, bidx int, out_bid $&int, out_off $&int) bool {
+    if bidx < 0 || bidx >= mod.bindings.len { << false }
+    grp := mod.bindings[bidx].group
+    bnd := mod.bindings[bidx].binding
+    if grp < 0 || grp >= ctx.bg_ids.len { << false }
+    bg_id := ctx.bg_ids[grp]
+    did := ctx.dev_id
+    if did < 0 || did >= vm.gpu_devs.len { << false }
+    if bg_id < 0 || bg_id >= vm.gpu_devs[did].bind_groups.len { << false }
+    bg := &vm.gpu_devs[did].bind_groups[bg_id]
+    for ei in 0:bg.entry_bindings.len {
+        if bg.entry_bindings[ei] == bnd {
+            *out_bid = bg.entry_buf_ids[ei]
+            *out_off = bg.entry_offsets[ei]
+            << true
+        }
+    }
+    << false
+}
+
+fn wgsl_find_bound_tex_samp(vm &JsVm, ctx &WgslExecCtx, mod &WgslModule, unit_grp int, unit_bnd int, out_tid $&int, out_sid $&int) {
+    _ := mod
+    *out_tid = -1
+    *out_sid = -1
+    if unit_grp < 0 || unit_grp >= ctx.bg_ids.len { << }
+    bg_id := ctx.bg_ids[unit_grp]
+    did := ctx.dev_id
+    if did < 0 || did >= vm.gpu_devs.len { << }
+    if bg_id < 0 || bg_id >= vm.gpu_devs[did].bind_groups.len { << }
+    bg := &vm.gpu_devs[did].bind_groups[bg_id]
+    for ei in 0:bg.entry_bindings.len {
+        if bg.entry_bindings[ei] == unit_bnd {
+            if bg.entry_tex_ids[ei] >= 0 { *out_tid = bg.entry_tex_ids[ei] }
+            if bg.entry_samp_ids[ei] >= 0 { *out_sid = bg.entry_samp_ids[ei] }
+        }
+    }
+}
+
+fn wgsl_materialize(vm &JsVm, ctx &WgslExecCtx, mod &WgslModule, env $&WgslExecEnv, v &WgslVal) WgslVal {
+    if v.ref_kind == 1 {
+        $bid := -1
+        $boff := 0
+        did := ctx.dev_id
+        if wgsl_find_bound_buf(vm, ctx, mod, v.ref_idx, $&bid, $&boff) {
+            if did >= 0 && did < vm.gpu_devs.len && bid >= 0 && bid < vm.gpu_devs[did].bufs.len {
+                << wgsl_read_from_bytes(mod, &vm.gpu_devs[did].bufs[bid].data, boff + v.ref_off, &v.ref_typ, env)
+            }
+        }
+        << wgsl_default_for_kind(v.ref_typ.kind)
+    }
+    if v.ref_kind == 2 {
+        wgi := v.ref_idx
+        if wgi >= 0 && wgi < ctx.wg_mem.bufs.len {
+            << wgsl_read_from_bytes(mod, &ctx.wg_mem.bufs[wgi], v.ref_off, &v.ref_typ, env)
+        }
+        << wgsl_default_for_kind(v.ref_typ.kind)
+    }
+    << wgsl_clone_val(v)
+}
+
+fn wgsl_write_ref(vm $&JsVm, ctx $&WgslExecCtx, mod &WgslModule, env &WgslExecEnv, r &WgslVal, val &WgslVal) {
+    if r.ref_kind == 1 {
+        $bid := -1
+        $boff := 0
+        if wgsl_find_bound_buf(vm, ctx, mod, r.ref_idx, $&bid, $&boff) {
+            did := ctx.dev_id
+            if bid >= 0 && bid < vm.gpu_devs[did].bufs.len {
+                wgsl_write_to_bytes(mod, $&vm.gpu_devs[did].bufs[bid].data, boff + r.ref_off, &r.ref_typ, val, env)
+            }
+        }
+        <<
+    }
+    if r.ref_kind == 2 {
+        wgi := r.ref_idx
+        if wgi >= 0 && wgi < ctx.wg_mem.bufs.len {
+            wgsl_write_to_bytes(mod, $&ctx.wg_mem.bufs[wgi], r.ref_off, &r.ref_typ, val, env)
+        }
+    }
+}
+
+fn wgsl_swizzle_idx(c int) int {
+    if c == 120 || c == 114 { << 0 }
+    if c == 121 || c == 103 { << 1 }
+    if c == 122 || c == 98 { << 2 }
+    if c == 119 || c == 97 { << 3 }
+    << -1
+}
+
+fn wgsl_eval_swizzle(v &WgslVal, sw &string) WgslVal {
+    ln := sw.len
+    if ln == 1 {
+        si := wgsl_swizzle_idx((*sw)[0] & 255)
+        ek := wgsl_elem_kind(v.kind)
+        c := wgsl_comp_at(v, hcore.aq_max_i(0, si))
+        if ek == WT_I32 { << wgsl_val_i32(i64(c)) }
+        if ek == WT_U32 { << wgsl_val_u32(i64(c)) }
+        if ek == WT_BOOL { << wgsl_val_bool(c != 0.0) }
+        << wgsl_val_f32(c)
+    }
+    $cs := [0.0, 0.0, 0.0, 0.0]
+    cnt := hcore.aq_clamp_i(ln, 2, 4)
+    for i in 0:cnt {
+        si := wgsl_swizzle_idx((*sw)[i] & 255)
+        if si >= 0 { cs[i] = wgsl_comp_at(v, si) }
+    }
+    rk := wgsl_vec_kind_for(wgsl_elem_kind(v.kind), cnt)
+    $out := wgsl_default_for_kind(rk)
+    for i in 0:cnt { wgsl_set_comp($&out, i, cs[i]) }
+    << out
+}
+
+fn wgsl_mul(a &WgslVal, b &WgslVal) WgslVal {
+    if a.kind == WT_MAT4F && b.kind == WT_VEC4F && a.m.len == 16 {
+        << wgsl_val_vec4f(
+            a.m[0] * b.x + a.m[4] * b.y + a.m[8] * b.z + a.m[12] * b.w,
+            a.m[1] * b.x + a.m[5] * b.y + a.m[9] * b.z + a.m[13] * b.w,
+            a.m[2] * b.x + a.m[6] * b.y + a.m[10] * b.z + a.m[14] * b.w,
+            a.m[3] * b.x + a.m[7] * b.y + a.m[11] * b.z + a.m[15] * b.w
+        )
+    }
+    if a.kind == WT_MAT3F && b.kind == WT_VEC3F && a.m.len == 9 {
+        << wgsl_val_vec3f(
+            a.m[0] * b.x + a.m[3] * b.y + a.m[6] * b.z,
+            a.m[1] * b.x + a.m[4] * b.y + a.m[7] * b.z,
+            a.m[2] * b.x + a.m[5] * b.y + a.m[8] * b.z
+        )
+    }
+    if a.kind == WT_MAT2F && b.kind == WT_VEC2F && a.m.len == 4 {
+        << wgsl_val_vec2f(a.m[0] * b.x + a.m[2] * b.y, a.m[1] * b.x + a.m[3] * b.y)
+    }
+    if a.kind == WT_MAT4F && b.kind == WT_MAT4F && a.m.len == 16 && b.m.len == 16 {
+        $rm := []f64{}
+        rm.resize_zero(16)
+        for c in 0:4 {
+            for r in 0:4 {
+                rm[c * 4 + r] = a.m[r] * b.m[c * 4] + a.m[4 + r] * b.m[c * 4 + 1] + a.m[8 + r] * b.m[c * 4 + 2] + a.m[12 + r] * b.m[c * 4 + 3]
+            }
+        }
+        $o := wgsl_default_for_kind(WT_MAT4F)
+        o.m = rm
+        << o
+    }
+    la := wgsl_vec_len(a.kind)
+    lb := wgsl_vec_len(b.kind)
+    cnt := hcore.aq_max_i(la, lb)
+    ek := hcore.aq_sel_i(wgsl_elem_kind(a.kind) == WT_F32 || wgsl_elem_kind(b.kind) == WT_F32, WT_F32, wgsl_elem_kind(a.kind))
+    rk := wgsl_vec_kind_for(ek, cnt)
+    $out := wgsl_default_for_kind(rk)
+    for i in 0:cnt {
+        va := gl_sel_f64(la == 1, a.x, wgsl_comp_at(a, i))
+        vb := gl_sel_f64(lb == 1, b.x, wgsl_comp_at(b, i))
+        if ek == WT_U32 {
+            wgsl_set_comp($&out, i, f64(((i64(va) & i64(0xFFFFFFFF)) * (i64(vb) & i64(0xFFFFFFFF))) & i64(0xFFFFFFFF)))
+        } else if ek == WT_I32 {
+            wgsl_set_comp($&out, i, f64(i64(i32(i64(va))) * i64(i32(i64(vb)))))
+        } else {
+            wgsl_set_comp($&out, i, va * vb)
+        }
+    }
+    << out
+}
+
+fn wgsl_bin_op(op &string, a &WgslVal, b &WgslVal) WgslVal {
+    if *op == "*" { << wgsl_mul(a, b) }
+    la := wgsl_vec_len(a.kind)
+    lb := wgsl_vec_len(b.kind)
+    cnt := hcore.aq_max_i(la, lb)
+    eka := wgsl_elem_kind(a.kind)
+    ekb := wgsl_elem_kind(b.kind)
+    $ek := WT_F32
+    if eka != WT_F32 && ekb != WT_F32 {
+        ek = hcore.aq_sel_i(eka == WT_U32 || ekb == WT_U32, WT_U32, eka)
+    }
+    rk := wgsl_vec_kind_for(ek, cnt)
+    $out := wgsl_default_for_kind(rk)
+    is_cmp := *op == "==" || *op == "!=" || *op == "<" || *op == ">" || *op == "<=" || *op == ">="
+    if is_cmp && cnt > 1 {
+        $eq := true
+        for i in 0:cnt {
+            va := gl_sel_f64(la == 1, a.x, wgsl_comp_at(a, i))
+            vb := gl_sel_f64(lb == 1, b.x, wgsl_comp_at(b, i))
+            if va != vb { eq = false }
+        }
+        if *op == "==" { << wgsl_val_bool(eq) }
+        if *op == "!=" { << wgsl_val_bool(!eq) }
+    }
+    for i in 0:cnt {
+        va := gl_sel_f64(la == 1, a.x, wgsl_comp_at(a, i))
+        vb := gl_sel_f64(lb == 1, b.x, wgsl_comp_at(b, i))
+        $r := 0.0
+        if *op == "+" { r = va + vb }
+        else if *op == "-" { r = va - vb }
+        else if *op == "/" {
+            if ek == WT_U32 {
+                du := i64(vb) & i64(0xFFFFFFFF)
+                if du != 0 { r = f64((i64(va) & i64(0xFFFFFFFF)) / du) }
+            } else if ek == WT_I32 {
+                di := i64(i32(i64(vb)))
+                if di != 0 { r = f64(i64(i32(i64(va))) / di) }
+            } else if vb != 0.0 { r = va / vb }
+        } else if *op == "%" {
+            if ek == WT_U32 {
+                du := i64(vb) & i64(0xFFFFFFFF)
+                if du != 0 { r = f64((i64(va) & i64(0xFFFFFFFF)) % du) }
+            } else if ek == WT_I32 {
+                di := i64(i32(i64(vb)))
+                if di != 0 { r = f64(i64(i32(i64(va))) % di) }
+            } else if vb != 0.0 { r = va - vb * math.floor(va / vb) }
+        } else if *op == "&" {
+            if ek == WT_U32 { r = f64((i64(va) & i64(vb)) & i64(0xFFFFFFFF)) }
+            else { r = f64(i64(i32(i64(va)) & i32(i64(vb)))) }
+        } else if *op == "|" {
+            if ek == WT_U32 { r = f64((i64(va) | i64(vb)) & i64(0xFFFFFFFF)) }
+            else { r = f64(i64(i32(i64(va)) | i32(i64(vb)))) }
+        } else if *op == "^" {
+            if ek == WT_U32 { r = f64((i64(va) ^ i64(vb)) & i64(0xFFFFFFFF)) }
+            else { r = f64(i64(i32(i64(va)) ^ i32(i64(vb)))) }
+        } else if *op == "<<" {
+            sh := i64(int(vb) & 31)
+            if ek == WT_U32 { r = f64(((i64(va) & i64(0xFFFFFFFF)) << sh) & i64(0xFFFFFFFF)) }
+            else { r = f64(i64(i32(i64(va)) << i32(sh))) }
+        } else if *op == ">>" {
+            sh := i64(int(vb) & 31)
+            if ek == WT_U32 { r = f64((i64(va) & i64(0xFFFFFFFF)) >> sh) }
+            else { r = f64(i64(i32(i64(va)) >> i32(sh))) }
+        } else if *op == "==" { r = gl_sel_f64(va == vb, 1.0, 0.0) }
+        else if *op == "!=" { r = gl_sel_f64(va != vb, 1.0, 0.0) }
+        else if *op == "<" { r = gl_sel_f64(va < vb, 1.0, 0.0) }
+        else if *op == ">" { r = gl_sel_f64(va > vb, 1.0, 0.0) }
+        else if *op == "<=" { r = gl_sel_f64(va <= vb, 1.0, 0.0) }
+        else if *op == ">=" { r = gl_sel_f64(va >= vb, 1.0, 0.0) }
+        wgsl_set_comp($&out, i, wgsl_coerce_scalar(r, ek))
+    }
+    if is_cmp { << wgsl_val_bool(out.x != 0.0) }
+    << out
+}
+
+fn wgsl_sample_texture2d(vm &JsVm, dev_id int, tid int, sid int, uv &WgslVal) WgslVal {
+    _ := sid
+    if dev_id < 0 || dev_id >= vm.gpu_devs.len { << wgsl_val_vec4f(0.0, 0.0, 0.0, 1.0) }
+    if tid < 0 || tid >= vm.gpu_devs[dev_id].texs.len { << wgsl_val_vec4f(0.0, 0.0, 0.0, 1.0) }
+    t := &vm.gpu_devs[dev_id].texs[tid]
+    if t.w <= 0 || t.h <= 0 { << wgsl_val_vec4f(0.0, 0.0, 0.0, 1.0) }
+    fu := uv.x - math.floor(uv.x)
+    fv := uv.y - math.floor(uv.y)
+    tx := hcore.aq_clamp_i(int(math.floor(fu * f64(t.w))), 0, t.w - 1)
+    ty := hcore.aq_clamp_i(int(math.floor(fv * f64(t.h))), 0, t.h - 1)
+    off := (ty * t.w + tx) * 4
+    if off + 3 < t.rgba.len {
+        << wgsl_val_vec4f(
+            f64(int(t.rgba[off] & 255)) / 255.0,
+            f64(int(t.rgba[off + 1] & 255)) / 255.0,
+            f64(int(t.rgba[off + 2] & 255)) / 255.0,
+            f64(int(t.rgba[off + 3] & 255)) / 255.0
+        )
+    }
+    << wgsl_val_vec4f(0.0, 0.0, 0.0, 1.0)
+}
+
+fn wgsl_pack_vec_ctor(tk int, args &[]WgslVal) WgslVal {
+    need := wgsl_vec_len(tk)
+    ek := wgsl_elem_kind(tk)
+    $vals := []f64{}
+    for ai in 0:args.len {
+        al := wgsl_vec_len(args[ai].kind)
+        for ci in 0:al { vals.push(wgsl_comp_at(&args[ai], ci)) }
+    }
+    if vals.len == 1 {
+        v0 := vals[0]
+        while vals.len < need { vals.push(v0) }
+    }
+    $out := wgsl_default_for_kind(tk)
+    for k in 0:hcore.aq_min_i(need, vals.len) {
+        wgsl_set_comp($&out, k, wgsl_coerce_scalar(vals[k], ek))
+    }
+    << out
+}
+
+fn wgsl_eval_builtin(vm $&JsVm, ctx $&WgslExecCtx, mod &WgslModule, env $&WgslExecEnv, fnm &string, raw_args &[]WgslVal) WgslVal {
+    if *fnm == "arrayLength" && raw_args.len >= 1 {
+        ar := &raw_args[0]
+        if ar.ref_kind == 1 {
+            $bid := -1
+            $boff := 0
+            if wgsl_find_bound_buf(vm, ctx, mod, ar.ref_idx, $&bid, $&boff) {
+                did := ctx.dev_id
+                if bid >= 0 && bid < vm.gpu_devs[did].bufs.len {
+                    blen := vm.gpu_devs[did].bufs[bid].data.len - boff - ar.ref_off
+                    stride := hcore.aq_max_i(4, wgsl_array_stride(mod, &ar.ref_typ))
+                    << wgsl_val_u32(i64(hcore.aq_max_i(0, blen / stride)))
+                }
+            }
+        }
+        << wgsl_val_u32(0)
+    }
+    if hcore.aq_starts_with(fnm, "atomic") && raw_args.len >= 1 {
+        pt := &raw_args[0]
+        cur := wgsl_materialize(vm, ctx, mod, env, pt)
+        $dv := 0.0
+        if raw_args.len >= 2 {
+            mv := wgsl_materialize(vm, ctx, mod, env, &raw_args[1])
+            dv = mv.x
+        }
+        $old_v := cur.x
+        $new_v := cur.x
+        ek := wgsl_elem_kind(pt.ref_typ.kind)
+        if *fnm == "atomicLoad" { << wgsl_coerce_val(&cur, ek) }
+        if *fnm == "atomicStore" { new_v = dv }
+        else if *fnm == "atomicAdd" { new_v = cur.x + dv }
+        else if *fnm == "atomicSub" { new_v = cur.x - dv }
+        else if *fnm == "atomicMax" { new_v = gl_sel_f64(cur.x > dv, cur.x, dv) }
+        else if *fnm == "atomicMin" { new_v = gl_sel_f64(cur.x < dv, cur.x, dv) }
+        else if *fnm == "atomicAnd" { new_v = f64(i64(cur.x) & i64(dv)) }
+        else if *fnm == "atomicOr" { new_v = f64(i64(cur.x) | i64(dv)) }
+        else if *fnm == "atomicXor" { new_v = f64(i64(cur.x) ^ i64(dv)) }
+        else if *fnm == "atomicExchange" { new_v = dv }
+        nv_val := gl_sel_f64(ek == WT_I32, f64(i64(i32(i64(new_v)))), f64(i64(new_v) & i64(0xFFFFFFFF)))
+        w_obj := gl_sel_f64(ek == WT_I32, wgsl_val_i32(i64(nv_val)).x, wgsl_val_u32(i64(nv_val)).x)
+        $wv := wgsl_default_for_kind(ek)
+        wv.x = w_obj
+        wgsl_write_ref(vm, ctx, mod, env, pt, &wv)
+        $ov := wgsl_default_for_kind(ek)
+        ov.x = wgsl_coerce_scalar(old_v, ek)
+        << ov
+    }
+
+    // Materialize arguments for value builtins
+    $cargs := []WgslVal{}
+    for ai in 0:raw_args.len { cargs.push(wgsl_materialize(vm, ctx, mod, env, &raw_args[ai])) }
+
+    if *fnm == "textureSample" && cargs.len >= 3 && raw_args.len >= 2 {
+        b0 := raw_args[0].ref_idx
+        b1 := raw_args[1].ref_idx
+        $tid := -1
+        $sid := -1
+        if b0 >= 0 && b0 < mod.bindings.len {
+            wgsl_find_bound_tex_samp(vm, ctx, mod, mod.bindings[b0].group, mod.bindings[b0].binding, $&tid, $&sid)
+        }
+        $sid2 := -1
+        $tid2 := -1
+        if b1 >= 0 && b1 < mod.bindings.len {
+            wgsl_find_bound_tex_samp(vm, ctx, mod, mod.bindings[b1].group, mod.bindings[b1].binding, $&tid2, $&sid2)
+        }
+        << wgsl_sample_texture2d(vm, ctx.dev_id, tid, sid2, &cargs[2])
+    }
+    if *fnm == "textureDimensions" && raw_args.len >= 1 {
+        b0 := raw_args[0].ref_idx
+        $tid := -1
+        $sid := -1
+        if b0 >= 0 && b0 < mod.bindings.len {
+            wgsl_find_bound_tex_samp(vm, ctx, mod, mod.bindings[b0].group, mod.bindings[b0].binding, $&tid, $&sid)
+        }
+        $tw := 0
+        $th := 0
+        did := ctx.dev_id
+        if did >= 0 && did < vm.gpu_devs.len && tid >= 0 && tid < vm.gpu_devs[did].texs.len {
+            tw = vm.gpu_devs[did].texs[tid].w
+            th = vm.gpu_devs[did].texs[tid].h
+        }
+        $iv2 := wgsl_default_for_kind(WT_VEC2U)
+        iv2.x = f64(tw)
+        iv2.y = f64(th)
+        << iv2
+    }
+    if *fnm == "textureLoad" && cargs.len >= 2 && raw_args.len >= 1 {
+        b0 := raw_args[0].ref_idx
+        $tid := -1
+        $sid := -1
+        if b0 >= 0 && b0 < mod.bindings.len {
+            wgsl_find_bound_tex_samp(vm, ctx, mod, mod.bindings[b0].group, mod.bindings[b0].binding, $&tid, $&sid)
+        }
+        did := ctx.dev_id
+        if did >= 0 && did < vm.gpu_devs.len && tid >= 0 && tid < vm.gpu_devs[did].texs.len {
+            t := &vm.gpu_devs[did].texs[tid]
+            tx := hcore.aq_clamp_i(int(cargs[1].x), 0, hcore.aq_max_i(0, t.w - 1))
+            ty := hcore.aq_clamp_i(int(cargs[1].y), 0, hcore.aq_max_i(0, t.h - 1))
+            off := (ty * t.w + tx) * 4
+            if off + 3 < t.rgba.len {
+                << wgsl_val_vec4f(f64(int(t.rgba[off] & 255)) / 255.0, f64(int(t.rgba[off + 1] & 255)) / 255.0,
+                                  f64(int(t.rgba[off + 2] & 255)) / 255.0, f64(int(t.rgba[off + 3] & 255)) / 255.0)
+            }
+        }
+        << wgsl_val_vec4f(0.0, 0.0, 0.0, 1.0)
+    }
+
+    // Struct constructor?
+    for si in 0:mod.structs.len {
+        if mod.structs[si].name == *fnm {
+            << wgsl_alloc_struct_val(mod, env, si, &cargs)
+        }
+    }
+    if *fnm == "array" {
+        st := env.pool_vals.len
+        for ai in 0:cargs.len {
+            env.pool_names.push(str(ai))
+            env.pool_vals.push(wgsl_clone_val(&cargs[ai]))
+        }
+        << WgslVal{
+            kind: WT_ARRAY, x: 0.0, y: 0.0, z: 0.0, w: 0.0, m: []f64{},
+            struct_idx: -1, f_start: st, f_len: cargs.len,
+            ref_kind: 0, ref_idx: -1, ref_off: 0, ref_typ: wgsl_basic_type(WT_ARRAY)
+        }
+    }
+    // Vector/Scalar/Matrix constructor or cast
+    ck := wp_type_name_to_kind(fnm)
+    if ck > 0 {
+        if cargs.len == 0 { << wgsl_default_for_kind(ck) }
+        if ck == WT_F32 { << wgsl_val_f32(cargs[0].x) }
+        if ck == WT_I32 { << wgsl_val_i32(i64(cargs[0].x)) }
+        if ck == WT_U32 { << wgsl_val_u32(i64(cargs[0].x)) }
+        if ck == WT_BOOL { << wgsl_val_bool(cargs[0].x != 0.0) }
+        if ck == WT_MAT4F || ck == WT_MAT3F || ck == WT_MAT2F {
+            dim := hcore.aq_sel_i(ck == WT_MAT4F, 4, hcore.aq_sel_i(ck == WT_MAT3F, 3, 2))
+            $rm := []f64{}
+            for ai in 0:cargs.len {
+                if cargs[ai].m.len > 0 {
+                    for mi in 0:cargs[ai].m.len { rm.push(cargs[ai].m[mi]) }
+                } else {
+                    for ci in 0:wgsl_vec_len(cargs[ai].kind) { rm.push(wgsl_comp_at(&cargs[ai], ci)) }
+                }
+            }
+            while rm.len < dim * dim { rm.push(0.0) }
+            $o := wgsl_default_for_kind(ck)
+            o.m = rm
+            << o
+        }
+        << wgsl_pack_vec_ctor(ck, &cargs)
+    }
+    if *fnm == "select" && cargs.len >= 3 {
+        // select(falseValue, trueValue, condition)
+        cond := cargs[2].x != 0.0
+        if cond { << wgsl_clone_val(&cargs[1]) }
+        << wgsl_clone_val(&cargs[0])
+    }
+    if *fnm == "dot" && cargs.len >= 2 {
+        ln := wgsl_vec_len(cargs[0].kind)
+        $s := 0.0
+        for i in 0:ln { s += wgsl_comp_at(&cargs[0], i) * wgsl_comp_at(&cargs[1], i) }
+        << wgsl_val_f32(s)
+    }
+    if *fnm == "cross" && cargs.len >= 2 {
+        a := &cargs[0]
+        b := &cargs[1]
+        << wgsl_val_vec3f(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+    }
+    if *fnm == "length" && cargs.len >= 1 {
+        ln := wgsl_vec_len(cargs[0].kind)
+        $s := 0.0
+        for i in 0:ln { c := wgsl_comp_at(&cargs[0], i)
+        s += c * c }
+        << wgsl_val_f32(math.sqrt(s))
+    }
+    if *fnm == "distance" && cargs.len >= 2 {
+        ln := wgsl_vec_len(cargs[0].kind)
+        $s := 0.0
+        for i in 0:ln { d := wgsl_comp_at(&cargs[0], i) - wgsl_comp_at(&cargs[1], i)
+        s += d * d }
+        << wgsl_val_f32(math.sqrt(s))
+    }
+    if *fnm == "normalize" && cargs.len >= 1 {
+        ln := wgsl_vec_len(cargs[0].kind)
+        $s := 0.0
+        for i in 0:ln { c := wgsl_comp_at(&cargs[0], i)
+        s += c * c }
+        $inv := 0.0
+        if s > 1e-12 { inv = 1.0 / math.sqrt(s) }
+        $out := wgsl_default_for_kind(cargs[0].kind)
+        for i in 0:ln { wgsl_set_comp($&out, i, wgsl_comp_at(&cargs[0], i) * inv) }
+        << out
+    }
+    if *fnm == "fma" && cargs.len >= 3 {
+        << wgsl_bin_op(&"+", &wgsl_bin_op(&"*", &cargs[0], &cargs[1]), &cargs[2])
+    }
+    if cargs.len == 0 { << wgsl_val_f32(0.0) }
+    a := &cargs[0]
+    ln := wgsl_vec_len(a.kind)
+    ek := wgsl_elem_kind(a.kind)
+    $out := wgsl_default_for_kind(a.kind)
+    for i in 0:ln {
+        x := wgsl_comp_at(a, i)
+        $r := x
+        if *fnm == "sin" { r = math.sin(x) }
+        else if *fnm == "cos" { r = math.cos(x) }
+        else if *fnm == "tan" { r = math.tan(x) }
+        else if *fnm == "asin" { r = math.asin(x) }
+        else if *fnm == "acos" { r = math.acos(x) }
+        else if *fnm == "atan" { r = math.atan(x) }
+        else if *fnm == "atan2" && cargs.len >= 2 {
+            y := gl_sel_f64(wgsl_vec_len(cargs[1].kind) == 1, cargs[1].x, wgsl_comp_at(&cargs[1], i))
+            r = math.atan2(x, y)
+        }
+        else if *fnm == "sqrt" { r = math.sqrt(gl_sel_f64(x > 0.0, x, 0.0)) }
+        else if *fnm == "inverseSqrt" { r = 1.0 / math.sqrt(gl_sel_f64(x > 1e-12, x, 1e-12)) }
+        else if *fnm == "abs" { r = math.abs(x) }
+        else if *fnm == "sign" { if x > 0.0 { r = 1.0 } else if x < 0.0 { r = -1.0 } else { r = 0.0 } }
+        else if *fnm == "floor" { r = math.floor(x) }
+        else if *fnm == "ceil" { r = math.ceil(x) }
+        else if *fnm == "round" { r = math.round(x) }
+        else if *fnm == "trunc" { if x >= 0.0 { r = math.floor(x) } else { r = math.ceil(x) } }
+        else if *fnm == "fract" { r = x - math.floor(x) }
+        else if *fnm == "exp" { r = math.exp(x) }
+        else if *fnm == "exp2" { r = math.pow_f64(2.0, x) }
+        else if *fnm == "log" { if x > 0.0 { r = math.log(x) } else { r = 0.0 } }
+        else if *fnm == "log2" { if x > 0.0 { r = math.log(x) * 1.4426950408889634 } else { r = 0.0 } }
+        else if *fnm == "pow" && cargs.len >= 2 {
+            y := gl_sel_f64(wgsl_vec_len(cargs[1].kind) == 1, cargs[1].x, wgsl_comp_at(&cargs[1], i))
+            r = math.pow_f64(x, y)
+        } else if *fnm == "min" && cargs.len >= 2 {
+            y := gl_sel_f64(wgsl_vec_len(cargs[1].kind) == 1, cargs[1].x, wgsl_comp_at(&cargs[1], i))
+            r = gl_sel_f64(x < y, x, y)
+        } else if *fnm == "max" && cargs.len >= 2 {
+            y := gl_sel_f64(wgsl_vec_len(cargs[1].kind) == 1, cargs[1].x, wgsl_comp_at(&cargs[1], i))
+            r = gl_sel_f64(x > y, x, y)
+        } else if *fnm == "clamp" && cargs.len >= 3 {
+            lo := gl_sel_f64(wgsl_vec_len(cargs[1].kind) == 1, cargs[1].x, wgsl_comp_at(&cargs[1], i))
+            hi := gl_sel_f64(wgsl_vec_len(cargs[2].kind) == 1, cargs[2].x, wgsl_comp_at(&cargs[2], i))
+            r = gl_sel_f64(x < lo, lo, gl_sel_f64(x > hi, hi, x))
+        } else if *fnm == "mix" && cargs.len >= 3 {
+            y := gl_sel_f64(wgsl_vec_len(cargs[1].kind) == 1, cargs[1].x, wgsl_comp_at(&cargs[1], i))
+            t := gl_sel_f64(wgsl_vec_len(cargs[2].kind) == 1, cargs[2].x, wgsl_comp_at(&cargs[2], i))
+            r = x * (1.0 - t) + y * t
+        } else if *fnm == "step" && cargs.len >= 2 {
+            y := gl_sel_f64(wgsl_vec_len(cargs[1].kind) == 1, cargs[1].x, wgsl_comp_at(&cargs[1], i))
+            r = gl_sel_f64(y < x, 0.0, 1.0)
+        } else if *fnm == "smoothstep" && cargs.len >= 3 {
+            e1 := gl_sel_f64(wgsl_vec_len(cargs[1].kind) == 1, cargs[1].x, wgsl_comp_at(&cargs[1], i))
+            xx := gl_sel_f64(wgsl_vec_len(cargs[2].kind) == 1, cargs[2].x, wgsl_comp_at(&cargs[2], i))
+            den := e1 - x
+            $tt := 0.0
+            if den != 0.0 { tt = gl_sel_f64((xx - x) / den < 0.0, 0.0, gl_sel_f64((xx - x) / den > 1.0, 1.0, (xx - x) / den)) }
+            r = tt * tt * (3.0 - 2.0 * tt)
+        }
+        wgsl_set_comp($&out, i, wgsl_coerce_scalar(r, ek))
+    }
+    << out
+}
+
+// Evaluates expression returning possibly an L-value / reference (ref_kind > 0)
+fn wgsl_eval_raw(vm $&JsVm, ctx $&WgslExecCtx, mod &WgslModule, env $&WgslExecEnv, eid int, depth int) WgslVal {
+    if eid < 0 || eid >= mod.exprs.len || depth > 48 { << wgsl_val_f32(0.0) }
+    nd := &mod.exprs[eid]
+    if nd.kind == WE_NUM { << wgsl_val_f32(nd.fnum) }
+    if nd.kind == WE_INT { << wgsl_val_i32(nd.inum) }
+    if nd.kind == WE_UINT { << wgsl_val_u32(nd.inum) }
+    if nd.kind == WE_BOOL { << wgsl_val_bool(nd.inum != 0) }
+    if nd.kind == WE_VAR {
+        li := wgsl_env_find(env, &nd.op)
+        if li >= 0 { << wgsl_clone_val(&env.vals[li]) }
+        for bi in 0:mod.bindings.len {
+            if mod.bindings[bi].name == nd.op {
+                bt := wgsl_clone_type(&mod.bindings[bi].typ)
+                << WgslVal{
+                    kind: bt.kind, x: 0.0, y: 0.0, z: 0.0, w: 0.0, m: []f64{},
+                    struct_idx: bt.struct_idx, f_start: 0, f_len: 0,
+                    ref_kind: 1, ref_idx: bi, ref_off: 0, ref_typ: bt
+                }
+            }
+        }
+        for wi in 0:mod.wg_vars.len {
+            if mod.wg_vars[wi].name == nd.op {
+                wt := wgsl_clone_type(&mod.wg_vars[wi].typ)
+                << WgslVal{
+                    kind: wt.kind, x: 0.0, y: 0.0, z: 0.0, w: 0.0, m: []f64{},
+                    struct_idx: wt.struct_idx, f_start: 0, f_len: 0,
+                    ref_kind: 2, ref_idx: wi, ref_off: 0, ref_typ: wt
+                }
+            }
+        }
+        << wgsl_val_f32(0.0)
+    }
+    if nd.kind == WE_FIELD {
+        bv := wgsl_eval_raw(vm, ctx, mod, env, nd.a, depth + 1)
+        if bv.ref_kind > 0 && bv.ref_typ.kind == WT_STRUCT && bv.ref_typ.struct_idx >= 0 && bv.ref_typ.struct_idx < mod.structs.len {
+            rsidx := bv.ref_typ.struct_idx
+            sd := &mod.structs[rsidx]
+            for fi in 0:sd.fields.len {
+                if sd.fields[fi].name == nd.op {
+                    ft := wgsl_clone_type(&sd.fields[fi].typ)
+                    << WgslVal{
+                        kind: ft.kind, x: 0.0, y: 0.0, z: 0.0, w: 0.0, m: []f64{},
+                        struct_idx: ft.struct_idx, f_start: 0, f_len: 0,
+                        ref_kind: bv.ref_kind, ref_idx: bv.ref_idx,
+                        ref_off: bv.ref_off + sd.fields[fi].byte_off, ref_typ: ft
+                    }
+                }
+            }
+        }
+        if bv.kind == WT_STRUCT && bv.struct_idx >= 0 && bv.struct_idx < mod.structs.len {
+            for fi in 0:bv.f_len {
+                pi := bv.f_start + fi
+                if pi < env.pool_names.len && env.pool_names[pi] == nd.op && pi < env.pool_vals.len {
+                    << wgsl_clone_val(&env.pool_vals[pi])
+                }
+            }
+        }
+        mv := wgsl_materialize(vm, ctx, mod, env, &bv)
+        if mv.kind == WT_STRUCT && mv.struct_idx >= 0 && mv.struct_idx < mod.structs.len {
+            for fi in 0:mv.f_len {
+                pi := mv.f_start + fi
+                if pi < env.pool_names.len && env.pool_names[pi] == nd.op && pi < env.pool_vals.len {
+                    << wgsl_clone_val(&env.pool_vals[pi])
+                }
+            }
+        }
+        << wgsl_eval_swizzle(&mv, &nd.op)
+    }
+    if nd.kind == WE_INDEX {
+        bv := wgsl_eval_raw(vm, ctx, mod, env, nd.a, depth + 1)
+        iv_raw := wgsl_eval_raw(vm, ctx, mod, env, nd.b, depth + 1)
+        iv := wgsl_materialize(vm, ctx, mod, env, &iv_raw)
+        idx := int(iv.x)
+        if bv.ref_kind > 0 {
+            if bv.ref_typ.kind == WT_ARRAY {
+                stride := wgsl_array_stride(mod, &bv.ref_typ)
+                et := WgslType{kind: bv.ref_typ.elem_kind, elem_kind: 0, elem_struct: -1, arr_len: 0, struct_idx: bv.ref_typ.elem_struct}
+                << WgslVal{
+                    kind: et.kind, x: 0.0, y: 0.0, z: 0.0, w: 0.0, m: []f64{},
+                    struct_idx: et.struct_idx, f_start: 0, f_len: 0,
+                    ref_kind: bv.ref_kind, ref_idx: bv.ref_idx,
+                    ref_off: bv.ref_off + hcore.aq_max_i(0, idx) * stride, ref_typ: et
+                }
+            }
+        }
+        mv := wgsl_materialize(vm, ctx, mod, env, &bv)
+        if mv.kind == WT_ARRAY && mv.f_len > 0 && idx >= 0 && idx < mv.f_len {
+            pvi := mv.f_start + idx
+            if pvi >= 0 && pvi < env.pool_vals.len {
+                << wgsl_clone_val(&env.pool_vals[pvi])
+            }
+        }
+        if mv.kind == WT_MAT4F && idx >= 0 && idx * 4 + 3 < mv.m.len {
+            b0 := idx * 4
+            << wgsl_val_vec4f(mv.m[b0], mv.m[b0 + 1], mv.m[b0 + 2], mv.m[b0 + 3])
+        }
+        if mv.kind == WT_MAT3F && idx >= 0 && idx * 3 + 2 < mv.m.len {
+            b0 := idx * 3
+            << wgsl_val_vec3f(mv.m[b0], mv.m[b0 + 1], mv.m[b0 + 2])
+        }
+        if mv.kind == WT_MAT2F && idx >= 0 && idx * 2 + 1 < mv.m.len {
+            b0 := idx * 2
+            << wgsl_val_vec2f(mv.m[b0], mv.m[b0 + 1])
+        }
+        ek := wgsl_elem_kind(mv.kind)
+        c := wgsl_comp_at(&mv, hcore.aq_clamp_i(idx, 0, 3))
+        if ek == WT_I32 { << wgsl_val_i32(i64(c)) }
+        if ek == WT_U32 { << wgsl_val_u32(i64(c)) }
+        if ek == WT_BOOL { << wgsl_val_bool(c != 0.0) }
+        << wgsl_val_f32(c)
+    }
+    if nd.kind == WE_UNARY {
+        if nd.op == "&" || nd.op == "*" {
+            << wgsl_eval_raw(vm, ctx, mod, env, nd.a, depth + 1)
+        }
+        if nd.op == "post++" || nd.op == "post--" {
+            delta := gl_sel_f64(nd.op == "post++", 1.0, -1.0)
+            lv := wgsl_eval_raw(vm, ctx, mod, env, nd.a, depth + 1)
+            ov := wgsl_materialize(vm, ctx, mod, env, &lv)
+            $nv := wgsl_clone_val(&ov)
+            nv.x = wgsl_coerce_scalar(ov.x + delta, wgsl_elem_kind(ov.kind))
+            if lv.ref_kind > 0 {
+                wgsl_write_ref(vm, ctx, mod, env, &lv, &nv)
+            } else if nd.a >= 0 && nd.a < mod.exprs.len && mod.exprs[nd.a].kind == WE_VAR {
+                vname := mod.exprs[nd.a].op + ""
+                wgsl_env_set(env, &vname, wgsl_clone_val(&nv))
+            }
+            << ov
+        }
+        ar := wgsl_eval_raw(vm, ctx, mod, env, nd.a, depth + 1)
+        av := wgsl_materialize(vm, ctx, mod, env, &ar)
+        if nd.op == "-" {
+            $om := []f64{}
+            for mi in 0:av.m.len { om.push(-av.m[mi]) }
+            << WgslVal{kind: av.kind, x: -av.x, y: -av.y, z: -av.z, w: -av.w, m: om, struct_idx: -1, f_start: 0, f_len: 0, ref_kind: 0, ref_idx: -1, ref_off: 0, ref_typ: wgsl_basic_type(av.kind)}
+        }
+        if nd.op == "!" { << wgsl_val_bool(av.x == 0.0) }
+        if nd.op.len == 1 && (nd.op[0] & 255) == 126 {
+            ln := wgsl_vec_len(av.kind)
+            ek := wgsl_elem_kind(av.kind)
+            $out := wgsl_clone_val(&av)
+            for ci in 0:ln {
+                cv := wgsl_comp_at(&av, ci)
+                if ek == WT_U32 {
+                    wgsl_set_comp($&out, ci, f64(((i64(cv) & i64(0xFFFFFFFF)) ^ i64(-1)) & i64(0xFFFFFFFF)))
+                } else {
+                    wgsl_set_comp($&out, ci, f64(i64(i32(i64(cv) ^ i64(-1)))))
+                }
+            }
+            << out
+        }
+        << av
+    }
+    if nd.kind == WE_BIN {
+        if nd.op == "&&" {
+            al := wgsl_eval_raw(vm, ctx, mod, env, nd.a, depth + 1)
+            am := wgsl_materialize(vm, ctx, mod, env, &al)
+            if am.x == 0.0 { << wgsl_val_bool(false) }
+            bl := wgsl_eval_raw(vm, ctx, mod, env, nd.b, depth + 1)
+            bm := wgsl_materialize(vm, ctx, mod, env, &bl)
+            << wgsl_val_bool(bm.x != 0.0)
+        }
+        if nd.op == "||" {
+            al := wgsl_eval_raw(vm, ctx, mod, env, nd.a, depth + 1)
+            am := wgsl_materialize(vm, ctx, mod, env, &al)
+            if am.x != 0.0 { << wgsl_val_bool(true) }
+            bl := wgsl_eval_raw(vm, ctx, mod, env, nd.b, depth + 1)
+            bm := wgsl_materialize(vm, ctx, mod, env, &bl)
+            << wgsl_val_bool(bm.x != 0.0)
+        }
+        al := wgsl_eval_raw(vm, ctx, mod, env, nd.a, depth + 1)
+        bl := wgsl_eval_raw(vm, ctx, mod, env, nd.b, depth + 1)
+        av := wgsl_materialize(vm, ctx, mod, env, &al)
+        bv := wgsl_materialize(vm, ctx, mod, env, &bl)
+        << wgsl_bin_op(&nd.op, &av, &bv)
+    }
+    if nd.kind == WE_CALL {
+        $raw_args := []WgslVal{}
+        for ai in 0:nd.args.len {
+            raw_args.push(wgsl_eval_raw(vm, ctx, mod, env, nd.args[ai], depth + 1))
+        }
+        // User-defined function?
+        for fi in 0:mod.funcs.len {
+            if mod.funcs[fi].name == nd.op && mod.funcs[fi].stage == WSTG_NONE && mod.funcs[fi].body_sid >= 0 {
+                $fenv := WgslExecEnv{
+                    names: []string{}, vals: []WgslVal{},
+                    pool_names: []string{}, pool_vals: []WgslVal{},
+                    returned: false, discarded: false, break_hit: false, cont_hit: false,
+                    ret_val: wgsl_val_f32(0.0)
+                }
+                for ci in 0:mod.consts.len {
+                    ceid := mod.consts[ci].expr_id
+                    if ceid >= 0 {
+                        cr := wgsl_eval_raw(vm, ctx, mod, env, ceid, depth + 1)
+                        cv := wgsl_materialize(vm, ctx, mod, env, &cr)
+                        wgsl_env_set($&fenv, &mod.consts[ci].name, cv)
+                    }
+                }
+                for pi in 0:mod.funcs[fi].params.len {
+                    $pv := wgsl_default_for_kind(mod.funcs[fi].params[pi].typ.kind)
+                    if pi < raw_args.len {
+                        mv := wgsl_materialize(vm, ctx, mod, env, &raw_args[pi])
+                        pv = wgsl_coerce_val(&mv, mod.funcs[fi].params[pi].typ.kind)
+                    }
+                    wgsl_env_set($&fenv, &mod.funcs[fi].params[pi].name, pv)
+                }
+                wgsl_exec_stmt(vm, ctx, mod, $&fenv, mod.funcs[fi].body_sid, depth + 1)
+                if fenv.discarded { env.discarded = true }
+                // Copy struct return fields back into caller's pool if struct
+                if fenv.ret_val.kind == WT_STRUCT && fenv.ret_val.f_len > 0 {
+                    $fvs := []WgslVal{}
+                    for ri in 0:fenv.ret_val.f_len {
+                        pvi := fenv.ret_val.f_start + ri
+                        if pvi >= 0 && pvi < fenv.pool_vals.len {
+                            fvs.push(wgsl_clone_val(&fenv.pool_vals[pvi]))
+                        }
+                    }
+                    << wgsl_alloc_struct_val(mod, env, fenv.ret_val.struct_idx, &fvs)
+                }
+                << wgsl_clone_val(&fenv.ret_val)
+            }
+        }
+        << wgsl_eval_builtin(vm, ctx, mod, env, &nd.op, &raw_args)
+    }
+    << wgsl_val_f32(0.0)
+}
+
+fn wgsl_eval_expr(vm $&JsVm, ctx $&WgslExecCtx, mod &WgslModule, env $&WgslExecEnv, eid int, depth int) WgslVal {
+    rv := wgsl_eval_raw(vm, ctx, mod, env, eid, depth)
+    << wgsl_materialize(vm, ctx, mod, env, &rv)
+}
+
+fn wgsl_assign_lhs(vm $&JsVm, ctx $&WgslExecCtx, mod &WgslModule, env $&WgslExecEnv, lhs_id int, op &string, rhs &WgslVal) {
+    if lhs_id < 0 || lhs_id >= mod.exprs.len { << }
+    lnd := &mod.exprs[lhs_id]
+    l_ref := wgsl_eval_raw(vm, ctx, mod, env, lhs_id, 0)
+    if l_ref.ref_kind > 0 {
+        $nv := wgsl_clone_val(rhs)
+        if *op != "=" {
+            ov := wgsl_materialize(vm, ctx, mod, env, &l_ref)
+            sub_op := (*op)[0 : op.len - 1]
+            nv = wgsl_bin_op(&sub_op, &ov, rhs)
+        }
+        nv = wgsl_coerce_val(&nv, l_ref.ref_typ.kind)
+        wgsl_write_ref(vm, ctx, mod, env, &l_ref, &nv)
+        <<
+    }
+    if lnd.kind == WE_VAR {
+        $nv := wgsl_clone_val(rhs)
+        if *op != "=" {
+            li := wgsl_env_find(env, &lnd.op)
+            $ov := wgsl_val_f32(0.0)
+            if li >= 0 { ov = wgsl_clone_val(&env.vals[li]) }
+            sub_op := (*op)[0 : op.len - 1]
+            nv = wgsl_bin_op(&sub_op, &ov, rhs)
+        }
+        wgsl_env_set(env, &lnd.op, nv)
+        <<
+    }
+    if lnd.kind == WE_FIELD && lnd.a >= 0 && lnd.a < mod.exprs.len && mod.exprs[lnd.a].kind == WE_VAR {
+        vn := mod.exprs[lnd.a].op + ""
+        li := wgsl_env_find(env, &vn)
+        if li >= 0 {
+            if env.vals[li].kind == WT_STRUCT {
+                fs := env.vals[li].f_start
+                fl := env.vals[li].f_len
+                for fi in 0:fl {
+                    pi := fs + fi
+                    if pi < env.pool_names.len && env.pool_names[pi] == lnd.op {
+                        $nv := wgsl_clone_val(rhs)
+                        if *op != "=" {
+                            sub_op := (*op)[0 : op.len - 1]
+                            nv = wgsl_bin_op(&sub_op, &env.pool_vals[pi], rhs)
+                        }
+                        env.pool_vals[pi] = nv
+                    }
+                }
+                <<
+            }
+            $ov := wgsl_clone_val(&env.vals[li])
+            cnt := hcore.aq_min_i(4, lnd.op.len)
+            for i in 0:cnt {
+                si := wgsl_swizzle_idx(lnd.op[i] & 255)
+                if si >= 0 {
+                    rv := gl_sel_f64(wgsl_vec_len(rhs.kind) == 1, rhs.x, wgsl_comp_at(rhs, i))
+                    if *op == "=" { wgsl_set_comp($&ov, si, rv) }
+                    else if *op == "+=" {
+                        cur_c := wgsl_comp_at(&ov, si)
+                        wgsl_set_comp($&ov, si, cur_c + rv)
+                    } else if *op == "-=" {
+                        cur_c := wgsl_comp_at(&ov, si)
+                        wgsl_set_comp($&ov, si, cur_c - rv)
+                    } else if *op == "*=" {
+                        cur_c := wgsl_comp_at(&ov, si)
+                        wgsl_set_comp($&ov, si, cur_c * rv)
+                    }
+                }
+            }
+            env.vals[li] = ov
+        }
+    }
+}
+
+fn wgsl_exec_stmt(vm $&JsVm, ctx $&WgslExecCtx, mod &WgslModule, env $&WgslExecEnv, sid int, depth int) {
+    if sid < 0 || sid >= mod.stmts.len || depth > 48 || env.discarded || env.returned || env.break_hit || env.cont_hit { << }
+    st := &mod.stmts[sid]
+    if st.kind == WS_BARRIER { << }
+    if st.kind == WS_BLOCK {
+        for i in 0:st.kids.len {
+            wgsl_exec_stmt(vm, ctx, mod, env, st.kids[i], depth + 1)
+            if env.discarded || env.returned || env.break_hit || env.cont_hit { <- }
+        }
+        <<
+    }
+    if st.kind == WS_DISCARD { env.discarded = true
+    << }
+    if st.kind == WS_BREAK { env.break_hit = true
+    << }
+    if st.kind == WS_CONTINUE { env.cont_hit = true
+    << }
+    if st.kind == WS_RETURN {
+        if st.e >= 0 { env.ret_val = wgsl_eval_expr(vm, ctx, mod, env, st.e, depth + 1) }
+        env.returned = true
+        <<
+    }
+    if st.kind == WS_LET || st.kind == WS_VAR {
+        $v := wgsl_default_for_kind(st.typ.kind)
+        if st.typ.kind == WT_STRUCT && st.typ.struct_idx >= 0 {
+            empty_fvs := []WgslVal{}
+            v = wgsl_alloc_struct_val(mod, env, st.typ.struct_idx, &empty_fvs)
+        }
+        if st.e >= 0 {
+            ev := wgsl_eval_expr(vm, ctx, mod, env, st.e, depth + 1)
+            if st.typ.kind > 0 { v = wgsl_coerce_val(&ev, st.typ.kind) }
+            else { v = wgsl_clone_val(&ev) }
+        }
+        wgsl_env_set(env, &st.name, v)
+        <<
+    }
+    if st.kind == WS_ASSIGN {
+        rv := wgsl_eval_expr(vm, ctx, mod, env, st.s1, depth + 1)
+        wgsl_assign_lhs(vm, ctx, mod, env, st.e, &st.op, &rv)
+        <<
+    }
+    if st.kind == WS_EXPR {
+        _ := wgsl_eval_raw(vm, ctx, mod, env, st.e, depth + 1)
+        <<
+    }
+    if st.kind == WS_IF {
+        cv := wgsl_eval_expr(vm, ctx, mod, env, st.e, depth + 1)
+        if cv.x != 0.0 { wgsl_exec_stmt(vm, ctx, mod, env, st.s1, depth + 1) }
+        else if st.s2 >= 0 { wgsl_exec_stmt(vm, ctx, mod, env, st.s2, depth + 1) }
+        <<
+    }
+    if st.kind == WS_WHILE {
+        for _ in 0:512 {
+            if st.e >= 0 {
+                cv := wgsl_eval_expr(vm, ctx, mod, env, st.e, depth + 1)
+                if cv.x == 0.0 { <- }
+            }
+            wgsl_exec_stmt(vm, ctx, mod, env, st.s1, depth + 1)
+            if env.discarded || env.returned { <- }
+            if env.break_hit { env.break_hit = false
+            <- }
+            env.cont_hit = false
+        }
+        <<
+    }
+    if st.kind == WS_LOOP {
+        for _ in 0:512 {
+            wgsl_exec_stmt(vm, ctx, mod, env, st.s1, depth + 1)
+            if env.discarded || env.returned { <- }
+            if env.break_hit { env.break_hit = false
+            <- }
+            env.cont_hit = false
+        }
+        <<
+    }
+    if st.kind == WS_FOR {
+        if st.s1 >= 0 { wgsl_exec_stmt(vm, ctx, mod, env, st.s1, depth + 1) }
+        for _ in 0:512 {
+            if st.e >= 0 {
+                cv := wgsl_eval_expr(vm, ctx, mod, env, st.e, depth + 1)
+                if cv.x == 0.0 { <- }
+            }
+            if st.s3 >= 0 { wgsl_exec_stmt(vm, ctx, mod, env, st.s3, depth + 1) }
+            if env.discarded || env.returned { <- }
+            if env.break_hit { env.break_hit = false
+            <- }
+            env.cont_hit = false
+            if st.s2 >= 0 { wgsl_exec_stmt(vm, ctx, mod, env, st.s2, depth + 1) }
+        }
+        <<
+    }
+}
+
+fn wgsl_seed_consts(vm $&JsVm, ctx $&WgslExecCtx, mod &WgslModule, env $&WgslExecEnv) {
+    for ci in 0:mod.consts.len {
+        ce := mod.consts[ci].expr_id
+        if ce >= 0 {
+            v := wgsl_eval_expr(vm, ctx, mod, env, ce, 0)
+            wgsl_env_set(env, &mod.consts[ci].name, v)
+        }
+    }
+}
+
+fn wgsl_find_entry(mod &WgslModule, stage int, entry_name &string) int {
+    for fi in 0:mod.funcs.len {
+        if mod.funcs[fi].stage == stage && (entry_name.len == 0 || mod.funcs[fi].name == *entry_name) {
+            << fi
+        }
+    }
+    << -1
+}
+
+fn wgsl_pack_vec3u(x i64, y i64, z i64) WgslVal {
+    $v := wgsl_default_for_kind(WT_VEC3U)
+    v.x = f64(x & i64(0xFFFFFFFF))
+    v.y = f64(y & i64(0xFFFFFFFF))
+    v.z = f64(z & i64(0xFFFFFFFF))
+    << v
+}
+
+// Executes a compute workgroup splitting top-level block statements at WS_BARRIER
+// so workgroupBarrier() synchronizes shared wg_mem across all local threads.
+fn wgsl_run_compute_workgroup(vm $&JsVm, dev_id int, bg_ids &[]int, mod &WgslModule, fn_idx int,
+                               gx int, gy int, gz int) {
+    if fn_idx < 0 || fn_idx >= mod.funcs.len { << }
+    f := &mod.funcs[fn_idx]
+    wx := hcore.aq_clamp_i(f.wg_x, 1, 64)
+    wy := hcore.aq_clamp_i(f.wg_y, 1, 64)
+    wz := hcore.aq_clamp_i(f.wg_z, 1, 16)
+    total_inv := wx * wy * wz
+    if f.body_sid < 0 || f.body_sid >= mod.stmts.len { << }
+
+    $wg_bufs := [][]u8{}
+    for wi in 0:mod.wg_vars.len {
+        $zb := []u8{}
+        zb.resize_zero(mod.wg_vars[wi].byte_size)
+        wg_bufs.push(zb)
+    }
+    $bgc := []int{}
+    for bi in 0:bg_ids.len { bgc.push(bg_ids[bi]) }
+    $ctx := WgslExecCtx{dev_id: dev_id, bg_ids: bgc, wg_mem: WgslWorkgroupMem{bufs: wg_bufs}}
+
+    $envs := []WgslExecEnv{}
+    for lz in 0:wz {
+        for ly in 0:wy {
+            for lx in 0:wx {
+                $env := WgslExecEnv{
+                    names: []string{}, vals: []WgslVal{},
+                    pool_names: []string{}, pool_vals: []WgslVal{},
+                    returned: false, discarded: false, break_hit: false, cont_hit: false,
+                    ret_val: wgsl_val_f32(0.0)
+                }
+                wgsl_seed_consts(vm, $&ctx, mod, $&env)
+                g_ix := i64(gx * wx + lx)
+                g_iy := i64(gy * wy + ly)
+                g_iz := i64(gz * wz + lz)
+                l_idx := i64((lz * wy + ly) * wx + lx)
+                for pi in 0:f.params.len {
+                    bi := &f.params[pi].builtin
+                    $pv := wgsl_val_u32(0)
+                    if *bi == "global_invocation_id" { pv = wgsl_pack_vec3u(g_ix, g_iy, g_iz) }
+                    else if *bi == "local_invocation_id" { pv = wgsl_pack_vec3u(i64(lx), i64(ly), i64(lz)) }
+                    else if *bi == "workgroup_id" { pv = wgsl_pack_vec3u(i64(gx), i64(gy), i64(gz)) }
+                    else if *bi == "local_invocation_index" { pv = wgsl_val_u32(l_idx) }
+                    wgsl_env_set($&env, &f.params[pi].name, pv)
+                }
+                envs.push(env)
+            }
+        }
+    }
+
+    // Collect top-level statements inside body block
+    bsid := f.body_sid
+    body_kids := &mod.stmts[bsid].kids
+    $phase_start := 0
+    while phase_start < body_kids.len {
+        $phase_end := phase_start
+        while phase_end < body_kids.len {
+            ksid := body_kids[phase_end]
+            if ksid >= 0 && ksid < mod.stmts.len && mod.stmts[ksid].kind == WS_BARRIER { <- }
+            phase_end += 1
+        }
+        for ti in 0:total_inv {
+            if !envs[ti].returned && !envs[ti].discarded {
+                for si in phase_start:phase_end {
+                    wgsl_exec_stmt(vm, $&ctx, mod, $&envs[ti], body_kids[si], 1)
+                    if envs[ti].returned || envs[ti].discarded { <- }
+                }
+            }
+        }
+        phase_start = phase_end + 1
+    }
+}
+
+fn wgsl_clone_module(m &WgslModule) WgslModule {
+    $sts := []WgslStructDef{}
+    for i in 0:m.structs.len {
+        $fs := []WgslStructField{}
+        for j in 0:m.structs[i].fields.len {
+            f := &m.structs[i].fields[j]
+            fs.push(WgslStructField{name: f.name + "", typ: wgsl_clone_type(&f.typ), loc: f.loc, builtin: f.builtin + "", byte_off: f.byte_off, byte_size: f.byte_size})
+        }
+        sts.push(WgslStructDef{name: m.structs[i].name + "", fields: fs, byte_size: m.structs[i].byte_size, align: m.structs[i].align})
+    }
+    $bds := []WgslBindingDecl{}
+    for i in 0:m.bindings.len {
+        b := &m.bindings[i]
+        bds.push(WgslBindingDecl{name: b.name + "", group: b.group, binding: b.binding, addr_space: b.addr_space, typ: wgsl_clone_type(&b.typ)})
+    }
+    $wgvs := []WgslWorkgroupVar{}
+    for i in 0:m.wg_vars.len {
+        w := &m.wg_vars[i]
+        wgvs.push(WgslWorkgroupVar{name: w.name + "", typ: wgsl_clone_type(&w.typ), byte_size: w.byte_size})
+    }
+    $cds := []WgslConstDecl{}
+    for i in 0:m.consts.len {
+        c := &m.consts[i]
+        cds.push(WgslConstDecl{name: c.name + "", typ: wgsl_clone_type(&c.typ), expr_id: c.expr_id})
+    }
+    $fns := []WgslFn{}
+    for i in 0:m.funcs.len {
+        fn_i := &m.funcs[i]
+        $ps := []WgslParam{}
+        for j in 0:fn_i.params.len {
+            pr := &fn_i.params[j]
+            ps.push(WgslParam{name: pr.name + "", typ: wgsl_clone_type(&pr.typ), loc: pr.loc, builtin: pr.builtin + ""})
+        }
+        fns.push(WgslFn{
+            name: fn_i.name + "", stage: fn_i.stage, wg_x: fn_i.wg_x, wg_y: fn_i.wg_y, wg_z: fn_i.wg_z,
+            params: ps, ret_typ: wgsl_clone_type(&fn_i.ret_typ), ret_loc: fn_i.ret_loc,
+            ret_builtin: fn_i.ret_builtin + "", body_sid: fn_i.body_sid
+        })
+    }
+    $exs := []WgslExpr{}
+    for i in 0:m.exprs.len {
+        ex := &m.exprs[i]
+        $as2 := []int{}
+        for j in 0:ex.args.len { as2.push(ex.args[j]) }
+        exs.push(WgslExpr{kind: ex.kind, op: ex.op + "", fnum: ex.fnum, inum: ex.inum, a: ex.a, b: ex.b, args: as2})
+    }
+    $sms := []WgslStmt{}
+    for i in 0:m.stmts.len {
+        sm := &m.stmts[i]
+        $ks := []int{}
+        for j in 0:sm.kids.len { ks.push(sm.kids[j]) }
+        $cvs := []i64{}
+        for j in 0:sm.case_vals.len { cvs.push(sm.case_vals[j]) }
+        sms.push(WgslStmt{
+            kind: sm.kind, name: sm.name + "", op: sm.op + "", typ: wgsl_clone_type(&sm.typ),
+            e: sm.e, s1: sm.s1, s2: sm.s2, s3: sm.s3, kids: ks, case_vals: cvs
+        })
+    }
+    << WgslModule{
+        src: m.src + "", ok: m.ok, err: m.err + "",
+        structs: sts, bindings: bds, wg_vars: wgvs, consts: cds, funcs: fns, exprs: exs, stmts: sms
+    }
+}

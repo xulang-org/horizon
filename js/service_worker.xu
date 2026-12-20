@@ -1,0 +1,602 @@
+@"github.com/xulang-org/horizon/js"
+
+hcore #"github.com/xulang-org/horizon/core"
+
+fn sw_origin_of(u &string) string {
+    if hcore.aq_starts_with(u, "http://") || hcore.aq_starts_with(u, "https://") {
+        scheme_end := hcore.br_index_of(u, "://", 0)
+        if scheme_end > 0 {
+            slash_i := hcore.br_index_of(u, "/", scheme_end + 3)
+            if slash_i > 0 { << (*u)[0:slash_i] }
+            << *u + ""
+        }
+    }
+    << ""
+}
+
+fn sw_path_dir_of(u &string) string {
+    if hcore.aq_starts_with(u, "data:") || hcore.aq_starts_with(u, "blob:") {
+        << ""
+    }
+    q := hcore.br_index_of(u, "?", 0)
+    $clean := *u + ""
+    if q >= 0 { clean = clean[0:q] }
+    $last_sl := -1
+    for i in 0:clean.len {
+        if (clean[i] & 255) == 47 { last_sl = i }
+    }
+    if last_sl >= 0 { << clean[0 : last_sl + 1] }
+    << "/"
+}
+
+fn sw_compute_scope(page_url &string, script_url &string, has_opt bool, opt_scope &string) string {
+    if has_opt && opt_scope.len > 0 {
+        if page_url.len == 0 || *page_url == "about:blank" || hcore.aq_starts_with(page_url, "data:") {
+            << *opt_scope + ""
+        }
+        eff_b := *page_url + ""
+        resolved := hcore.br_resolve_url(&eff_b, opt_scope)
+        if resolved.len > 0 { << resolved }
+        << *opt_scope + ""
+    }
+    if hcore.aq_starts_with(script_url, "data:") || hcore.aq_starts_with(script_url, "blob:") {
+        orig := sw_origin_of(page_url)
+        if orig.len > 0 { << orig + "/" }
+        << "/"
+    }
+    dir := sw_path_dir_of(script_url)
+    if dir.len > 0 { << dir }
+    << "/"
+}
+
+fn sw_scope_matches(scope &string, target_url &string, page_url &string) bool {
+    if *scope == "/" {
+        orig := sw_origin_of(page_url)
+        if orig.len == 0 { << true }
+        << hcore.aq_starts_with(target_url, orig)
+    }
+    if hcore.aq_starts_with(scope, "/") {
+        t_orig := sw_origin_of(target_url)
+        if t_orig.len > 0 && target_url.len >= t_orig.len {
+            tu := *target_url + ""
+            t_path := tu[t_orig.len : tu.len]
+            << hcore.aq_starts_with(&t_path, *scope + "")
+        }
+        << hcore.aq_starts_with(target_url, *scope + "")
+    }
+    << hcore.aq_starts_with(target_url, *scope + "")
+}
+
+fn sw_fire_lifecycle_ev(vm $&JsVm, g_o int, ev_name string, reg_o int) int {
+    ev := js_new_obj(vm, -1)
+    js_obj_set(vm, ev, "__ctor", jv_str("ExtendableEvent"))
+    js_obj_set(vm, ev, "type", jv_str(ev_name + ""))
+    js_obj_set(vm, ev, "target", jv_obj(g_o))
+    js_obj_set(vm, ev, "__wait_ps", jv_arr(js_new_arr(vm, []JsVal{})))
+    js_obj_set(vm, ev, "waitUntil", jv_native("sw.ev.waitUntil", ev))
+    if reg_o >= 0 { js_obj_set(vm, ev, "registration", jv_obj(reg_o)) }
+
+    on_k := "on" + ev_name
+    on_fn := js_obj_get(vm, g_o, &on_k)
+    if js_is_callable_vm(vm, &on_fn) {
+        _ := js_call_val(vm, jv_clone(&on_fn), jv_obj(g_o), &[jv_obj(ev)])
+        if vm.sig == JS_SIG_THROW {
+            vm.sig = JS_SIG_NONE
+            vm.sig_val = jv_undef()
+        }
+    }
+    _ := js_call_native(vm, &jv_native("et.dispatch", g_o), jv_obj(g_o), &[jv_obj(ev)])
+    if vm.sig == JS_SIG_THROW {
+        vm.sig = JS_SIG_NONE
+        vm.sig_val = jv_undef()
+    }
+    << ev
+}
+
+fn sw_count_pending_wait_ps(vm $&JsVm, ev_o int, st_o int) int {
+    wps := js_obj_get(vm, ev_o, &"__wait_ps")
+    if wps.kind != JS_ARR || wps.id < 0 || wps.id >= vm.arrs.len { << 0 }
+    wps_aid := wps.id
+    $pend_cnt := 0
+    for i in 0:vm.arrs[wps_aid].items.len {
+        pv := jv_clone(&vm.arrs[wps_aid].items[i])
+        if pv.kind == JS_OBJ && pv.id >= 0 && pv.id < vm.objs.len && js_obj_has_own(vm, pv.id, &"__state") {
+            pst := int(js_obj_get(vm, pv.id, &"__state").n)
+            if pst == 0 {
+                pend_cnt += 1
+                _ := js_promise_then(vm, pv.id, jv_native("sw.waitOk", st_o), jv_native("sw.waitErr", st_o))
+            } else if pst == 2 {
+                // Failed waitUntil marks error
+                js_obj_set(vm, st_o, "__wait_failed", jv_bool(true))
+                js_obj_set(vm, st_o, "__wait_err", js_obj_get(vm, pv.id, &"__err"))
+            }
+        }
+    }
+    js_obj_set(vm, st_o, "__rem", jv_num(f64(pend_cnt)))
+    << pend_cnt
+}
+
+fn sw_finish_activated(vm $&JsVm, st_o int) {
+    rec_idx := int(js_obj_get(vm, st_o, &"__rec_idx").n)
+    reg_o := int(js_obj_get(vm, st_o, &"__reg_o").n)
+    sw_o := int(js_obj_get(vm, st_o, &"__sw_o").n)
+    reg_p := int(js_obj_get(vm, st_o, &"__reg_p").n)
+
+    if js_obj_get(vm, st_o, &"__wait_failed").b {
+        err_v := js_obj_get(vm, st_o, &"__wait_err")
+        if rec_idx >= 0 && rec_idx < vm.sw_regs.len {
+            vm.sw_regs[rec_idx].state = "redundant"
+            vm.sw_regs[rec_idx].active = false
+        }
+        js_obj_set(vm, sw_o, "state", jv_str("redundant"))
+        js_promise_settle(vm, reg_p, true, err_v)
+        <<
+    }
+
+    js_obj_set(vm, sw_o, "state", jv_str("activated"))
+    js_obj_set(vm, reg_o, "installing", jv_null())
+    js_obj_set(vm, reg_o, "waiting", jv_null())
+    js_obj_set(vm, reg_o, "active", jv_obj(sw_o))
+    if rec_idx >= 0 && rec_idx < vm.sw_regs.len {
+        vm.sw_regs[rec_idx].state = "activated"
+        vm.sw_regs[rec_idx].installing_obj = -1
+        vm.sw_regs[rec_idx].waiting_obj = -1
+        vm.sw_regs[rec_idx].active_obj = sw_o
+        vm.sw_regs[rec_idx].active = true
+        if vm.sw_obj >= 0 && vm.sw_obj < vm.objs.len {
+            cur_ctrl := js_obj_get(vm, vm.sw_obj, &"controller")
+            if cur_ctrl.kind == JS_NULL || vm.sw_regs[rec_idx].waiting_skip || js_obj_get(vm, st_o, &"__claimed").b {
+                js_obj_set(vm, vm.sw_obj, "controller", jv_obj(sw_o))
+            }
+        }
+    }
+    if vm.sw_ready_prom >= 0 && vm.sw_ready_prom < vm.objs.len {
+        if int(js_obj_get(vm, vm.sw_ready_prom, &"__state").n) == 0 {
+            js_promise_settle(vm, vm.sw_ready_prom, false, jv_obj(reg_o))
+        }
+    }
+    js_promise_settle(vm, reg_p, false, jv_obj(reg_o))
+}
+
+fn sw_begin_activate(vm $&JsVm, st_o int) {
+    rec_idx := int(js_obj_get(vm, st_o, &"__rec_idx").n)
+    reg_o := int(js_obj_get(vm, st_o, &"__reg_o").n)
+    sw_o := int(js_obj_get(vm, st_o, &"__sw_o").n)
+    g_o := int(js_obj_get(vm, st_o, &"__g_o").n)
+    reg_p := int(js_obj_get(vm, st_o, &"__reg_p").n)
+
+    if js_obj_get(vm, st_o, &"__wait_failed").b {
+        err_v := js_obj_get(vm, st_o, &"__wait_err")
+        if rec_idx >= 0 && rec_idx < vm.sw_regs.len {
+            vm.sw_regs[rec_idx].state = "redundant"
+            vm.sw_regs[rec_idx].active = false
+        }
+        js_obj_set(vm, sw_o, "state", jv_str("redundant"))
+        js_promise_settle(vm, reg_p, true, err_v)
+        <<
+    }
+
+    js_obj_set(vm, st_o, "__phase", jv_num(1.0))
+    js_obj_set(vm, sw_o, "state", jv_str("activating"))
+    js_obj_set(vm, reg_o, "installing", jv_null())
+    js_obj_set(vm, reg_o, "waiting", jv_null())
+    js_obj_set(vm, reg_o, "active", jv_obj(sw_o))
+    if rec_idx >= 0 && rec_idx < vm.sw_regs.len {
+        vm.sw_regs[rec_idx].state = "activating"
+        vm.sw_regs[rec_idx].installing_obj = -1
+        vm.sw_regs[rec_idx].active_obj = sw_o
+    }
+    act_ev := sw_fire_lifecycle_ev(vm, g_o, "activate", reg_o)
+    pend := sw_count_pending_wait_ps(vm, act_ev, st_o)
+    if pend == 0 {
+        sw_finish_activated(vm, st_o)
+    }
+}
+
+fn js_sw_init_container(vm $&JsVm) int {
+    sw_o := js_new_obj(vm, -1)
+    js_et_init(vm, sw_o)
+    ready_p := js_make_promise(vm)
+    js_promise_mark_handled(vm, ready_p)
+    js_obj_set(vm, sw_o, "__ctor", jv_str("ServiceWorkerContainer"))
+    js_obj_set(vm, sw_o, "controller", jv_null())
+    js_obj_set(vm, sw_o, "ready", jv_obj(ready_p))
+    js_obj_set(vm, sw_o, "oncontrollerchange", jv_null())
+    js_obj_set(vm, sw_o, "onmessage", jv_null())
+    js_obj_set(vm, sw_o, "register", jv_native("sw.register", sw_o))
+    js_obj_set(vm, sw_o, "getRegistration", jv_native("sw.getRegistration", sw_o))
+    js_obj_set(vm, sw_o, "getRegistrations", jv_native("sw.getRegistrations", sw_o))
+    js_obj_set(vm, sw_o, "addEventListener", jv_native("et.add", sw_o))
+    js_obj_set(vm, sw_o, "removeEventListener", jv_native("et.remove", sw_o))
+    js_obj_set(vm, sw_o, "dispatchEvent", jv_native("et.dispatch", sw_o))
+    vm.sw_obj = sw_o
+    vm.sw_ready_prom = ready_p
+    << sw_o
+}
+
+fn sw_make_req_obj(vm $&JsVm, url &string, method &string, body &string) int {
+    req := js_new_obj(vm, -1)
+    js_obj_set(vm, req, "__ctor", jv_str("Request"))
+    js_obj_set(vm, req, "url", jv_str(*url + ""))
+    js_obj_set(vm, req, "method", jv_str(*method + ""))
+    js_obj_set(vm, req, "headers", jv_obj(js_headers_init_empty(vm)))
+    js_obj_set(vm, req, "__body", jv_str(*body + ""))
+    js_obj_set(vm, req, "bodyUsed", jv_bool(false))
+    js_obj_set(vm, req, "text", jv_native("fetch.text", req))
+    js_obj_set(vm, req, "json", jv_native("fetch.json", req))
+    js_obj_set(vm, req, "arrayBuffer", jv_native("fetch.arrayBuffer", req))
+    js_obj_set(vm, req, "bytes", jv_native("fetch.bytes", req))
+    js_obj_set(vm, req, "blob", jv_native("fetch.blob", req))
+    js_obj_set(vm, req, "clone", jv_native("fetch.clone", req))
+    << req
+}
+
+fn js_sw_try_intercept_fetch(vm $&JsVm, url &string, method &string, body &string, hdrs &string, out_hit $&bool) JsVal {
+    *out_hit = false
+    if vm.sw_bypass_fetch || vm.sw_regs.len == 0 { << jv_undef() }
+    _ := hdrs
+    $best_idx := -1
+    $best_len := -1
+    for i in 0:vm.sw_regs.len {
+        if vm.sw_regs[i].active && vm.sw_regs[i].state == "activated" {
+            if sw_scope_matches(&vm.sw_regs[i].scope, url, &vm.url) {
+                slen := vm.sw_regs[i].scope.len
+                if slen >= best_len {
+                    best_len = slen
+                    best_idx = i
+                }
+            }
+        }
+    }
+    if best_idx < 0 { << jv_undef() }
+    g_o := vm.sw_regs[best_idx].global_obj
+    if g_o < 0 || g_o >= vm.objs.len { << jv_undef() }
+
+    req_o := sw_make_req_obj(vm, url, method, body)
+    fev_o := js_new_obj(vm, -1)
+    js_obj_set(vm, fev_o, "__ctor", jv_str("FetchEvent"))
+    js_obj_set(vm, fev_o, "type", jv_str("fetch"))
+    js_obj_set(vm, fev_o, "request", jv_obj(req_o))
+    js_obj_set(vm, fev_o, "clientId", jv_str("window-0"))
+    js_obj_set(vm, fev_o, "__responded", jv_bool(false))
+    js_obj_set(vm, fev_o, "__resp_val", jv_undef())
+    js_obj_set(vm, fev_o, "__wait_ps", jv_arr(js_new_arr(vm, []JsVal{})))
+    js_obj_set(vm, fev_o, "respondWith", jv_native("sw.ev.respondWith", fev_o))
+    js_obj_set(vm, fev_o, "waitUntil", jv_native("sw.ev.waitUntil", fev_o))
+
+    on_f := js_obj_get(vm, g_o, &"onfetch")
+    if js_is_callable_vm(vm, &on_f) {
+        _ := js_call_val(vm, jv_clone(&on_f), jv_obj(g_o), &[jv_obj(fev_o)])
+        if vm.sig == JS_SIG_THROW {
+            vm.sig = JS_SIG_NONE
+            vm.sig_val = jv_undef()
+        }
+    }
+    _ := js_call_native(vm, &jv_native("et.dispatch", g_o), jv_obj(g_o), &[jv_obj(fev_o)])
+    if vm.sig == JS_SIG_THROW {
+        vm.sig = JS_SIG_NONE
+        vm.sig_val = jv_undef()
+    }
+    if !js_obj_get(vm, fev_o, &"__responded").b {
+        << jv_undef()
+    }
+    *out_hit = true
+    rv := js_obj_get(vm, fev_o, &"__resp_val")
+    if rv.kind == JS_OBJ && rv.id >= 0 && rv.id < vm.objs.len && js_obj_has_own(vm, rv.id, &"__state") {
+        << rv
+    }
+    rp := js_make_promise(vm)
+    js_promise_settle(vm, rp, false, rv)
+    << jv_obj(rp)
+}
+
+fn js_sw_handle_native(vm $&JsVm, nm &string, aux int, this_v &JsVal, args &[]JsVal, handled $&bool) JsVal {
+    *handled = true
+    _ := this_v
+
+    if *nm == "sw.register" {
+        reg_p := js_make_promise(vm)
+        if args.len == 0 {
+            js_promise_settle(vm, reg_p, true, js_make_error(vm, "TypeError", "serviceWorker.register requires a script URL"))
+            << jv_obj(reg_p)
+        }
+        raw_url := js_to_str(vm, &args[0])
+        if vm.sig != JS_SIG_NONE {
+            ev := jv_clone(&vm.sig_val)
+            vm.sig = JS_SIG_NONE
+            vm.sig_val = jv_undef()
+            js_promise_settle(vm, reg_p, true, ev)
+            << jv_obj(reg_p)
+        }
+        $has_opt := false
+        $opt_scope := ""
+        if args.len >= 2 && args[1].kind == JS_OBJ && args[1].id >= 0 && args[1].id < vm.objs.len {
+            sv := js_obj_get(vm, args[1].id, &"scope")
+            if sv.kind == JS_STR {
+                has_opt = true
+                opt_scope = sv.s + ""
+            }
+        }
+        $res_url := ""
+        $src := ""
+        $ferr := ""
+        vurl := vm.url + ""
+        ok_f := js_worker_fetch_script(vm, &vurl, &raw_url, false, $&res_url, $&src, $&ferr)
+        if !ok_f {
+            js_promise_settle(vm, reg_p, true, js_make_error(vm, "TypeError", hcore.aq_sel_s(ferr.len > 0, ferr, "Failed to register service worker")))
+            << jv_obj(reg_p)
+        }
+        eff_u := hcore.aq_sel_s(res_url.len > 0, res_url, raw_url)
+        scope := sw_compute_scope(&vm.url, &eff_u, has_opt, &opt_scope)
+
+        g_o := js_new_obj(vm, -1)
+        js_et_init(vm, g_o)
+        sw_env := js_new_with_env(vm, -1, g_o)
+        if sw_env >= 0 && sw_env < vm.envs.len {
+            vm.envs[sw_env].is_fn_scope = true
+            vm.envs[sw_env].is_isolated = true
+        }
+        sw_o := js_new_obj(vm, -1)
+        reg_o := js_new_obj(vm, -1)
+        st_o := js_new_obj(vm, -1)
+        rec_idx := vm.sw_regs.len
+        vm.sw_regs.push(JsSwRegRec{
+            scope: scope + "",
+            script_url: eff_u + "",
+            state: "installing",
+            waiting_skip: false,
+            reg_obj: reg_o,
+            sw_obj: sw_o,
+            global_obj: g_o,
+            sw_env: sw_env,
+            installing_obj: sw_o,
+            waiting_obj: -1,
+            active_obj: -1,
+            active: false
+        })
+
+        js_obj_set(vm, sw_o, "__ctor", jv_str("ServiceWorker"))
+        js_obj_set(vm, sw_o, "scriptURL", jv_str(eff_u + ""))
+        js_obj_set(vm, sw_o, "state", jv_str("installing"))
+        js_obj_set(vm, sw_o, "postMessage", jv_native("sw.msg", g_o))
+
+        js_et_init(vm, reg_o)
+        js_obj_set(vm, reg_o, "__ctor", jv_str("ServiceWorkerRegistration"))
+        js_obj_set(vm, reg_o, "__rec_idx", jv_num(f64(rec_idx)))
+        js_obj_set(vm, reg_o, "scope", jv_str(scope + ""))
+        js_obj_set(vm, reg_o, "installing", jv_obj(sw_o))
+        js_obj_set(vm, reg_o, "waiting", jv_null())
+        js_obj_set(vm, reg_o, "active", jv_null())
+        js_obj_set(vm, reg_o, "update", jv_native("sw.reg.update", reg_o))
+        js_obj_set(vm, reg_o, "unregister", jv_native("sw.reg.unregister", reg_o))
+        js_obj_set(vm, reg_o, "addEventListener", jv_native("et.add", reg_o))
+        js_obj_set(vm, reg_o, "removeEventListener", jv_native("et.remove", reg_o))
+
+        js_obj_set(vm, st_o, "__rec_idx", jv_num(f64(rec_idx)))
+        js_obj_set(vm, st_o, "__reg_o", jv_num(f64(reg_o)))
+        js_obj_set(vm, st_o, "__sw_o", jv_num(f64(sw_o)))
+        js_obj_set(vm, st_o, "__g_o", jv_num(f64(g_o)))
+        js_obj_set(vm, st_o, "__reg_p", jv_num(f64(reg_p)))
+        js_obj_set(vm, st_o, "__reg_p_ref", jv_obj(reg_p))
+        js_obj_set(vm, st_o, "__reg_o_ref", jv_obj(reg_o))
+        js_obj_set(vm, st_o, "__sw_o_ref", jv_obj(sw_o))
+        js_obj_set(vm, st_o, "__g_o_ref", jv_obj(g_o))
+        js_obj_set(vm, st_o, "__phase", jv_num(0.0))
+        js_obj_set(vm, st_o, "__rem", jv_num(0.0))
+        js_obj_set(vm, st_o, "__wait_failed", jv_bool(false))
+        js_obj_set(vm, st_o, "__claimed", jv_bool(false))
+
+        js_worker_copy_safe_globals(vm, g_o, &eff_u)
+        js_obj_set(vm, g_o, "__ctor", jv_str("ServiceWorkerGlobalScope"))
+        js_obj_set(vm, g_o, "__rec_idx", jv_num(f64(rec_idx)))
+        js_obj_set(vm, g_o, "__st_o", jv_obj(st_o))
+        js_obj_set(vm, g_o, "self", jv_obj(g_o))
+        js_obj_set(vm, g_o, "globalThis", jv_obj(g_o))
+        js_obj_set(vm, g_o, "registration", jv_obj(reg_o))
+        js_obj_set(vm, g_o, "skipWaiting", jv_native("sw.skipWaiting", g_o))
+        js_obj_set(vm, g_o, "fetch", jv_native("sw.fetch", g_o))
+        js_obj_set(vm, g_o, "addEventListener", jv_native("et.add", g_o))
+        js_obj_set(vm, g_o, "removeEventListener", jv_native("et.remove", g_o))
+        js_obj_set(vm, g_o, "dispatchEvent", jv_native("et.dispatch", g_o))
+        js_obj_set(vm, g_o, "oninstall", jv_null())
+        js_obj_set(vm, g_o, "onactivate", jv_null())
+        js_obj_set(vm, g_o, "onfetch", jv_null())
+        js_obj_set(vm, g_o, "onmessage", jv_null())
+
+        cl_o := js_new_obj(vm, -1)
+        js_obj_set(vm, cl_o, "claim", jv_native("sw.clients.claim", g_o))
+        js_obj_set(vm, cl_o, "matchAll", jv_native("sw.clients.matchAll", g_o))
+        js_obj_set(vm, g_o, "clients", jv_obj(cl_o))
+        js_env_define(vm, sw_env, "this", jv_obj(g_o))
+
+        if src.len > 0 {
+            prev_sig := vm.sig
+            prev_sval := jv_clone(&vm.sig_val)
+            vm.sig = JS_SIG_NONE
+            vm.sig_val = jv_undef()
+            _ := js_eval_nested_in_env(vm, &src, sw_env)
+            if vm.sig == JS_SIG_THROW {
+                ev := jv_clone(&vm.sig_val)
+                vm.sig = prev_sig
+                vm.sig_val = jv_clone(&prev_sval)
+                vm.sw_regs[rec_idx].state = "redundant"
+                js_obj_set(vm, sw_o, "state", jv_str("redundant"))
+                js_promise_settle(vm, reg_p, true, ev)
+                << jv_obj(reg_p)
+            }
+            vm.sig = prev_sig
+            vm.sig_val = jv_clone(&prev_sval)
+        }
+
+        inst_ev := sw_fire_lifecycle_ev(vm, g_o, "install", reg_o)
+        pend := sw_count_pending_wait_ps(vm, inst_ev, st_o)
+        if pend == 0 {
+            sw_begin_activate(vm, st_o)
+        }
+        << jv_obj(reg_p)
+    }
+
+    if *nm == "sw.waitOk" || *nm == "sw.waitErr" {
+        if *nm == "sw.waitErr" {
+            js_obj_set(vm, aux, "__wait_failed", jv_bool(true))
+            if args.len >= 1 { js_obj_set(vm, aux, "__wait_err", jv_clone(&args[0])) }
+        }
+        rem := int(js_obj_get(vm, aux, &"__rem").n) - 1
+        js_obj_set(vm, aux, "__rem", jv_num(f64(rem)))
+        if rem <= 0 {
+            ph := int(js_obj_get(vm, aux, &"__phase").n)
+            if ph == 0 {
+                sw_begin_activate(vm, aux)
+            } else {
+                sw_finish_activated(vm, aux)
+            }
+        }
+        << jv_undef()
+    }
+
+    if *nm == "sw.getRegistration" {
+        p := js_make_promise(vm)
+        $target := vm.url + ""
+        if args.len >= 1 && args[0].kind != JS_UNDEF {
+            u_in := js_to_str(vm, &args[0])
+            if vm.url.len > 0 && vm.url != "about:blank" {
+                target = hcore.br_resolve_url(&vm.url, &u_in)
+            } else {
+                target = u_in
+            }
+        }
+        $best_i := -1
+        $best_l := -1
+        for i in 0:vm.sw_regs.len {
+            if vm.sw_regs[i].state != "redundant" && sw_scope_matches(&vm.sw_regs[i].scope, &target, &vm.url) {
+                if vm.sw_regs[i].scope.len >= best_l {
+                    best_l = vm.sw_regs[i].scope.len
+                    best_i = i
+                }
+            }
+        }
+        if best_i >= 0 && vm.sw_regs[best_i].reg_obj >= 0 {
+            js_promise_settle(vm, p, false, jv_obj(vm.sw_regs[best_i].reg_obj))
+        } else {
+            js_promise_settle(vm, p, false, jv_undef())
+        }
+        << jv_obj(p)
+    }
+
+    if *nm == "sw.getRegistrations" {
+        $items := []JsVal{}
+        for i in 0:vm.sw_regs.len {
+            if vm.sw_regs[i].state != "redundant" && vm.sw_regs[i].reg_obj >= 0 {
+                items.push(jv_obj(vm.sw_regs[i].reg_obj))
+            }
+        }
+        p := js_make_promise(vm)
+        js_promise_settle(vm, p, false, jv_arr(js_new_arr(vm, items)))
+        << jv_obj(p)
+    }
+
+    if *nm == "sw.reg.update" {
+        p := js_make_promise(vm)
+        js_promise_settle(vm, p, false, jv_obj(aux))
+        << jv_obj(p)
+    }
+
+    if *nm == "sw.reg.unregister" {
+        p := js_make_promise(vm)
+        $found := false
+        rec_idx := int(js_obj_get(vm, aux, &"__rec_idx").n)
+        if rec_idx >= 0 && rec_idx < vm.sw_regs.len && vm.sw_regs[rec_idx].state != "redundant" {
+            found = true
+            sw_oid := vm.sw_regs[rec_idx].sw_obj
+            vm.sw_regs[rec_idx].state = "redundant"
+            vm.sw_regs[rec_idx].active = false
+            vm.sw_regs[rec_idx].active_obj = -1
+            if sw_oid >= 0 && sw_oid < vm.objs.len { js_obj_set(vm, sw_oid, "state", jv_str("redundant")) }
+            js_obj_set(vm, aux, "active", jv_null())
+            if vm.sw_obj >= 0 && vm.sw_obj < vm.objs.len {
+                cc := js_obj_get(vm, vm.sw_obj, &"controller")
+                if cc.kind == JS_OBJ && cc.id == sw_oid {
+                    js_obj_set(vm, vm.sw_obj, "controller", jv_null())
+                }
+            }
+        }
+        js_promise_settle(vm, p, false, jv_bool(found))
+        << jv_obj(p)
+    }
+
+    if *nm == "sw.skipWaiting" {
+        rec_idx := int(js_obj_get(vm, aux, &"__rec_idx").n)
+        if rec_idx >= 0 && rec_idx < vm.sw_regs.len {
+            vm.sw_regs[rec_idx].waiting_skip = true
+        }
+        p := js_make_promise(vm)
+        js_promise_settle(vm, p, false, jv_undef())
+        << jv_obj(p)
+    }
+
+    if *nm == "sw.clients.claim" {
+        rec_idx := int(js_obj_get(vm, aux, &"__rec_idx").n)
+        st_v := js_obj_get(vm, aux, &"__st_o")
+        if st_v.kind == JS_OBJ && st_v.id >= 0 { js_obj_set(vm, st_v.id, "__claimed", jv_bool(true)) }
+        if rec_idx >= 0 && rec_idx < vm.sw_regs.len && vm.sw_obj >= 0 && vm.sw_obj < vm.objs.len {
+            sw_oid := vm.sw_regs[rec_idx].sw_obj
+            if sw_oid >= 0 { js_obj_set(vm, vm.sw_obj, "controller", jv_obj(sw_oid)) }
+        }
+        p := js_make_promise(vm)
+        js_promise_settle(vm, p, false, jv_undef())
+        << jv_obj(p)
+    }
+
+    if *nm == "sw.clients.matchAll" {
+        c_o := js_new_obj(vm, -1)
+        js_obj_set(vm, c_o, "id", jv_str("window-0"))
+        js_obj_set(vm, c_o, "type", jv_str("window"))
+        js_obj_set(vm, c_o, "url", jv_str(vm.url + ""))
+        p := js_make_promise(vm)
+        js_promise_settle(vm, p, false, jv_arr(js_new_arr(vm, [jv_obj(c_o)])))
+        << jv_obj(p)
+    }
+
+    if *nm == "sw.ev.waitUntil" {
+        if aux >= 0 && aux < vm.objs.len && args.len >= 1 {
+            wps := js_obj_get(vm, aux, &"__wait_ps")
+            if wps.kind == JS_ARR && wps.id >= 0 && wps.id < vm.arrs.len {
+                vm.arrs[wps.id].items.push(jv_clone(&args[0]))
+            }
+        }
+        << jv_undef()
+    }
+
+    if *nm == "sw.ev.respondWith" {
+        if aux >= 0 && aux < vm.objs.len && args.len >= 1 {
+            js_obj_set(vm, aux, "__responded", jv_bool(true))
+            js_obj_set(vm, aux, "__resp_val", jv_clone(&args[0]))
+        }
+        << jv_undef()
+    }
+
+    if *nm == "sw.msg" {
+        if args.len >= 1 {
+            ev := js_new_obj(vm, -1)
+            js_obj_set(vm, ev, "type", jv_str("message"))
+            js_obj_set(vm, ev, "data", jv_clone(&args[0]))
+            om := js_obj_get(vm, aux, &"onmessage")
+            if js_is_callable_vm(vm, &om) {
+                _ := js_call_val(vm, jv_clone(&om), jv_obj(aux), &[jv_obj(ev)])
+            }
+            _ := js_call_native(vm, &jv_native("et.dispatch", aux), jv_obj(aux), &[jv_obj(ev)])
+        }
+        << jv_undef()
+    }
+
+    if *nm == "sw.fetch" {
+        prev_bp := vm.sw_bypass_fetch
+        vm.sw_bypass_fetch = true
+        res := js_call_native_webapi(vm, &jv_native("fetch", 0), jv_obj(vm.window_obj), args)
+        vm.sw_bypass_fetch = prev_bp
+        << res
+    }
+
+    *handled = false
+    << jv_undef()
+}

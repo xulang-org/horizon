@@ -1,0 +1,1733 @@
+@main
+
+hcore #"github.com/xulang-org/horizon/core"
+hi18n #"github.com/xulang-org/horizon/i18n"
+hplat #"github.com/xulang-org/horizon/platform"
+hgfx #"github.com/xulang-org/horizon/gfx"
+hdom #"github.com/xulang-org/horizon/dom"
+hnet #"github.com/xulang-org/horizon/net"
+himg #"github.com/xulang-org/horizon/img"
+hmedia #"github.com/xulang-org/horizon/media"
+hstyle #"github.com/xulang-org/horizon/style"
+hjs #"github.com/xulang-org/horizon/js"
+hengine #"github.com/xulang-org/horizon/engine"
+hbrowser #"github.com/xulang-org/horizon/browser"
+#os
+#strings
+#time
+#ui/font
+
+fn read_input_i32(buf &string, off int) int {
+    $v := ((*buf)[off] & 255) |
+          (((*buf)[off + 1] & 255) << 8) |
+          (((*buf)[off + 2] & 255) << 16) |
+          (((*buf)[off + 3] & 255) << 24)
+    if (v & 0x80000000) != 0 { v = v - 0x100000000 }
+    << v
+}
+
+fn try_fd_read(f &os.File, max int) string {
+    << f.read(max) >>> (err) { << "" }
+}
+
+fn drain_input_events_native() string {
+    z := " "
+    $buf := strings.repeat(&z, 1024)
+    $n := -1
+    unsafe {
+        desc := ($&buf) as *raw u64
+        n = hplat.input_native_poll(*desc, 1024)
+    }
+    if n <= 0 { << "" }
+    << buf[0:n]
+}
+
+fn br_blit_scroll_viewport(base *raw u32, x0_l int, y0_l int, w_l int, h_l int, dy_l int) {
+    if dy_l == 0 || w_l <= 0 || h_l <= 0 { << }
+    dpr := hplat.aq_fb_dpr()
+    x0 := x0_l * dpr
+    y0 := y0_l * dpr
+    w := w_l * dpr
+    h := h_l * dpr
+    dy := dy_l * dpr
+    ad := hcore.aq_sel_i(dy < 0, -dy, dy)
+    if ad >= h { << }
+    stride_w := hplat.aq_fb_phys_w()
+    rows := h - ad
+    pairs := w / 2
+    rem := w & 1
+    base_u := base as usize
+    unsafe {
+        if dy > 0 {
+            for r in 0:rows {
+                $dp := base_u + usize(((y0 + r) * stride_w + x0) * 4)
+                $sp := base_u + usize(((y0 + r + dy) * stride_w + x0) * 4)
+                $i := 0
+                while i + 4 <= pairs {
+                    *(dp as *raw u64) = *(sp as *raw u64)
+                    *((dp + usize(8)) as *raw u64) = *((sp + usize(8)) as *raw u64)
+                    *((dp + usize(16)) as *raw u64) = *((sp + usize(16)) as *raw u64)
+                    *((dp + usize(24)) as *raw u64) = *((sp + usize(24)) as *raw u64)
+                    dp += usize(32)
+                    sp += usize(32)
+                    i += 4
+                }
+                while i < pairs {
+                    *(dp as *raw u64) = *(sp as *raw u64)
+                    dp += usize(8)
+                    sp += usize(8)
+                    i += 1
+                }
+                if rem != 0 {
+                    *(dp as *raw u32) = *(sp as *raw u32)
+                }
+            }
+        } else {
+            $r := rows - 1
+            while r >= 0 {
+                $dp := base_u + usize(((y0 + r + ad) * stride_w + x0) * 4)
+                $sp := base_u + usize(((y0 + r) * stride_w + x0) * 4)
+                $i := 0
+                while i + 4 <= pairs {
+                    *(dp as *raw u64) = *(sp as *raw u64)
+                    *((dp + usize(8)) as *raw u64) = *((sp + usize(8)) as *raw u64)
+                    *((dp + usize(16)) as *raw u64) = *((sp + usize(16)) as *raw u64)
+                    *((dp + usize(24)) as *raw u64) = *((sp + usize(24)) as *raw u64)
+                    dp += usize(32)
+                    sp += usize(32)
+                    i += 4
+                }
+                while i < pairs {
+                    *(dp as *raw u64) = *(sp as *raw u64)
+                    dp += usize(8)
+                    sp += usize(8)
+                    i += 1
+                }
+                if rem != 0 {
+                    *(dp as *raw u32) = *(sp as *raw u32)
+                }
+                r -= 1
+            }
+        }
+    }
+}
+
+fn drain_input_events(f &os.File) string {
+    if xu_target_os() == 6 {
+        << drain_input_events_native()
+    }
+    $acc := try_fd_read(f, 1024)
+    if acc.len < 1024 { << acc }
+    for extra in 0:3 {
+        more := try_fd_read(f, 1024)
+        if more.len == 0 { <- }
+        acc = acc + more
+        if more.len < 1024 { <- }
+    }
+    << acc
+}
+
+fn drain_input_events_any(in_files &[]os.File) string {
+    if xu_target_os() == 6 {
+        << drain_input_events_native()
+    }
+    if in_files.len == 0 { << "" }
+    << drain_input_events(&in_files[0])
+}
+
+fn present_rows_any(raster $&hplat.SwRaster, fb_files &[]os.File, y0 int, y1 int) {
+    if xu_target_os() == 6 {
+        raster.present_rows_native(y0, y1)
+        <<
+    }
+    if fb_files.len > 0 {
+        raster.present_rows(&fb_files[0], y0, y1)
+    }
+}
+
+fn try_close(f $&os.File) {
+    _ := f.close() >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+fn close_file_any(files $&[]os.File) {
+    if files.len > 0 {
+        try_close($&files[0])
+    }
+}
+
+fn br_read_ttf_bytes(path string) []u8 {
+    $ttf_raw := ""
+    if xu_target_os() == 6 {
+        ttf_raw = hplat.vfs_native_read_vmo(&path)
+    }
+    if ttf_raw.len == 0 {
+        ttf_raw = hplat.try_read(path, "")
+    }
+    if ttf_raw.len <= 1000 { << []u8{} }
+    $out := []u8{}
+    out.reserve(ttf_raw.len)
+    for i in 0:ttf_raw.len {
+        out.push(u8(ttf_raw[i] & 255))
+    }
+    << out
+}
+
+fn try_load_ttf(fstack $&font.FontStack, path string, face_id int) {
+    ttf_bytes := br_read_ttf_bytes(path)
+    if ttf_bytes.len <= 1000 { << }
+    ttf_face := font.parse_ttf(&ttf_bytes, 0, face_id) >>> (err) {
+        println("[UI-DESKTOP] ttf parse err: " + err.msg())
+        <<
+    }
+    _ := fstack.add_face(ttf_face)
+}
+
+fn try_load_ttf_pair(fstack $&font.FontStack, mfstack $&font.FontStack, path string, face_id int) {
+    ttf_bytes := br_read_ttf_bytes(path)
+    if ttf_bytes.len <= 1000 { << }
+    ttf_face := font.parse_ttf(&ttf_bytes, 0, face_id) >>> (err) {
+        println("[UI-DESKTOP] ttf parse err: " + err.msg())
+        <<
+    }
+    ttf_face2 := ttf_face.clone()
+    _ := fstack.add_face(ttf_face)
+    _ := mfstack.add_face(ttf_face2)
+}
+
+fn br_join_path(dir &string, name &string) string {
+    if dir.len == 0 { << *name + "" }
+    last := (*dir)[dir.len - 1] & 255
+    sep := hcore.aq_sel_s(xu_target_os() == 2, "\\", "/")
+    if last == 47 || last == 92 { << *dir + *name }
+    << *dir + sep + *name
+}
+
+fn br_path_parent(p &string) string {
+    $idx := -1
+    $i := p.len - 1
+    while i >= 0 {
+        c := (*p)[i] & 255
+        if c == 47 || c == 92 {
+            idx = i
+            <-
+        }
+        i -= 1
+    }
+    if idx <= 0 { << "" }
+    << (*p)[0:idx]
+}
+
+fn br_find_asset_path(name string) string {
+    << hplat.platform_find_asset(name)
+}
+
+fn try_write_tmp_denied() bool {
+    os.write("/tmp/browser_deny_probe.txt", "denied") >>> (err) {
+        << true
+    }
+    << false
+}
+
+struct LiveResizeCtx {
+    dwin_u usize
+    raster_u usize
+    d_u usize
+    fstack_u usize
+    fatlas_u usize
+    mfstack_u usize
+    matlas_u usize
+    last_ht_w int
+    last_ht_h int
+    last_ht_tabs int
+    mx int
+    my int
+    last_focused bool
+}
+
+fn sync_desktop_hit_test(dwin $&hplat.HostDesktopWindow, d &hbrowser.AqDesktop) {
+    w := d.wins[5]
+    n_tabs := d.br.tabs.len
+    extra := hcore.aq_sel_i(n_tabs < hcore.BR_MAX_TABS, 30, 6)
+    drag_x0 := hbrowser.br_tab_strip_end_x(&d.br.tabs, w.x, w.w) + extra
+    is_max := hplat.host_desktop_is_maximized(dwin)
+    drag_x1 := hcore.aq_sel_i(hbrowser.br_has_window_controls(), hcore.aq_sel_i(is_max, w.w, w.w - 6), w.w - 106)
+    hplat.host_desktop_set_hit_test_bounds(dwin, w.w, w.h, drag_x0, drag_x1)
+}
+
+fn sync_window_resize(
+    dwin $&hplat.HostDesktopWindow,
+    raster $&hplat.SwRaster,
+    d $&hbrowser.AqDesktop,
+    last_ht_w $&int,
+    last_ht_h $&int,
+    last_ht_tabs $&int
+) bool {
+    $nw := 0
+    $nh := 0
+    if !hplat.host_desktop_window_size(dwin, $&nw, $&nh) { << false }
+    ndpr := hplat.host_desktop_pixel_scale(dwin)
+    pw := nw * ndpr
+    ph := nh * ndpr
+    if pw == raster.width && ph == raster.height && ndpr == hplat.aq_fb_dpr() { << false }
+    if raster.fb_va == u64(0) {
+        zero_ch := " "
+        raster.pixels = strings.repeat(&zero_ch, pw * ph * 4)
+    }
+    raster.width = pw
+    raster.height = ph
+    raster.dirty_x0 = 0
+    raster.dirty_y0 = 0
+    raster.dirty_x1 = pw
+    raster.dirty_y1 = ph
+    hplat.aq_set_fb_size(nw, nh)
+    hplat.aq_set_fb_dpr(ndpr)
+    d.wins[5].w = nw
+    d.wins[5].h = nh
+    d.wins[5].sw = nw
+    d.wins[5].sh = nh
+    for ti_rz in 0:d.br.tabs.len {
+        d.br.tabs[ti_rz].layout_w = -1
+    }
+    if d.br.tabs.len > 0 {
+        vp_h_rz := d.br_vp_h()
+        ti_act := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
+        hjs.js_set_viewport_size($&d.br.tabs[ti_act].js_vm, hcore.aq_max_i(320, nw - 16), vp_h_rz)
+    }
+    d.win_glass_valid[5] = false
+    dwin.rgba_valid = false
+    sync_desktop_hit_test(dwin, d)
+    *last_ht_w = nw
+    *last_ht_h = nh
+    *last_ht_tabs = d.br.tabs.len
+    d.invalidate_scene()
+    << true
+}
+
+fn br_live_resize_cb(ud u64) {
+    if ud == u64(0) { << }
+    unsafe {
+        ctx := (ud as *raw LiveResizeCtx) as $&LiveResizeCtx
+        dwin := (ctx.dwin_u as *raw hplat.HostDesktopWindow) as $&hplat.HostDesktopWindow
+        raster := (ctx.raster_u as *raw hplat.SwRaster) as $&hplat.SwRaster
+        d := (ctx.d_u as *raw hbrowser.AqDesktop) as $&hbrowser.AqDesktop
+        fstack_m := (ctx.fstack_u as *raw font.FontStack) as $&font.FontStack
+        fstack_r := (ctx.fstack_u as *raw font.FontStack) as &font.FontStack
+        fatlas := (ctx.fatlas_u as *raw font.GlyphAtlas) as $&font.GlyphAtlas
+        mfstack := (ctx.mfstack_u as *raw font.FontStack) as &font.FontStack
+        matlas := (ctx.matlas_u as *raw font.GlyphAtlas) as $&font.GlyphAtlas
+        if sync_window_resize(dwin, raster, d, $&ctx.last_ht_w, $&ctx.last_ht_h, $&ctx.last_ht_tabs) {
+            base := raster.pix_ptr()
+            fb_w_now := hplat.aq_fb_w()
+            fb_h_now := hplat.aq_fb_h()
+            hgfx.aq_fill_rrect(base, 0.0, 0.0, f64(fb_w_now), f64(fb_h_now), 0.0, hcore.XU_DARK_VOID, 255)
+            d.win_glass_valid[5] = true
+            d.sync_webfonts(fstack_m)
+            d.render_xu_browser(base, fstack_r, fatlas, mfstack, matlas, ctx.last_focused, ctx.mx, ctx.my, false, 0)
+            hplat.host_desktop_present_rows(dwin, raster, 0, fb_h_now)
+            d.dirty = false
+            d.dirty_y0 = fb_h_now
+            d.dirty_y1 = 0
+        }
+    }
+}
+
+fn sync_browser_cursor(dwin $&hplat.HostDesktopWindow, d &hbrowser.AqDesktop, is_xuos bool, mx int, my int) {
+    if is_xuos {
+        hplat.host_desktop_set_cursor(dwin, d.browser_cursor_at(mx, my))
+        <<
+    }
+    w := d.wins[5]
+    is_max_c := hplat.host_desktop_is_maximized(dwin)
+    ht_c := hcore.br_window_hit_test(mx, my, w.w, w.h, w.w, w.w, is_max_c)
+    if ht_c >= 2 {
+        hplat.host_desktop_reset_cursor_cache(dwin)
+        <<
+    }
+    hplat.host_desktop_set_cursor(dwin, d.browser_cursor_at(mx, my))
+}
+
+fn main() int {
+    is_xuos := xu_target_os() == 6
+    hplat.platform_warm_desktop_stack()
+    $is_smoke := false
+    $is_headless := false
+    $shot_path := ""
+    $shot_ticks := 25
+    $auto_close_ms := 0
+    $cli_url := ""
+    $boot_dark := true
+    $has_theme_cli := false
+    $no_audio := false
+    $win_w := hplat.SW_WIDTH
+    $win_h := hplat.SW_HEIGHT
+    $cli_dpr := 1
+    $dump_diag := false
+    $dump_diag_json := false
+    $viewport_only := false
+    $block_patterns := []string{}
+    $cli_form_factor := hengine.ENG_FORM_DESKTOP
+    $cli_ua := ""
+    $cli_profile_dir := ""
+    $cli_locale := ""
+    $serve_stdio := false
+    $eval_js_expr := ""
+    $wait_selector := ""
+    $dump_dom := false
+    $dump_text := false
+    $dump_har := false
+    $cli_offline := false
+    $cli_host_bridge := false
+    $user_script_paths := []string{}
+    $user_style_paths := []string{}
+    $ext_dirs := []string{}
+
+    if is_xuos {
+        mode_str := hplat.try_read("/proc/mode", "interactive\n")
+        is_smoke = strings.contains(&mode_str, "smoke")
+    } else {
+        argv := os.args()
+        $ai := 1
+        while ai < argv.len {
+            arg := argv[ai] + ""
+            if arg == "--help" || arg == "-h" {
+                println("Horizon — Multi-Platform Pure-Xu Web Browser & Engine")
+                println("Usage: horizon [options] [url]")
+                println("  --version               Print Horizon version and exit")
+                println("  --caps                  Print platform & media capabilities and exit")
+                println("  --smoke                 Verify initial render and exit")
+                println("  --headless              Run without opening a native window")
+                println("  --viewport-only         Render document via engine.WebView without browser chrome")
+                println("  --screenshot <path.png> Render URL headless and write PNG")
+                println("  --ticks <N>             Async/timer/WebRTC frames before screenshot (default 25)")
+                println("  --auto-close-ms <ms>    Automatically close native GUI window after ms")
+                println("  --width <px>            Initial window/framebuffer width (default 1280)")
+                println("  --height <px>           Initial window/framebuffer height (default 800)")
+                println("  --dpr <1|2>             Headless/screenshot device pixel ratio (default 1)")
+                println("  --light / --dark        Initial browser theme (default dark)")
+                println("  --locale <loc>          Interface language: en-US, zh-CN, ja-JP")
+                println("  --no-audio              Disable desktop audio stream")
+                println("  --dump-diag             Print DOM/CSS/JS/Media diagnostics in headless mode")
+                println("  --dump-diag-json        Print machine-readable JSON diagnostics in headless mode")
+                println("  --block-url <pattern>   Block matching URLs in viewport engine policy (repeatable)")
+                println("  --mobile                Use mobile preset viewport (390x844, 2x DPR, touch)")
+                println("  --tablet                Use tablet preset viewport (820x1180, 2x DPR, touch)")
+                println("  --profile-dir <dir>     Override OS-native browser profile/data directory")
+                println("  --user-agent <ua>       Override HTTP/Engine User-Agent in viewport mode")
+                println("  --serve-stdio           Run NDJSON stdio RPC server over stdin/stdout")
+                println("  --eval-js <expr>        Evaluate JS after load in viewport mode")
+                println("  --wait-selector <css>   Wait for CSS selector across ticks in viewport mode")
+                println("  --dump-dom              Print serialized DOM HTML in viewport mode")
+                println("  --dump-text             Print page text content in viewport mode")
+                println("  --dump-har              Print HAR 1.2 network log JSON in viewport mode")
+                println("  --user-script <file>    Inject JS user script on DOC_START (repeatable)")
+                println("  --user-style <file>     Inject CSS user stylesheet (repeatable)")
+                println("  --offline               Disable network requests in viewport/RPC mode")
+                println("  --host-bridge           Enable window.horizon.postMessage bridge in viewport/RPC")
+                << 0
+            } else if arg == "--version" {
+                println("Horizon 0.2.2")
+                << 0
+            } else if arg == "--caps" {
+                pc := hplat.platform_caps()
+                println("os=" + pc.os_name + " hosted=" + hcore.aq_sel_s(pc.is_hosted, "1", "0") +
+                    " wasm_jit=" + hcore.aq_sel_s(pc.has_wasm_jit, "1", "0") +
+                    " win_ctrl=" + hcore.aq_sel_s(pc.has_left_window_controls, "left", "right") +
+                    " video_caps=" + str(hmedia.br_media_video_caps()) +
+                    " h264=" + hcore.aq_sel_s(hmedia.br_media_has_h264(), "1", "0") +
+                    " audio_bridge=" + hcore.aq_sel_s(hmedia.br_media_has_audio_bridge(), "1", "0") +
+                    " mod=" + hplat.platform_mod_label())
+                << 0
+            } else if arg == "--smoke" {
+                is_smoke = true
+            } else if arg == "--headless" {
+                is_headless = true
+            } else if arg == "--viewport-only" || arg == "--content-only" {
+                viewport_only = true
+            } else if arg == "--light" {
+                boot_dark = false
+                has_theme_cli = true
+            } else if arg == "--dark" {
+                boot_dark = true
+                has_theme_cli = true
+            } else if arg == "--no-audio" {
+                no_audio = true
+            } else if arg == "--dump-diag" {
+                dump_diag = true
+            } else if arg == "--dump-diag-json" {
+                dump_diag_json = true
+            } else if arg == "--block-url" && ai + 1 < argv.len {
+                ai += 1
+                if argv[ai].len > 0 {
+                    block_patterns.push(argv[ai] + "")
+                }
+            } else if arg == "--mobile" {
+                win_w = 390
+                win_h = 844
+                cli_dpr = 2
+                cli_form_factor = hengine.ENG_FORM_MOBILE
+            } else if arg == "--tablet" {
+                win_w = 820
+                win_h = 1180
+                cli_dpr = 2
+                cli_form_factor = hengine.ENG_FORM_TABLET
+            } else if arg == "--profile-dir" && ai + 1 < argv.len {
+                ai += 1
+                cli_profile_dir = argv[ai] + ""
+                _ := hplat.platform_set_profile_dir(cli_profile_dir + "")
+            } else if arg == "--locale" && ai + 1 < argv.len {
+                ai += 1
+                if argv[ai].len > 0 {
+                    cli_locale = hi18n.br_i18n_normalize_locale(&argv[ai])
+                    _ := hplat.locale_native_set(&cli_locale)
+                }
+            } else if arg == "--user-agent" && ai + 1 < argv.len {
+                ai += 1
+                cli_ua = argv[ai] + ""
+            } else if arg == "--serve-stdio" {
+                serve_stdio = true
+                is_headless = true
+            } else if arg == "--eval-js" && ai + 1 < argv.len {
+                ai += 1
+                eval_js_expr = argv[ai] + ""
+            } else if arg == "--wait-selector" && ai + 1 < argv.len {
+                ai += 1
+                wait_selector = argv[ai] + ""
+            } else if arg == "--dump-dom" {
+                dump_dom = true
+            } else if arg == "--dump-text" {
+                dump_text = true
+            } else if arg == "--dump-har" {
+                dump_har = true
+            } else if arg == "--offline" {
+                cli_offline = true
+            } else if arg == "--host-bridge" {
+                cli_host_bridge = true
+            } else if arg == "--user-script" && ai + 1 < argv.len {
+                ai += 1
+                if argv[ai].len > 0 { user_script_paths.push(argv[ai] + "") }
+            } else if arg == "--user-style" && ai + 1 < argv.len {
+                ai += 1
+                if argv[ai].len > 0 { user_style_paths.push(argv[ai] + "") }
+            } else if arg == "--load-extension" && ai + 1 < argv.len {
+                ai += 1
+                if argv[ai].len > 0 { ext_dirs.push(argv[ai] + "") }
+            } else if arg == "--width" && ai + 1 < argv.len {
+                ai += 1
+                win_w = hcore.aq_clamp_i(hcore.aq_parse_int(&argv[ai]), 320, 3840)
+            } else if arg == "--height" && ai + 1 < argv.len {
+                ai += 1
+                win_h = hcore.aq_clamp_i(hcore.aq_parse_int(&argv[ai]), 320, 2160)
+            } else if arg == "--dpr" && ai + 1 < argv.len {
+                ai += 1
+                cli_dpr = hcore.aq_clamp_i(hcore.aq_parse_int(&argv[ai]), 1, 2)
+            } else if arg == "--screenshot" && ai + 1 < argv.len {
+                ai += 1
+                shot_path = argv[ai] + ""
+                is_headless = true
+            } else if arg == "--ticks" && ai + 1 < argv.len {
+                ai += 1
+                shot_ticks = hcore.aq_clamp_i(hcore.aq_parse_int(&argv[ai]), 1, 200)
+            } else if arg == "--auto-close-ms" && ai + 1 < argv.len {
+                ai += 1
+                auto_close_ms = hcore.aq_clamp_i(hcore.aq_parse_int(&argv[ai]), 50, 600000)
+            } else if !hcore.aq_starts_with(&arg, "-") && cli_url.len == 0 {
+                cli_url = arg + ""
+            }
+            ai += 1
+        }
+    }
+
+    if !is_xuos && serve_stdio {
+        $ka_rpc := hnet.br_ka_pool_new()
+        hnet.br_ka_pool_bind($&ka_rpc)
+        $ecfg_r := hengine.engine_config_default()
+        if cli_form_factor == hengine.ENG_FORM_MOBILE {
+            ecfg_r = hengine.engine_config_mobile()
+        } else if cli_form_factor == hengine.ENG_FORM_TABLET {
+            ecfg_r = hengine.engine_config_tablet()
+        }
+        ecfg_r.viewport_w = win_w
+        ecfg_r.viewport_h = win_h
+        ecfg_r.dpr = hcore.aq_clamp_i(cli_dpr, 1, 2)
+        ecfg_r.dark_mode = boot_dark
+        ecfg_r.enable_net = !cli_offline
+        ecfg_r.enable_host_bridge = cli_host_bridge
+        if cli_ua.len > 0 { ecfg_r.user_agent = cli_ua + "" }
+        $sess_r := hengine.engine_rpc_session_new(ecfg_r, cli_profile_dir + "", false) >>> (err) {
+            _ := err
+            hnet.br_ka_pool_unbind()
+            << 2
+        }
+        for bi in 0:block_patterns.len {
+            sess_r.add_default_policy(block_patterns[bi] + "", hengine.ENG_ACT_BLOCK, "", "")
+        }
+        for si in 0:user_script_paths.len {
+            sc_code := hplat.try_read(user_script_paths[si] + "", "")
+            if sc_code.len > 0 {
+                sess_r.add_default_user_script("*", sc_code, hengine.ENG_RUN_DOC_START)
+            }
+        }
+        for ci in 0:user_style_paths.len {
+            cs_code := hplat.try_read(user_style_paths[ci] + "", "")
+            if cs_code.len > 0 {
+                sess_r.add_default_user_style("*", cs_code)
+            }
+        }
+        for ei in 0:ext_dirs.len {
+            $ext_err := ""
+            if !sess_r.add_default_extension_dir(ext_dirs[ei] + "", $&ext_err) {
+                sess_r.close_all()
+                hnet.br_ka_pool_unbind()
+                << 2
+            }
+        }
+        rpc_rc := sess_r.serve_stdio()
+        sess_r.close_all()
+        hnet.br_ka_pool_unbind()
+        << rpc_rc
+    }
+
+    $fb_files := []os.File{}
+    $in_files := []os.File{}
+
+    $fstack := font.new_font_stack()
+    $mfstack := font.new_font_stack()
+    if is_xuos {
+        try_load_ttf($&fstack, "/etc/font.ttf", 1)
+        try_load_ttf($&mfstack, "/etc/mono.ttf", 1)
+        if !is_smoke {
+            try_load_ttf_pair($&fstack, $&mfstack, "/etc/cjk.ttf", 3)
+            try_load_ttf_pair($&fstack, $&mfstack, "/etc/icons.ttf", 4)
+        }
+    } else {
+        try_load_ttf($&fstack, br_find_asset_path("font.ttf"), 1)
+        try_load_ttf($&mfstack, br_find_asset_path("mono.ttf"), 1)
+        if !is_smoke {
+            try_load_ttf_pair($&fstack, $&mfstack, br_find_asset_path("cjk.ttf"), 3)
+            try_load_ttf_pair($&fstack, $&mfstack, br_find_asset_path("icons.ttf"), 4)
+        }
+    }
+    fstack.ensure_builtin_fallback(2) >>> (err) { << 3 }
+    mfstack.ensure_builtin_fallback(2) >>> (err) { << 3 }
+    $max_atl := 2048
+    if !is_xuos { max_atl = 4096 }
+    $fatlas := font.new_glyph_atlas(1024, 1024, max_atl, max_atl) >>> (err) { << 3 }
+    $matlas := font.new_glyph_atlas(1024, 1024, max_atl, max_atl) >>> (err) { << 3 }
+    hstyle.br_calibrate_font_metrics(&fstack, $&fatlas, &mfstack, $&matlas)
+    unsafe {
+        himg.br_img_set_font_stacks(
+            (($&fstack) as *raw font.FontStack) as usize,
+            (($&fatlas) as *raw font.GlyphAtlas) as usize,
+            (($&mfstack) as *raw font.FontStack) as usize,
+            (($&matlas) as *raw font.GlyphAtlas) as usize
+        )
+    }
+
+    $ipc_url := ""
+    $boot_clip := ""
+    $br_boot_ipc := false
+    if is_xuos {
+        br_boot_ipc = br_read_bootstrap_ipc($&boot_dark, $&ipc_url, $&boot_clip)
+    }
+    $start_url := ipc_url + ""
+    if start_url.len == 0 && !is_xuos {
+        if cli_locale.len == 0 && os.getenv("HORIZON_LOCALE").len == 0 {
+            saved_loc := hbrowser.br_pref_locale()
+            if saved_loc.len > 0 {
+                _ := hplat.locale_native_set(&saved_loc)
+            }
+        }
+        if cli_url.len > 0 {
+            start_url = cli_url + ""
+        } else {
+            start_url = strings.trim_space(&hplat.try_read(hnet.br_tmp_path("browser_url.txt"), "horizon://home"))
+            if start_url.len == 0 { start_url = "horizon://home" }
+        }
+    }
+    defer_init := !is_smoke && start_url.len > 0 && start_url != "horizon://home"
+
+    if is_xuos {
+        $qw := win_w
+        $qh := win_h
+        if hplat.fb_native_query_size($&qw, $&qh) {
+            win_w = qw
+            win_h = qh
+        }
+    }
+    hplat.aq_set_fb_size(win_w, win_h)
+    eff_init_dpr := hcore.aq_sel_i(!is_xuos && (is_headless || shot_path.len > 0), cli_dpr, 1)
+    hplat.aq_set_fb_dpr(eff_init_dpr)
+    if !is_xuos && viewport_only && (is_headless || shot_path.len > 0) {
+        $ka_vp := hnet.br_ka_pool_new()
+        hnet.br_ka_pool_bind($&ka_vp)
+        $ecfg := hengine.engine_config_default()
+        if cli_form_factor == hengine.ENG_FORM_MOBILE {
+            ecfg = hengine.engine_config_mobile()
+        } else if cli_form_factor == hengine.ENG_FORM_TABLET {
+            ecfg = hengine.engine_config_tablet()
+        }
+        ecfg.viewport_w = win_w
+        ecfg.viewport_h = win_h
+        ecfg.dpr = eff_init_dpr
+        ecfg.dark_mode = boot_dark
+        ecfg.enable_net = !cli_offline
+        ecfg.enable_host_bridge = cli_host_bridge
+        if cli_ua.len > 0 {
+            ecfg.user_agent = cli_ua + ""
+        }
+        $wv := hengine.webview_new(ecfg)
+        for bi in 0:block_patterns.len {
+            wv.add_net_policy(block_patterns[bi] + "", hengine.ENG_ACT_BLOCK, "", "")
+        }
+        for si in 0:user_script_paths.len {
+            sc_code := hplat.try_read(user_script_paths[si] + "", "")
+            if sc_code.len > 0 {
+                wv.add_user_script("*", sc_code, hengine.ENG_RUN_DOC_START)
+            }
+        }
+        for ci in 0:user_style_paths.len {
+            cs_code := hplat.try_read(user_style_paths[ci] + "", "")
+            if cs_code.len > 0 {
+                wv.add_user_style("*", cs_code)
+            }
+        }
+        for ei in 0:ext_dirs.len {
+            $ext_err := ""
+            if !wv.load_extension_dir(ext_dirs[ei] + "", $&ext_err) {
+                println("[ERR] --load-extension failed: " + ext_err)
+                wv.close()
+                hnet.br_ka_pool_unbind()
+                << 2
+            }
+        }
+        _ := wv.navigate(start_url + "")
+        if wait_selector.len > 0 {
+            _ := wv.wait_for_selector(&wait_selector, shot_ticks, 30)
+        } else {
+            for _ in 0:shot_ticks {
+                _ := wv.tick(30)
+            }
+        }
+        if eval_js_expr.len > 0 {
+            println(wv.eval_js(&eval_js_expr))
+        }
+        wv.layout()
+        if dump_diag {
+            ds := wv.diagnostics()
+            println("[DIAG] url=" + ds.url + " status=" + str(ds.status_code) + " ip=" + ds.remote_ip + " title=" + ds.title)
+            println("[DIAG] dom_nodes=" + str(ds.dom_nodes) + " scripts_ran=" + str(ds.scripts_ran) + " boxes=" + str(ds.boxes) + " lines=" + str(ds.lines) + " content_h=" + str(ds.content_h))
+        }
+        if dump_diag_json {
+            println(wv.diagnostics_json())
+        }
+        if dump_dom {
+            println(wv.html())
+        }
+        if dump_text {
+            println(wv.text_content())
+        }
+        if dump_har {
+            println(wv.export_har_json())
+        }
+        if shot_path.len > 0 {
+            if !wv.save_screenshot_png(&shot_path, &fstack, $&fatlas, &mfstack, $&matlas) {
+                wv.close()
+                hnet.br_ka_pool_unbind()
+                << 10
+            }
+            println("[HORIZON] saved viewport screenshot -> " + shot_path)
+        }
+        wv.close()
+        hnet.br_ka_pool_unbind()
+        << 0
+    }
+    $raster := hplat.sw_raster_new(win_w * eff_init_dpr, win_h * eff_init_dpr)
+    $d := hbrowser.br_host_new_ex(defer_init, start_url + "", !is_xuos, win_w, win_h)
+    d.br_set_offline(cli_offline)
+    if cli_ua.len > 0 {
+        d.br_set_custom_ua(cli_ua + "")
+    }
+    for bi in 0:block_patterns.len {
+        d.br_add_net_policy(block_patterns[bi] + "", hengine.ENG_ACT_BLOCK, "", "")
+    }
+    for si in 0:user_script_paths.len {
+        sc_code := hplat.try_read(user_script_paths[si] + "", "")
+        if sc_code.len > 0 {
+            d.br_add_user_script("*", sc_code, hengine.ENG_RUN_DOC_START)
+        }
+    }
+    for ci in 0:user_style_paths.len {
+        cs_code := hplat.try_read(user_style_paths[ci] + "", "")
+        if cs_code.len > 0 {
+            d.br_add_user_style("*", cs_code)
+        }
+    }
+    if !is_xuos && !is_smoke && cli_profile_dir.len > 0 {
+        _ := d.browser_load_cookies()
+        _ := d.browser_load_extensions()
+    }
+    for ei in 0:ext_dirs.len {
+        $ext_err := ""
+        if !d.br_load_extension_dir(ext_dirs[ei] + "", $&ext_err) {
+            println("[ERR] --load-extension failed: " + ext_err)
+            if !is_xuos && (is_headless || shot_path.len > 0) {
+                hbrowser.br_close_all_tabs_rtc($&d)
+                hnet.br_ka_pool_unbind()
+                << 2
+            }
+        }
+    }
+    if !has_theme_cli {
+        saved_th := hbrowser.br_pref_theme_mode()
+        if saved_th == "light" { boot_dark = false }
+        else if saved_th == "dark" { boot_dark = true }
+    }
+    d.dark_mode = boot_dark
+    if boot_clip.len > 0 { d.ed_clip = boot_clip + "" }
+
+    if is_smoke {
+        base := raster.pix_ptr()
+        hgfx.aq_fill_rrect(base, 0.0, 0.0, f64(win_w), f64(win_h), 0.0, hcore.XU_DARK_VOID, 255)
+        d.sync_webfonts($&fstack)
+        d.render_xu_browser(base, &fstack, $&fatlas, &mfstack, $&matlas, true, win_w / 2, win_h / 2, false, 0)
+        if is_xuos {
+            present_rows_any($&raster, &fb_files, 0, win_h)
+        }
+        h1 := raster.pixel_sample_hash()
+        if !is_xuos {
+            if h1 == 0 {
+                println("[XUBROWSER] desktop smoke failed h1=0")
+                hbrowser.br_close_all_tabs_rtc($&d)
+                << 8
+            }
+            println("[XUBROWSER] desktop smoke OK h1=" + str(h1))
+            hbrowser.br_close_all_tabs_rtc($&d)
+            << 0
+        }
+        $inp_buf := [32]u8{}
+        $ninp := "0"
+        unsafe {
+            if hplat.input_native_poll((($&inp_buf[0]) as *raw u8) as u64, 32) >= 0 {
+                if !is_xuos || hplat.try_read("/dev/input", "__RETIRED__") == "__RETIRED__" {
+                    ninp = "1"
+                }
+            }
+        }
+        $zcfb := "0"
+        if raster.fb_va != u64(0) {
+            if !is_xuos || hplat.try_read("/dev/fb0", "__RETIRED__") == "__RETIRED__" {
+                zcfb = "1"
+            }
+        }
+        $nloc := "0"
+        loc0 := hplat.locale_native_get()
+        zh_try := "zh-CN"
+        ja_try := "ja-JP"
+        fr_try := "fr-FR"
+        set_html := hbrowser.aq_default_settings_html()
+        if loc0 == "en-US" && !hplat.locale_native_set(&zh_try) &&
+           hi18n.br_i18n_tr(&zh_try, "ui.close") == "关闭" &&
+           hi18n.br_i18n_tr(&ja_try, "ui.close") == "閉じる" &&
+           hi18n.br_i18n_tr(&fr_try, "ui.close") == "Close" &&
+           strings.contains(&set_html, "XU_SYS_NET_TCP_*") {
+            nloc = "1"
+        }
+        $npwr := "0"
+        if !hplat.sys_native_power_ctrl(0) {
+            npwr = "1"
+        }
+        $nnet := "0"
+        $tcp_probe := ""
+        tcp_w_probe := "GET /"
+        r_rc := hplat.net_native_tcp_read(16, $&tcp_probe)
+        w_rc := hplat.net_native_tcp_write(&tcp_w_probe)
+        h_rc := hplat.net_native_tcp_handle()
+        legacy_tcp_retired := hplat.try_read("/dev/tcp", "__RETIRED__") == "__RETIRED__"
+        if hplat.net_native_tcp_close() && r_rc == 0 && w_rc != -4 && w_rc < 0 && h_rc >= 0 && legacy_tcp_retired {
+            nnet = "1"
+        }
+        $ntel := "0"
+        t_stat := hplat.sys_native_telemetry(0)
+        t_files := hplat.sys_native_telemetry(1)
+        t_mode := hplat.sys_native_telemetry(6)
+        if strings.contains(&t_stat, "abi=xuos") &&
+           strings.contains(&t_files, "/apps/XuDesktop.xapp") &&
+           strings.contains(&t_mode, "smoke") {
+            ntel = "1"
+        }
+        nvfs := hcore.aq_sel_s(!is_xuos || try_write_tmp_denied(), "1", "0")
+        nipc := hcore.aq_sel_s(!is_xuos || br_boot_ipc, "1", "0")
+        if h1 == 0 {
+            println("[XUBROWSER] smoke failed h1=0")
+            << 8
+        }
+        if is_xuos && nvfs != "1" {
+            println("[XUBROWSER] smoke failed nvfs=0")
+            << 9
+        }
+        println("[XUBROWSER] ABI=xuos zcfb=" + zcfb + " ninp=" + ninp + " nloc=" + nloc + " npwr=" + npwr + " nnet=" + nnet + " nvfs=" + nvfs + " ntel=" + ntel + " nipc=" + nipc + " h1=" + str(h1) + " OK")
+        br_send_exit_reply(&d)
+        close_file_any($&in_files)
+        close_file_any($&fb_files)
+        << 0
+    }
+
+    raw_cb_loc0 := hplat.locale_native_get()
+    cb_loc0 := hi18n.br_i18n_normalize_locale(&raw_cb_loc0)
+    cb_lbl_cached := hi18n.br_i18n_tr(&cb_loc0, "ui.close")
+
+    if defer_init && is_xuos {
+        d.show_hud("Loading " + start_url + "...")
+        base0 := raster.pix_ptr()
+        hgfx.aq_fill_rrect(base0, 0.0, 0.0, f64(win_w), f64(win_h), 0.0, hcore.XU_DARK_VOID, 255)
+        d.win_glass_valid[5] = true
+        d.sync_webfonts($&fstack)
+        d.render_xu_browser(base0, &fstack, $&fatlas, &mfstack, $&matlas, true, win_w / 2, win_h / 2, false, 0)
+        w0 := d.wins[5]
+        cb_x0 := w0.x + w0.w - 90
+        cb_y0 := w0.y + 7
+        hgfx.aq_fill_rrect(base0, f64(cb_x0), f64(cb_y0), 80.0, 24.0, 7.0, 0x2B2433, 240)
+        hgfx.aq_stroke_rrect(base0, f64(cb_x0), f64(cb_y0), 80.0, 24.0, 7.0, 1.0, 0xFF5F57, 215)
+        hgfx.aq_fill_rrect(base0, f64(cb_x0 + 11), f64(cb_y0 + 8), 8.0, 8.0, 4.0, 0xFF5F57, 255)
+        hgfx.aq_draw_text_clipped(base0, &fstack, $&fatlas, f64(cb_x0 + 25), f64(cb_y0 + 5), 11.5, 0xFFFFFF, 255, true, &cb_lbl_cached, cb_x0, cb_y0, cb_x0 + 80, cb_y0 + 24)
+        if d.hud_msg.len > 0 {
+            hbrowser.ui_draw_hud_toast(base0, &fstack, $&fatlas, win_w, win_h, &d.hud_msg, d.dark_mode)
+        }
+        present_rows_any($&raster, &fb_files, 0, win_h)
+        d.hud_msg = ""
+        d.hud_until = 0
+    }
+
+    $ka_pool := hnet.br_ka_pool_new()
+    hnet.br_ka_pool_bind($&ka_pool)
+
+    if start_url.len > 0 && start_url != "horizon://home" {
+        d.browser_open_url(start_url, false)
+    }
+
+    if !is_xuos && (is_headless || shot_path.len > 0) {
+        if d.br.tabs.len > 0 {
+            ti0 := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
+            if d.br.tabs[ti0].js_vm.has_deferred_js {
+                _ := d.browser_run_deferred_js()
+            }
+            d.browser_ensure_layout()
+            for step in 0:shot_ticks {
+                _ := step
+                if d.br.tabs[ti0].health.status == hengine.ENG_HEALTH_TRIPPED {
+                    <-
+                }
+                _ := hjs.js_drain_timers_budget($&d.br.tabs[ti0].js_vm, 16.0, 12)
+                _ := hjs.js_rtc_tick($&d.br.tabs[ti0].js_vm, 30)
+                _ := hjs.js_ws_tick($&d.br.tabs[ti0].js_vm)
+                hjs.js_tick_raf($&d.br.tabs[ti0].js_vm, 30)
+                _ := d.br_tab_record_js_health(ti0)
+                br_ref_s := $&d.br
+                _ := br_ref_s.tick_tab_media(ti0, 30)
+            }
+            br_ref_s2 := $&d.br
+            br_ref_s2.sync_tab_canvases(ti0)
+            if d.br.tabs[ti0].js_vm.dom.dirty {
+                if d.br.tabs[ti0].dom_html.len > 0 {
+                    d.br.tabs[ti0].dom_html = hdom.js_dom_serialize(&d.br.tabs[ti0].js_vm.dom)
+                }
+                d.br.tabs[ti0].js_vm.dom.dirty = false
+            }
+            d.br.tabs[ti0].layout_w = -1
+        }
+        d.browser_ensure_layout()
+        if dump_diag && d.br.tabs.len > 0 {
+            ti_d := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
+            td := &d.br.tabs[ti_d]
+            println("[DIAG] url=" + td.url + " status=" + str(td.status_code) + " ip=" + td.remote_ip + " title=" + td.title)
+            println("[DIAG] dom_nodes=" + str(td.js_vm.dom.nodes.len) + " scripts_ran=" + str(td.js_vm.scripts_ran) + " timers=" + str(td.js_vm.timer_fns.len) + " media=" + str(td.js_vm.media_players.len) + " webrtc=" + str(td.js_vm.rtc_peers.len))
+            println("[DIAG] layout boxes=" + str(td.boxes.len) + " imgs=" + str(td.imgs.len) + " lines=" + str(td.lines.len) + " content_h=" + str(td.content_h) + " css_rules=" + str(td.css_cache.rules.len))
+            if td.js_vm.last_err.len > 0 {
+                println("[DIAG] last_err: " + td.js_vm.last_err)
+            }
+            n_logs := hcore.aq_min_i(40, td.js_vm.console_logs.len)
+            for li in 0:n_logs {
+                println("[DIAG-LOG] " + td.js_vm.console_logs[li])
+            }
+            for mi in 0:td.js_vm.media_players.len {
+                mp := &td.js_vm.media_players[mi]
+                println("[DIAG-MEDIA] src=" + mp.src + " rs=" + str(mp.ready_state) + " paused=" + hcore.aq_sel_s(mp.paused, "1", "0") + " v=" + str(mp.video_width) + "x" + str(mp.video_height) + " err=" + str(mp.error_code))
+            }
+        }
+        if dump_diag_json && d.br.tabs.len > 0 {
+            ti_j := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
+            tj := &d.br.tabs[ti_j]
+            println("{\"url\":\"" + hengine.eng_json_escape(&tj.url) + "\"," +
+                "\"title\":\"" + hengine.eng_json_escape(&tj.title) + "\"," +
+                "\"status_code\":" + str(tj.status_code) + "," +
+                "\"remote_ip\":\"" + hengine.eng_json_escape(&tj.remote_ip) + "\"," +
+                "\"dom_nodes\":" + str(tj.js_vm.dom.nodes.len) + "," +
+                "\"scripts_ran\":" + str(tj.js_vm.scripts_ran) + "," +
+                "\"boxes\":" + str(tj.boxes.len) + "," +
+                "\"lines\":" + str(tj.lines.len) + "," +
+                "\"imgs\":" + str(tj.imgs.len) + "," +
+                "\"content_h\":" + str(tj.content_h) + "," +
+                "\"last_err\":\"" + hengine.eng_json_escape(&tj.js_vm.last_err) + "\"}")
+        }
+        if dump_dom && d.br.tabs.len > 0 {
+            ti_dm := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
+            tdm := &d.br.tabs[ti_dm]
+            if tdm.js_vm.dom.nodes.len > 0 {
+                println(hdom.js_dom_serialize(&tdm.js_vm.dom))
+            } else {
+                println(tdm.raw_html)
+            }
+        }
+        if dump_text && d.br.tabs.len > 0 {
+            ti_tx := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
+            ttx := &d.br.tabs[ti_tx]
+            if ttx.js_vm.dom.nodes.len > 0 {
+                nid_tx := hcore.aq_sel_i(ttx.js_vm.dom.body_id >= 0, ttx.js_vm.dom.body_id, 0)
+                println(hdom.js_dom_get_text(&ttx.js_vm.dom, nid_tx))
+            }
+        }
+        base_s := raster.pix_ptr()
+        hgfx.aq_fill_rrect(base_s, 0.0, 0.0, f64(win_w), f64(win_h), 0.0, hcore.XU_DARK_VOID, 255)
+        d.win_glass_valid[5] = true
+        d.sync_webfonts($&fstack)
+        if !is_xuos && shot_path.len > 0 {
+            shot_ov := os.getenv("HORIZON_SHOT_OVERLAY")
+            if shot_ov == "palette" {
+                d.br_palette_toggle()
+            } else if shot_ov == "site-info" {
+                d.br.site_info_open = true
+            } else if shot_ov == "menu" {
+                d.br.chrome_menu_open = true
+            }
+        }
+        d.render_xu_browser(base_s, &fstack, $&fatlas, &mfstack, $&matlas, true, win_w / 2, win_h / 2, false, 0)
+        if shot_path.len > 0 {
+            if !hplat.host_desktop_save_png($&raster, &shot_path) {
+                hbrowser.br_close_all_tabs_rtc($&d)
+                hnet.br_ka_pool_unbind()
+                << 10
+            }
+            println("[XUBROWSER] saved screenshot -> " + shot_path)
+        }
+        if !is_xuos && cli_profile_dir.len > 0 {
+            _ := d.browser_save_cookies()
+            _ := d.browser_save_extensions()
+        }
+        hbrowser.br_close_all_tabs_rtc($&d)
+        hnet.br_ka_pool_unbind()
+        << 0
+    }
+
+    $dwin := hplat.host_desktop_window_empty()
+    $daudio := hplat.host_desktop_audio_empty()
+    if !is_xuos {
+        if !hplat.host_desktop_open($&dwin, &"Horizon", win_w, win_h) {
+            hbrowser.br_close_all_tabs_rtc($&d)
+            hnet.br_ka_pool_unbind()
+            << 11
+        }
+        dpr_live := hplat.host_desktop_pixel_scale(&dwin)
+        if dpr_live != hplat.aq_fb_dpr() {
+            hplat.aq_set_fb_dpr(dpr_live)
+            raster = hplat.sw_raster_new(win_w * dpr_live, win_h * dpr_live)
+        }
+        sync_desktop_hit_test($&dwin, &d)
+        if !no_audio {
+            _ := hplat.host_desktop_audio_open($&daudio)
+        }
+    }
+
+    $mx := win_w / 2
+    $my := win_h / 2
+    $btns := 0
+    $cur_mods := 0
+    $last_click_ms := 0
+    $prev_target := 0
+    $last_hov_id := -1
+    $last_focused := true
+    $desktop_start_ms := int(time.now() / 1000000)
+    $last_anim_wall_ms := desktop_start_ms
+    $last_render_ms := 0
+    $last_wt_tab := -1
+    $last_wt_title := ""
+    $last_ime_sig := -1
+    $live_ctx := LiveResizeCtx{
+        dwin_u: usize(0),
+        raster_u: usize(0),
+        d_u: usize(0),
+        fstack_u: usize(0),
+        fatlas_u: usize(0),
+        mfstack_u: usize(0),
+        matlas_u: usize(0),
+        last_ht_w: -1,
+        last_ht_h: -1,
+        last_ht_tabs: -1,
+        mx: mx,
+        my: my,
+        last_focused: last_focused
+    }
+    unsafe {
+        live_ctx.dwin_u = (($&dwin) as *raw hplat.HostDesktopWindow) as usize
+        live_ctx.raster_u = (($&raster) as *raw hplat.SwRaster) as usize
+        live_ctx.d_u = (($&d) as *raw hbrowser.AqDesktop) as usize
+        live_ctx.fstack_u = (($&fstack) as *raw font.FontStack) as usize
+        live_ctx.fatlas_u = (($&fatlas) as *raw font.GlyphAtlas) as usize
+        live_ctx.mfstack_u = (($&mfstack) as *raw font.FontStack) as usize
+        live_ctx.matlas_u = (($&matlas) as *raw font.GlyphAtlas) as usize
+    }
+    if !is_xuos {
+        unsafe {
+            hplat.host_desktop_set_live_resize_cb($&dwin, u64(int(c_callback(br_live_resize_cb))), u64((($&live_ctx) as *raw LiveResizeCtx) as usize))
+        }
+    }
+
+    while !d.request_exit {
+        if !is_xuos && auto_close_ms > 0 {
+            now_ac := int(time.now() / 1000000)
+            if now_ac - desktop_start_ms >= auto_close_ms {
+                d.request_exit = true
+                <-
+            }
+        }
+        $ev_batch := ""
+        if is_xuos {
+            ev_batch = drain_input_events_any(&in_files)
+        } else {
+            live_ctx.mx = mx
+            live_ctx.my = my
+            live_ctx.last_focused = last_focused
+            ev_batch = hplat.host_desktop_poll_events($&dwin, $&d.request_exit)
+            if d.request_exit { <- }
+            _ := sync_window_resize($&dwin, $&raster, $&d, $&live_ctx.last_ht_w, $&live_ctx.last_ht_h, $&live_ctx.last_ht_tabs)
+            cur_focused := hplat.host_desktop_is_focused(&dwin)
+            if cur_focused != last_focused {
+                last_focused = cur_focused
+                live_ctx.last_focused = cur_focused
+                if !cur_focused {
+                    d.br.chrome_menu_open = false
+                    d.br.cmd_palette_open = false
+                    d.br.site_info_open = false
+                    d.br.dom_canvas_drag = false
+                    d.br.drag_sel = false
+                    d.br.overlay_pointer_down = false
+                    _ := d.br_clear_page_hover(cur_mods)
+                    d.invalidate_win_content(5)
+                } else {
+                    d.invalidate_win_band(5, d.wins[5].y, d.wins[5].y + 42)
+                }
+            }
+            if dwin.pending_text.len > 0 {
+                for pti in 0:dwin.pending_text.len {
+                    if d.browser_on_text_input(&dwin.pending_text[pti]) {
+                        d.dirty = true
+                    }
+                }
+                dwin.pending_text = []string{}
+            }
+        }
+        $eoff := 0
+        while eoff + 16 <= ev_batch.len {
+            $ekind := read_input_i32(&ev_batch, eoff)
+            $ex := read_input_i32(&ev_batch, eoff + 4)
+            $ey := read_input_i32(&ev_batch, eoff + 8)
+            $eval := read_input_i32(&ev_batch, eoff + 12)
+            eoff += 16
+
+            if ekind == 1 {
+                while eoff + 16 <= ev_batch.len {
+                    nk := read_input_i32(&ev_batch, eoff)
+                    nv := read_input_i32(&ev_batch, eoff + 12)
+                    if nk != 1 || nv != eval { <- }
+                    ex = read_input_i32(&ev_batch, eoff + 4)
+                    ey = read_input_i32(&ev_batch, eoff + 8)
+                    eoff += 16
+                }
+                mx = ex
+                my = ey
+                btns = eval & 7
+                cur_mods = (eval >> 16) & 0x0F
+                if !is_xuos && !last_focused { -> }
+                w_mv := d.wins[5]
+                $hov_now := d.browser_hover_id(mx, my)
+                if is_xuos && mx >= w_mv.x + w_mv.w - 90 && mx <= w_mv.x + w_mv.w - 10 && my >= w_mv.y + 7 && my <= w_mv.y + 31 {
+                    hov_now = 999
+                }
+                if hov_now != last_hov_id {
+                    if (hov_now >= 300 && hov_now < 400) || (last_hov_id >= 300 && last_hov_id < 400) {
+                        d.invalidate_win_band(5, w_mv.y + 68, w_mv.y + 408)
+                    } else if (hov_now >= 400 && hov_now < 500) || (last_hov_id >= 400 && last_hov_id < 500) {
+                        d.invalidate_win_band(5, w_mv.y + 68, w_mv.y + 360)
+                    } else if hov_now >= 500 || last_hov_id >= 500 {
+                        vp_t_mv := d.br_vp_top()
+                        d.invalidate_win_band(5, vp_t_mv, vp_t_mv + 70)
+                    } else {
+                        d.invalidate_win_band(5, w_mv.y, d.br_vp_top())
+                    }
+                    last_hov_id = hov_now
+                }
+                if d.browser_on_mouse_move_ex(mx, my, btns, cur_mods) {
+                    d.dirty = true
+                }
+                sync_browser_cursor($&dwin, &d, is_xuos, mx, my)
+            } else if ekind == 2 {
+                mx = ex
+                my = ey
+                btns = eval & 7
+                ev_mods := (eval >> 16) & 0x0F
+                cur_mods = ev_mods
+                w := d.wins[5]
+                if is_xuos {
+                    // Red close, yellow minimize, or top-right Close pill returns cleanly to Aqua Desktop
+                    hit_tl_close := mx >= w.x + 8 && mx <= w.x + 54 && my >= w.y + 4 && my <= w.y + 34
+                    hit_pill_close := mx >= w.x + w.w - 92 && mx <= w.x + w.w - 8 && my >= w.y + 5 && my <= w.y + 33
+                    if hit_tl_close || hit_pill_close {
+                        d.request_exit = true
+                        <-
+                    }
+                } else if !d.br.cmd_palette_open && !d.br.chrome_menu_open && !d.br.ctx_menu_open && !d.br.site_info_open && !d.br.select_open && !d.br.alert_open && (btns & 1) != 0 && my >= w.y + 6 && my <= w.y + 34 {
+                    if hbrowser.br_has_window_controls() {
+                        if my <= w.y + 32 && mx >= w.x + 11 && mx <= w.x + 29 {
+                            d.request_exit = true
+                            <-
+                        }
+                        if my <= w.y + 32 && mx >= w.x + 31 && mx <= w.x + 49 {
+                            hplat.host_desktop_minimize($&dwin)
+                            ->
+                        }
+                        if my <= w.y + 32 && mx >= w.x + 51 && mx <= w.x + 69 {
+                            _ := hplat.host_desktop_toggle_maximize($&dwin)
+                            if !sync_window_resize($&dwin, $&raster, $&d, $&live_ctx.last_ht_w, $&live_ctx.last_ht_h, $&live_ctx.last_ht_tabs) {
+                                sync_desktop_hit_test($&dwin, &d)
+                                d.invalidate_scene()
+                            }
+                            ->
+                        }
+                    } else {
+                        if mx >= w.x + w.w - 38 && mx <= w.x + w.w - 8 {
+                            d.request_exit = true
+                            <-
+                        }
+                        if mx >= w.x + w.w - 102 && mx <= w.x + w.w - 72 {
+                            hplat.host_desktop_minimize($&dwin)
+                            ->
+                        }
+                        if mx >= w.x + w.w - 70 && mx <= w.x + w.w - 40 {
+                            _ := hplat.host_desktop_toggle_maximize($&dwin)
+                            if !sync_window_resize($&dwin, $&raster, $&d, $&live_ctx.last_ht_w, $&live_ctx.last_ht_h, $&live_ctx.last_ht_tabs) {
+                                sync_desktop_hit_test($&dwin, &d)
+                                d.invalidate_scene()
+                            }
+                            ->
+                        }
+                    }
+                }
+                if !d.br.cmd_palette_open && !d.br.chrome_menu_open && !d.br.ctx_menu_open && !d.br.site_info_open && !d.br.select_open && !d.br.alert_open && (btns & 4) != 0 {
+                    if d.browser_close_tab_at(mx, my) {
+                        if d.wins[5].vis == 0 { d.request_exit = true }
+                        d.dirty = true
+                        ->
+                    } else if d.browser_open_bm_new_tab_at(mx, my) {
+                        d.dirty = true
+                        ->
+                    }
+                }
+                cur_ms := int(time.now() / 1000000)
+                is_dbl := (cur_ms - last_click_ms) < 420
+                last_click_ms = cur_ms
+                res := d.browser_on_mouse_down_btn(mx, my, is_dbl, prev_target, ev_mods, btns)
+                prev_target = d.last_click_target
+                if res == 3 && !is_xuos {
+                    _ := hplat.host_desktop_toggle_maximize($&dwin)
+                    if !sync_window_resize($&dwin, $&raster, $&d, $&live_ctx.last_ht_w, $&live_ctx.last_ht_h, $&live_ctx.last_ht_tabs) {
+                        sync_desktop_hit_test($&dwin, &d)
+                        d.invalidate_scene()
+                    }
+                } else if res != 0 || d.wins[5].vis == 0 {
+                    if d.wins[5].vis == 0 { d.request_exit = true }
+                    d.dirty = true
+                }
+                sync_browser_cursor($&dwin, &d, is_xuos, mx, my)
+            } else if ekind == 3 {
+                mx = ex
+                my = ey
+                btns = eval & 7
+                cur_mods = (eval >> 16) & 0x0F
+                if d.browser_on_mouse_up_ex(mx, my, btns, cur_mods) {
+                    d.dirty = true
+                }
+                sync_browser_cursor($&dwin, &d, is_xuos, mx, my)
+            } else if ekind == 6 {
+                mods := (eval >> 16) & 0x0F
+                cur_mods = mods
+                ch := eval & 0xFFFF
+                has_cmd := (mods & (hcore.AQ_MOD_CMD | hcore.AQ_MOD_CTRL)) != 0
+                if (has_cmd && (ch == 113 || ch == 81)) || ch == 17 {
+                    d.request_exit = true
+                    <-
+                }
+                if is_xuos && ch == 27 && !d.br.cmd_palette_open && !d.br.url_focused && !d.br.find_open && !d.br.chrome_menu_open && !d.br.ctx_menu_open && !d.br.site_info_open && !d.br.select_open && !d.br.alert_open && !d.br.devtools_open && d.br.dom_input_nid < 0 {
+                    d.request_exit = true
+                    <-
+                }
+                if d.browser_on_key(ch, mods, has_cmd) {
+                    if d.wins[5].vis == 0 { d.request_exit = true }
+                    d.dirty = true
+                    sync_browser_cursor($&dwin, &d, is_xuos, mx, my)
+                }
+            } else if ekind == 7 {
+                if !is_xuos || ex != 0 || ey != 0 {
+                    mx = ex
+                    my = ey
+                    d.br.last_doc_mx = mx
+                    d.br.last_doc_my = my
+                }
+                $dz_sum := eval
+                while eoff + 16 <= ev_batch.len {
+                    nk := read_input_i32(&ev_batch, eoff)
+                    if nk != 7 { <- }
+                    ex_c := read_input_i32(&ev_batch, eoff + 4)
+                    ey_c := read_input_i32(&ev_batch, eoff + 8)
+                    if !is_xuos || ex_c != 0 || ey_c != 0 {
+                        mx = ex_c
+                        my = ey_c
+                        d.br.last_doc_mx = mx
+                        d.br.last_doc_my = my
+                    }
+                    dz_sum += read_input_i32(&ev_batch, eoff + 12)
+                    eoff += 16
+                }
+                if d.browser_on_wheel_at(mx, my, dz_sum, cur_mods) {
+                    d.dirty = true
+                }
+                sync_browser_cursor($&dwin, &d, is_xuos, mx, my)
+            } else if ekind == 8 && !is_xuos {
+                _ := sync_window_resize($&dwin, $&raster, $&d, $&live_ctx.last_ht_w, $&live_ctx.last_ht_h, $&live_ctx.last_ht_tabs)
+            } else if ekind == 9 {
+                mods := (eval >> 16) & 0x0F
+                ch := eval & 0xFFFF
+                if d.browser_on_key_up(ch, mods) {
+                    d.dirty = true
+                    sync_browser_cursor($&dwin, &d, is_xuos, mx, my)
+                }
+            }
+        }
+
+        if d.request_exit { <- }
+        if !is_xuos {
+            _ := sync_window_resize($&dwin, $&raster, $&d, $&live_ctx.last_ht_w, $&live_ctx.last_ht_h, $&live_ctx.last_ht_tabs)
+        }
+
+        if d.hud_until > 0 {
+            d.hud_until -= 1
+            if d.hud_until == 0 {
+                d.hud_msg = ""
+                fh_hud := hplat.aq_fb_h()
+                d.invalidate_win_band(5, fh_hud - 64, fh_hud - 20)
+            }
+        }
+
+        if d.dirty {
+            t_r0 := int(time.now() / 1000000)
+            base := raster.pix_ptr()
+            fb_w_now := hplat.aq_fb_w()
+            fb_h_now := hplat.aq_fb_h()
+            $py0 := 0
+            $py1 := fb_h_now
+            $cmode := 0
+            w_v := d.wins[5]
+            vp_top := d.br_vp_top()
+            vp_bot := d.br_vp_bot()
+            vp_h := vp_bot - vp_top
+            sdy := d.br.scroll_blit_dy
+            abs_sdy := hcore.aq_sel_i(sdy < 0, -sdy, sdy)
+            $sticky_h := 0
+            $sticky_min_sc := 0
+            $non_hdr_sticky := false
+            $sc_now := 0
+            if d.br.tabs.len > 0 {
+                ti_s := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
+                sticky_h = d.br.tabs[ti_s].sticky_hdr_h
+                sticky_min_sc = d.br.tabs[ti_s].sticky_hdr_min_sc
+                non_hdr_sticky = d.br.tabs[ti_s].has_non_hdr_sticky
+                sc_now = d.br.tabs[ti_s].scroll_y
+            }
+            blit_top := vp_top + sticky_h
+            blit_h := vp_bot - blit_top
+            sticky_ok := !non_hdr_sticky && (sticky_h == 0 || (sc_now >= sticky_min_sc && sc_now - sdy >= sticky_min_sc))
+            can_blit_scroll := sdy != 0 && sticky_ok && blit_h > 48 && abs_sdy < blit_h - 32 && d.win_glass_valid[5] && d.hud_msg.len == 0 && !d.br.find_open && !d.br.devtools_open && !d.br.chrome_menu_open && !d.br.site_info_open && !d.br.cmd_palette_open && d.br.hov_href.len == 0 && !d.br.url_focused && d.dirty_y0 >= vp_top && d.dirty_y1 <= vp_bot
+            if can_blit_scroll {
+                br_blit_scroll_viewport(base, w_v.x + 1, blit_top, w_v.w - 14, blit_h, sdy)
+                if sdy > 0 {
+                    d.dirty_y0 = hcore.aq_max_i(blit_top, vp_bot - sdy - 4)
+                    d.dirty_y1 = vp_bot
+                } else {
+                    d.dirty_y0 = blit_top
+                    d.dirty_y1 = hcore.aq_min_i(vp_bot, blit_top + abs_sdy + 4)
+                }
+                py0 = vp_top
+                py1 = vp_bot
+                cmode = 2
+            } else if d.dirty_y0 < d.dirty_y1 && (d.dirty_y0 > 0 || d.dirty_y1 < fb_h_now) && d.hud_msg.len == 0 && d.win_glass_valid[5] {
+                py0 = hcore.aq_clamp_i(d.dirty_y0, 0, fb_h_now)
+                py1 = hcore.aq_clamp_i(d.dirty_y1, 0, fb_h_now)
+                cmode = 2
+            } else {
+                is_full_void := w_v.x <= 0 && w_v.y <= 0 && w_v.w >= fb_w_now && w_v.h >= fb_h_now
+                if !is_full_void {
+                    hgfx.aq_fill_rrect(base, 0.0, 0.0, f64(fb_w_now), f64(fb_h_now), 0.0, hcore.XU_DARK_VOID, 255)
+                }
+                d.win_glass_valid[5] = true
+            }
+            d.sync_webfonts($&fstack)
+            win_active := is_xuos || last_focused
+            d.render_xu_browser(base, &fstack, $&fatlas, &mfstack, $&matlas, win_active, mx, my, false, cmode)
+            d.br.scroll_blit_dy = 0
+            w_bar := d.wins[5]
+            if is_xuos && py0 < w_bar.y + 42 {
+                cb_x := w_bar.x + w_bar.w - 90
+                cb_y := w_bar.y + 7
+                hov_cb := mx >= cb_x && mx <= cb_x + 80 && my >= cb_y && my <= cb_y + 24
+                hgfx.aq_fill_rrect(base, f64(cb_x), f64(cb_y), 80.0, 24.0, 7.0, hcore.aq_sel_i(hov_cb, 0xFF5F57, 0x2B2433), 240)
+                hgfx.aq_stroke_rrect(base, f64(cb_x), f64(cb_y), 80.0, 24.0, 7.0, 1.0, hcore.aq_sel_i(hov_cb, 0xFF8A80, 0xFF5F57), 215)
+                hgfx.aq_fill_rrect(base, f64(cb_x + 11), f64(cb_y + 8), 8.0, 8.0, 4.0, hcore.aq_sel_i(hov_cb, 0xFFFFFF, 0xFF5F57), 255)
+                hgfx.aq_draw_text_clipped(base, &fstack, $&fatlas, f64(cb_x + 25), f64(cb_y + 5), 11.5, 0xFFFFFF, 255, true, &cb_lbl_cached, cb_x, cb_y, cb_x + 80, cb_y + 24)
+            }
+            if d.hud_msg.len > 0 {
+                hbrowser.ui_draw_hud_toast(base, &fstack, $&fatlas, fb_w_now, fb_h_now, &d.hud_msg, d.dark_mode)
+            }
+            if is_xuos {
+                present_rows_any($&raster, &fb_files, py0, py1)
+            } else {
+                hplat.host_desktop_present_rows($&dwin, $&raster, py0, py1)
+                if d.wins[5].w != live_ctx.last_ht_w || d.wins[5].h != live_ctx.last_ht_h || d.br.tabs.len != live_ctx.last_ht_tabs {
+                    sync_desktop_hit_test($&dwin, &d)
+                    live_ctx.last_ht_w = d.wins[5].w
+                    live_ctx.last_ht_h = d.wins[5].h
+                    live_ctx.last_ht_tabs = d.br.tabs.len
+                }
+                $wt_tab := -1
+                $wt_t := ""
+                if d.br.tabs.len > 0 {
+                    wt_tab = hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
+                    wt_t = d.br.tabs[wt_tab].title
+                }
+                if wt_tab != last_wt_tab || wt_t != last_wt_title {
+                    last_wt_tab = wt_tab
+                    last_wt_title = wt_t + ""
+                    $wt := "Horizon"
+                    if wt_t.len > 0 {
+                        wt = wt_t + " — Horizon"
+                    }
+                    hplat.host_desktop_set_title($&dwin, &wt)
+                }
+                $ime_sig := 0
+                if d.br.url_focused {
+                    ime_sig = 1000000 + w_bar.w * 1024 + d.br.url_cur
+                } else if d.br.dom_input_nid >= 0 {
+                    ime_sig = 2000000 + d.br.dom_input_nid
+                }
+                if ime_sig != last_ime_sig {
+                    last_ime_sig = ime_sig
+                    if d.br.url_focused {
+                        hplat.host_desktop_set_ime_area(&dwin, w_bar.x + 150, w_bar.y + 42, hcore.aq_max_i(120, w_bar.w - 300), 26, d.br.url_cur)
+                    } else if d.br.dom_input_nid >= 0 {
+                        hplat.host_desktop_set_ime_area(&dwin, w_bar.x + 40, w_bar.y + 120, 320, 32, 0)
+                    }
+                }
+            }
+            last_render_ms = int(time.now() / 1000000) - t_r0
+            d.dirty = false
+            d.dirty_y0 = fb_h_now
+            d.dirty_y1 = 0
+        }
+        if d.browser_has_pending_deferred_js() {
+            _ := d.browser_run_deferred_js()
+        }
+        has_raf := d.br.tabs.len > 0 && d.br.tabs[hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)].js_vm.raf_fns.len > 0
+        $has_timers := false
+        if d.br.tabs.len > 0 {
+            ti_ht := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
+            tv := &d.br.tabs[ti_ht].js_vm
+            for ti_t in 0:tv.timer_fns.len {
+                if !tv.timer_canceled[ti_t] && tv.timer_delays[ti_t] <= tv.timer_now_ms + 2500.0 {
+                    has_timers = true
+                    <-
+                }
+            }
+        }
+        has_media := d.br.has_active_media()
+        has_webrtc := d.br.has_active_webrtc()
+        has_ws := d.br.has_active_ws()
+        has_async_net := d.br.has_active_async_net()
+        has_gifs := d.br.has_anim_gifs()
+        if d.br.has_vis_anim || has_raf || has_timers || has_media || has_webrtc || has_ws || has_async_net || has_gifs {
+            now_pre := int(time.now() / 1000000)
+            $run_tick := false
+            if ev_batch.len > 0 {
+                if now_pre - last_anim_wall_ms >= 16 {
+                    run_tick = true
+                }
+            } else if is_xuos && now_pre >= last_anim_wall_ms && now_pre - last_anim_wall_ms < 16 {
+                time.sleep(1 * time.millisecond())
+                last_render_ms = 0
+            } else {
+                if !is_xuos && !d.dirty {
+                    sleep_ms := hcore.aq_clamp_i(16 - last_render_ms, 1, 16)
+                    time.sleep(sleep_ms * time.millisecond())
+                }
+                last_render_ms = 0
+                run_tick = true
+            }
+            if run_tick {
+                now_w := int(time.now() / 1000000)
+                dt_w := hcore.aq_clamp_i(now_w - last_anim_wall_ms, 1, 50)
+                last_anim_wall_ms = now_w
+                d.br.anim_tick += dt_w
+                $dom_dirty := false
+                $canvas_dirty := false
+                $gif_dirty := false
+                $canvases_bound := true
+                $cv_band_ok := false
+                $cv_y0 := d.wins[5].y + d.wins[5].h
+                $cv_y1 := d.wins[5].y
+                w_va := d.wins[5]
+                vp_top_a := d.br_vp_top()
+                vp_bot_a := d.br_vp_bot()
+                if has_gifs {
+                    if himg.br_img_cache_tick_gifs($&d.br.img_cache, now_w) {
+                        gif_dirty = true
+                    }
+                }
+                if (has_raf || has_timers || has_media || has_webrtc || has_ws || has_async_net) && d.br.tabs.len > 0 {
+                    ti_r := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
+                    if true {
+                        br_r := $&d.br
+                        tab_tripped := br_r.tabs[ti_r].health.status == hengine.ENG_HEALTH_TRIPPED
+                        if has_async_net {
+                            for ti_an in 0:br_r.tabs.len {
+                                tab_an := $&br_r.tabs[ti_an]
+                                if tab_an.health.status == hengine.ENG_HEALTH_TRIPPED { -> }
+                                _ := hjs.js_async_net_tick($&tab_an.js_vm)
+                                _ := hjs.js_es_tick($&tab_an.js_vm)
+                                if ti_an == ti_r {
+                                    dom_dirty = dom_dirty || tab_an.js_vm.dom.dirty
+                                }
+                            }
+                        }
+                        if !tab_tripped {
+                            if has_timers {
+                                tab_t := $&br_r.tabs[ti_r]
+                                _ := hjs.js_drain_timers_budget($&tab_t.js_vm, f64(dt_w), 8)
+                                dom_dirty = dom_dirty || tab_t.js_vm.dom.dirty
+                            }
+                            if has_raf {
+                                tab_r := $&br_r.tabs[ti_r]
+                                hjs.js_tick_raf($&tab_r.js_vm, 1)
+                                dom_dirty = dom_dirty || tab_r.js_vm.dom.dirty
+                            }
+                            if has_timers || has_raf {
+                                tab_h := $&br_r.tabs[ti_r]
+                                if tab_h.js_vm.last_err.len > 0 {
+                                    rsn_h := tab_h.js_vm.last_err + ""
+                                    _ := hengine.eng_health_record_error($&tab_h.health, &rsn_h, 8)
+                                } else {
+                                    hengine.eng_health_record_ok($&tab_h.health)
+                                }
+                            }
+                        }
+                        if has_webrtc {
+                            tab_w := $&br_r.tabs[ti_r]
+                            if hjs.js_rtc_tick($&tab_w.js_vm, dt_w) {
+                                dom_dirty = dom_dirty || tab_w.js_vm.dom.dirty
+                            }
+                        }
+                        if has_ws {
+                            for ti_ws in 0:br_r.tabs.len {
+                                tab_ws := $&br_r.tabs[ti_ws]
+                                if hjs.js_ws_tick($&tab_ws.js_vm) {
+                                    if ti_ws == ti_r {
+                                        dom_dirty = dom_dirty || tab_ws.js_vm.dom.dirty
+                                    }
+                                }
+                            }
+                        }
+                        if has_media {
+                            _ := br_r.tick_tab_media(ti_r, dt_w)
+                        }
+                        for ci_d in 0:br_r.tabs[ti_r].js_vm.canvases.len {
+                            if br_r.tabs[ti_r].js_vm.canvases[ci_d].dirty {
+                                canvas_dirty = true
+                                <-
+                            }
+                        }
+                        canvases_bound = !canvas_dirty || br_r.tab_canvases_all_bound(ti_r)
+                        if canvas_dirty && canvases_bound && !dom_dirty {
+                            cv_band_ok = true
+                            sc_cv := br_r.tabs[ti_r].scroll_y
+                            vm_id_cv := br_r.tabs[ti_r].js_vm.vm_id
+                            for ci_d in 0:br_r.tabs[ti_r].js_vm.canvases.len {
+                                if !br_r.tabs[ti_r].js_vm.canvases[ci_d].dirty { -> }
+                                ck_cv := "canvas:" + str(vm_id_cv) + ":" + str(br_r.tabs[ti_r].js_vm.canvases[ci_d].dom_nid)
+                                ex_cv := himg.br_cache_find(&br_r.img_cache, &ck_cv)
+                                if ex_cv < 0 {
+                                    cv_band_ok = false
+                                    <-
+                                }
+                                $found_im := false
+                                for ii_c in 0:br_r.tabs[ti_r].imgs.len {
+                                    im_c := &br_r.tabs[ti_r].imgs[ii_c]
+                                    if im_c.cache_idx == ex_cv {
+                                        if im_c.motion_id >= 0 {
+                                            cv_band_ok = false
+                                            <-
+                                        }
+                                        found_im = true
+                                        sdy_c := hbrowser.br_sticky_dy(im_c.sticky_mode, im_c.sticky_top, im_c.sticky_orig_y, im_c.sticky_max_y, sc_cv)
+                                        iy0 := vp_top_a + im_c.y + sdy_c - sc_cv
+                                        ih_c := hcore.aq_sel_i(im_c.h > 0, im_c.h, br_r.tabs[ti_r].js_vm.canvases[ci_d].h)
+                                        iy1 := iy0 + ih_c
+                                        if iy0 < cv_y0 { cv_y0 = iy0 }
+                                        if iy1 > cv_y1 { cv_y1 = iy1 }
+                                    }
+                                }
+                                if !found_im || !cv_band_ok {
+                                    cv_band_ok = false
+                                    <-
+                                }
+                            }
+                        }
+                        br_r.sync_tab_canvases(ti_r)
+                        if dom_dirty || (canvas_dirty && !canvases_bound) {
+                            if br_r.tabs[ti_r].dom_html.len > 0 {
+                                br_r.tabs[ti_r].dom_html = hdom.js_dom_serialize(&br_r.tabs[ti_r].js_vm.dom)
+                            }
+                            br_r.tabs[ti_r].layout_w = -1
+                        }
+                    }
+                    if dom_dirty || d.br.tabs[ti_r].layout_w < 0 { d.browser_ensure_layout() }
+                }
+                if d.br.has_vis_anim || dom_dirty || canvas_dirty || has_media || has_webrtc || gif_dirty {
+                    if !dom_dirty && !canvas_dirty && !has_media && !has_webrtc && !gif_dirty && d.br.anim_dirty_y0 < d.br.anim_dirty_y1 {
+                        d.dirty = true
+                        d.dirty_y0 = d.br.anim_dirty_y0
+                        d.dirty_y1 = d.br.anim_dirty_y1
+                    } else if !dom_dirty && !d.br.has_vis_anim && !has_media && !has_webrtc && canvas_dirty && canvases_bound && cv_band_ok && cv_y0 < cv_y1 {
+                        by0 := hcore.aq_max_i(vp_top_a, cv_y0 - 2)
+                        by1 := hcore.aq_min_i(vp_bot_a, cv_y1 + 2)
+                        if by0 < by1 {
+                            d.dirty = true
+                            d.dirty_y0 = by0
+                            d.dirty_y1 = by1
+                        }
+                    } else {
+                        d.dirty = true
+                        d.dirty_y0 = vp_top_a
+                        d.dirty_y1 = w_va.y + w_va.h
+                    }
+                }
+            }
+        } else if ev_batch.len == 0 && !d.dirty {
+            time.sleep(4 * time.millisecond())
+            last_anim_wall_ms = int(time.now() / 1000000)
+            last_render_ms = 0
+        }
+    }
+
+    if !is_xuos && cli_profile_dir.len > 0 {
+        _ := d.browser_save_cookies()
+        _ := d.browser_save_extensions()
+    }
+    hbrowser.br_close_all_tabs_rtc($&d)
+    hnet.br_ka_pool_unbind()
+    if !is_xuos {
+        hplat.host_desktop_clear_live_resize_cb($&dwin)
+        hplat.host_desktop_audio_close($&daudio)
+        hplat.host_desktop_close($&dwin)
+    }
+    br_send_exit_reply(&d)
+    _ := hplat.fb_native_set_cursor(0)
+    close_file_any($&in_files)
+    close_file_any($&fb_files)
+    << 0
+}
+
+fn br_read_bootstrap_ipc(out_dark $&bool, out_url $&string, out_clip $&string) bool {
+    *out_dark = true
+    *out_url = ""
+    *out_clip = ""
+    if xu_target_os() != 6 { << false }
+    $boot_ok := false
+    for iter in 0:4 {
+        $tag := u64(0)
+        msg := hplat.bootstrap_native_recv($&tag)
+        if msg.len == 0 { <- }
+        if tag == u64(0x58455831) && msg == "XEX-BOOT-CAP-OK!" {
+            boot_ok = true
+        } else if tag == u64(0x58415050) {
+            kvs := strings.split(&msg, ";")
+            for kv in kvs {
+                eq := strings.index_of(&kv, "=")
+                if eq > 0 && eq + 1 < kv.len {
+                    k := kv[0:eq]
+                    v := kv[eq + 1 : kv.len]
+                    if k == "theme" {
+                        if v == "light" { *out_dark = false }
+                        else if v == "dark" { *out_dark = true }
+                    } else if k == "url" && v.len > 0 {
+                        *out_url = v + ""
+                    } else if k == "clip" && v.len > 0 {
+                        *out_clip = v + ""
+                    }
+                }
+            }
+        }
+    }
+    << boot_ok
+}
+
+fn br_send_exit_reply(d &hbrowser.AqDesktop) {
+    if xu_target_os() != 6 { << }
+    thm := hcore.aq_sel_s(d.dark_mode, "dark", "light")
+    $u := "horizon://home"
+    if d.br.tabs.len > 0 && d.br.active_tab >= 0 && d.br.active_tab < d.br.tabs.len {
+        cur_u := d.br.tabs[d.br.active_tab].url
+        if cur_u.len > 0 { u = hbrowser.br_sanitize_ipc_val(&cur_u, 96) }
+        if u.len == 0 { u = "horizon://home" }
+    }
+    $reply := "theme=" + thm + ";url=" + u
+    if d.edit_req.len > 0 {
+        ed := hbrowser.br_sanitize_ipc_val(&d.edit_req, 96)
+        if ed.len > 0 {
+            reply = "theme=" + thm + ";open=" + ed
+        }
+    } else if d.br.bm_ipc_req.len > 0 {
+        eq := hcore.br_index_of(&d.br.bm_ipc_req, "=", 0)
+        if eq > 0 && eq + 1 < d.br.bm_ipc_req.len {
+            bk := d.br.bm_ipc_req[0:eq]
+            bv := hbrowser.br_sanitize_ipc_val(&d.br.bm_ipc_req[eq + 1 : d.br.bm_ipc_req.len], 96)
+            if (bk == "bm_add" || bk == "bm_del" || bk == "dl_save") && bv.len > 0 {
+                reply = "theme=" + thm + ";" + bk + "=" + bv
+            }
+        }
+    } else if d.br.hist_ipc_req.len > 0 {
+        eq := hcore.br_index_of(&d.br.hist_ipc_req, "=", 0)
+        if eq > 0 && eq + 1 < d.br.hist_ipc_req.len {
+            hk := d.br.hist_ipc_req[0:eq]
+            hv := hbrowser.br_sanitize_ipc_val(&d.br.hist_ipc_req[eq + 1 : d.br.hist_ipc_req.len], 96)
+            if hk == "hist_add" && hv.len > 0 {
+                reply = "theme=" + thm + ";hist_add=" + hv
+            }
+        }
+    }
+    if d.ed_clip.len > 0 {
+        sc := hbrowser.br_sanitize_ipc_clip(&d.ed_clip)
+        if sc.len > 0 && reply.len + 6 + sc.len <= 128 {
+            reply = reply + ";clip=" + sc
+        }
+    }
+    if reply.len > 128 { reply = reply[0:128] }
+    _ := hplat.bootstrap_native_send(&reply)
+}

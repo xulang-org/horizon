@@ -1,0 +1,493 @@
+@"github.com/xulang-org/horizon/js"
+
+hcore #"github.com/xulang-org/horizon/core"
+hnet #"github.com/xulang-org/horizon/net"
+#strings
+
+fn js_worker_resolve_blob_idx(vm &JsVm, url &string) int {
+    hash_pos := hcore.br_index_of(url, "#", 0)
+    if hash_pos >= 0 && hash_pos + 1 < url.len {
+        tail := (*url)[hash_pos + 1 : url.len]
+        idx := hcore.aq_parse_int(&tail)
+        if idx >= 0 && idx < vm.blobs.len { << idx }
+    }
+    for bi in 0:vm.blobs.len {
+        if "blob:" + vm.url + "#" + str(bi) == *url { << bi }
+    }
+    << -1
+}
+
+fn js_worker_fetch_script(vm $&JsVm, base_u &string, rel_u &string, is_import bool, out_url $&string, out_src $&string, out_err $&string) bool {
+    *out_url = js_m22_resolve_sub_url(base_u, rel_u)
+    if out_url.len == 0 {
+        *out_err = "Invalid worker script URL"
+        << false
+    }
+    low := hcore.br_to_lower_ascii(out_url)
+    if hcore.aq_starts_with(&low, "blob:") {
+        bi := js_worker_resolve_blob_idx(vm, out_url)
+        if bi < 0 {
+            *out_err = "Worker blob URL not found"
+            << false
+        }
+        *out_src = vm.blobs[bi] + ""
+        << true
+    }
+    if hcore.aq_starts_with(&low, "data:") {
+        *out_src = hnet.br_decode_data_uri_asset(out_url)
+        << true
+    }
+    for ri in 0:vm.mod_route_urls.len {
+        if vm.mod_route_urls[ri] == *out_url {
+            *out_src = vm.mod_route_bodies[ri] + ""
+            << true
+        }
+    }
+    if !is_import && *out_url != vm.url && (hcore.aq_starts_with(&low, "http://") || hcore.aq_starts_with(&low, "https://")) {
+        if hcore.br_storage_origin_key(&vm.url) != hcore.br_storage_origin_key(out_url) {
+            *out_err = "SecurityError: Worker script blocked cross-origin: " + *out_url
+            << false
+        }
+    }
+    if !js_vm_csp_allows_url(vm, "script-src", out_url) || !hcore.br_is_allowed_target_url(&vm.url, out_url) {
+        *out_err = "SecurityError: Worker script blocked by CSP/SSRF policy: " + *out_url
+        << false
+    }
+    if hcore.aq_starts_with(&low, "http://") || hcore.aq_starts_with(&low, "https://") {
+        $st := 0
+        $ferr := ""
+        body := hnet.br_fetch_binary_asset_for(base_u, out_url, $&st, $&ferr)
+        if st >= 200 && st < 300 {
+            *out_src = body
+            << true
+        }
+        *out_err = hcore.aq_sel_s(ferr.len > 0, ferr, "Failed to load worker script status=" + str(st))
+        << false
+    }
+    *out_err = "Unsupported worker URL scheme: " + *out_url
+    << false
+}
+
+fn js_worker_copy_safe_globals(vm $&JsVm, self_o int, wurl &string) {
+    if vm.window_obj < 0 || vm.window_obj >= vm.objs.len { << }
+    safe := [
+        "Object", "Array", "Function", "String", "Number", "Boolean",
+        "Math", "Date", "JSON", "RegExp", "Map", "Set", "WeakMap", "WeakSet",
+        "WeakRef", "FinalizationRegistry", "Promise", "Symbol", "BigInt",
+        "Proxy", "Reflect", "Error", "TypeError", "RangeError", "SyntaxError",
+        "ReferenceError", "URIError", "EvalError", "AggregateError", "SuppressedError", "DOMException",
+        "DisposableStack", "AsyncDisposableStack", "__xjs_disp_stack", "__xjs_use", "Temporal",
+        "ReadableStream", "WritableStream", "TransformStream", "CompressionStream", "DecompressionStream",
+        "TextEncoderStream", "TextDecoderStream",
+        "ArrayBuffer", "SharedArrayBuffer", "DataView", "Atomics",
+        "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array",
+        "Int32Array", "Uint32Array", "Float16Array", "Float32Array", "Float64Array",
+        "BigInt64Array", "BigUint64Array",
+        "WebAssembly", "URL", "URLSearchParams", "TextEncoder", "TextDecoder",
+        "Blob", "File", "FileReader", "Headers", "Request", "Response", "fetch",
+        "crypto", "performance", "PerformanceObserver", "console",
+        "structuredClone", "atob", "btoa", "queueMicrotask",
+        "setTimeout", "clearTimeout", "setInterval", "clearInterval",
+        "BroadcastChannel", "MessageChannel", "caches", "indexedDB",
+        "AbortController", "AbortSignal", "Event", "CustomEvent", "EventTarget",
+        "parseInt", "parseFloat", "isNaN", "isFinite",
+        "encodeURI", "decodeURI", "encodeURIComponent", "decodeURIComponent",
+        "undefined", "NaN", "Infinity"
+    ]
+    for i in 0:safe.len {
+        k := safe[i]
+        v := js_obj_get(vm, vm.window_obj, &k)
+        if v.kind != JS_UNDEF || k == "undefined" {
+            js_obj_set(vm, self_o, k + "", jv_clone(&v))
+        }
+    }
+    loc := js_make_url_obj(vm, wurl, wurl)
+    js_obj_set(vm, self_o, "location", loc)
+}
+
+fn js_worker_format_err(vm &JsVm, v &JsVal) string {
+    if v.kind == JS_OBJ && v.id >= 0 && v.id < vm.objs.len {
+        mv := js_obj_get(vm, v.id, &"message")
+        nv := js_obj_get(vm, v.id, &"name")
+        $m := ""
+        $n := ""
+        if mv.kind != JS_UNDEF { m = js_to_str(vm, &mv) }
+        if nv.kind != JS_UNDEF { n = js_to_str(vm, &nv) }
+        if n.len > 0 && m.len > 0 { << n + ": " + m }
+        if m.len > 0 { << m }
+        if n.len > 0 { << n }
+    }
+    << js_to_str(vm, v)
+}
+
+fn js_worker_find_rec(vm &JsVm, wid int) int {
+    if wid >= 0 && wid < vm.js_workers.len { << wid }
+    << -1
+}
+
+fn js_worker_emit_host_error(vm $&JsVm, wid int, msg &string) {
+    if wid < 0 || wid >= vm.js_workers.len { << }
+    w_oid := vm.js_workers[wid].oid
+    err_aid := vm.js_workers[wid].err_listeners_aid
+    if w_oid < 0 || w_oid >= vm.objs.len { << }
+    ev := js_new_obj(vm, -1)
+    js_obj_set(vm, ev, "type", jv_str("error"))
+    js_obj_set(vm, ev, "message", jv_str(*msg + ""))
+    js_obj_set(vm, ev, "filename", jv_str(vm.js_workers[wid].url + ""))
+    js_obj_set(vm, ev, "lineno", jv_num(0.0))
+    js_obj_set(vm, ev, "colno", jv_num(0.0))
+    js_obj_set(vm, ev, "error", js_make_error(vm, "Error", *msg + ""))
+    js_obj_set(vm, ev, "target", jv_obj(w_oid))
+    oe := js_obj_get(vm, w_oid, &"onerror")
+    if js_is_callable_vm(vm, &oe) {
+        _ := js_call_val(vm, jv_clone(&oe), jv_obj(w_oid), &[jv_obj(ev)])
+        if vm.sig == JS_SIG_THROW {
+            vm.last_err = js_to_str(vm, &vm.sig_val)
+            vm.sig = JS_SIG_NONE
+            vm.sig_val = jv_undef()
+        }
+    }
+    if err_aid >= 0 && err_aid < vm.arrs.len {
+        $cbs := []JsVal{}
+        for li in 0:vm.arrs[err_aid].items.len { cbs.push(jv_clone(&vm.arrs[err_aid].items[li])) }
+        for li in 0:cbs.len {
+            _ := js_call_val(vm, jv_clone(&cbs[li]), jv_obj(w_oid), &[jv_obj(ev)])
+            if vm.sig == JS_SIG_THROW {
+                vm.last_err = js_to_str(vm, &vm.sig_val)
+                vm.sig = JS_SIG_NONE
+                vm.sig_val = jv_undef()
+            }
+        }
+    }
+}
+
+fn js_worker_deliver_msg_target(vm $&JsVm, target_oid int, aid int, wid int, data &JsVal, check_term bool, to_host bool) {
+    if target_oid < 0 || target_oid >= vm.objs.len { << }
+    if check_term && wid >= 0 && wid < vm.js_workers.len && vm.js_workers[wid].terminated { << }
+    ev := js_new_obj(vm, -1)
+    js_obj_set(vm, ev, "type", jv_str("message"))
+    js_obj_set(vm, ev, "data", jv_clone(data))
+    js_obj_set(vm, ev, "origin", jv_str(hcore.br_storage_origin_key(&vm.url)))
+    js_obj_set(vm, ev, "target", jv_obj(target_oid))
+    om := js_obj_get(vm, target_oid, &"onmessage")
+    if js_is_callable_vm(vm, &om) {
+        _ := js_call_val(vm, jv_clone(&om), jv_obj(target_oid), &[jv_obj(ev)])
+        if vm.sig == JS_SIG_THROW {
+            emsg := js_worker_format_err(vm, &vm.sig_val)
+            vm.sig = JS_SIG_NONE
+            vm.sig_val = jv_undef()
+            if !to_host {
+                js_worker_emit_host_error(vm, wid, &emsg)
+            } else {
+                vm.last_err = emsg
+            }
+        }
+    }
+    if aid >= 0 && aid < vm.arrs.len {
+        $cbs := []JsVal{}
+        for li in 0:vm.arrs[aid].items.len { cbs.push(jv_clone(&vm.arrs[aid].items[li])) }
+        for li in 0:cbs.len {
+            if check_term && wid >= 0 && wid < vm.js_workers.len && vm.js_workers[wid].terminated { <- }
+            _ := js_call_val(vm, jv_clone(&cbs[li]), jv_obj(target_oid), &[jv_obj(ev)])
+            if vm.sig == JS_SIG_THROW {
+                emsg := js_worker_format_err(vm, &vm.sig_val)
+                vm.sig = JS_SIG_NONE
+                vm.sig_val = jv_undef()
+                if !to_host {
+                    js_worker_emit_host_error(vm, wid, &emsg)
+                } else {
+                    vm.last_err = emsg
+                }
+            }
+        }
+    }
+}
+
+fn js_worker_mt_deliver_to_worker(vm $&JsVm, wid int, data &JsVal) {
+    if wid < 0 || wid >= vm.js_workers.len || vm.js_workers[wid].terminated { << }
+    soid := vm.js_workers[wid].self_oid
+    said := vm.js_workers[wid].self_listeners_aid
+    js_worker_deliver_msg_target(vm, soid, said, wid, data, true, false)
+}
+
+fn js_worker_mt_deliver_to_host(vm $&JsVm, wid int, data &JsVal) {
+    if wid < 0 || wid >= vm.js_workers.len || vm.js_workers[wid].terminated { << }
+    hoid := vm.js_workers[wid].oid
+    haid := vm.js_workers[wid].listeners_aid
+    js_worker_deliver_msg_target(vm, hoid, haid, wid, data, true, true)
+}
+
+fn js_worker_construct(vm $&JsVm, args &[]JsVal) JsVal {
+    $wurl := ""
+    if args.len >= 1 {
+        ru := js_to_str(vm, &args[0])
+        wurl = js_m22_resolve_sub_url(&vm.url, &ru)
+    }
+    wk := js_new_obj(vm, -1)
+    lst := js_new_arr(vm, []JsVal{})
+    err_lst := js_new_arr(vm, []JsVal{})
+    js_obj_set(vm, wk, "__ctor", jv_str("Worker"))
+    js_obj_set(vm, wk, "__url", jv_str(wurl + ""))
+    js_obj_set(vm, wk, "__listeners", jv_arr(lst))
+    js_obj_set(vm, wk, "__err_listeners", jv_arr(err_lst))
+    js_obj_set(vm, wk, "__sid", jv_num(-1.0))
+    js_obj_set(vm, wk, "__mid", jv_num(-1.0))
+    js_obj_set(vm, wk, "__wid", jv_num(-1.0))
+    js_obj_set(vm, wk, "__terminated", jv_bool(false))
+    js_obj_set(vm, wk, "onmessage", jv_null())
+    js_obj_set(vm, wk, "onerror", jv_null())
+    js_obj_set(vm, wk, "postMessage", jv_native("worker.postMessage", wk))
+    js_obj_set(vm, wk, "terminate", jv_native("worker.terminate", wk))
+    js_obj_set(vm, wk, "addEventListener", jv_native("worker.addEventListener", wk))
+    js_obj_set(vm, wk, "removeEventListener", jv_native("worker.removeEventListener", wk))
+
+    // Preserve Playground Wasm worker behavior for '/xu-play-worker.js'
+    if hcore.br_index_of(&wurl, "xu-play-worker", 0) >= 0 || wurl.len == 0 {
+        js_obj_set(vm, wk, "__pg_mode", jv_bool(true))
+        << jv_obj(wk)
+    }
+
+    $res_url := ""
+    $src := ""
+    $ferr := ""
+    vurl := vm.url + ""
+    fetched := js_worker_fetch_script(vm, &vurl, &wurl, false, $&res_url, $&src, $&ferr)
+    if !fetched && hcore.aq_starts_with(&ferr, "SecurityError:") {
+        << js_throw_dom_exc(vm, "SecurityError", 18, ferr)
+    }
+
+    self_o := js_new_obj(vm, -1)
+    self_lst := js_new_arr(vm, []JsVal{})
+    w_env := js_new_with_env(vm, -1, self_o)
+    if w_env >= 0 && w_env < vm.envs.len {
+        vm.envs[w_env].is_fn_scope = true
+        vm.envs[w_env].is_isolated = true
+    }
+    wid := vm.js_workers.len
+    vm.js_workers.push(JsWorkerRec{
+        oid: wk, self_oid: self_o, env_id: w_env, url: hcore.aq_sel_s(res_url.len > 0, res_url, wurl),
+        is_js_worker: true, terminated: false,
+        listeners_aid: lst, err_listeners_aid: err_lst, self_listeners_aid: self_lst
+    })
+    js_obj_set(vm, wk, "__pg_mode", jv_bool(false))
+    js_obj_set(vm, wk, "__wid", jv_num(f64(wid)))
+
+    wurl_copy := vm.js_workers[wid].url + ""
+    js_worker_copy_safe_globals(vm, self_o, &wurl_copy)
+    js_obj_set(vm, self_o, "__ctor", jv_str("DedicatedWorkerGlobalScope"))
+    js_obj_set(vm, self_o, "__wid", jv_num(f64(wid)))
+    js_obj_set(vm, self_o, "self", jv_obj(self_o))
+    js_obj_set(vm, self_o, "globalThis", jv_obj(self_o))
+    js_obj_set(vm, self_o, "onmessage", jv_null())
+    js_obj_set(vm, self_o, "onerror", jv_null())
+    js_obj_set(vm, self_o, "__listeners", jv_arr(self_lst))
+    js_obj_set(vm, self_o, "postMessage", jv_native("worker.self.postMessage", wid))
+    js_obj_set(vm, self_o, "close", jv_native("worker.self.close", wid))
+    js_obj_set(vm, self_o, "importScripts", jv_native("worker.self.importScripts", wid))
+    js_obj_set(vm, self_o, "addEventListener", jv_native("worker.self.addEventListener", wid))
+    js_obj_set(vm, self_o, "removeEventListener", jv_native("worker.self.removeEventListener", wid))
+    js_env_define(vm, w_env, "this", jv_obj(self_o))
+
+    if !fetched {
+        js_enqueue_microtask(vm, JsMicrotask{
+            kind: 5, np: 23, cb: jv_undef(),
+            arg: jv_num(f64(wid)), arg2: jv_str(ferr + ""),
+            is_rej: false, is_fin: false
+        })
+        << jv_obj(wk)
+    }
+
+    if src.len > 0 {
+        prev_sig := vm.sig
+        prev_sval := jv_clone(&vm.sig_val)
+        vm.sig = JS_SIG_NONE
+        vm.sig_val = jv_undef()
+        _ := js_eval_nested_in_env(vm, &src, w_env)
+        if vm.sig == JS_SIG_THROW {
+            emsg := js_worker_format_err(vm, &vm.sig_val)
+            vm.sig = prev_sig
+            vm.sig_val = jv_clone(&prev_sval)
+            js_enqueue_microtask(vm, JsMicrotask{
+                kind: 5, np: 23, cb: jv_undef(),
+                arg: jv_num(f64(wid)), arg2: jv_str(emsg + ""),
+                is_rej: false, is_fin: false
+            })
+        } else {
+            vm.sig = prev_sig
+            vm.sig_val = jv_clone(&prev_sval)
+        }
+    }
+    << jv_obj(wk)
+}
+
+fn js_worker_self_dispatch(vm $&JsVm, nm &string, aux int, args &[]JsVal) JsVal {
+    wid := aux
+    if wid < 0 || wid >= vm.js_workers.len { << jv_undef() }
+    if *nm == "worker.self.postMessage" {
+        if vm.js_workers[wid].terminated { << jv_undef() }
+        $payload := jv_undef()
+        if args.len >= 1 { payload = js_structured_clone(vm, &args[0], 0) }
+        js_enqueue_microtask(vm, JsMicrotask{
+            kind: 5, np: 21, cb: jv_undef(),
+            arg: jv_num(f64(wid)), arg2: payload,
+            is_rej: false, is_fin: false
+        })
+        << jv_undef()
+    }
+    if *nm == "worker.self.close" {
+        vm.js_workers[wid].terminated = true
+        hoid := vm.js_workers[wid].oid
+        if hoid >= 0 && hoid < vm.objs.len { js_obj_set(vm, hoid, "__terminated", jv_bool(true)) }
+        << jv_undef()
+    }
+    if *nm == "worker.self.addEventListener" && args.len >= 2 {
+        if js_is_callable_vm(vm, &args[1]) && js_to_str(vm, &args[0]) == "message" {
+            aid := vm.js_workers[wid].self_listeners_aid
+            if aid >= 0 && aid < vm.arrs.len { vm.arrs[aid].items.push(jv_clone(&args[1])) }
+        }
+        << jv_undef()
+    }
+    if *nm == "worker.self.removeEventListener" && args.len >= 2 {
+        aid := vm.js_workers[wid].self_listeners_aid
+        if aid >= 0 && aid < vm.arrs.len && js_to_str(vm, &args[0]) == "message" {
+            $kept := []JsVal{}
+            for i in 0:vm.arrs[aid].items.len {
+                if !js_same_listener(&vm.arrs[aid].items[i], &args[1]) {
+                    kept.push(jv_clone(&vm.arrs[aid].items[i]))
+                }
+            }
+            vm.arrs[aid].items = kept
+        }
+        << jv_undef()
+    }
+    if *nm == "worker.self.importScripts" {
+        if vm.js_workers[wid].terminated { << jv_undef() }
+        w_env := vm.js_workers[wid].env_id
+        w_base := vm.js_workers[wid].url + ""
+        for ai in 0:args.len {
+            rel := js_to_str(vm, &args[ai])
+            $iu := ""
+            $isrc := ""
+            $ierr := ""
+            if !js_worker_fetch_script(vm, &w_base, &rel, true, $&iu, $&isrc, $&ierr) {
+                << js_throw_dom_exc(vm, "NetworkError", 19, "importScripts failed: " + ierr)
+            }
+            _ := js_eval_nested_in_env(vm, &isrc, w_env)
+            if vm.sig != JS_SIG_NONE { << jv_undef() }
+        }
+        << jv_undef()
+    }
+    << jv_undef()
+}
+
+// === BroadcastChannel ===
+
+fn js_bc_construct(vm $&JsVm, args &[]JsVal) JsVal {
+    if args.len < 1 {
+        << js_throw_error(vm, "TypeError", "BroadcastChannel requires a channel name")
+    }
+    cname := js_to_str(vm, &args[0])
+    orig := hcore.br_storage_origin_key(&vm.url)
+    oid := js_new_obj(vm, -1)
+    aid := js_new_arr(vm, []JsVal{})
+    bcid := vm.bc_channels.len
+    vm.bc_channels.push(JsBroadcastRec{
+        oid: oid, name: cname + "", origin: orig + "", closed: false, listeners_aid: aid
+    })
+    js_obj_set(vm, oid, "__ctor", jv_str("BroadcastChannel"))
+    js_obj_set(vm, oid, "__bcid", jv_num(f64(bcid)))
+    js_obj_set(vm, oid, "name", jv_str(cname))
+    js_obj_set(vm, oid, "onmessage", jv_null())
+    js_obj_set(vm, oid, "onmessageerror", jv_null())
+    js_obj_set(vm, oid, "__listeners", jv_arr(aid))
+    js_obj_set(vm, oid, "postMessage", jv_native("bc.postMessage", bcid))
+    js_obj_set(vm, oid, "close", jv_native("bc.close", bcid))
+    js_obj_set(vm, oid, "addEventListener", jv_native("bc.addEventListener", bcid))
+    js_obj_set(vm, oid, "removeEventListener", jv_native("bc.removeEventListener", bcid))
+    << jv_obj(oid)
+}
+
+fn js_bc_mt_deliver(vm $&JsVm, bcid int, data &JsVal) {
+    if bcid < 0 || bcid >= vm.bc_channels.len || vm.bc_channels[bcid].closed { << }
+    oid := vm.bc_channels[bcid].oid
+    aid := vm.bc_channels[bcid].listeners_aid
+    orig := vm.bc_channels[bcid].origin + ""
+    if oid < 0 || oid >= vm.objs.len { << }
+    ev := js_new_obj(vm, -1)
+    js_obj_set(vm, ev, "type", jv_str("message"))
+    js_obj_set(vm, ev, "data", jv_clone(data))
+    js_obj_set(vm, ev, "origin", jv_str(orig))
+    js_obj_set(vm, ev, "target", jv_obj(oid))
+    om := js_obj_get(vm, oid, &"onmessage")
+    if js_is_callable_vm(vm, &om) {
+        _ := js_call_val(vm, jv_clone(&om), jv_obj(oid), &[jv_obj(ev)])
+        if vm.sig == JS_SIG_THROW {
+            vm.last_err = js_to_str(vm, &vm.sig_val)
+            vm.sig = JS_SIG_NONE
+            vm.sig_val = jv_undef()
+        }
+    }
+    if aid >= 0 && aid < vm.arrs.len {
+        $cbs := []JsVal{}
+        for li in 0:vm.arrs[aid].items.len { cbs.push(jv_clone(&vm.arrs[aid].items[li])) }
+        for li in 0:cbs.len {
+            if vm.bc_channels[bcid].closed { <- }
+            _ := js_call_val(vm, jv_clone(&cbs[li]), jv_obj(oid), &[jv_obj(ev)])
+            if vm.sig == JS_SIG_THROW {
+                vm.last_err = js_to_str(vm, &vm.sig_val)
+                vm.sig = JS_SIG_NONE
+                vm.sig_val = jv_undef()
+            }
+        }
+    }
+}
+
+fn js_bc_dispatch(vm $&JsVm, nm &string, aux int, args &[]JsVal) JsVal {
+    bcid := aux
+    if bcid < 0 || bcid >= vm.bc_channels.len { << jv_undef() }
+    if *nm == "bc.postMessage" {
+        if vm.bc_channels[bcid].closed {
+            << js_throw_dom_exc(vm, "InvalidStateError", 11, "BroadcastChannel is closed")
+        }
+        $msg := jv_undef()
+        if args.len >= 1 { msg = js_structured_clone(vm, &args[0], 0) }
+        sname := vm.bc_channels[bcid].name + ""
+        sorig := vm.bc_channels[bcid].origin + ""
+        for ti in 0:vm.bc_channels.len {
+            if ti == bcid || vm.bc_channels[ti].closed { -> }
+            if vm.bc_channels[ti].name == sname && vm.bc_channels[ti].origin == sorig {
+                js_enqueue_microtask(vm, JsMicrotask{
+                    kind: 5, np: 22, cb: jv_undef(),
+                    arg: jv_num(f64(ti)), arg2: js_structured_clone(vm, &msg, 0),
+                    is_rej: false, is_fin: false
+                })
+            }
+        }
+        << jv_undef()
+    }
+    if *nm == "bc.close" {
+        vm.bc_channels[bcid].closed = true
+        << jv_undef()
+    }
+    if *nm == "bc.addEventListener" && args.len >= 2 {
+        if js_is_callable_vm(vm, &args[1]) && js_to_str(vm, &args[0]) == "message" {
+            aid := vm.bc_channels[bcid].listeners_aid
+            if aid >= 0 && aid < vm.arrs.len { vm.arrs[aid].items.push(jv_clone(&args[1])) }
+        }
+        << jv_undef()
+    }
+    if *nm == "bc.removeEventListener" && args.len >= 2 {
+        aid := vm.bc_channels[bcid].listeners_aid
+        if aid >= 0 && aid < vm.arrs.len && js_to_str(vm, &args[0]) == "message" {
+            $kept := []JsVal{}
+            for i in 0:vm.arrs[aid].items.len {
+                if !js_same_listener(&vm.arrs[aid].items[i], &args[1]) {
+                    kept.push(jv_clone(&vm.arrs[aid].items[i]))
+                }
+            }
+            vm.arrs[aid].items = kept
+        }
+        << jv_undef()
+    }
+    << jv_undef()
+}

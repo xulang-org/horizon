@@ -1,0 +1,2133 @@
+@"github.com/xulang-org/horizon/js"
+
+hcore #"github.com/xulang-org/horizon/core"
+#math
+
+fn tm_sel_i64(c bool, a i64, b i64) i64 {
+    if c { << a }
+    << b
+}
+
+fn tm_arg_num_z(args &[]JsVal, idx int) f64 {
+    if idx >= 0 && idx < args.len {
+        v := js_to_num(&args[idx])
+        if !math.is_nan(v) { << v }
+    }
+    << 0.0
+}
+
+fn tm_div_floor(a i64, b i64) i64 {
+    if b == 0 { << i64(0) }
+    if a >= 0 { << a / b }
+    << -((-a + b - 1) / b)
+}
+
+fn tm_mod_floor(a i64, b i64) i64 {
+    if b == 0 { << i64(0) }
+    r := a % b
+    if r < 0 { << r + b }
+    << r
+}
+
+fn tm_is_leap(y int) bool {
+    yi := i64(y)
+    if tm_mod_floor(yi, i64(400)) == 0 { << true }
+    if tm_mod_floor(yi, i64(100)) == 0 { << false }
+    << tm_mod_floor(yi, i64(4)) == 0
+}
+
+fn tm_days_in_month(y int, m int) int {
+    if m == 1 || m == 3 || m == 5 || m == 7 || m == 8 || m == 10 || m == 12 { << 31 }
+    if m == 4 || m == 6 || m == 9 || m == 11 { << 30 }
+    if m == 2 {
+        if tm_is_leap(y) { << 29 }
+        << 28
+    }
+    << 0
+}
+
+fn tm_days_in_year(y int) int {
+    if tm_is_leap(y) { << 366 }
+    << 365
+}
+
+fn tm_days_from_civil(y_in int, m_in int, d_in int) i64 {
+    $y := i64(y_in)
+    m := i64(m_in)
+    d := i64(d_in)
+    if m <= 2 { y -= 1 }
+    era := tm_div_floor(y, i64(400))
+    yoe := y - era * i64(400)
+    adj_m := m + tm_sel_i64(m > 2, i64(-3), i64(9))
+    doy := (i64(153) * adj_m + i64(2)) / i64(5) + d - i64(1)
+    doe := yoe * i64(365) + yoe / i64(4) - yoe / i64(100) + doy
+    << era * i64(146097) + doe - i64(719468)
+}
+
+fn tm_civil_from_days(z_in i64) []int {
+    z := z_in + i64(719468)
+    era := tm_div_floor(z, i64(146097))
+    doe := z - era * i64(146097)
+    yoe := (doe - doe / i64(1460) + doe / i64(36524) - doe / i64(146096)) / i64(365)
+    $y := yoe + era * i64(400)
+    doy := doe - (i64(365) * yoe + yoe / i64(4) - yoe / i64(100))
+    mp := (i64(5) * doy + i64(2)) / i64(153)
+    d := doy - (i64(153) * mp + i64(2)) / i64(5) + i64(1)
+    m := mp + tm_sel_i64(mp < 10, i64(3), i64(-9))
+    if m <= 2 { y += 1 }
+    << [int(y), int(m), int(d)]
+}
+
+fn tm_day_of_week(y int, m int, d int) int {
+    days := tm_days_from_civil(y, m, d)
+    << int(tm_mod_floor(days + i64(3), i64(7))) + 1
+}
+
+fn tm_day_of_year(y int, m int, d int) int {
+    $acc := 0
+    for mi in 1:m {
+        acc += tm_days_in_month(y, mi)
+    }
+    << acc + d
+}
+
+fn tm_week_of_year(y int, m int, d int) int {
+    doy := tm_day_of_year(y, m, d)
+    dow := tm_day_of_week(y, m, d)
+    w := (doy - dow + 10) / 7
+    if w < 1 {
+        << tm_week_of_year(y - 1, 12, 31)
+    }
+    if w == 53 {
+        jan1 := tm_day_of_week(y, 1, 1)
+        dec31 := tm_day_of_week(y, 12, 31)
+        if jan1 != 4 && dec31 != 4 { << 1 }
+    }
+    << w
+}
+
+fn tm_pad_n(v int, width int) string {
+    $neg := false
+    $av := v
+    if av < 0 {
+        neg = true
+        av = -av
+    }
+    $s := str(av)
+    while s.len < width { s = "0" + s }
+    if neg { << "-" + s }
+    << s
+}
+
+fn tm_format_year(y int) string {
+    if y >= 0 && y <= 9999 { << tm_pad_n(y, 4) }
+    if y > 9999 { << "+" + tm_pad_n(y, 6) }
+    << "-" + tm_pad_n(-y, 6)
+}
+
+fn tm_format_frac(ms int, us int, ns int) string {
+    if ms == 0 && us == 0 && ns == 0 { << "" }
+    total_ns := ms * 1000000 + us * 1000 + ns
+    $s := tm_pad_n(total_ns, 9)
+    while s.len > 0 && (s[s.len - 1] & 255) == 48 {
+        s = s[0 : s.len - 1]
+    }
+    << "." + s
+}
+
+fn tm_parse_i64_digits(s &string, start int, end int, out_ok $&bool) i64 {
+    if start >= end {
+        *out_ok = false
+        << i64(0)
+    }
+    $acc := i64(0)
+    for i in start:end {
+        ch := (*s)[i] & 255
+        if ch < 48 || ch > 57 {
+            *out_ok = false
+            << i64(0)
+        }
+        acc = acc * i64(10) + i64(ch - 48)
+    }
+    *out_ok = true
+    << acc
+}
+
+fn tm_parse_frac9(s &string, pos $&int) int {
+    if *pos >= s.len || ((*s)[*pos] & 255) != 46 { << 0 }
+    *pos += 1
+    $val := 0
+    $scale := 100000000
+    $cnt := 0
+    while *pos < s.len {
+        ch := (*s)[*pos] & 255
+        if ch < 48 || ch > 57 { <- }
+        if cnt < 9 {
+            val += (ch - 48) * scale
+            scale = scale / 10
+        }
+        cnt += 1
+        *pos += 1
+    }
+    << val
+}
+
+fn tm_parse_offset_str(s &string, out_ns $&i64) bool {
+    if *s == "Z" || *s == "z" || *s == "UTC" || *s == "GMT" || *s == "Etc/UTC" {
+        *out_ns = i64(0)
+        << true
+    }
+    if s.len < 3 { << false }
+    c0 := (*s)[0] & 255
+    if c0 != 43 && c0 != 45 { << false }
+    $sign := i64(1)
+    if c0 == 45 { sign = i64(-1) }
+    $ok := false
+    if s.len == 3 {
+        hh := tm_parse_i64_digits(s, 1, 3, $&ok)
+        if !ok || hh > 23 { << false }
+        *out_ns = sign * hh * i64(3600000000000)
+        << true
+    }
+    $mm_start := 3
+    if ((*s)[3] & 255) == 58 { mm_start = 4 }
+    if s.len < mm_start + 2 { << false }
+    hh := tm_parse_i64_digits(s, 1, 3, $&ok)
+    if !ok || hh > 23 { << false }
+    mm := tm_parse_i64_digits(s, mm_start, mm_start + 2, $&ok)
+    if !ok || mm > 59 { << false }
+    $ss := i64(0)
+    if s.len >= mm_start + 5 && ((*s)[mm_start + 2] & 255) == 58 {
+        ss = tm_parse_i64_digits(s, mm_start + 3, mm_start + 5, $&ok)
+        if !ok || ss > 59 { << false }
+    }
+    *out_ns = sign * (hh * i64(3600) + mm * i64(60) + ss) * i64(1000000000)
+    << true
+}
+
+fn tm_format_offset_ns(off_ns i64) string {
+    $sign := "+"
+    $abs_s := off_ns / i64(1000000000)
+    if abs_s < 0 {
+        sign = "-"
+        abs_s = -abs_s
+    }
+    hh := int(abs_s / i64(3600))
+    rem := abs_s % i64(3600)
+    mm := int(rem / i64(60))
+    ss := int(rem % i64(60))
+    $res := sign + tm_pad_n(hh, 2) + ":" + tm_pad_n(mm, 2)
+    if ss != 0 { res = res + ":" + tm_pad_n(ss, 2) }
+    << res
+}
+
+fn tm_tz_offset_ns(tz &string, out_id $&string, out_ns $&i64) bool {
+    if *tz == "UTC" || *tz == "Z" || *tz == "z" || *tz == "GMT" || *tz == "Etc/UTC" || *tz == "Etc/GMT" {
+        *out_id = hcore.aq_sel_s(*tz == "Z" || *tz == "z", "UTC", *tz + "")
+        *out_ns = i64(0)
+        << true
+    }
+    $parsed_off := i64(0)
+    if tm_parse_offset_str(tz, $&parsed_off) {
+        *out_id = tm_format_offset_ns(parsed_off)
+        *out_ns = parsed_off
+        << true
+    }
+    // Common IANA zones (standard fixed or standard non-DST / primary offsets)
+    $mins := 99999
+    if *tz == "Asia/Tokyo" || *tz == "Asia/Seoul" { mins = 540 }
+    else if *tz == "Asia/Shanghai" || *tz == "Asia/Hong_Kong" || *tz == "Asia/Singapore" || *tz == "Asia/Taipei" { mins = 480 }
+    else if *tz == "Asia/Kolkata" || *tz == "Asia/Calcutta" { mins = 330 }
+    else if *tz == "Asia/Dubai" { mins = 240 }
+    else if *tz == "Europe/London" { mins = 0 }
+    else if *tz == "Europe/Paris" || *tz == "Europe/Berlin" || *tz == "Europe/Rome" || *tz == "Europe/Madrid" { mins = 60 }
+    else if *tz == "Europe/Athens" || *tz == "Europe/Helsinki" { mins = 120 }
+    else if *tz == "America/New_York" || *tz == "America/Toronto" { mins = -300 }
+    else if *tz == "America/Chicago" { mins = -360 }
+    else if *tz == "America/Denver" { mins = -420 }
+    else if *tz == "America/Los_Angeles" || *tz == "America/Vancouver" { mins = -480 }
+    else if *tz == "America/Sao_Paulo" { mins = -180 }
+    else if *tz == "Australia/Sydney" { mins = 600 }
+    else if *tz == "Pacific/Auckland" { mins = 720 }
+    if mins != 99999 {
+        *out_id = *tz + ""
+        *out_ns = i64(mins) * i64(60000000000)
+        << true
+    }
+    << false
+}
+
+fn tm_parse_iso_parts(raw &string, out_y $&int, out_m $&int, out_d $&int,
+                      out_h $&int, out_min $&int, out_s $&int, out_ms $&int, out_us $&int, out_ns $&int,
+                      has_time $&bool, has_offset $&bool, out_off_ns $&i64, out_tz $&string) bool {
+    *out_y = 0
+    *out_m = 1
+    *out_d = 1
+    *out_h = 0
+    *out_min = 0
+    *out_s = 0
+    *out_ms = 0
+    *out_us = 0
+    *out_ns = 0
+    *has_time = false
+    *has_offset = false
+    *out_off_ns = i64(0)
+    *out_tz = ""
+    if raw.len == 0 { << false }
+    $pos := 0
+    // Strip trailing [tz] annotations
+    $main_end := raw.len
+    br_i := hcore.br_index_of(raw, "[", 0)
+    if br_i >= 0 {
+        main_end = br_i
+        $cur_b := br_i
+        while cur_b < raw.len && ((*raw)[cur_b] & 255) == 91 {
+            rb := hcore.br_index_of(raw, "]", cur_b + 1)
+            if rb < 0 { << false }
+            inner := (*raw)[cur_b + 1 : rb]
+            if out_tz.len == 0 && !hcore.aq_starts_with(&inner, "u-ca=") {
+                *out_tz = inner
+            }
+            cur_b = rb + 1
+        }
+        if cur_b != raw.len { << false }
+    }
+    main := (*raw)[0:main_end]
+    // Detect time-only vs date+time
+    t_idx := hcore.br_index_of(&main, "T", 0)
+    tl_idx := hcore.br_index_of(&main, "t", 0)
+    sp_idx := hcore.br_index_of(&main, " ", 0)
+    $sep := t_idx
+    if sep < 0 { sep = tl_idx }
+    if sep < 0 { sep = sp_idx }
+
+    $time_part := ""
+    if sep >= 0 {
+        date_part := main[0:sep]
+        time_part = main[sep + 1 : main.len]
+        if date_part.len > 0 {
+            if !tm_parse_date_only(&date_part, out_y, out_m, out_d) { << false }
+        }
+    } else if main.len >= 4 && (main[2] & 255) == 58 {
+        time_part = main
+    } else {
+        if !tm_parse_date_only(&main, out_y, out_m, out_d) { << false }
+        << true
+    }
+
+    if time_part.len == 0 { << false }
+    *has_time = true
+    // Split offset from time_part (Z or + or -)
+    $t_end := time_part.len
+    z_i := hcore.br_index_of(&time_part, "Z", 0)
+    zl_i := hcore.br_index_of(&time_part, "z", 0)
+    if z_i >= 0 { t_end = z_i }
+    else if zl_i >= 0 { t_end = zl_i }
+    else {
+        for ti in 0:time_part.len {
+            ch := time_part[ti] & 255
+            if ch == 43 || ch == 45 {
+                t_end = ti
+                <-
+            }
+        }
+    }
+    if t_end < time_part.len {
+        off_s := time_part[t_end : time_part.len]
+        if !tm_parse_offset_str(&off_s, out_off_ns) { << false }
+        *has_offset = true
+    }
+    tp := time_part[0:t_end]
+    $tp_pos := 0
+    $ok := false
+    if tp.len < 5 { << false }
+    hh := tm_parse_i64_digits(&tp, 0, 2, $&ok)
+    if !ok || hh > 23 || (tp[2] & 255) != 58 { << false }
+    mm := tm_parse_i64_digits(&tp, 3, 5, $&ok)
+    if !ok || mm > 59 { << false }
+    $ss := i64(0)
+    $frac := 0
+    tp_pos = 5
+    if tp_pos < tp.len {
+        if (tp[tp_pos] & 255) != 58 { << false }
+        tp_pos += 1
+        if tp_pos + 2 > tp.len { << false }
+        ss = tm_parse_i64_digits(&tp, tp_pos, tp_pos + 2, $&ok)
+        if !ok || ss > 60 { << false }
+        if ss == 60 { ss = 59 }
+        tp_pos += 2
+        if tp_pos < tp.len {
+            if (tp[tp_pos] & 255) != 46 { << false }
+            frac = tm_parse_frac9(&tp, $&tp_pos)
+            if tp_pos != tp.len { << false }
+        }
+    }
+    *out_h = int(hh)
+    *out_min = int(mm)
+    *out_s = int(ss)
+    *out_ms = frac / 1000000
+    *out_us = (frac / 1000) % 1000
+    *out_ns = frac % 1000
+    << true
+}
+
+fn tm_parse_date_only(s &string, out_y $&int, out_m $&int, out_d $&int) bool {
+    if s.len < 6 { << false }
+    $pos := 0
+    $ys := 1
+    if ((*s)[0] & 255) == 45 {
+        ys = -1
+        pos = 1
+    } else if ((*s)[0] & 255) == 43 {
+        pos = 1
+    }
+    dash1 := hcore.br_index_of(s, "-", pos)
+    if dash1 <= pos { << false }
+    $ok := false
+    yv := tm_parse_i64_digits(s, pos, dash1, $&ok)
+    if !ok { << false }
+    dash2 := hcore.br_index_of(s, "-", dash1 + 1)
+    if dash2 < 0 {
+        // YYYY-MM (PlainYearMonth support)
+        mv := tm_parse_i64_digits(s, dash1 + 1, s.len, $&ok)
+        if !ok || mv < 1 || mv > 12 { << false }
+        *out_y = int(yv) * ys
+        *out_m = int(mv)
+        *out_d = 1
+        << true
+    }
+    mv := tm_parse_i64_digits(s, dash1 + 1, dash2, $&ok)
+    dv := tm_parse_i64_digits(s, dash2 + 1, s.len, $&ok)
+    if !ok || mv < 1 || mv > 12 { << false }
+    y_val := int(yv) * ys
+    max_d := tm_days_in_month(y_val, int(mv))
+    if dv < 1 || int(dv) > max_d { << false }
+    *out_y = y_val
+    *out_m = int(mv)
+    *out_d = int(dv)
+    << true
+}
+
+fn tm_i64_to_bi_str(v i64) string {
+    << str(v)
+}
+
+fn tm_ns_str_to_i64(s &string, out_ok $&bool) i64 {
+    if s.len == 0 {
+        *out_ok = false
+        << i64(0)
+    }
+    $pos := 0
+    $neg := false
+    if ((*s)[0] & 255) == 45 {
+        neg = true
+        pos = 1
+    }
+    v := tm_parse_i64_digits(s, pos, s.len, out_ok)
+    if !*out_ok { << i64(0) }
+    if neg { << -v }
+    << v
+}
+
+fn tm_epoch_ns_from_datetime(y int, m int, d int, h int, min int, sec int, ms int, us int, ns int) string {
+    days := tm_days_from_civil(y, m, d)
+    day_ns := "86400000000000"
+    days_s := str(days)
+    base := js_bi_mul(&days_s, &day_ns)
+    tod_ns := ((i64(h) * i64(3600) + i64(min) * i64(60) + i64(sec)) * i64(1000000000)) +
+              i64(ms) * i64(1000000) + i64(us) * i64(1000) + i64(ns)
+    tod_s := str(tod_ns)
+    << js_bi_add(&base, &tod_s)
+}
+
+fn tm_datetime_from_epoch_ns(ns_str &string) []int {
+    day_ns := "86400000000000"
+    $rem := ""
+    $q := js_bi_divmod(ns_str, &day_ns, $&rem)
+    $ok := false
+    $days := tm_ns_str_to_i64(&q, $&ok)
+    $tod := tm_ns_str_to_i64(&rem, $&ok)
+    if tod < 0 {
+        tod += i64(86400000000000)
+        days -= 1
+    }
+    ymd := tm_civil_from_days(days)
+    tot_s := int(tod / i64(1000000000))
+    frac := int(tod % i64(1000000000))
+    h := tot_s / 3600
+    min := (tot_s % 3600) / 60
+    sec := tot_s % 60
+    ms := frac / 1000000
+    us := (frac / 1000) % 1000
+    ns := frac % 1000
+    << [ymd[0], ymd[1], ymd[2], h, min, sec, ms, us, ns]
+}
+
+// Duration extraction struct & parser
+struct TmDur {
+    pub y f64
+    pub mo f64
+    pub w f64
+    pub d f64
+    pub h f64
+    pub min f64
+    pub s f64
+    pub ms f64
+    pub us f64
+    pub ns f64
+}
+
+fn tm_dur_zero() TmDur {
+    << TmDur{y: 0.0, mo: 0.0, w: 0.0, d: 0.0, h: 0.0, min: 0.0, s: 0.0, ms: 0.0, us: 0.0, ns: 0.0}
+}
+
+fn tm_dur_negated(du TmDur) TmDur {
+    << TmDur{y: -du.y, mo: -du.mo, w: -du.w, d: -du.d, h: -du.h, min: -du.min, s: -du.s, ms: -du.ms, us: -du.us, ns: -du.ns}
+}
+
+fn tm_dur_sign(du &TmDur) int {
+    arr := [du.y, du.mo, du.w, du.d, du.h, du.min, du.s, du.ms, du.us, du.ns]
+    for i in 0:arr.len {
+        if arr[i] > 0.0 { << 1 }
+        if arr[i] < 0.0 { << -1 }
+    }
+    << 0
+}
+
+fn tm_dur_time_ns_i64(du &TmDur) i64 {
+    sec_i := i64(du.d) * i64(86400) + i64(du.h) * i64(3600) + i64(du.min) * i64(60) + i64(du.s)
+    << sec_i * i64(1000000000) + i64(du.ms) * i64(1000000) + i64(du.us) * i64(1000) + i64(du.ns)
+}
+
+fn tm_parse_duration_str(raw &string, out_d $&TmDur) bool {
+    out_d.y = 0.0
+    out_d.mo = 0.0
+    out_d.w = 0.0
+    out_d.d = 0.0
+    out_d.h = 0.0
+    out_d.min = 0.0
+    out_d.s = 0.0
+    out_d.ms = 0.0
+    out_d.us = 0.0
+    out_d.ns = 0.0
+    if raw.len < 2 { << false }
+    $pos := 0
+    $sign := 1.0
+    if ((*raw)[0] & 255) == 45 { sign = -1.0
+        pos = 1 }
+    else if ((*raw)[0] & 255) == 43 { pos = 1 }
+    if pos >= raw.len || (((*raw)[pos] & 255) != 80 && ((*raw)[pos] & 255) != 112) { << false }
+    pos += 1
+    $in_time := false
+    $has_unit := false
+    while pos < raw.len {
+        ch := (*raw)[pos] & 255
+        if ch == 84 || ch == 116 {
+            in_time = true
+            pos += 1
+            ->
+        }
+        num_start := pos
+        while pos < raw.len && ((*raw)[pos] & 255) >= 48 && ((*raw)[pos] & 255) <= 57 { pos += 1 }
+        if pos == num_start { << false }
+        $ok := false
+        val := f64(tm_parse_i64_digits(raw, num_start, pos, $&ok))
+        $frac := 0
+        if pos < raw.len && (((*raw)[pos] & 255) == 46 || ((*raw)[pos] & 255) == 44) {
+            frac = tm_parse_frac9(raw, $&pos)
+        }
+        if pos >= raw.len { << false }
+        unit := (*raw)[pos] & 255
+        pos += 1
+        has_unit = true
+        if !in_time {
+            if unit == 89 || unit == 121 { out_d.y = sign * val }
+            else if unit == 77 || unit == 109 { out_d.mo = sign * val }
+            else if unit == 87 || unit == 119 { out_d.w = sign * val }
+            else if unit == 68 || unit == 100 { out_d.d = sign * val }
+            else { << false }
+        } else {
+            if unit == 72 || unit == 104 { out_d.h = sign * val }
+            else if unit == 77 || unit == 109 { out_d.min = sign * val }
+            else if unit == 83 || unit == 115 {
+                out_d.s = sign * val
+                if frac > 0 {
+                    out_d.ms = sign * f64(frac / 1000000)
+                    out_d.us = sign * f64((frac / 1000) % 1000)
+                    out_d.ns = sign * f64(frac % 1000)
+                }
+            } else { << false }
+        }
+    }
+    << has_unit
+}
+
+fn tm_dur_from_val(vm $&JsVm, v &JsVal, out_d $&TmDur) bool {
+    if v.kind == JS_STR {
+        << tm_parse_duration_str(&v.s, out_d)
+    }
+    if v.kind == JS_OBJ && v.id >= 0 && v.id < vm.objs.len {
+        out_d.y = js_to_num(&js_obj_get(vm, v.id, &"years"))
+        out_d.mo = js_to_num(&js_obj_get(vm, v.id, &"months"))
+        out_d.w = js_to_num(&js_obj_get(vm, v.id, &"weeks"))
+        out_d.d = js_to_num(&js_obj_get(vm, v.id, &"days"))
+        out_d.h = js_to_num(&js_obj_get(vm, v.id, &"hours"))
+        out_d.min = js_to_num(&js_obj_get(vm, v.id, &"minutes"))
+        out_d.s = js_to_num(&js_obj_get(vm, v.id, &"seconds"))
+        out_d.ms = js_to_num(&js_obj_get(vm, v.id, &"milliseconds"))
+        out_d.us = js_to_num(&js_obj_get(vm, v.id, &"microseconds"))
+        out_d.ns = js_to_num(&js_obj_get(vm, v.id, &"nanoseconds"))
+        if math.is_nan(out_d.y) { out_d.y = 0.0 }
+        if math.is_nan(out_d.mo) { out_d.mo = 0.0 }
+        if math.is_nan(out_d.w) { out_d.w = 0.0 }
+        if math.is_nan(out_d.d) { out_d.d = 0.0 }
+        if math.is_nan(out_d.h) { out_d.h = 0.0 }
+        if math.is_nan(out_d.min) { out_d.min = 0.0 }
+        if math.is_nan(out_d.s) { out_d.s = 0.0 }
+        if math.is_nan(out_d.ms) { out_d.ms = 0.0 }
+        if math.is_nan(out_d.us) { out_d.us = 0.0 }
+        if math.is_nan(out_d.ns) { out_d.ns = 0.0 }
+        << true
+    }
+    << false
+}
+
+fn tm_make_duration(vm $&JsVm, d TmDur) JsVal {
+    o := js_new_obj(vm, -1)
+    js_obj_set(vm, o, "__ctor", jv_str("Temporal.Duration"))
+    js_obj_set(vm, o, "years", jv_num(d.y))
+    js_obj_set(vm, o, "months", jv_num(d.mo))
+    js_obj_set(vm, o, "weeks", jv_num(d.w))
+    js_obj_set(vm, o, "days", jv_num(d.d))
+    js_obj_set(vm, o, "hours", jv_num(d.h))
+    js_obj_set(vm, o, "minutes", jv_num(d.min))
+    js_obj_set(vm, o, "seconds", jv_num(d.s))
+    js_obj_set(vm, o, "milliseconds", jv_num(d.ms))
+    js_obj_set(vm, o, "microseconds", jv_num(d.us))
+    js_obj_set(vm, o, "nanoseconds", jv_num(d.ns))
+    sg := tm_dur_sign(&d)
+    js_obj_set(vm, o, "sign", jv_num(f64(sg)))
+    js_obj_set(vm, o, "blank", jv_bool(sg == 0))
+    js_obj_set(vm, o, "negated", jv_native("tmi.dur.negated", o))
+    js_obj_set(vm, o, "abs", jv_native("tmi.dur.abs", o))
+    js_obj_set(vm, o, "add", jv_native("tmi.dur.add", o))
+    js_obj_set(vm, o, "subtract", jv_native("tmi.dur.subtract", o))
+    js_obj_set(vm, o, "with", jv_native("tmi.dur.with", o))
+    js_obj_set(vm, o, "total", jv_native("tmi.dur.total", o))
+    js_obj_set(vm, o, "round", jv_native("tmi.dur.round", o))
+    js_obj_set(vm, o, "toString", jv_native("tmi.dur.toString", o))
+    js_obj_set(vm, o, "toJSON", jv_native("tmi.dur.toString", o))
+    << jv_obj(o)
+}
+
+fn tm_make_instant(vm $&JsVm, ns_str &string) JsVal {
+    o := js_new_obj(vm, -1)
+    js_obj_set(vm, o, "__ctor", jv_str("Temporal.Instant"))
+    ns_norm := js_bi_norm(ns_str + "")
+    js_obj_set(vm, o, "__ns", jv_str(ns_norm + ""))
+    js_obj_set(vm, o, "epochNanoseconds", jv_bigint(ns_norm + ""))
+    $rem_ms := ""
+    ms_s := js_bi_divmod(&ns_norm, &"1000000", $&rem_ms)
+    $rem_s := ""
+    sec_s := js_bi_divmod(&ns_norm, &"1000000000", $&rem_s)
+    $ok := false
+    $ms_n := js_bi_to_f64(&ms_s)
+    $sec_n := js_bi_to_f64(&sec_s)
+    if rem_ms.len > 0 && rem_ms != "0" && js_bi_is_neg(&ns_norm) { ms_n -= 1.0 }
+    if rem_s.len > 0 && rem_s != "0" && js_bi_is_neg(&ns_norm) { sec_n -= 1.0 }
+    _ := ok
+    js_obj_set(vm, o, "epochMilliseconds", jv_num(ms_n))
+    js_obj_set(vm, o, "epochSeconds", jv_num(sec_n))
+    js_obj_set(vm, o, "add", jv_native("tmi.inst.add", o))
+    js_obj_set(vm, o, "subtract", jv_native("tmi.inst.subtract", o))
+    js_obj_set(vm, o, "until", jv_native("tmi.inst.until", o))
+    js_obj_set(vm, o, "since", jv_native("tmi.inst.since", o))
+    js_obj_set(vm, o, "round", jv_native("tmi.inst.round", o))
+    js_obj_set(vm, o, "equals", jv_native("tmi.inst.equals", o))
+    js_obj_set(vm, o, "toZonedDateTimeISO", jv_native("tmi.inst.toZDT", o))
+    js_obj_set(vm, o, "toString", jv_native("tmi.inst.toString", o))
+    js_obj_set(vm, o, "toJSON", jv_native("tmi.inst.toString", o))
+    << jv_obj(o)
+}
+
+fn js_temporal_make_instant_from_ms(vm $&JsVm, ms f64) JsVal {
+    ms_s := tm_i64_to_bi_str(i64(math.floor(ms)))
+    ns_s := js_bi_mul(&ms_s, &"1000000")
+    << tm_make_instant(vm, &ns_s)
+}
+
+fn tm_set_date_props(vm $&JsVm, o int, y int, m int, d int) {
+    js_obj_set(vm, o, "year", jv_num(f64(y)))
+    js_obj_set(vm, o, "month", jv_num(f64(m)))
+    js_obj_set(vm, o, "day", jv_num(f64(d)))
+    js_obj_set(vm, o, "dayOfWeek", jv_num(f64(tm_day_of_week(y, m, d))))
+    js_obj_set(vm, o, "dayOfYear", jv_num(f64(tm_day_of_year(y, m, d))))
+    js_obj_set(vm, o, "weekOfYear", jv_num(f64(tm_week_of_year(y, m, d))))
+    js_obj_set(vm, o, "daysInMonth", jv_num(f64(tm_days_in_month(y, m))))
+    js_obj_set(vm, o, "daysInYear", jv_num(f64(tm_days_in_year(y))))
+    js_obj_set(vm, o, "inLeapYear", jv_bool(tm_is_leap(y)))
+    js_obj_set(vm, o, "monthsInYear", jv_num(12.0))
+    js_obj_set(vm, o, "daysInWeek", jv_num(7.0))
+    js_obj_set(vm, o, "calendarId", jv_str("iso8601"))
+}
+
+fn tm_set_time_props(vm $&JsVm, o int, h int, min int, s int, ms int, us int, ns int) {
+    js_obj_set(vm, o, "hour", jv_num(f64(h)))
+    js_obj_set(vm, o, "minute", jv_num(f64(min)))
+    js_obj_set(vm, o, "second", jv_num(f64(s)))
+    js_obj_set(vm, o, "millisecond", jv_num(f64(ms)))
+    js_obj_set(vm, o, "microsecond", jv_num(f64(us)))
+    js_obj_set(vm, o, "nanosecond", jv_num(f64(ns)))
+}
+
+fn tm_make_plain_date(vm $&JsVm, y int, m int, d int) JsVal {
+    o := js_new_obj(vm, -1)
+    js_obj_set(vm, o, "__ctor", jv_str("Temporal.PlainDate"))
+    tm_set_date_props(vm, o, y, m, d)
+    js_obj_set(vm, o, "add", jv_native("tmi.pd.add", o))
+    js_obj_set(vm, o, "subtract", jv_native("tmi.pd.subtract", o))
+    js_obj_set(vm, o, "with", jv_native("tmi.pd.with", o))
+    js_obj_set(vm, o, "until", jv_native("tmi.pd.until", o))
+    js_obj_set(vm, o, "since", jv_native("tmi.pd.since", o))
+    js_obj_set(vm, o, "equals", jv_native("tmi.pd.equals", o))
+    js_obj_set(vm, o, "toPlainDateTime", jv_native("tmi.pd.toPDT", o))
+    js_obj_set(vm, o, "toPlainYearMonth", jv_native("tmi.pd.toPYM", o))
+    js_obj_set(vm, o, "toPlainMonthDay", jv_native("tmi.pd.toPMD", o))
+    js_obj_set(vm, o, "toZonedDateTime", jv_native("tmi.pd.toZDT", o))
+    js_obj_set(vm, o, "toString", jv_native("tmi.pd.toString", o))
+    js_obj_set(vm, o, "toJSON", jv_native("tmi.pd.toString", o))
+    << jv_obj(o)
+}
+
+fn tm_make_plain_time(vm $&JsVm, h int, min int, s int, ms int, us int, ns int) JsVal {
+    o := js_new_obj(vm, -1)
+    js_obj_set(vm, o, "__ctor", jv_str("Temporal.PlainTime"))
+    tm_set_time_props(vm, o, h, min, s, ms, us, ns)
+    js_obj_set(vm, o, "add", jv_native("tmi.pt.add", o))
+    js_obj_set(vm, o, "subtract", jv_native("tmi.pt.subtract", o))
+    js_obj_set(vm, o, "with", jv_native("tmi.pt.with", o))
+    js_obj_set(vm, o, "until", jv_native("tmi.pt.until", o))
+    js_obj_set(vm, o, "since", jv_native("tmi.pt.since", o))
+    js_obj_set(vm, o, "equals", jv_native("tmi.pt.equals", o))
+    js_obj_set(vm, o, "toString", jv_native("tmi.pt.toString", o))
+    js_obj_set(vm, o, "toJSON", jv_native("tmi.pt.toString", o))
+    << jv_obj(o)
+}
+
+fn tm_make_plain_datetime(vm $&JsVm, y int, m int, d int, h int, min int, s int, ms int, us int, ns int) JsVal {
+    o := js_new_obj(vm, -1)
+    js_obj_set(vm, o, "__ctor", jv_str("Temporal.PlainDateTime"))
+    tm_set_date_props(vm, o, y, m, d)
+    tm_set_time_props(vm, o, h, min, s, ms, us, ns)
+    js_obj_set(vm, o, "add", jv_native("tmi.pdt.add", o))
+    js_obj_set(vm, o, "subtract", jv_native("tmi.pdt.subtract", o))
+    js_obj_set(vm, o, "with", jv_native("tmi.pdt.with", o))
+    js_obj_set(vm, o, "withPlainTime", jv_native("tmi.pdt.withTime", o))
+    js_obj_set(vm, o, "until", jv_native("tmi.pdt.until", o))
+    js_obj_set(vm, o, "since", jv_native("tmi.pdt.since", o))
+    js_obj_set(vm, o, "equals", jv_native("tmi.pdt.equals", o))
+    js_obj_set(vm, o, "toPlainDate", jv_native("tmi.pdt.toPD", o))
+    js_obj_set(vm, o, "toPlainTime", jv_native("tmi.pdt.toPT", o))
+    js_obj_set(vm, o, "toZonedDateTime", jv_native("tmi.pdt.toZDT", o))
+    js_obj_set(vm, o, "toString", jv_native("tmi.pdt.toString", o))
+    js_obj_set(vm, o, "toJSON", jv_native("tmi.pdt.toString", o))
+    << jv_obj(o)
+}
+
+fn tm_make_zdt(vm $&JsVm, epoch_ns &string, tz_id &string, off_ns i64) JsVal {
+    o := js_new_obj(vm, -1)
+    js_obj_set(vm, o, "__ctor", jv_str("Temporal.ZonedDateTime"))
+    ns_norm := js_bi_norm(epoch_ns + "")
+    off_s := tm_i64_to_bi_str(off_ns)
+    local_ns := js_bi_add(&ns_norm, &off_s)
+    parts := tm_datetime_from_epoch_ns(&local_ns)
+    js_obj_set(vm, o, "__ns", jv_str(ns_norm + ""))
+    js_obj_set(vm, o, "__off_ns", jv_num(f64(off_ns)))
+    js_obj_set(vm, o, "timeZoneId", jv_str(tz_id + ""))
+    js_obj_set(vm, o, "offset", jv_str(tm_format_offset_ns(off_ns)))
+    js_obj_set(vm, o, "offsetNanoseconds", jv_num(f64(off_ns)))
+    js_obj_set(vm, o, "epochNanoseconds", jv_bigint(ns_norm + ""))
+    $rem_ms := ""
+    ms_s := js_bi_divmod(&ns_norm, &"1000000", $&rem_ms)
+    $rem_s := ""
+    sec_s := js_bi_divmod(&ns_norm, &"1000000000", $&rem_s)
+    $ms_n := js_bi_to_f64(&ms_s)
+    $sec_n := js_bi_to_f64(&sec_s)
+    if rem_ms.len > 0 && rem_ms != "0" && js_bi_is_neg(&ns_norm) { ms_n -= 1.0 }
+    if rem_s.len > 0 && rem_s != "0" && js_bi_is_neg(&ns_norm) { sec_n -= 1.0 }
+    js_obj_set(vm, o, "epochMilliseconds", jv_num(ms_n))
+    js_obj_set(vm, o, "epochSeconds", jv_num(sec_n))
+    tm_set_date_props(vm, o, parts[0], parts[1], parts[2])
+    tm_set_time_props(vm, o, parts[3], parts[4], parts[5], parts[6], parts[7], parts[8])
+    js_obj_set(vm, o, "add", jv_native("tmi.zdt.add", o))
+    js_obj_set(vm, o, "subtract", jv_native("tmi.zdt.subtract", o))
+    js_obj_set(vm, o, "with", jv_native("tmi.zdt.with", o))
+    js_obj_set(vm, o, "withTimeZone", jv_native("tmi.zdt.withTZ", o))
+    js_obj_set(vm, o, "toInstant", jv_native("tmi.zdt.toInst", o))
+    js_obj_set(vm, o, "toPlainDate", jv_native("tmi.pdt.toPD", o))
+    js_obj_set(vm, o, "toPlainTime", jv_native("tmi.pdt.toPT", o))
+    js_obj_set(vm, o, "toPlainDateTime", jv_native("tmi.zdt.toPDT", o))
+    js_obj_set(vm, o, "until", jv_native("tmi.zdt.until", o))
+    js_obj_set(vm, o, "since", jv_native("tmi.zdt.since", o))
+    js_obj_set(vm, o, "equals", jv_native("tmi.zdt.equals", o))
+    js_obj_set(vm, o, "toString", jv_native("tmi.zdt.toString", o))
+    js_obj_set(vm, o, "toJSON", jv_native("tmi.zdt.toString", o))
+    << jv_obj(o)
+}
+
+fn tm_make_pym(vm $&JsVm, y int, m int) JsVal {
+    o := js_new_obj(vm, -1)
+    js_obj_set(vm, o, "__ctor", jv_str("Temporal.PlainYearMonth"))
+    js_obj_set(vm, o, "year", jv_num(f64(y)))
+    js_obj_set(vm, o, "month", jv_num(f64(m)))
+    js_obj_set(vm, o, "daysInMonth", jv_num(f64(tm_days_in_month(y, m))))
+    js_obj_set(vm, o, "daysInYear", jv_num(f64(tm_days_in_year(y))))
+    js_obj_set(vm, o, "inLeapYear", jv_bool(tm_is_leap(y)))
+    js_obj_set(vm, o, "calendarId", jv_str("iso8601"))
+    js_obj_set(vm, o, "add", jv_native("tmi.pym.add", o))
+    js_obj_set(vm, o, "subtract", jv_native("tmi.pym.subtract", o))
+    js_obj_set(vm, o, "with", jv_native("tmi.pym.with", o))
+    js_obj_set(vm, o, "equals", jv_native("tmi.pym.equals", o))
+    js_obj_set(vm, o, "toPlainDate", jv_native("tmi.pym.toPD", o))
+    js_obj_set(vm, o, "toString", jv_native("tmi.pym.toString", o))
+    js_obj_set(vm, o, "toJSON", jv_native("tmi.pym.toString", o))
+    << jv_obj(o)
+}
+
+fn tm_make_pmd(vm $&JsVm, m int, d int) JsVal {
+    o := js_new_obj(vm, -1)
+    js_obj_set(vm, o, "__ctor", jv_str("Temporal.PlainMonthDay"))
+    js_obj_set(vm, o, "monthCode", jv_str("M" + tm_pad_n(m, 2)))
+    js_obj_set(vm, o, "month", jv_num(f64(m)))
+    js_obj_set(vm, o, "day", jv_num(f64(d)))
+    js_obj_set(vm, o, "calendarId", jv_str("iso8601"))
+    js_obj_set(vm, o, "with", jv_native("tmi.pmd.with", o))
+    js_obj_set(vm, o, "equals", jv_native("tmi.pmd.equals", o))
+    js_obj_set(vm, o, "toPlainDate", jv_native("tmi.pmd.toPD", o))
+    js_obj_set(vm, o, "toString", jv_native("tmi.pmd.toString", o))
+    js_obj_set(vm, o, "toJSON", jv_native("tmi.pmd.toString", o))
+    << jv_obj(o)
+}
+
+fn tm_add_ym_constrain(y int, m int, d int, dy int, dm int) []int {
+    tot := (i64(y) * i64(12) + i64(m - 1)) + i64(dy) * i64(12) + i64(dm)
+    ny := int(tm_div_floor(tot, i64(12)))
+    nm := int(tm_mod_floor(tot, i64(12))) + 1
+    max_d := tm_days_in_month(ny, nm)
+    nd := hcore.aq_min_i(d, max_d)
+    << [ny, nm, nd]
+}
+
+fn tm_apply_dur_to_date(y int, m int, d int, du &TmDur) []int {
+    ym := tm_add_ym_constrain(y, m, d, int(du.y), int(du.mo))
+    delta_days := i64(du.w) * i64(7) + i64(du.d)
+    days := tm_days_from_civil(ym[0], ym[1], ym[2]) + delta_days
+    << tm_civil_from_days(days)
+}
+
+fn tm_apply_dur_to_dt(y int, m int, d int, h int, min int, sec int, ms int, us int, ns int, du &TmDur) []int {
+    ymd0 := tm_apply_dur_to_date(y, m, d, du)
+    tod_ns := ((i64(h) * i64(3600) + i64(min) * i64(60) + i64(sec)) * i64(1000000000)) +
+              i64(ms) * i64(1000000) + i64(us) * i64(1000) + i64(ns)
+    add_ns := (i64(du.h) * i64(3600) + i64(du.min) * i64(60) + i64(du.s)) * i64(1000000000) +
+              i64(du.ms) * i64(1000000) + i64(du.us) * i64(1000) + i64(du.ns)
+    sum_ns := tod_ns + add_ns
+    extra_days := tm_div_floor(sum_ns, i64(86400000000000))
+    rem := tm_mod_floor(sum_ns, i64(86400000000000))
+    ymd1 := tm_civil_from_days(tm_days_from_civil(ymd0[0], ymd0[1], ymd0[2]) + extra_days)
+    tot_s := int(rem / i64(1000000000))
+    frac := int(rem % i64(1000000000))
+    << [ymd1[0], ymd1[1], ymd1[2], tot_s / 3600, (tot_s % 3600) / 60, tot_s % 60, frac / 1000000, (frac / 1000) % 1000, frac % 1000]
+}
+
+fn tm_add_dur_to_epoch_ns(vm $&JsVm, ns_str &string, du &TmDur, out_err $&bool) string {
+    *out_err = false
+    if du.y != 0.0 || du.mo != 0.0 || du.w != 0.0 {
+        *out_err = true
+        _ := js_throw_error(vm, "RangeError", "Years, months, and weeks not supported for Instant arithmetic")
+        << "0"
+    }
+    add_ns := tm_dur_time_ns_i64(du)
+    add_s := tm_i64_to_bi_str(add_ns)
+    << js_bi_add(ns_str, &add_s)
+}
+
+fn tm_coerce_pd(vm $&JsVm, v &JsVal, out_y $&int, out_m $&int, out_d $&int) bool {
+    if v.kind == JS_STR {
+        $h := 0
+        $mi := 0
+        $se := 0
+        $ms := 0
+        $us := 0
+        $ns := 0
+        $ht := false
+        $ho := false
+        $off := i64(0)
+        $tz := ""
+        << tm_parse_iso_parts(&v.s, out_y, out_m, out_d, $&h, $&mi, $&se, $&ms, $&us, $&ns, $&ht, $&ho, $&off, $&tz)
+    }
+    if v.kind == JS_OBJ && v.id >= 0 && v.id < vm.objs.len {
+        yv := js_obj_get(vm, v.id, &"year")
+        mv := js_obj_get(vm, v.id, &"month")
+        dv := js_obj_get(vm, v.id, &"day")
+        if yv.kind != JS_NUM || mv.kind != JS_NUM || dv.kind != JS_NUM { << false }
+        yi := int(yv.n)
+        mi := int(mv.n)
+        di := int(dv.n)
+        if mi < 1 || mi > 12 || di < 1 || di > tm_days_in_month(yi, mi) { << false }
+        *out_y = yi
+        *out_m = mi
+        *out_d = di
+        << true
+    }
+    << false
+}
+
+fn tm_coerce_pt(vm $&JsVm, v &JsVal, out_h $&int, out_m $&int, out_s $&int, out_ms $&int, out_us $&int, out_ns $&int) bool {
+    if v.kind == JS_STR {
+        $y := 1970
+        $mo := 1
+        $d := 1
+        $ht := false
+        $ho := false
+        $off := i64(0)
+        $tz := ""
+        if !tm_parse_iso_parts(&v.s, $&y, $&mo, $&d, out_h, out_m, out_s, out_ms, out_us, out_ns, $&ht, $&ho, $&off, $&tz) { << false }
+        << ht
+    }
+    if v.kind == JS_OBJ && v.id >= 0 && v.id < vm.objs.len {
+        *out_h = hcore.aq_clamp_i(int(js_to_num(&js_obj_get(vm, v.id, &"hour"))), 0, 23)
+        if math.is_nan(js_to_num(&js_obj_get(vm, v.id, &"hour"))) { *out_h = 0 }
+        hv := js_obj_get(vm, v.id, &"hour")
+        mv := js_obj_get(vm, v.id, &"minute")
+        sv := js_obj_get(vm, v.id, &"second")
+        msv := js_obj_get(vm, v.id, &"millisecond")
+        usv := js_obj_get(vm, v.id, &"microsecond")
+        nsv := js_obj_get(vm, v.id, &"nanosecond")
+        *out_h = hcore.aq_sel_i(hv.kind == JS_NUM, int(hv.n), 0)
+        *out_m = hcore.aq_sel_i(mv.kind == JS_NUM, int(mv.n), 0)
+        *out_s = hcore.aq_sel_i(sv.kind == JS_NUM, int(sv.n), 0)
+        *out_ms = hcore.aq_sel_i(msv.kind == JS_NUM, int(msv.n), 0)
+        *out_us = hcore.aq_sel_i(usv.kind == JS_NUM, int(usv.n), 0)
+        *out_ns = hcore.aq_sel_i(nsv.kind == JS_NUM, int(nsv.n), 0)
+        if *out_h < 0 || *out_h > 23 || *out_m < 0 || *out_m > 59 || *out_s < 0 || *out_s > 59 ||
+           *out_ms < 0 || *out_ms > 999 || *out_us < 0 || *out_us > 999 || *out_ns < 0 || *out_ns > 999 {
+            << false
+        }
+        << true
+    }
+    << false
+}
+
+fn tm_coerce_instant_ns(vm $&JsVm, v &JsVal, out_ns $&string) bool {
+    if v.kind == JS_OBJ && v.id >= 0 && v.id < vm.objs.len {
+        nsv := js_obj_get(vm, v.id, &"__ns")
+        if nsv.kind == JS_STR {
+            *out_ns = nsv.s + ""
+            << true
+        }
+    }
+    if v.kind == JS_STR {
+        $y := 0
+        $m := 0
+        $d := 0
+        $h := 0
+        $mi := 0
+        $se := 0
+        $ms := 0
+        $us := 0
+        $ns := 0
+        $ht := false
+        $ho := false
+        $off := i64(0)
+        $tz := ""
+        if !tm_parse_iso_parts(&v.s, $&y, $&m, $&d, $&h, $&mi, $&se, $&ms, $&us, $&ns, $&ht, $&ho, $&off, $&tz) { << false }
+        if !ho { << false }
+        loc_ns := tm_epoch_ns_from_datetime(y, m, d, h, mi, se, ms, us, ns)
+        off_s := tm_i64_to_bi_str(off)
+        *out_ns = js_bi_sub(&loc_ns, &off_s)
+        << true
+    }
+    << false
+}
+
+fn tm_dur_from_ns_delta(delta_s &string) TmDur {
+    $rem := ""
+    q := js_bi_divmod(delta_s, &"1000000000", $&rem)
+    $ok := false
+    tot_sec := tm_ns_str_to_i64(&q, $&ok)
+    sub_ns := tm_ns_str_to_i64(&rem, $&ok)
+    $d := tm_dur_zero()
+    h := tot_sec / i64(3600)
+    rem_h := tot_sec % i64(3600)
+    mi := rem_h / i64(60)
+    se := rem_h % i64(60)
+    d.h = f64(h)
+    d.min = f64(mi)
+    d.s = f64(se)
+    d.ms = f64(sub_ns / i64(1000000))
+    d.us = f64((sub_ns / i64(1000)) % i64(1000))
+    d.ns = f64(sub_ns % i64(1000))
+    << d
+}
+
+fn js_temporal_init_obj(vm $&JsVm) JsVal {
+    to := js_new_obj(vm, -1)
+
+    now_o := js_new_obj(vm, -1)
+    js_obj_set(vm, now_o, "instant", jv_native("Temporal.Now.instant", 0))
+    js_obj_set(vm, now_o, "timeZoneId", jv_native("Temporal.Now.timeZoneId", 0))
+    js_obj_set(vm, now_o, "plainDateISO", jv_native("Temporal.Now.plainDateISO", 0))
+    js_obj_set(vm, now_o, "plainTimeISO", jv_native("Temporal.Now.plainTimeISO", 0))
+    js_obj_set(vm, now_o, "plainDateTimeISO", jv_native("Temporal.Now.plainDateTimeISO", 0))
+    js_obj_set(vm, now_o, "zonedDateTimeISO", jv_native("Temporal.Now.zonedDateTimeISO", 0))
+    js_obj_set(vm, to, "Now", jv_obj(now_o))
+
+    js_obj_set(vm, to, "Instant", jv_native("Temporal.Instant", 0))
+    js_obj_set(vm, to, "PlainDate", jv_native("Temporal.PlainDate", 0))
+    js_obj_set(vm, to, "PlainTime", jv_native("Temporal.PlainTime", 0))
+    js_obj_set(vm, to, "PlainDateTime", jv_native("Temporal.PlainDateTime", 0))
+    js_obj_set(vm, to, "ZonedDateTime", jv_native("Temporal.ZonedDateTime", 0))
+    js_obj_set(vm, to, "Duration", jv_native("Temporal.Duration", 0))
+    js_obj_set(vm, to, "PlainYearMonth", jv_native("Temporal.PlainYearMonth", 0))
+    js_obj_set(vm, to, "PlainMonthDay", jv_native("Temporal.PlainMonthDay", 0))
+
+    << jv_obj(to)
+}
+
+fn js_temporal_handle_static_prop(obj_s &string, key &string) JsVal {
+    if *obj_s == "Temporal.Instant" {
+        if *key == "from" || *key == "fromEpochMilliseconds" || *key == "fromEpochNanoseconds" || *key == "compare" {
+            << jv_native("Temporal.Instant." + *key, 0)
+        }
+    }
+    if *obj_s == "Temporal.PlainDate" || *obj_s == "Temporal.PlainTime" || *obj_s == "Temporal.PlainDateTime" ||
+       *obj_s == "Temporal.ZonedDateTime" || *obj_s == "Temporal.Duration" ||
+       *obj_s == "Temporal.PlainYearMonth" || *obj_s == "Temporal.PlainMonthDay" {
+        if *key == "from" || *key == "compare" {
+            << jv_native(*obj_s + "." + *key, 0)
+        }
+    }
+    << jv_undef()
+}
+
+fn js_temporal_handle_native(vm $&JsVm, nm &string, aux int, this_v &JsVal, args &[]JsVal, handled $&bool) JsVal {
+    *handled = true
+    if *nm == "Temporal.Now.timeZoneId" {
+        << jv_str("UTC")
+    }
+    if *nm == "Temporal.Now.instant" {
+        << js_temporal_make_instant_from_ms(vm, js_wall_now_ms(vm))
+    }
+    if *nm == "Temporal.Now.plainDateISO" || *nm == "Temporal.Now.plainTimeISO" ||
+       *nm == "Temporal.Now.plainDateTimeISO" || *nm == "Temporal.Now.zonedDateTimeISO" {
+        $tz_id := "UTC"
+        $off_ns := i64(0)
+        if args.len >= 1 && args[0].kind != JS_UNDEF {
+            tz_s := js_to_str(vm, &args[0])
+            if !tm_tz_offset_ns(&tz_s, $&tz_id, $&off_ns) {
+                << js_throw_error(vm, "RangeError", "Unknown timeZone: " + tz_s)
+            }
+        }
+        ms_s := tm_i64_to_bi_str(i64(math.floor(js_wall_now_ms(vm))))
+        ep_ns := js_bi_mul(&ms_s, &"1000000")
+        if *nm == "Temporal.Now.zonedDateTimeISO" {
+            << tm_make_zdt(vm, &ep_ns, &tz_id, off_ns)
+        }
+        off_s := tm_i64_to_bi_str(off_ns)
+        loc_ns := js_bi_add(&ep_ns, &off_s)
+        parts := tm_datetime_from_epoch_ns(&loc_ns)
+        if *nm == "Temporal.Now.plainDateISO" {
+            << tm_make_plain_date(vm, parts[0], parts[1], parts[2])
+        } else if *nm == "Temporal.Now.plainTimeISO" {
+            << tm_make_plain_time(vm, parts[3], parts[4], parts[5], parts[6], parts[7], parts[8])
+        } else {
+            << tm_make_plain_datetime(vm, parts[0], parts[1], parts[2], parts[3], parts[4], parts[5], parts[6], parts[7], parts[8])
+        }
+    }
+
+    // === Temporal.Instant ===
+    if *nm == "Temporal.Instant" {
+        if args.len == 0 || args[0].kind != JS_BIGINT {
+            << js_throw_error(vm, "TypeError", "Temporal.Instant expects a BigInt nanoseconds value")
+        }
+        << tm_make_instant(vm, &args[0].s)
+    }
+    if *nm == "Temporal.Instant.from" {
+        if args.len == 0 {
+            << js_throw_error(vm, "RangeError", "Missing argument to Temporal.Instant.from")
+        }
+        $ns_s := ""
+        if !tm_coerce_instant_ns(vm, &args[0], $&ns_s) {
+            << js_throw_error(vm, "RangeError", "Invalid Temporal.Instant value")
+        }
+        << tm_make_instant(vm, &ns_s)
+    }
+    if *nm == "Temporal.Instant.fromEpochMilliseconds" {
+        if args.len == 0 || args[0].kind != JS_NUM || math.is_nan(args[0].n) || math.is_inf(args[0].n) {
+            << js_throw_error(vm, "RangeError", "Invalid epochMilliseconds")
+        }
+        << js_temporal_make_instant_from_ms(vm, args[0].n)
+    }
+    if *nm == "Temporal.Instant.fromEpochNanoseconds" {
+        if args.len == 0 || args[0].kind != JS_BIGINT {
+            << js_throw_error(vm, "TypeError", "Expected BigInt nanoseconds")
+        }
+        << tm_make_instant(vm, &args[0].s)
+    }
+    if *nm == "Temporal.Instant.compare" {
+        if args.len < 2 {
+            << js_throw_error(vm, "TypeError", "Temporal.Instant.compare requires two arguments")
+        }
+        $a_ns := ""
+        $b_ns := ""
+        if !tm_coerce_instant_ns(vm, &args[0], $&a_ns) || !tm_coerce_instant_ns(vm, &args[1], $&b_ns) {
+            << js_throw_error(vm, "RangeError", "Invalid Temporal.Instant in compare")
+        }
+        << jv_num(f64(js_bi_cmp(&a_ns, &b_ns)))
+    }
+
+    // === Temporal.PlainDate ===
+    if *nm == "Temporal.PlainDate" {
+        if args.len < 3 {
+            << js_throw_error(vm, "TypeError", "Temporal.PlainDate requires year, month, day")
+        }
+        y := js_arg_int(args, 0, 0)
+        m := js_arg_int(args, 1, 0)
+        d := js_arg_int(args, 2, 0)
+        if m < 1 || m > 12 || d < 1 || d > tm_days_in_month(y, m) {
+            << js_throw_error(vm, "RangeError", "Invalid calendar date")
+        }
+        << tm_make_plain_date(vm, y, m, d)
+    }
+    if *nm == "Temporal.PlainDate.from" {
+        if args.len == 0 {
+            << js_throw_error(vm, "TypeError", "Missing argument to PlainDate.from")
+        }
+        $y := 0
+        $m := 0
+        $d := 0
+        if !tm_coerce_pd(vm, &args[0], $&y, $&m, $&d) {
+            << js_throw_error(vm, "RangeError", "Invalid PlainDate value")
+        }
+        << tm_make_plain_date(vm, y, m, d)
+    }
+    if *nm == "Temporal.PlainDate.compare" {
+        $y1 := 0
+        $m1 := 0
+        $d1 := 0
+        $y2 := 0
+        $m2 := 0
+        $d2 := 0
+        if args.len < 2 || !tm_coerce_pd(vm, &args[0], $&y1, $&m1, $&d1) || !tm_coerce_pd(vm, &args[1], $&y2, $&m2, $&d2) {
+            << js_throw_error(vm, "RangeError", "Invalid PlainDate in compare")
+        }
+        k1 := tm_days_from_civil(y1, m1, d1)
+        k2 := tm_days_from_civil(y2, m2, d2)
+        if k1 < k2 { << jv_num(-1.0) }
+        else if k1 > k2 { << jv_num(1.0) }
+        else { << jv_num(0.0) }
+    }
+
+    // === Temporal.PlainTime ===
+    if *nm == "Temporal.PlainTime" {
+        h := js_arg_int(args, 0, 0)
+        mi := js_arg_int(args, 1, 0)
+        se := js_arg_int(args, 2, 0)
+        ms := js_arg_int(args, 3, 0)
+        us := js_arg_int(args, 4, 0)
+        ns := js_arg_int(args, 5, 0)
+        if h < 0 || h > 23 || mi < 0 || mi > 59 || se < 0 || se > 59 ||
+           ms < 0 || ms > 999 || us < 0 || us > 999 || ns < 0 || ns > 999 {
+            << js_throw_error(vm, "RangeError", "Invalid PlainTime field")
+        }
+        << tm_make_plain_time(vm, h, mi, se, ms, us, ns)
+    }
+    if *nm == "Temporal.PlainTime.from" {
+        if args.len == 0 {
+            << js_throw_error(vm, "TypeError", "Missing PlainTime.from argument")
+        }
+        $h := 0
+        $mi := 0
+        $se := 0
+        $ms := 0
+        $us := 0
+        $ns := 0
+        if !tm_coerce_pt(vm, &args[0], $&h, $&mi, $&se, $&ms, $&us, $&ns) {
+            << js_throw_error(vm, "RangeError", "Invalid PlainTime value")
+        }
+        << tm_make_plain_time(vm, h, mi, se, ms, us, ns)
+    }
+    if *nm == "Temporal.PlainTime.compare" {
+        $h1 := 0
+        $m1 := 0
+        $s1 := 0
+        $ms1 := 0
+        $us1 := 0
+        $ns1 := 0
+        $h2 := 0
+        $m2 := 0
+        $s2 := 0
+        $ms2 := 0
+        $us2 := 0
+        $ns2 := 0
+        if args.len < 2 || !tm_coerce_pt(vm, &args[0], $&h1, $&m1, $&s1, $&ms1, $&us1, $&ns1) ||
+           !tm_coerce_pt(vm, &args[1], $&h2, $&m2, $&s2, $&ms2, $&us2, $&ns2) {
+            << js_throw_error(vm, "RangeError", "Invalid PlainTime in compare")
+        }
+        t1 := ((i64(h1) * i64(3600) + i64(m1) * i64(60) + i64(s1)) * i64(1000000000)) + i64(ms1) * i64(1000000) + i64(us1) * i64(1000) + i64(ns1)
+        t2 := ((i64(h2) * i64(3600) + i64(m2) * i64(60) + i64(s2)) * i64(1000000000)) + i64(ms2) * i64(1000000) + i64(us2) * i64(1000) + i64(ns2)
+        if t1 < t2 { << jv_num(-1.0) }
+        else if t1 > t2 { << jv_num(1.0) }
+        else { << jv_num(0.0) }
+    }
+
+    // === Temporal.PlainDateTime ===
+    if *nm == "Temporal.PlainDateTime" {
+        if args.len < 3 {
+            << js_throw_error(vm, "TypeError", "Temporal.PlainDateTime requires year, month, day")
+        }
+        y := js_arg_int(args, 0, 0)
+        m := js_arg_int(args, 1, 0)
+        d := js_arg_int(args, 2, 0)
+        h := js_arg_int(args, 3, 0)
+        mi := js_arg_int(args, 4, 0)
+        se := js_arg_int(args, 5, 0)
+        ms := js_arg_int(args, 6, 0)
+        us := js_arg_int(args, 7, 0)
+        ns := js_arg_int(args, 8, 0)
+        if m < 1 || m > 12 || d < 1 || d > tm_days_in_month(y, m) ||
+           h < 0 || h > 23 || mi < 0 || mi > 59 || se < 0 || se > 59 {
+            << js_throw_error(vm, "RangeError", "Invalid PlainDateTime field")
+        }
+        << tm_make_plain_datetime(vm, y, m, d, h, mi, se, ms, us, ns)
+    }
+    if *nm == "Temporal.PlainDateTime.from" {
+        if args.len == 0 {
+            << js_throw_error(vm, "TypeError", "Missing PlainDateTime.from argument")
+        }
+        $y := 0
+        $m := 0
+        $d := 0
+        $h := 0
+        $mi := 0
+        $se := 0
+        $ms := 0
+        $us := 0
+        $ns := 0
+        if args[0].kind == JS_STR {
+            $ht := false
+            $ho := false
+            $off := i64(0)
+            $tz := ""
+            if !tm_parse_iso_parts(&args[0].s, $&y, $&m, $&d, $&h, $&mi, $&se, $&ms, $&us, $&ns, $&ht, $&ho, $&off, $&tz) {
+                << js_throw_error(vm, "RangeError", "Invalid PlainDateTime string")
+            }
+            << tm_make_plain_datetime(vm, y, m, d, h, mi, se, ms, us, ns)
+        }
+        if tm_coerce_pd(vm, &args[0], $&y, $&m, $&d) {
+            _ := tm_coerce_pt(vm, &args[0], $&h, $&mi, $&se, $&ms, $&us, $&ns)
+            << tm_make_plain_datetime(vm, y, m, d, h, mi, se, ms, us, ns)
+        }
+        << js_throw_error(vm, "RangeError", "Invalid PlainDateTime value")
+    }
+    if *nm == "Temporal.PlainDateTime.compare" {
+        if args.len < 2 {
+            << js_throw_error(vm, "TypeError", "PlainDateTime.compare requires 2 args")
+        }
+        a := js_temporal_coerce_pdt_ns(vm, &args[0])
+        b := js_temporal_coerce_pdt_ns(vm, &args[1])
+        << jv_num(f64(js_bi_cmp(&a, &b)))
+    }
+
+    // === Temporal.ZonedDateTime ===
+    if *nm == "Temporal.ZonedDateTime" {
+        if args.len < 2 || args[0].kind != JS_BIGINT {
+            << js_throw_error(vm, "TypeError", "Temporal.ZonedDateTime requires (epochNanoseconds, timeZone)")
+        }
+        tz_raw := js_arg_str(vm, args, 1, "UTC")
+        $tz_id := "UTC"
+        $off_ns := i64(0)
+        if !tm_tz_offset_ns(&tz_raw, $&tz_id, $&off_ns) {
+            << js_throw_error(vm, "RangeError", "Unknown timeZone: " + tz_raw)
+        }
+        << tm_make_zdt(vm, &args[0].s, &tz_id, off_ns)
+    }
+    if *nm == "Temporal.ZonedDateTime.from" {
+        if args.len == 0 {
+            << js_throw_error(vm, "TypeError", "Missing ZonedDateTime.from arg")
+        }
+        if args[0].kind == JS_STR {
+            $y := 0
+            $m := 0
+            $d := 0
+            $h := 0
+            $mi := 0
+            $se := 0
+            $ms := 0
+            $us := 0
+            $ns := 0
+            $ht := false
+            $ho := false
+            $off := i64(0)
+            $tz := ""
+            if !tm_parse_iso_parts(&args[0].s, $&y, $&m, $&d, $&h, $&mi, $&se, $&ms, $&us, $&ns, $&ht, $&ho, $&off, $&tz) {
+                << js_throw_error(vm, "RangeError", "Invalid ZonedDateTime string")
+            }
+            if tz.len == 0 && !ho {
+                << js_throw_error(vm, "RangeError", "ZonedDateTime string missing timeZone or offset")
+            }
+            $tz_id := "UTC"
+            $tz_off := off
+            if tz.len > 0 {
+                if !tm_tz_offset_ns(&tz, $&tz_id, $&tz_off) {
+                    << js_throw_error(vm, "RangeError", "Unknown timeZone: " + tz)
+                }
+            } else {
+                tz_id = tm_format_offset_ns(off)
+            }
+            use_off := tm_sel_i64(ho, off, tz_off)
+            loc_ns := tm_epoch_ns_from_datetime(y, m, d, h, mi, se, ms, us, ns)
+            off_s := tm_i64_to_bi_str(use_off)
+            ep_ns := js_bi_sub(&loc_ns, &off_s)
+            << tm_make_zdt(vm, &ep_ns, &tz_id, tz_off)
+        }
+        if args[0].kind == JS_OBJ && args[0].id >= 0 && args[0].id < vm.objs.len {
+            oid := args[0].id
+            existing_ns := js_obj_get(vm, oid, &"__ns")
+            if existing_ns.kind == JS_STR && js_obj_has_own(vm, oid, &"timeZoneId") {
+                << jv_clone(&args[0])
+            }
+            $tz_raw := js_to_str(vm, &js_obj_get(vm, oid, &"timeZone"))
+            if tz_raw == "undefined" { tz_raw = "UTC" }
+            $tz_id := "UTC"
+            $tz_off := i64(0)
+            if !tm_tz_offset_ns(&tz_raw, $&tz_id, $&tz_off) {
+                << js_throw_error(vm, "RangeError", "Unknown timeZone: " + tz_raw)
+            }
+            $y := 1970
+            $m := 1
+            $d := 1
+            if !tm_coerce_pd(vm, &args[0], $&y, $&m, $&d) {
+                << js_throw_error(vm, "RangeError", "Invalid ZonedDateTime date fields")
+            }
+            $h := 0
+            $mi := 0
+            $se := 0
+            $ms := 0
+            $us := 0
+            $ns := 0
+            _ := tm_coerce_pt(vm, &args[0], $&h, $&mi, $&se, $&ms, $&us, $&ns)
+            loc_ns := tm_epoch_ns_from_datetime(y, m, d, h, mi, se, ms, us, ns)
+            off_s := tm_i64_to_bi_str(tz_off)
+            ep_ns := js_bi_sub(&loc_ns, &off_s)
+            << tm_make_zdt(vm, &ep_ns, &tz_id, tz_off)
+        }
+        << js_throw_error(vm, "TypeError", "Invalid ZonedDateTime.from argument")
+    }
+    if *nm == "Temporal.ZonedDateTime.compare" {
+        $a_ns := ""
+        $b_ns := ""
+        if args.len < 2 || !tm_coerce_instant_ns(vm, &args[0], $&a_ns) || !tm_coerce_instant_ns(vm, &args[1], $&b_ns) {
+            << js_throw_error(vm, "RangeError", "Invalid ZonedDateTime in compare")
+        }
+        << jv_num(f64(js_bi_cmp(&a_ns, &b_ns)))
+    }
+
+    // === Temporal.Duration ===
+    if *nm == "Temporal.Duration" {
+        d := TmDur{
+            y: tm_arg_num_z(args, 0),
+            mo: tm_arg_num_z(args, 1),
+            w: tm_arg_num_z(args, 2),
+            d: tm_arg_num_z(args, 3),
+            h: tm_arg_num_z(args, 4),
+            min: tm_arg_num_z(args, 5),
+            s: tm_arg_num_z(args, 6),
+            ms: tm_arg_num_z(args, 7),
+            us: tm_arg_num_z(args, 8),
+            ns: tm_arg_num_z(args, 9)
+        }
+        << tm_make_duration(vm, d)
+    }
+    if *nm == "Temporal.Duration.from" {
+        $du := tm_dur_zero()
+        if args.len == 0 || !tm_dur_from_val(vm, &args[0], $&du) {
+            << js_throw_error(vm, "RangeError", "Invalid Temporal.Duration")
+        }
+        << tm_make_duration(vm, du)
+    }
+    if *nm == "Temporal.Duration.compare" {
+        $d1 := tm_dur_zero()
+        $d2 := tm_dur_zero()
+        if args.len < 2 || !tm_dur_from_val(vm, &args[0], $&d1) || !tm_dur_from_val(vm, &args[1], $&d2) {
+            << js_throw_error(vm, "RangeError", "Invalid Duration in compare")
+        }
+        n1 := tm_dur_time_ns_i64(&d1)
+        n2 := tm_dur_time_ns_i64(&d2)
+        if n1 < n2 { << jv_num(-1.0) }
+        else if n1 > n2 { << jv_num(1.0) }
+        else { << jv_num(0.0) }
+    }
+
+    // === Temporal.PlainYearMonth & PlainMonthDay ===
+    if *nm == "Temporal.PlainYearMonth" {
+        if args.len < 2 {
+            << js_throw_error(vm, "TypeError", "PlainYearMonth requires year and month")
+        }
+        y := js_arg_int(args, 0, 0)
+        m := js_arg_int(args, 1, 0)
+        if m < 1 || m > 12 {
+            << js_throw_error(vm, "RangeError", "Invalid month in PlainYearMonth")
+        }
+        << tm_make_pym(vm, y, m)
+    }
+    if *nm == "Temporal.PlainYearMonth.from" {
+        $y := 0
+        $m := 0
+        $d := 1
+        if args.len == 0 || !tm_coerce_pd(vm, &args[0], $&y, $&m, $&d) {
+            << js_throw_error(vm, "RangeError", "Invalid PlainYearMonth value")
+        }
+        << tm_make_pym(vm, y, m)
+    }
+    if *nm == "Temporal.PlainYearMonth.compare" {
+        $y1 := 0
+        $m1 := 0
+        $d1 := 1
+        $y2 := 0
+        $m2 := 0
+        $d2 := 1
+        if args.len < 2 || !tm_coerce_pd(vm, &args[0], $&y1, $&m1, $&d1) || !tm_coerce_pd(vm, &args[1], $&y2, $&m2, $&d2) {
+            << js_throw_error(vm, "RangeError", "Invalid PlainYearMonth in compare")
+        }
+        k1 := y1 * 12 + m1
+        k2 := y2 * 12 + m2
+        if k1 < k2 { << jv_num(-1.0) }
+        else if k1 > k2 { << jv_num(1.0) }
+        else { << jv_num(0.0) }
+    }
+    if *nm == "Temporal.PlainMonthDay" {
+        if args.len < 2 {
+            << js_throw_error(vm, "TypeError", "PlainMonthDay requires month and day")
+        }
+        m := js_arg_int(args, 0, 0)
+        d := js_arg_int(args, 1, 0)
+        if m < 1 || m > 12 || d < 1 || d > tm_days_in_month(1972, m) {
+            << js_throw_error(vm, "RangeError", "Invalid PlainMonthDay")
+        }
+        << tm_make_pmd(vm, m, d)
+    }
+    if *nm == "Temporal.PlainMonthDay.from" {
+        if args.len >= 1 && args[0].kind == JS_STR {
+            $s := args[0].s + ""
+            if hcore.aq_starts_with(&s, "--") { s = "1972-" + s[2:s.len] }
+            else if s.len == 5 && (s[2] & 255) == 45 { s = "1972-" + s }
+            $y := 1972
+            $m := 1
+            $d := 1
+            if !tm_parse_date_only(&s, $&y, $&m, $&d) {
+                << js_throw_error(vm, "RangeError", "Invalid PlainMonthDay string")
+            }
+            << tm_make_pmd(vm, m, d)
+        }
+        if args.len >= 1 && args[0].kind == JS_OBJ && args[0].id >= 0 && args[0].id < vm.objs.len {
+            m := int(js_to_num(&js_obj_get(vm, args[0].id, &"month")))
+            d := int(js_to_num(&js_obj_get(vm, args[0].id, &"day")))
+            if m < 1 || m > 12 || d < 1 || d > tm_days_in_month(1972, m) {
+                << js_throw_error(vm, "RangeError", "Invalid PlainMonthDay fields")
+            }
+            << tm_make_pmd(vm, m, d)
+        }
+        << js_throw_error(vm, "RangeError", "Invalid PlainMonthDay value")
+    }
+
+    // === Instance Methods (tmi.*) ===
+    if hcore.aq_starts_with(nm, "tmi.") {
+        $oid := aux
+        if oid < 0 && this_v.kind == JS_OBJ { oid = this_v.id }
+        if oid < 0 || oid >= vm.objs.len {
+            << js_throw_error(vm, "TypeError", "Invalid Temporal receiver")
+        }
+        << js_temporal_call_inst(vm, nm, oid, args)
+    }
+    *handled = false
+    << jv_undef()
+}
+
+fn js_temporal_coerce_pdt_ns(vm $&JsVm, v &JsVal) string {
+    if v.kind == JS_OBJ && v.id >= 0 && v.id < vm.objs.len {
+        oid := v.id
+        y := int(js_obj_get(vm, oid, &"year").n)
+        m := int(js_obj_get(vm, oid, &"month").n)
+        d := int(js_obj_get(vm, oid, &"day").n)
+        h := int(js_obj_get(vm, oid, &"hour").n)
+        mi := int(js_obj_get(vm, oid, &"minute").n)
+        se := int(js_obj_get(vm, oid, &"second").n)
+        ms := int(js_obj_get(vm, oid, &"millisecond").n)
+        us := int(js_obj_get(vm, oid, &"microsecond").n)
+        ns := int(js_obj_get(vm, oid, &"nanosecond").n)
+        << tm_epoch_ns_from_datetime(y, m, d, h, mi, se, ms, us, ns)
+    }
+    if v.kind == JS_STR {
+        $y := 0
+        $m := 1
+        $d := 1
+        $h := 0
+        $mi := 0
+        $se := 0
+        $ms := 0
+        $us := 0
+        $ns := 0
+        $ht := false
+        $ho := false
+        $off := i64(0)
+        $tz := ""
+        _ := tm_parse_iso_parts(&v.s, $&y, $&m, $&d, $&h, $&mi, $&se, $&ms, $&us, $&ns, $&ht, $&ho, $&off, $&tz)
+        << tm_epoch_ns_from_datetime(y, m, d, h, mi, se, ms, us, ns)
+    }
+    << "0"
+}
+
+fn js_temporal_call_inst(vm $&JsVm, nm &string, oid int, args &[]JsVal) JsVal {
+    // Instant methods
+    if *nm == "tmi.inst.add" || *nm == "tmi.inst.subtract" {
+        $du := tm_dur_zero()
+        if args.len == 0 || !tm_dur_from_val(vm, &args[0], $&du) {
+            << js_throw_error(vm, "RangeError", "Invalid Duration")
+        }
+        if *nm == "tmi.inst.subtract" { du = tm_dur_negated(du) }
+        ns_s := js_obj_get(vm, oid, &"__ns").s + ""
+        $err := false
+        next_ns := tm_add_dur_to_epoch_ns(vm, &ns_s, &du, $&err)
+        if err { << jv_undef() }
+        << tm_make_instant(vm, &next_ns)
+    }
+    if *nm == "tmi.inst.until" || *nm == "tmi.inst.since" {
+        if args.len == 0 { << js_throw_error(vm, "TypeError", "Missing argument") }
+        $other_ns := ""
+        if !tm_coerce_instant_ns(vm, &args[0], $&other_ns) {
+            << js_throw_error(vm, "RangeError", "Invalid Temporal.Instant argument")
+        }
+        self_ns := js_obj_get(vm, oid, &"__ns").s + ""
+        diff := hcore.aq_sel_s(*nm == "tmi.inst.until", js_bi_sub(&other_ns, &self_ns), js_bi_sub(&self_ns, &other_ns))
+        << tm_make_duration(vm, tm_dur_from_ns_delta(&diff))
+    }
+    if *nm == "tmi.inst.round" {
+        ns_s := js_obj_get(vm, oid, &"__ns").s + ""
+        $unit := "second"
+        if args.len >= 1 && args[0].kind == JS_STR { unit = args[0].s + "" }
+        else if args.len >= 1 && args[0].kind == JS_OBJ && args[0].id >= 0 {
+            uv := js_obj_get(vm, args[0].id, &"smallestUnit")
+            if uv.kind == JS_STR { unit = uv.s + "" }
+        }
+        $step := "1"
+        if unit == "microsecond" || unit == "microseconds" { step = "1000" }
+        else if unit == "millisecond" || unit == "milliseconds" { step = "1000000" }
+        else if unit == "second" || unit == "seconds" { step = "1000000000" }
+        else if unit == "minute" || unit == "minutes" { step = "60000000000" }
+        else if unit == "hour" || unit == "hours" { step = "3600000000000" }
+        $rem := ""
+        q := js_bi_divmod(&ns_s, &step, $&rem)
+        rounded := js_bi_mul(&q, &step)
+        << tm_make_instant(vm, &rounded)
+    }
+    if *nm == "tmi.inst.equals" {
+        if args.len == 0 { << jv_bool(false) }
+        $o_ns := ""
+        if !tm_coerce_instant_ns(vm, &args[0], $&o_ns) { << jv_bool(false) }
+        s_ns := js_obj_get(vm, oid, &"__ns").s + ""
+        << jv_bool(js_bi_cmp(&s_ns, &o_ns) == 0)
+    }
+    if *nm == "tmi.inst.toZDT" {
+        tz_raw := js_arg_str(vm, args, 0, "UTC")
+        $tz_id := "UTC"
+        $off_ns := i64(0)
+        if !tm_tz_offset_ns(&tz_raw, $&tz_id, $&off_ns) {
+            << js_throw_error(vm, "RangeError", "Unknown timeZone: " + tz_raw)
+        }
+        s_ns := js_obj_get(vm, oid, &"__ns").s + ""
+        << tm_make_zdt(vm, &s_ns, &tz_id, off_ns)
+    }
+    if *nm == "tmi.inst.toString" {
+        s_ns := js_obj_get(vm, oid, &"__ns").s + ""
+        $off_ns := i64(0)
+        $has_tz := false
+        if args.len >= 1 && args[0].kind == JS_OBJ && args[0].id >= 0 && args[0].id < vm.objs.len {
+            tz_v := js_obj_get(vm, args[0].id, &"timeZone")
+            if tz_v.kind != JS_UNDEF {
+                tz_s := js_to_str(vm, &tz_v)
+                $tz_id := "UTC"
+                if !tm_tz_offset_ns(&tz_s, $&tz_id, $&off_ns) {
+                    << js_throw_error(vm, "RangeError", "Unknown timeZone: " + tz_s)
+                }
+                has_tz = true
+            }
+        }
+        off_s := tm_i64_to_bi_str(off_ns)
+        loc_ns := js_bi_add(&s_ns, &off_s)
+        p := tm_datetime_from_epoch_ns(&loc_ns)
+        base := tm_format_year(p[0]) + "-" + tm_pad_n(p[1], 2) + "-" + tm_pad_n(p[2], 2) + "T" +
+                tm_pad_n(p[3], 2) + ":" + tm_pad_n(p[4], 2) + ":" + tm_pad_n(p[5], 2) +
+                tm_format_frac(p[6], p[7], p[8])
+        if has_tz { << jv_str(base + tm_format_offset_ns(off_ns)) }
+        << jv_str(base + "Z")
+    }
+
+    // PlainDate methods
+    if *nm == "tmi.pd.add" || *nm == "tmi.pd.subtract" {
+        $du := tm_dur_zero()
+        if args.len == 0 || !tm_dur_from_val(vm, &args[0], $&du) {
+            << js_throw_error(vm, "RangeError", "Invalid Duration")
+        }
+        if *nm == "tmi.pd.subtract" { du = tm_dur_negated(du) }
+        y := int(js_obj_get(vm, oid, &"year").n)
+        m := int(js_obj_get(vm, oid, &"month").n)
+        d := int(js_obj_get(vm, oid, &"day").n)
+        res := tm_apply_dur_to_date(y, m, d, &du)
+        << tm_make_plain_date(vm, res[0], res[1], res[2])
+    }
+    if *nm == "tmi.pd.with" {
+        if args.len == 0 || args[0].kind != JS_OBJ || args[0].id < 0 {
+            << js_throw_error(vm, "TypeError", "PlainDate.with requires an object")
+        }
+        fid := args[0].id
+        $y := int(js_obj_get(vm, oid, &"year").n)
+        $m := int(js_obj_get(vm, oid, &"month").n)
+        $d := int(js_obj_get(vm, oid, &"day").n)
+        yv := js_obj_get(vm, fid, &"year")
+        mv := js_obj_get(vm, fid, &"month")
+        dv := js_obj_get(vm, fid, &"day")
+        if yv.kind == JS_NUM { y = int(yv.n) }
+        if mv.kind == JS_NUM { m = hcore.aq_clamp_i(int(mv.n), 1, 12) }
+        if dv.kind == JS_NUM { d = int(dv.n) }
+        d = hcore.aq_clamp_i(d, 1, tm_days_in_month(y, m))
+        << tm_make_plain_date(vm, y, m, d)
+    }
+    if *nm == "tmi.pd.until" || *nm == "tmi.pd.since" {
+        $oy := 0
+        $om := 0
+        $od := 0
+        if args.len == 0 || !tm_coerce_pd(vm, &args[0], $&oy, $&om, $&od) {
+            << js_throw_error(vm, "RangeError", "Invalid PlainDate")
+        }
+        d_self := tm_days_from_civil(int(js_obj_get(vm, oid, &"year").n), int(js_obj_get(vm, oid, &"month").n), int(js_obj_get(vm, oid, &"day").n))
+        d_other := tm_days_from_civil(oy, om, od)
+        diff := tm_sel_i64(*nm == "tmi.pd.until", d_other - d_self, d_self - d_other)
+        $du := tm_dur_zero()
+        du.d = f64(diff)
+        << tm_make_duration(vm, du)
+    }
+    if *nm == "tmi.pd.equals" {
+        $oy := 0
+        $om := 0
+        $od := 0
+        if args.len == 0 || !tm_coerce_pd(vm, &args[0], $&oy, $&om, $&od) { << jv_bool(false) }
+        << jv_bool(oy == int(js_obj_get(vm, oid, &"year").n) && om == int(js_obj_get(vm, oid, &"month").n) && od == int(js_obj_get(vm, oid, &"day").n))
+    }
+    if *nm == "tmi.pd.toPDT" {
+        y := int(js_obj_get(vm, oid, &"year").n)
+        m := int(js_obj_get(vm, oid, &"month").n)
+        d := int(js_obj_get(vm, oid, &"day").n)
+        $h := 0
+        $mi := 0
+        $se := 0
+        $ms := 0
+        $us := 0
+        $ns := 0
+        if args.len >= 1 && args[0].kind != JS_UNDEF {
+            if !tm_coerce_pt(vm, &args[0], $&h, $&mi, $&se, $&ms, $&us, $&ns) {
+                << js_throw_error(vm, "RangeError", "Invalid PlainTime")
+            }
+        }
+        << tm_make_plain_datetime(vm, y, m, d, h, mi, se, ms, us, ns)
+    }
+    if *nm == "tmi.pd.toPYM" {
+        << tm_make_pym(vm, int(js_obj_get(vm, oid, &"year").n), int(js_obj_get(vm, oid, &"month").n))
+    }
+    if *nm == "tmi.pd.toPMD" {
+        << tm_make_pmd(vm, int(js_obj_get(vm, oid, &"month").n), int(js_obj_get(vm, oid, &"day").n))
+    }
+    if *nm == "tmi.pd.toZDT" || *nm == "tmi.pdt.toZDT" {
+        $tz_raw := "UTC"
+        if args.len >= 1 && args[0].kind == JS_STR { tz_raw = args[0].s + "" }
+        else if args.len >= 1 && args[0].kind == JS_OBJ && args[0].id >= 0 {
+            tzv := js_obj_get(vm, args[0].id, &"timeZone")
+            if tzv.kind == JS_STR { tz_raw = tzv.s + "" }
+        }
+        $tz_id := "UTC"
+        $off_ns := i64(0)
+        if !tm_tz_offset_ns(&tz_raw, $&tz_id, $&off_ns) {
+            << js_throw_error(vm, "RangeError", "Unknown timeZone: " + tz_raw)
+        }
+        y := int(js_obj_get(vm, oid, &"year").n)
+        m := int(js_obj_get(vm, oid, &"month").n)
+        d := int(js_obj_get(vm, oid, &"day").n)
+        $h := int(js_obj_get(vm, oid, &"hour").n)
+        $mi := int(js_obj_get(vm, oid, &"minute").n)
+        $se := int(js_obj_get(vm, oid, &"second").n)
+        $ms := int(js_obj_get(vm, oid, &"millisecond").n)
+        $us := int(js_obj_get(vm, oid, &"microsecond").n)
+        $ns := int(js_obj_get(vm, oid, &"nanosecond").n)
+        if js_obj_get(vm, oid, &"__ctor").s == "Temporal.PlainDate" {
+            h = 0
+            mi = 0
+            se = 0
+            ms = 0
+            us = 0
+            ns = 0
+        }
+        loc_ns := tm_epoch_ns_from_datetime(y, m, d, h, mi, se, ms, us, ns)
+        off_s := tm_i64_to_bi_str(off_ns)
+        ep_ns := js_bi_sub(&loc_ns, &off_s)
+        << tm_make_zdt(vm, &ep_ns, &tz_id, off_ns)
+    }
+    if *nm == "tmi.pd.toString" {
+        y := int(js_obj_get(vm, oid, &"year").n)
+        m := int(js_obj_get(vm, oid, &"month").n)
+        d := int(js_obj_get(vm, oid, &"day").n)
+        << jv_str(tm_format_year(y) + "-" + tm_pad_n(m, 2) + "-" + tm_pad_n(d, 2))
+    }
+
+    // PlainTime methods
+    if *nm == "tmi.pt.add" || *nm == "tmi.pt.subtract" {
+        $du := tm_dur_zero()
+        if args.len == 0 || !tm_dur_from_val(vm, &args[0], $&du) {
+            << js_throw_error(vm, "RangeError", "Invalid Duration")
+        }
+        if *nm == "tmi.pt.subtract" { du = tm_dur_negated(du) }
+        h := int(js_obj_get(vm, oid, &"hour").n)
+        mi := int(js_obj_get(vm, oid, &"minute").n)
+        se := int(js_obj_get(vm, oid, &"second").n)
+        ms := int(js_obj_get(vm, oid, &"millisecond").n)
+        us := int(js_obj_get(vm, oid, &"microsecond").n)
+        ns := int(js_obj_get(vm, oid, &"nanosecond").n)
+        cur := (i64(h) * i64(3600) + i64(mi) * i64(60) + i64(se)) * i64(1000000000) + i64(ms) * i64(1000000) + i64(us) * i64(1000) + i64(ns)
+        rem := tm_mod_floor(cur + tm_dur_time_ns_i64(&du), i64(86400000000000))
+        tot_s := int(rem / i64(1000000000))
+        frac := int(rem % i64(1000000000))
+        << tm_make_plain_time(vm, tot_s / 3600, (tot_s % 3600) / 60, tot_s % 60, frac / 1000000, (frac / 1000) % 1000, frac % 1000)
+    }
+    if *nm == "tmi.pt.with" {
+        if args.len == 0 || args[0].kind != JS_OBJ || args[0].id < 0 {
+            << js_throw_error(vm, "TypeError", "PlainTime.with requires object")
+        }
+        fid := args[0].id
+        $h := int(js_obj_get(vm, oid, &"hour").n)
+        $mi := int(js_obj_get(vm, oid, &"minute").n)
+        $se := int(js_obj_get(vm, oid, &"second").n)
+        $ms := int(js_obj_get(vm, oid, &"millisecond").n)
+        $us := int(js_obj_get(vm, oid, &"microsecond").n)
+        $ns := int(js_obj_get(vm, oid, &"nanosecond").n)
+        hv := js_obj_get(vm, fid, &"hour")
+        miv := js_obj_get(vm, fid, &"minute")
+        sev := js_obj_get(vm, fid, &"second")
+        msv := js_obj_get(vm, fid, &"millisecond")
+        usv := js_obj_get(vm, fid, &"microsecond")
+        nsv := js_obj_get(vm, fid, &"nanosecond")
+        if hv.kind == JS_NUM { h = hcore.aq_clamp_i(int(hv.n), 0, 23) }
+        if miv.kind == JS_NUM { mi = hcore.aq_clamp_i(int(miv.n), 0, 59) }
+        if sev.kind == JS_NUM { se = hcore.aq_clamp_i(int(sev.n), 0, 59) }
+        if msv.kind == JS_NUM { ms = hcore.aq_clamp_i(int(msv.n), 0, 999) }
+        if usv.kind == JS_NUM { us = hcore.aq_clamp_i(int(usv.n), 0, 999) }
+        if nsv.kind == JS_NUM { ns = hcore.aq_clamp_i(int(nsv.n), 0, 999) }
+        << tm_make_plain_time(vm, h, mi, se, ms, us, ns)
+    }
+    if *nm == "tmi.pt.until" || *nm == "tmi.pt.since" {
+        $oh := 0
+        $om := 0
+        $os := 0
+        $oms := 0
+        $ous := 0
+        $ons := 0
+        if args.len == 0 || !tm_coerce_pt(vm, &args[0], $&oh, $&om, $&os, $&oms, $&ous, $&ons) {
+            << js_throw_error(vm, "RangeError", "Invalid PlainTime")
+        }
+        t1 := (i64(int(js_obj_get(vm, oid, &"hour").n)) * i64(3600) + i64(int(js_obj_get(vm, oid, &"minute").n)) * i64(60) + i64(int(js_obj_get(vm, oid, &"second").n))) * i64(1000000000) +
+              i64(int(js_obj_get(vm, oid, &"millisecond").n)) * i64(1000000) + i64(int(js_obj_get(vm, oid, &"microsecond").n)) * i64(1000) + i64(int(js_obj_get(vm, oid, &"nanosecond").n))
+        t2 := (i64(oh) * i64(3600) + i64(om) * i64(60) + i64(os)) * i64(1000000000) + i64(oms) * i64(1000000) + i64(ous) * i64(1000) + i64(ons)
+        delta_s := tm_i64_to_bi_str(tm_sel_i64(*nm == "tmi.pt.until", t2 - t1, t1 - t2))
+        << tm_make_duration(vm, tm_dur_from_ns_delta(&delta_s))
+    }
+    if *nm == "tmi.pt.equals" {
+        $oh := 0
+        $om := 0
+        $os := 0
+        $oms := 0
+        $ous := 0
+        $ons := 0
+        if args.len == 0 || !tm_coerce_pt(vm, &args[0], $&oh, $&om, $&os, $&oms, $&ous, $&ons) { << jv_bool(false) }
+        << jv_bool(oh == int(js_obj_get(vm, oid, &"hour").n) && om == int(js_obj_get(vm, oid, &"minute").n) && os == int(js_obj_get(vm, oid, &"second").n) &&
+                   oms == int(js_obj_get(vm, oid, &"millisecond").n) && ous == int(js_obj_get(vm, oid, &"microsecond").n) && ons == int(js_obj_get(vm, oid, &"nanosecond").n))
+    }
+    if *nm == "tmi.pt.toString" {
+        h := int(js_obj_get(vm, oid, &"hour").n)
+        mi := int(js_obj_get(vm, oid, &"minute").n)
+        se := int(js_obj_get(vm, oid, &"second").n)
+        ms := int(js_obj_get(vm, oid, &"millisecond").n)
+        us := int(js_obj_get(vm, oid, &"microsecond").n)
+        ns := int(js_obj_get(vm, oid, &"nanosecond").n)
+        << jv_str(tm_pad_n(h, 2) + ":" + tm_pad_n(mi, 2) + ":" + tm_pad_n(se, 2) + tm_format_frac(ms, us, ns))
+    }
+
+    // PlainDateTime methods
+    if *nm == "tmi.pdt.add" || *nm == "tmi.pdt.subtract" {
+        $du := tm_dur_zero()
+        if args.len == 0 || !tm_dur_from_val(vm, &args[0], $&du) { << js_throw_error(vm, "RangeError", "Invalid Duration") }
+        if *nm == "tmi.pdt.subtract" { du = tm_dur_negated(du) }
+        p := tm_apply_dur_to_dt(
+            int(js_obj_get(vm, oid, &"year").n), int(js_obj_get(vm, oid, &"month").n), int(js_obj_get(vm, oid, &"day").n),
+            int(js_obj_get(vm, oid, &"hour").n), int(js_obj_get(vm, oid, &"minute").n), int(js_obj_get(vm, oid, &"second").n),
+            int(js_obj_get(vm, oid, &"millisecond").n), int(js_obj_get(vm, oid, &"microsecond").n), int(js_obj_get(vm, oid, &"nanosecond").n), &du)
+        << tm_make_plain_datetime(vm, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8])
+    }
+    if *nm == "tmi.pdt.with" {
+        if args.len == 0 || args[0].kind != JS_OBJ || args[0].id < 0 { << js_throw_error(vm, "TypeError", "Expected object") }
+        fid := args[0].id
+        $y := int(js_obj_get(vm, oid, &"year").n)
+        $m := int(js_obj_get(vm, oid, &"month").n)
+        $d := int(js_obj_get(vm, oid, &"day").n)
+        $h := int(js_obj_get(vm, oid, &"hour").n)
+        $mi := int(js_obj_get(vm, oid, &"minute").n)
+        $se := int(js_obj_get(vm, oid, &"second").n)
+        $ms := int(js_obj_get(vm, oid, &"millisecond").n)
+        $us := int(js_obj_get(vm, oid, &"microsecond").n)
+        $ns := int(js_obj_get(vm, oid, &"nanosecond").n)
+        yv := js_obj_get(vm, fid, &"year")
+        mv := js_obj_get(vm, fid, &"month")
+        dv := js_obj_get(vm, fid, &"day")
+        if yv.kind == JS_NUM { y = int(yv.n) }
+        if mv.kind == JS_NUM { m = hcore.aq_clamp_i(int(mv.n), 1, 12) }
+        if dv.kind == JS_NUM { d = int(dv.n) }
+        d = hcore.aq_clamp_i(d, 1, tm_days_in_month(y, m))
+        hv := js_obj_get(vm, fid, &"hour")
+        miv := js_obj_get(vm, fid, &"minute")
+        sev := js_obj_get(vm, fid, &"second")
+        msv := js_obj_get(vm, fid, &"millisecond")
+        usv := js_obj_get(vm, fid, &"microsecond")
+        nsv := js_obj_get(vm, fid, &"nanosecond")
+        if hv.kind == JS_NUM { h = hcore.aq_clamp_i(int(hv.n), 0, 23) }
+        if miv.kind == JS_NUM { mi = hcore.aq_clamp_i(int(miv.n), 0, 59) }
+        if sev.kind == JS_NUM { se = hcore.aq_clamp_i(int(sev.n), 0, 59) }
+        if msv.kind == JS_NUM { ms = hcore.aq_clamp_i(int(msv.n), 0, 999) }
+        if usv.kind == JS_NUM { us = hcore.aq_clamp_i(int(usv.n), 0, 999) }
+        if nsv.kind == JS_NUM { ns = hcore.aq_clamp_i(int(nsv.n), 0, 999) }
+        << tm_make_plain_datetime(vm, y, m, d, h, mi, se, ms, us, ns)
+    }
+    if *nm == "tmi.pdt.withTime" {
+        $h := 0
+        $mi := 0
+        $se := 0
+        $ms := 0
+        $us := 0
+        $ns := 0
+        if args.len >= 1 && args[0].kind != JS_UNDEF {
+            if !tm_coerce_pt(vm, &args[0], $&h, $&mi, $&se, $&ms, $&us, $&ns) { << js_throw_error(vm, "RangeError", "Invalid PlainTime") }
+        }
+        << tm_make_plain_datetime(vm, int(js_obj_get(vm, oid, &"year").n), int(js_obj_get(vm, oid, &"month").n), int(js_obj_get(vm, oid, &"day").n), h, mi, se, ms, us, ns)
+    }
+    if *nm == "tmi.pdt.until" || *nm == "tmi.pdt.since" {
+        if args.len == 0 { << js_throw_error(vm, "TypeError", "Missing argument") }
+        a := js_temporal_coerce_pdt_ns(vm, &jv_obj(oid))
+        b := js_temporal_coerce_pdt_ns(vm, &args[0])
+        diff := hcore.aq_sel_s(*nm == "tmi.pdt.until", js_bi_sub(&b, &a), js_bi_sub(&a, &b))
+        << tm_make_duration(vm, tm_dur_from_ns_delta(&diff))
+    }
+    if *nm == "tmi.pdt.equals" {
+        if args.len == 0 { << jv_bool(false) }
+        a := js_temporal_coerce_pdt_ns(vm, &jv_obj(oid))
+        b := js_temporal_coerce_pdt_ns(vm, &args[0])
+        << jv_bool(js_bi_cmp(&a, &b) == 0)
+    }
+    if *nm == "tmi.pdt.toPD" {
+        << tm_make_plain_date(vm, int(js_obj_get(vm, oid, &"year").n), int(js_obj_get(vm, oid, &"month").n), int(js_obj_get(vm, oid, &"day").n))
+    }
+    if *nm == "tmi.pdt.toPT" {
+        << tm_make_plain_time(vm, int(js_obj_get(vm, oid, &"hour").n), int(js_obj_get(vm, oid, &"minute").n), int(js_obj_get(vm, oid, &"second").n),
+                              int(js_obj_get(vm, oid, &"millisecond").n), int(js_obj_get(vm, oid, &"microsecond").n), int(js_obj_get(vm, oid, &"nanosecond").n))
+    }
+    if *nm == "tmi.pdt.toString" {
+        << jv_str(tm_format_year(int(js_obj_get(vm, oid, &"year").n)) + "-" + tm_pad_n(int(js_obj_get(vm, oid, &"month").n), 2) + "-" + tm_pad_n(int(js_obj_get(vm, oid, &"day").n), 2) + "T" +
+                  tm_pad_n(int(js_obj_get(vm, oid, &"hour").n), 2) + ":" + tm_pad_n(int(js_obj_get(vm, oid, &"minute").n), 2) + ":" + tm_pad_n(int(js_obj_get(vm, oid, &"second").n), 2) +
+                  tm_format_frac(int(js_obj_get(vm, oid, &"millisecond").n), int(js_obj_get(vm, oid, &"microsecond").n), int(js_obj_get(vm, oid, &"nanosecond").n)))
+    }
+
+    // ZonedDateTime methods
+    if *nm == "tmi.zdt.add" || *nm == "tmi.zdt.subtract" {
+        $du := tm_dur_zero()
+        if args.len == 0 || !tm_dur_from_val(vm, &args[0], $&du) { << js_throw_error(vm, "RangeError", "Invalid Duration") }
+        if *nm == "tmi.zdt.subtract" { du = tm_dur_negated(du) }
+        tz_id := js_obj_get(vm, oid, &"timeZoneId").s + ""
+        off_ns := i64(js_obj_get(vm, oid, &"__off_ns").n)
+        p := tm_apply_dur_to_dt(
+            int(js_obj_get(vm, oid, &"year").n), int(js_obj_get(vm, oid, &"month").n), int(js_obj_get(vm, oid, &"day").n),
+            int(js_obj_get(vm, oid, &"hour").n), int(js_obj_get(vm, oid, &"minute").n), int(js_obj_get(vm, oid, &"second").n),
+            int(js_obj_get(vm, oid, &"millisecond").n), int(js_obj_get(vm, oid, &"microsecond").n), int(js_obj_get(vm, oid, &"nanosecond").n), &du)
+        loc_ns := tm_epoch_ns_from_datetime(p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8])
+        off_s := tm_i64_to_bi_str(off_ns)
+        ep_ns := js_bi_sub(&loc_ns, &off_s)
+        << tm_make_zdt(vm, &ep_ns, &tz_id, off_ns)
+    }
+    if *nm == "tmi.zdt.with" {
+        if args.len == 0 || args[0].kind != JS_OBJ || args[0].id < 0 { << js_throw_error(vm, "TypeError", "Expected object") }
+        fid := args[0].id
+        $tz_id := js_obj_get(vm, oid, &"timeZoneId").s + ""
+        $off_ns := i64(js_obj_get(vm, oid, &"__off_ns").n)
+        $y := int(js_obj_get(vm, oid, &"year").n)
+        $m := int(js_obj_get(vm, oid, &"month").n)
+        $d := int(js_obj_get(vm, oid, &"day").n)
+        $h := int(js_obj_get(vm, oid, &"hour").n)
+        $mi := int(js_obj_get(vm, oid, &"minute").n)
+        $se := int(js_obj_get(vm, oid, &"second").n)
+        $ms := int(js_obj_get(vm, oid, &"millisecond").n)
+        $us := int(js_obj_get(vm, oid, &"microsecond").n)
+        $ns := int(js_obj_get(vm, oid, &"nanosecond").n)
+        yv := js_obj_get(vm, fid, &"year")
+        mv := js_obj_get(vm, fid, &"month")
+        dv := js_obj_get(vm, fid, &"day")
+        if yv.kind == JS_NUM { y = int(yv.n) }
+        if mv.kind == JS_NUM { m = hcore.aq_clamp_i(int(mv.n), 1, 12) }
+        if dv.kind == JS_NUM { d = int(dv.n) }
+        d = hcore.aq_clamp_i(d, 1, tm_days_in_month(y, m))
+        hv := js_obj_get(vm, fid, &"hour")
+        miv := js_obj_get(vm, fid, &"minute")
+        sev := js_obj_get(vm, fid, &"second")
+        msv := js_obj_get(vm, fid, &"millisecond")
+        usv := js_obj_get(vm, fid, &"microsecond")
+        nsv := js_obj_get(vm, fid, &"nanosecond")
+        if hv.kind == JS_NUM { h = hcore.aq_clamp_i(int(hv.n), 0, 23) }
+        if miv.kind == JS_NUM { mi = hcore.aq_clamp_i(int(miv.n), 0, 59) }
+        if sev.kind == JS_NUM { se = hcore.aq_clamp_i(int(sev.n), 0, 59) }
+        if msv.kind == JS_NUM { ms = hcore.aq_clamp_i(int(msv.n), 0, 999) }
+        if usv.kind == JS_NUM { us = hcore.aq_clamp_i(int(usv.n), 0, 999) }
+        if nsv.kind == JS_NUM { ns = hcore.aq_clamp_i(int(nsv.n), 0, 999) }
+        loc_ns := tm_epoch_ns_from_datetime(y, m, d, h, mi, se, ms, us, ns)
+        off_s := tm_i64_to_bi_str(off_ns)
+        ep_ns := js_bi_sub(&loc_ns, &off_s)
+        << tm_make_zdt(vm, &ep_ns, &tz_id, off_ns)
+    }
+    if *nm == "tmi.zdt.withTZ" {
+        tz_raw := js_arg_str(vm, args, 0, "UTC")
+        $tz_id := "UTC"
+        $off_ns := i64(0)
+        if !tm_tz_offset_ns(&tz_raw, $&tz_id, $&off_ns) { << js_throw_error(vm, "RangeError", "Unknown timeZone: " + tz_raw) }
+        ep_ns := js_obj_get(vm, oid, &"__ns").s + ""
+        << tm_make_zdt(vm, &ep_ns, &tz_id, off_ns)
+    }
+    if *nm == "tmi.zdt.toInst" {
+        ep_ns := js_obj_get(vm, oid, &"__ns").s + ""
+        << tm_make_instant(vm, &ep_ns)
+    }
+    if *nm == "tmi.zdt.toPDT" {
+        << tm_make_plain_datetime(vm,
+            int(js_obj_get(vm, oid, &"year").n), int(js_obj_get(vm, oid, &"month").n), int(js_obj_get(vm, oid, &"day").n),
+            int(js_obj_get(vm, oid, &"hour").n), int(js_obj_get(vm, oid, &"minute").n), int(js_obj_get(vm, oid, &"second").n),
+            int(js_obj_get(vm, oid, &"millisecond").n), int(js_obj_get(vm, oid, &"microsecond").n), int(js_obj_get(vm, oid, &"nanosecond").n))
+    }
+    if *nm == "tmi.zdt.until" || *nm == "tmi.zdt.since" {
+        $other_ns := ""
+        if args.len == 0 || !tm_coerce_instant_ns(vm, &args[0], $&other_ns) { << js_throw_error(vm, "RangeError", "Invalid ZonedDateTime") }
+        self_ns := js_obj_get(vm, oid, &"__ns").s + ""
+        diff := hcore.aq_sel_s(*nm == "tmi.zdt.until", js_bi_sub(&other_ns, &self_ns), js_bi_sub(&self_ns, &other_ns))
+        << tm_make_duration(vm, tm_dur_from_ns_delta(&diff))
+    }
+    if *nm == "tmi.zdt.equals" {
+        $other_ns := ""
+        if args.len == 0 || !tm_coerce_instant_ns(vm, &args[0], $&other_ns) { << jv_bool(false) }
+        self_ns := js_obj_get(vm, oid, &"__ns").s + ""
+        $otz := ""
+        if args[0].kind == JS_OBJ && args[0].id >= 0 && args[0].id < vm.objs.len {
+            otz = js_obj_get(vm, args[0].id, &"timeZoneId").s + ""
+        } else if args[0].kind == JS_STR {
+            $y := 0
+            $m := 1
+            $d := 1
+            $h := 0
+            $mi := 0
+            $se := 0
+            $ms := 0
+            $us := 0
+            $ns := 0
+            $ht := false
+            $ho := false
+            $off := i64(0)
+            $tz := ""
+            if tm_parse_iso_parts(&args[0].s, $&y, $&m, $&d, $&h, $&mi, $&se, $&ms, $&us, $&ns, $&ht, $&ho, $&off, $&tz) {
+                if tz.len > 0 {
+                    $tid := ""
+                    $tons := i64(0)
+                    _ := tm_tz_offset_ns(&tz, $&tid, $&tons)
+                    otz = tid
+                } else if ho {
+                    otz = tm_format_offset_ns(off)
+                }
+            }
+        }
+        stz := js_obj_get(vm, oid, &"timeZoneId").s + ""
+        << jv_bool(js_bi_cmp(&self_ns, &other_ns) == 0 && otz == stz)
+    }
+    if *nm == "tmi.zdt.toString" {
+        tz_id := js_obj_get(vm, oid, &"timeZoneId").s + ""
+        off_s := js_obj_get(vm, oid, &"offset").s + ""
+        << jv_str(tm_format_year(int(js_obj_get(vm, oid, &"year").n)) + "-" + tm_pad_n(int(js_obj_get(vm, oid, &"month").n), 2) + "-" + tm_pad_n(int(js_obj_get(vm, oid, &"day").n), 2) + "T" +
+                  tm_pad_n(int(js_obj_get(vm, oid, &"hour").n), 2) + ":" + tm_pad_n(int(js_obj_get(vm, oid, &"minute").n), 2) + ":" + tm_pad_n(int(js_obj_get(vm, oid, &"second").n), 2) +
+                  tm_format_frac(int(js_obj_get(vm, oid, &"millisecond").n), int(js_obj_get(vm, oid, &"microsecond").n), int(js_obj_get(vm, oid, &"nanosecond").n)) +
+                  off_s + "[" + tz_id + "]")
+    }
+
+    // Duration methods
+    if *nm == "tmi.dur.negated" || *nm == "tmi.dur.abs" || *nm == "tmi.dur.add" || *nm == "tmi.dur.subtract" ||
+       *nm == "tmi.dur.with" || *nm == "tmi.dur.total" || *nm == "tmi.dur.round" || *nm == "tmi.dur.toString" {
+        $du := tm_dur_zero()
+        _ := tm_dur_from_val(vm, &jv_obj(oid), $&du)
+        if *nm == "tmi.dur.negated" { << tm_make_duration(vm, tm_dur_negated(du)) }
+        if *nm == "tmi.dur.abs" {
+            << tm_make_duration(vm, TmDur{
+                y: math.abs(du.y), mo: math.abs(du.mo), w: math.abs(du.w), d: math.abs(du.d),
+                h: math.abs(du.h), min: math.abs(du.min), s: math.abs(du.s),
+                ms: math.abs(du.ms), us: math.abs(du.us), ns: math.abs(du.ns)
+            })
+        }
+        if *nm == "tmi.dur.add" || *nm == "tmi.dur.subtract" {
+            $d2 := tm_dur_zero()
+            if args.len == 0 || !tm_dur_from_val(vm, &args[0], $&d2) { << js_throw_error(vm, "RangeError", "Invalid Duration") }
+            if *nm == "tmi.dur.subtract" { d2 = tm_dur_negated(d2) }
+            tot := tm_dur_time_ns_i64(&du) + tm_dur_time_ns_i64(&d2)
+            tot_s := tm_i64_to_bi_str(tot)
+            res := tm_dur_from_ns_delta(&tot_s)
+            << tm_make_duration(vm, TmDur{
+                y: du.y + d2.y, mo: du.mo + d2.mo, w: du.w + d2.w, d: 0.0,
+                h: res.h, min: res.min, s: res.s, ms: res.ms, us: res.us, ns: res.ns
+            })
+        }
+        if *nm == "tmi.dur.with" {
+            if args.len == 0 || args[0].kind != JS_OBJ || args[0].id < 0 { << js_throw_error(vm, "TypeError", "Expected object") }
+            $d2 := tm_dur_zero()
+            _ := tm_dur_from_val(vm, &args[0], $&d2)
+            fid := args[0].id
+            if js_obj_has_own(vm, fid, &"years") { du.y = d2.y }
+            if js_obj_has_own(vm, fid, &"months") { du.mo = d2.mo }
+            if js_obj_has_own(vm, fid, &"weeks") { du.w = d2.w }
+            if js_obj_has_own(vm, fid, &"days") { du.d = d2.d }
+            if js_obj_has_own(vm, fid, &"hours") { du.h = d2.h }
+            if js_obj_has_own(vm, fid, &"minutes") { du.min = d2.min }
+            if js_obj_has_own(vm, fid, &"seconds") { du.s = d2.s }
+            if js_obj_has_own(vm, fid, &"milliseconds") { du.ms = d2.ms }
+            if js_obj_has_own(vm, fid, &"microseconds") { du.us = d2.us }
+            if js_obj_has_own(vm, fid, &"nanoseconds") { du.ns = d2.ns }
+            << tm_make_duration(vm, du)
+        }
+        if *nm == "tmi.dur.total" {
+            $unit := ""
+            if args.len >= 1 && args[0].kind == JS_STR { unit = args[0].s + "" }
+            else if args.len >= 1 && args[0].kind == JS_OBJ && args[0].id >= 0 {
+                uv := js_obj_get(vm, args[0].id, &"unit")
+                if uv.kind == JS_STR { unit = uv.s + "" }
+            }
+            tot_ns := f64(tm_dur_time_ns_i64(&du)) + du.w * 7.0 * 86400.0 * 1e9
+            if unit == "nanosecond" || unit == "nanoseconds" { << jv_num(tot_ns) }
+            if unit == "microsecond" || unit == "microseconds" { << jv_num(tot_ns / 1e3) }
+            if unit == "millisecond" || unit == "milliseconds" { << jv_num(tot_ns / 1e6) }
+            if unit == "second" || unit == "seconds" { << jv_num(tot_ns / 1e9) }
+            if unit == "minute" || unit == "minutes" { << jv_num(tot_ns / 60e9) }
+            if unit == "hour" || unit == "hours" { << jv_num(tot_ns / 3600e9) }
+            if unit == "day" || unit == "days" { << jv_num(tot_ns / 86400e9) }
+            if unit == "week" || unit == "weeks" { << jv_num(tot_ns / (7.0 * 86400e9)) }
+            << js_throw_error(vm, "RangeError", "Unsupported Duration.total unit: " + unit)
+        }
+        if *nm == "tmi.dur.round" {
+            tot_s := tm_i64_to_bi_str(tm_dur_time_ns_i64(&du))
+            << tm_make_duration(vm, tm_dur_from_ns_delta(&tot_s))
+        }
+        if *nm == "tmi.dur.toString" {
+            sg := tm_dur_sign(&du)
+            if sg == 0 { << jv_str("PT0S") }
+            $out := ""
+            if sg < 0 { out = "-" }
+            out = out + "P"
+            if du.y != 0.0 { out = out + str(int(math.abs(du.y))) + "Y" }
+            if du.mo != 0.0 { out = out + str(int(math.abs(du.mo))) + "M" }
+            if du.w != 0.0 { out = out + str(int(math.abs(du.w))) + "W" }
+            if du.d != 0.0 { out = out + str(int(math.abs(du.d))) + "D" }
+            has_t := du.h != 0.0 || du.min != 0.0 || du.s != 0.0 || du.ms != 0.0 || du.us != 0.0 || du.ns != 0.0
+            if has_t {
+                out = out + "T"
+                if du.h != 0.0 { out = out + str(int(math.abs(du.h))) + "H" }
+                if du.min != 0.0 { out = out + str(int(math.abs(du.min))) + "M" }
+                if du.s != 0.0 || du.ms != 0.0 || du.us != 0.0 || du.ns != 0.0 {
+                    frac := tm_format_frac(int(math.abs(du.ms)), int(math.abs(du.us)), int(math.abs(du.ns)))
+                    out = out + str(int(math.abs(du.s))) + frac + "S"
+                }
+            }
+            << jv_str(out)
+        }
+    }
+
+    // PlainYearMonth & PlainMonthDay methods
+    if *nm == "tmi.pym.add" || *nm == "tmi.pym.subtract" {
+        $du := tm_dur_zero()
+        if args.len == 0 || !tm_dur_from_val(vm, &args[0], $&du) { << js_throw_error(vm, "RangeError", "Invalid Duration") }
+        if *nm == "tmi.pym.subtract" { du = tm_dur_negated(du) }
+        ym := tm_add_ym_constrain(int(js_obj_get(vm, oid, &"year").n), int(js_obj_get(vm, oid, &"month").n), 1, int(du.y), int(du.mo))
+        << tm_make_pym(vm, ym[0], ym[1])
+    }
+    if *nm == "tmi.pym.with" {
+        if args.len == 0 || args[0].kind != JS_OBJ || args[0].id < 0 { << js_throw_error(vm, "TypeError", "Expected object") }
+        $y := int(js_obj_get(vm, oid, &"year").n)
+        $m := int(js_obj_get(vm, oid, &"month").n)
+        yv := js_obj_get(vm, args[0].id, &"year")
+        mv := js_obj_get(vm, args[0].id, &"month")
+        if yv.kind == JS_NUM { y = int(yv.n) }
+        if mv.kind == JS_NUM { m = hcore.aq_clamp_i(int(mv.n), 1, 12) }
+        << tm_make_pym(vm, y, m)
+    }
+    if *nm == "tmi.pym.equals" {
+        $oy := 0
+        $om := 0
+        $od := 1
+        if args.len == 0 || !tm_coerce_pd(vm, &args[0], $&oy, $&om, $&od) { << jv_bool(false) }
+        << jv_bool(oy == int(js_obj_get(vm, oid, &"year").n) && om == int(js_obj_get(vm, oid, &"month").n))
+    }
+    if *nm == "tmi.pym.toPD" {
+        $d := 1
+        if args.len >= 1 && args[0].kind == JS_OBJ && args[0].id >= 0 {
+            dv := js_obj_get(vm, args[0].id, &"day")
+            if dv.kind == JS_NUM { d = int(dv.n) }
+        }
+        y := int(js_obj_get(vm, oid, &"year").n)
+        m := int(js_obj_get(vm, oid, &"month").n)
+        << tm_make_plain_date(vm, y, m, hcore.aq_clamp_i(d, 1, tm_days_in_month(y, m)))
+    }
+    if *nm == "tmi.pym.toString" {
+        << jv_str(tm_format_year(int(js_obj_get(vm, oid, &"year").n)) + "-" + tm_pad_n(int(js_obj_get(vm, oid, &"month").n), 2))
+    }
+    if *nm == "tmi.pmd.with" {
+        if args.len == 0 || args[0].kind != JS_OBJ || args[0].id < 0 { << js_throw_error(vm, "TypeError", "Expected object") }
+        $m := int(js_obj_get(vm, oid, &"month").n)
+        $d := int(js_obj_get(vm, oid, &"day").n)
+        mv := js_obj_get(vm, args[0].id, &"month")
+        dv := js_obj_get(vm, args[0].id, &"day")
+        if mv.kind == JS_NUM { m = hcore.aq_clamp_i(int(mv.n), 1, 12) }
+        if dv.kind == JS_NUM { d = int(dv.n) }
+        << tm_make_pmd(vm, m, hcore.aq_clamp_i(d, 1, tm_days_in_month(1972, m)))
+    }
+    if *nm == "tmi.pmd.equals" {
+        if args.len == 0 || args[0].kind != JS_OBJ || args[0].id < 0 { << jv_bool(false) }
+        << jv_bool(int(js_obj_get(vm, oid, &"month").n) == int(js_obj_get(vm, args[0].id, &"month").n) &&
+                   int(js_obj_get(vm, oid, &"day").n) == int(js_obj_get(vm, args[0].id, &"day").n))
+    }
+    if *nm == "tmi.pmd.toPD" {
+        $y := 1972
+        if args.len >= 1 && args[0].kind == JS_OBJ && args[0].id >= 0 {
+            yv := js_obj_get(vm, args[0].id, &"year")
+            if yv.kind == JS_NUM { y = int(yv.n) }
+        }
+        m := int(js_obj_get(vm, oid, &"month").n)
+        d := int(js_obj_get(vm, oid, &"day").n)
+        << tm_make_plain_date(vm, y, m, hcore.aq_clamp_i(d, 1, tm_days_in_month(y, m)))
+    }
+    if *nm == "tmi.pmd.toString" {
+        << jv_str(tm_pad_n(int(js_obj_get(vm, oid, &"month").n), 2) + "-" + tm_pad_n(int(js_obj_get(vm, oid, &"day").n), 2))
+    }
+    << jv_undef()
+}
