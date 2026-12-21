@@ -2474,7 +2474,8 @@ fn br_make_tab_priv_ha(url string, vw int, os_dark bool, defer_post_paint bool, 
         hover_nid: -1, active_nid: -1, focus_nid: -1,
         has_hover_rules: has_hov_r, has_active_rules: has_act_r, has_focus_rules: has_foc_r,
         anim_nav_seq: 0, css_cache: hstyle.br_css_cache_new(), private_cookies: []hcore.AqHttpCookie{},
-        health: hengine.engine_health_new()
+        health: hengine.engine_health_new(),
+        last_active_seq: 0, is_suspended: false, suspended_count: 0
     }
     tab_new.js_vm.dom.dirty = false
     br_sync_layout_rects_to_vm($&tab_new, &tab_css.dom, use_live)
@@ -2996,7 +2997,8 @@ pub fn aq_browser_state_new_loading(init_url string) AqBrowserState {
         hover_nid: -1, active_nid: -1, focus_nid: -1,
         has_hover_rules: false, has_active_rules: false, has_focus_rules: false,
         anim_nav_seq: 0, css_cache: hstyle.br_css_cache_new(), private_cookies: []hcore.AqHttpCookie{},
-        health: hengine.engine_health_new()
+        health: hengine.engine_health_new(),
+        last_active_seq: 1, is_suspended: false, suspended_count: 0
     })
     init_zoom := br_pref_zoom_pct()
     $zh_k := []string{}
@@ -3069,7 +3071,11 @@ pub fn aq_browser_state_new_loading(init_url string) AqBrowserState {
         show_status_bar: br_pref_show_status_bar(),
         cmd_palette_open: false,
         cmd_palette_q: "",
-        cmd_palette_sel: 0
+        cmd_palette_sel: 0,
+        tab_activity_seq: 1,
+        max_live_bg_tabs: 4,
+        idle_trim_count: 0,
+        idle_restore_count: 0
     }
 }
 
@@ -3090,6 +3096,7 @@ pub fn aq_browser_state_new(is_macos bool) AqBrowserState {
     if tabs.len == 0 {
         tabs.push(br_make_tab("horizon://home", init_vw, true, $&cache, $&css_c, $&cookies, $&net_log))
     }
+    tabs[0].last_active_seq = 1
     init_u := tabs[0].url + ""
     init_zoom := br_pref_zoom_pct()
     $zh_k := []string{}
@@ -3162,7 +3169,11 @@ pub fn aq_browser_state_new(is_macos bool) AqBrowserState {
         show_status_bar: br_pref_show_status_bar(),
         cmd_palette_open: false,
         cmd_palette_q: "",
-        cmd_palette_sel: 0
+        cmd_palette_sel: 0,
+        tab_activity_seq: 1,
+        max_live_bg_tabs: 4,
+        idle_trim_count: 0,
+        idle_restore_count: 0
     }
 }
 
@@ -3396,7 +3407,8 @@ fn br_empty_tab() AqBrowserTab {
         hover_nid: -1, active_nid: -1, focus_nid: -1,
         has_hover_rules: false, has_active_rules: false, has_focus_rules: false,
         anim_nav_seq: 0, css_cache: hstyle.br_css_cache_new(), private_cookies: []hcore.AqHttpCookie{},
-        health: hengine.engine_health_new()
+        health: hengine.engine_health_new(),
+        last_active_seq: 0, is_suspended: false, suspended_count: 0
     }
 }
 
@@ -3490,7 +3502,8 @@ fn br_clone_tab(src &AqBrowserTab) AqBrowserTab {
         has_hover_rules: src.has_hover_rules, has_active_rules: src.has_active_rules, has_focus_rules: src.has_focus_rules,
         anim_nav_seq: src.anim_nav_seq, css_cache: hstyle.br_css_cache_new(),
         private_cookies: hnet.br_clone_cookies(&src.private_cookies),
-        health: hengine.engine_health_new()
+        health: hengine.engine_health_new(),
+        last_active_seq: src.last_active_seq, is_suspended: src.is_suspended, suspended_count: src.suspended_count
     }
     br_compute_tab_cull_bounds($&tab_c)
     << tab_c
@@ -4519,6 +4532,9 @@ pub fn (d $&AqDesktop) browser_navigate_ex(raw_url string, push_hist bool, use_c
     if d.br.tabs.len > 0 {
         ti_seq := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
         d.br.tabs[ti_seq].anim_nav_seq = d.br.nav_seq
+        d.br.tabs[ti_seq].is_suspended = false
+        d.br.tab_activity_seq += 1
+        d.br.tabs[ti_seq].last_active_seq = d.br.tab_activity_seq
     }
     d.menu_cache_sig = -999999
     d.invalidate_win_content(5)
@@ -5110,7 +5126,10 @@ pub fn (d $&AqDesktop) browser_new_tab(raw_url string) {
     if d.br.tabs.len > 0 {
         ti_seq := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
         d.br.tabs[ti_seq].anim_nav_seq = d.br.nav_seq
+        d.br.tab_activity_seq += 1
+        d.br.tabs[ti_seq].last_active_seq = d.br.tab_activity_seq
     }
+    _ := d.br_trim_idle_tabs()
     d.menu_cache_sig = -999999
     d.invalidate_win_content(5)
 }
@@ -5155,7 +5174,10 @@ pub fn (d $&AqDesktop) browser_new_private_tab(raw_url string) {
     if d.br.tabs.len > 0 {
         ti_seq := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
         d.br.tabs[ti_seq].anim_nav_seq = d.br.nav_seq
+        d.br.tab_activity_seq += 1
+        d.br.tabs[ti_seq].last_active_seq = d.br.tab_activity_seq
     }
+    _ := d.br_trim_idle_tabs()
     d.menu_cache_sig = -999999
     d.show_hud("Private Tab opened (history & session not saved)")
     d.invalidate_win_content(5)
@@ -5540,9 +5562,74 @@ pub fn (d $&AqDesktop) browser_close_tabs_to_right(idx int) {
     d.invalidate_win_content(5)
 }
 
+pub fn (d $&AqDesktop) br_suspend_tab(ti int) bool {
+    if ti < 0 || ti >= d.br.tabs.len { << false }
+    if ti == d.br.active_tab { << false }
+    if d.br.tabs[ti].is_suspended || d.br.tabs[ti].pinned || d.br.tabs[ti].url.len == 0 { << false }
+    br_release_tab_resources($&d.br.tabs[ti])
+    d.br.tabs[ti].is_suspended = true
+    d.br.tabs[ti].suspended_count += 1
+    d.br.idle_trim_count += 1
+    << true
+}
+
+pub fn (d $&AqDesktop) br_trim_idle_tabs() int {
+    if d.br.max_live_bg_tabs < 0 { << 0 }
+    $trimmed := 0
+    while true {
+        $live_bg := 0
+        $victim := -1
+        $victim_seq := 0
+        for i in 0:d.br.tabs.len {
+            if i == d.br.active_tab || d.br.tabs[i].is_suspended || d.br.tabs[i].pinned || d.br.tabs[i].url.len == 0 {
+                ->
+            }
+            live_bg += 1
+            if victim < 0 || d.br.tabs[i].last_active_seq < victim_seq {
+                victim = i
+                victim_seq = d.br.tabs[i].last_active_seq
+            }
+        }
+        if live_bg <= d.br.max_live_bg_tabs || victim < 0 { <- }
+        if !d.br_suspend_tab(victim) { <- }
+        trimmed += 1
+    }
+    if trimmed > 0 && d.br.tabs.len > 0 {
+        ati := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
+        keep_u := d.br.tabs[ati].url + ""
+        keep_host := hcore.br_host_from_url(&keep_u)
+        br_gc_browser_resources($&d.br, &keep_host)
+    }
+    << trimmed
+}
+
+pub fn (d $&AqDesktop) br_restore_tab_if_suspended(ti int) bool {
+    if ti < 0 || ti >= d.br.tabs.len || !d.br.tabs[ti].is_suspended { << false }
+    saved_url := d.br.tabs[ti].url + ""
+    saved_scroll := d.br.tabs[ti].scroll_y
+    saved_hist_pos := d.br.tabs[ti].hist_pos
+    d.br.tabs[ti].is_suspended = false
+    d.br.idle_restore_count += 1
+    if saved_url.len > 0 {
+        d.br.active_tab = ti
+        d.browser_navigate_ex(saved_url, false, true)
+        if ti < d.br.tabs.len {
+            vp_h := hcore.aq_max_i(80, d.wins[5].h - 122)
+            max_sc := hcore.aq_max_i(0, d.br.tabs[ti].content_h - vp_h)
+            d.br.tabs[ti].scroll_y = hcore.aq_clamp_i(saved_scroll, 0, max_sc)
+            if saved_hist_pos >= 0 && saved_hist_pos < d.br.tabs[ti].hist.len {
+                d.br.tabs[ti].hist_pos = saved_hist_pos
+            }
+        }
+    }
+    << true
+}
+
 pub fn (d $&AqDesktop) browser_switch_tab(idx int) {
     if idx < 0 || idx >= d.br.tabs.len { << }
     d.br.active_tab = idx
+    d.br.tab_activity_seq += 1
+    d.br.tabs[idx].last_active_seq = d.br.tab_activity_seq
     u := d.br.tabs[idx].url + ""
     d.br.url_cur = u.len
     d.br_recall_zoom_for_url(&u)
@@ -5563,6 +5650,8 @@ pub fn (d $&AqDesktop) browser_switch_tab(idx int) {
         ti_seq := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
         d.br.tabs[ti_seq].anim_nav_seq = d.br.nav_seq
     }
+    _ := d.br_restore_tab_if_suspended(idx)
+    _ := d.br_trim_idle_tabs()
     d.menu_cache_sig = -999999
     d.browser_ensure_layout()
     d.invalidate_win_content(5)
