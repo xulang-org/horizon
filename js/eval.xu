@@ -866,14 +866,19 @@ fn js_eval_bin_vals(vm $&JsVm, op &string, lv_in JsVal, rv_in JsVal) JsVal {
                 if ct.s == rv.s { << jv_bool(true) }
                 if rv.s == "Event" && (ct.s == "CustomEvent" || ct.s == "MouseEvent" || ct.s == "KeyboardEvent" || ct.s == "PointerEvent" || ct.s == "MessageEvent" ||
                     ct.s == "DragEvent" || ct.s == "ClipboardEvent" || ct.s == "CookieChangeEvent" || ct.s == "CommandEvent" ||
-                    ct.s == "CompositionEvent" || ct.s == "BlobEvent" || ct.s == "NavigateEvent" || ct.s == "NavigationCurrentEntryChangeEvent") { << jv_bool(true) }
+                    ct.s == "CompositionEvent" || ct.s == "BlobEvent" || ct.s == "NavigateEvent" || ct.s == "NavigationCurrentEntryChangeEvent" ||
+                    ct.s == "SpeechSynthesisEvent" || ct.s == "GamepadEvent" || ct.s == "CloseEvent") { << jv_bool(true) }
                 if rv.s == "MouseEvent" && ct.s == "PointerEvent" { << jv_bool(true) }
                 if rv.s == "EventTarget" && (lv.id == vm.window_obj || ct.s == "EventTarget" || ct.s == "XMLHttpRequest" || ct.s == "AbortSignal" || ct.s == "MessagePort" || ct.s == "RTCPeerConnection" || ct.s == "MediaSource" || ct.s == "SourceBuffer" || ct.s == "MediaStream" ||
                     ct.s == "CookieStore" || ct.s == "Animation" || ct.s == "Navigation" || ct.s == "NavigationHistoryEntry" ||
                     ct.s == "MediaRecorder" || ct.s == "PermissionStatus" || ct.s == "WakeLockSentinel" || ct.s == "ScreenOrientation" ||
-                    ct.s == "VideoEncoder" || ct.s == "VideoDecoder" || ct.s == "AudioEncoder" || ct.s == "AudioDecoder") {
+                    ct.s == "VideoEncoder" || ct.s == "VideoDecoder" || ct.s == "AudioEncoder" || ct.s == "AudioDecoder" ||
+                    ct.s == "CloseWatcher" || ct.s == "SpeechSynthesisUtterance" || ct.s == "Notification" ||
+                    ct.s == "BatteryManager" || ct.s == "PictureInPictureWindow") {
                     << jv_bool(true)
                 }
+                if rv.s == "AuthenticatorResponse" && (ct.s == "AuthenticatorAttestationResponse" || ct.s == "AuthenticatorAssertionResponse") { << jv_bool(true) }
+                if rv.s == "Credential" && ct.s == "PublicKeyCredential" { << jv_bool(true) }
                 if rv.s == "FileSystemHandle" && (ct.s == "FileSystemFileHandle" || ct.s == "FileSystemDirectoryHandle") { << jv_bool(true) }
                 if rv.s == "CSSStyleValue" && (ct.s == "CSSKeywordValue" || ct.s == "CSSUnitValue" || ct.s == "CSSMathSum" || ct.s == "CSSUnparsedValue") { << jv_bool(true) }
                 if rv.s == "CSSNumericValue" && (ct.s == "CSSUnitValue" || ct.s == "CSSMathSum") { << jv_bool(true) }
@@ -2972,8 +2977,21 @@ fn js_frame_step(vm $&JsVm, fid int, resume_mode int, resume_val JsVal) JsVal {
             }
             if op_a != 0 && callee.kind == JS_NATIVE && callee.s == "eval" {
                 if cargs.len == 0 { call_res = jv_undef() }
-                else if cargs[0].kind != JS_STR { call_res = jv_clone(&cargs[0]) }
-                else { call_res = js_eval_nested_in_env(vm, &cargs[0].s, cur_env) }
+                else if cargs[0].kind != JS_STR {
+                    $tt_ev := ""
+                    if cargs[0].kind == JS_OBJ && js_obj_get(vm, cargs[0].id, &"__ctor").s == "TrustedScript" {
+                        if js_tt_enforce_sink(vm, "TrustedScript", "eval", &cargs[0], $&tt_ev) {
+                            call_res = js_eval_nested_in_env(vm, &tt_ev, cur_env)
+                        }
+                    } else {
+                        call_res = jv_clone(&cargs[0])
+                    }
+                } else {
+                    $tt_ev := ""
+                    if js_tt_enforce_sink(vm, "TrustedScript", "eval", &cargs[0], $&tt_ev) {
+                        call_res = js_eval_nested_in_env(vm, &tt_ev, cur_env)
+                    }
+                }
             } else if (op_b & 1) != 0 && callee.kind == JS_NATIVE && (callee.s == "Symbol" || callee.s == "BigInt") {
                 _ := js_throw_error(vm, "TypeError", callee.s + " is not a constructor")
             } else if (op_b & 1) != 0 && js_proxy_id(vm, &callee) >= 0 {
@@ -5341,8 +5359,17 @@ fn js_eval_call_expr(vm $&JsVm, ast_idx int, nid int, env_id int) JsVal {
         }
         if is_eval_id && callee.kind == JS_NATIVE && callee.s == "eval" {
             if args.len == 0 { << jv_undef() }
-            if args[0].kind != JS_STR { << jv_clone(&args[0]) }
-            << js_eval_nested_in_env(vm, &args[0].s, env_id)
+            if args[0].kind != JS_STR {
+                if args[0].kind == JS_OBJ && js_obj_get(vm, args[0].id, &"__ctor").s == "TrustedScript" {
+                    $tt_ev := ""
+                    if !js_tt_enforce_sink(vm, "TrustedScript", "eval", &args[0], $&tt_ev) { << jv_undef() }
+                    << js_eval_nested_in_env(vm, &tt_ev, env_id)
+                }
+                << jv_clone(&args[0])
+            }
+            $tt_ev := ""
+            if !js_tt_enforce_sink(vm, "TrustedScript", "eval", &args[0], $&tt_ev) { << jv_undef() }
+            << js_eval_nested_in_env(vm, &tt_ev, env_id)
         }
         if (fl & 1) != 0 {
             << js_construct_val(vm, callee, &args)
@@ -7589,8 +7616,12 @@ fn js_dispatch_key_ev(
     js_obj_set(vm, ev_obj, "altKey", jv_bool(alt))
     js_obj_set(vm, ev_obj, "metaKey", jv_bool(meta))
     prevented := js_dispatch_dom_ev_obj(vm, nid, ev_obj, ev_type + "", true)
-    if !prevented && ev_type == "keydown" && key_name == "Escape" && vm.open_popovers.len > 0 {
-        _ := js_popover_dismiss_top_auto(vm)
+    if !prevented && ev_type == "keydown" && key_name == "Escape" {
+        if vm.close_watchers.len > 0 {
+            _ := js_v060_close_watcher_request_esc(vm)
+        } else if vm.open_popovers.len > 0 {
+            _ := js_popover_dismiss_top_auto(vm)
+        }
     }
     << prevented
 }

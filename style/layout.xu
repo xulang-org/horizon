@@ -4461,29 +4461,46 @@ fn br_lay_build_boxes_rec(
     child_in_flx_grd := kind == BR_BOX_FLEX || kind == BR_BOX_INLINE_FLEX || kind == BR_BOX_GRID || kind == BR_BOX_INLINE_GRID
     child_href := hcore.aq_sel_s(tag == "dialog", "", eff_href + "")
 
-    if has_bf {
+    if has_bf && r.content_vis != 2 {
         bf_r := br_clone_rule(&ctx.pseudo_rules[bf_idx])
         br_lay_append_inline_pseudo(ctx, bid, &bf_r, &child_href, child_pre, child_in_flx_grd)
     }
-    host_sr_box := hdom.js_dom_get_shadow_root(ctx.doc, nid)
-    if host_sr_box >= 0 {
-        sr_clen := ctx.doc.nodes[host_sr_box].children.len
-        for ci in 0:sr_clen {
-            scid := ctx.doc.nodes[host_sr_box].children[ci]
-            br_lay_build_boxes_rec(ctx, scid, bid, child_in_flx_grd, child_pre, &child_href, depth + 1)
+    if r.content_vis == 2 {
+        if r.intrinsic_h > 0 {
+            ctx.boxes[bid].rule.height_px = r.intrinsic_h
+            ctx.boxes[bid].rule.has_height = true
+            ctx.boxes[bid].rule.min_h = r.intrinsic_h
+            ctx.boxes[bid].rule.has_min_h = true
+        }
+        if r.intrinsic_w > 0 {
+            ctx.boxes[bid].rule.min_w = r.intrinsic_w
+            ctx.boxes[bid].rule.has_min_w = true
         }
     } else {
-        for ci in 0:child_len {
-            cid := ctx.doc.nodes[nid].children[ci]
-            if (r.overflow_hidden || r.overflow_x_hidden) && r.text_indent_hide && ctx.doc.nodes[cid].is_text { -> }
-            if det_closed {
-                cn := &ctx.doc.nodes[cid]
-                if cn.is_text || cn.tag != "summary" { -> }
+        if r.content_vis == 1 && child_len == 0 && r.intrinsic_h > 0 && !ctx.boxes[bid].rule.has_min_h {
+            ctx.boxes[bid].rule.min_h = r.intrinsic_h
+            ctx.boxes[bid].rule.has_min_h = true
+        }
+        host_sr_box := hdom.js_dom_get_shadow_root(ctx.doc, nid)
+        if host_sr_box >= 0 {
+            sr_clen := ctx.doc.nodes[host_sr_box].children.len
+            for ci in 0:sr_clen {
+                scid := ctx.doc.nodes[host_sr_box].children[ci]
+                br_lay_build_boxes_rec(ctx, scid, bid, child_in_flx_grd, child_pre, &child_href, depth + 1)
             }
-            br_lay_build_boxes_rec(ctx, cid, bid, child_in_flx_grd, child_pre, &child_href, depth + 1)
+        } else {
+            for ci in 0:child_len {
+                cid := ctx.doc.nodes[nid].children[ci]
+                if (r.overflow_hidden || r.overflow_x_hidden) && r.text_indent_hide && ctx.doc.nodes[cid].is_text { -> }
+                if det_closed {
+                    cn := &ctx.doc.nodes[cid]
+                    if cn.is_text || cn.tag != "summary" { -> }
+                }
+                br_lay_build_boxes_rec(ctx, cid, bid, child_in_flx_grd, child_pre, &child_href, depth + 1)
+            }
         }
     }
-    if has_af {
+    if has_af && r.content_vis != 2 {
         af_r := br_clone_rule(&ctx.pseudo_rules[af_idx])
         br_lay_append_inline_pseudo(ctx, bid, &af_r, &child_href, child_pre, child_in_flx_grd)
     }
@@ -5136,7 +5153,62 @@ fn br_lay_ifc_pure_text(
     // Wrap segments accurately using pixel-calibrated width measurements
     $seg_starts := []int{}
     $seg_ends := []int{}
-    avail_px := hcore.aq_max_i(24, max_w)
+    $avail_px := hcore.aq_max_i(24, max_w)
+    if par_rule.text_wrap_balance && !dom_nowrap && !is_pre {
+        full_wf := br_lay_rich_text_width(&full_t, &all_spans, 0, full_t.len, dom_sz, dom_bold, dom_mono, dom_lsp)
+        full_wi := int(math.ceil(full_wf))
+        if full_wi > avail_px && full_t.len < 600 {
+            // Greedy count at avail_px to find target line count (up to 6 lines per CSS Text 4)
+            $t_lines := 0
+            $bp := 0
+            while bp < full_t.len && t_lines <= 6 {
+                while bp < full_t.len && (full_t[bp] & 255) == 32 { bp += 1 }
+                if bp >= full_t.len { <- }
+                $be := bp
+                $bs := bp
+                while bs < full_t.len {
+                    while bs < full_t.len && (full_t[bs] & 255) != 32 { bs += 1 }
+                    cw := int(math.ceil(br_lay_rich_text_width(&full_t, &all_spans, bp, bs, dom_sz, dom_bold, dom_mono, dom_lsp)))
+                    if cw <= avail_px { be = bs } else { <- }
+                    while bs < full_t.len && (full_t[bs] & 255) == 32 { bs += 1 }
+                }
+                if be <= bp {
+                    while be < full_t.len && (full_t[be] & 255) != 32 { be += 1 }
+                }
+                t_lines += 1
+                bp = be
+            }
+            if t_lines >= 2 && t_lines <= 6 {
+                $lo := hcore.aq_max_i(24, full_wi / t_lines)
+                $hi := avail_px
+                for _ in 0:8 {
+                    if hi - lo <= 4 { <- }
+                    mid := (lo + hi) / 2
+                    $ml := 0
+                    $mp := 0
+                    while mp < full_t.len && ml <= t_lines {
+                        while mp < full_t.len && (full_t[mp] & 255) == 32 { mp += 1 }
+                        if mp >= full_t.len { <- }
+                        $me := mp
+                        $ms := mp
+                        while ms < full_t.len {
+                            while ms < full_t.len && (full_t[ms] & 255) != 32 { ms += 1 }
+                            mcw := int(math.ceil(br_lay_rich_text_width(&full_t, &all_spans, mp, ms, dom_sz, dom_bold, dom_mono, dom_lsp)))
+                            if mcw <= mid { me = ms } else { <- }
+                            while ms < full_t.len && (full_t[ms] & 255) == 32 { ms += 1 }
+                        }
+                        if me <= mp {
+                            while me < full_t.len && (full_t[me] & 255) != 32 { me += 1 }
+                        }
+                        ml += 1
+                        mp = me
+                    }
+                    if ml <= t_lines { hi = mid } else { lo = mid + 1 }
+                }
+                avail_px = hi
+            }
+        }
+    }
     if dom_nowrap || (is_pre && !par_rule.pre_ws) {
         raw_lines := strings.split(&full_t, "\n")
         $off := 0

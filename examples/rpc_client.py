@@ -60,7 +60,7 @@ def main() -> int:
     cli = HorizonClient(args.bin, ["--mobile", "--host-bridge"])
     try:
         pong = cli.call("ping")
-        assert pong["pong"] is True and pong["version"] == "0.5.0"
+        assert pong["pong"] is True and pong["version"] == "0.6.0"
 
         pol = cli.call("add_policy", {"pattern": "*://ads.test/*", "action": 1})
         assert pol["added"] is True
@@ -210,7 +210,7 @@ def main() -> int:
 
         # M36/M37 standard CDP & W3C WebDriver BiDi adapter smoke checks
         cdp_ver = cli.raw_call("Browser.getVersion")
-        assert cdp_ver["result"]["product"] == "Horizon/0.5.0"
+        assert cdp_ver["result"]["product"] == "Horizon/0.6.0"
         cdp_ev = cli.raw_call("Runtime.evaluate", {"expression": "20 + 22"})
         assert cdp_ev["result"]["result"]["type"] == "number" and cdp_ev["result"]["result"]["value"] == 42
         cdp_doc = cli.raw_call("DOM.getDocument")

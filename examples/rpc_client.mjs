@@ -186,7 +186,7 @@ async function main() {
 
     // M36/M37 standard CDP & W3C WebDriver BiDi adapter smoke checks
     const cdpVer = await cli.rawCall("Browser.getVersion");
-    assert.equal(cdpVer.result.product, "Horizon/0.5.0");
+    assert.equal(cdpVer.result.product, "Horizon/0.6.0");
     const cdpEv = await cli.rawCall("Runtime.evaluate", { expression: "20 + 22" });
     assert.equal(cdpEv.result.result.value, 42);
     const cdpDoc = await cli.rawCall("DOM.getDocument");

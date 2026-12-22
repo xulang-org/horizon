@@ -1,0 +1,2320 @@
+@"github.com/xulang-org/horizon/js"
+
+hcore #"github.com/xulang-org/horizon/core"
+hdom #"github.com/xulang-org/horizon/dom"
+hstyle #"github.com/xulang-org/horizon/style"
+#crypto/ecdsa
+#crypto/ed25519
+#crypto/sha256
+#crypto/sha512
+#encoding/base64
+#math
+#strings
+
+// ============================================================
+// Shared v0.6.0 helpers (Promises, DOMException, Crypto wrappers)
+// ============================================================
+
+fn js_v060_dom_exc(vm $&JsVm, name string, code int, msg string) JsVal {
+    oid := js_new_obj(vm, vm.err_proto_obj)
+    js_obj_set(vm, oid, "name", jv_str(name))
+    js_obj_set(vm, oid, "message", jv_str(msg))
+    js_obj_set(vm, oid, "code", jv_num(f64(code)))
+    << jv_obj(oid)
+}
+
+fn js_v060_res_prom(vm $&JsVm, val JsVal) JsVal {
+    p := js_make_promise(vm)
+    js_promise_settle(vm, p, false, val)
+    << jv_obj(p)
+}
+
+fn js_v060_rej_prom(vm $&JsVm, err_val JsVal) JsVal {
+    p := js_make_promise(vm)
+    js_obj_set(vm, p, "__handled", jv_bool(true))
+    js_promise_settle(vm, p, true, err_val)
+    << jv_obj(p)
+}
+
+fn js_v060_rej_dom(vm $&JsVm, name string, code int, msg string) JsVal {
+    << js_v060_rej_prom(vm, js_v060_dom_exc(vm, name, code, msg))
+}
+
+fn js_v060_rej_type(vm $&JsVm, msg string) JsVal {
+    << js_v060_rej_prom(vm, js_make_error(vm, "TypeError", msg))
+}
+
+fn js_v060_throw_dom(vm $&JsVm, name string, code int, msg string) JsVal {
+    vm.sig = JS_SIG_THROW
+    vm.sig_val = js_v060_dom_exc(vm, name, code, msg)
+    << jv_undef()
+}
+
+fn js_v060_b64url_enc(raw &string) string {
+    << base64.encode_raw_url(*raw + "")
+}
+
+fn js_v060_b64url_dec(s &string) string {
+    $norm := ""
+    for i in 0:s.len {
+        ch := (*s)[i] & 255
+        if ch == 45 { norm.push_byte(43) }
+        else if ch == 95 { norm.push_byte(47) }
+        else if ch == 32 || ch == 10 || ch == 13 || ch == 9 { -> }
+        else { norm.push_byte(ch) }
+    }
+    while (norm.len & 3) != 0 { norm.push_byte(61) }
+    << base64.decode_string(norm) >>> (err) {
+        << ""
+    }
+}
+
+fn js_v060_hash_bytes(hash_lo &string, data &string) string {
+    if *hash_lo == "sha-384" || *hash_lo == "sha384" {
+        << sha512.sum384(*data + "")
+    }
+    if *hash_lo == "sha-512" || *hash_lo == "sha512" {
+        << sha512.sum512(*data + "")
+    }
+    << sha256.sum256_bytes(*data + "")
+}
+
+fn js_v060_canon_hash(raw &string) string {
+    lo := hcore.br_to_lower_ascii(raw)
+    if lo == "sha-384" || lo == "sha384" { << "SHA-384" }
+    if lo == "sha-512" || lo == "sha512" { << "SHA-512" }
+    if lo == "sha-1" || lo == "sha1" { << "SHA-1" }
+    << "SHA-256"
+}
+
+fn js_v060_curve_code(raw &string) int {
+    lo := hcore.br_to_lower_ascii(raw)
+    if lo == "p-256" || lo == "p256" { << ecdsa.P256 }
+    if lo == "p-384" || lo == "p384" { << ecdsa.P384 }
+    if lo == "p-521" || lo == "p521" { << ecdsa.P521 }
+    << 0
+}
+
+fn js_v060_curve_name(code int) string {
+    if code == ecdsa.P384 { << "P-384" }
+    if code == ecdsa.P521 { << "P-521" }
+    << "P-256"
+}
+
+fn js_v060_ecdsa_gen(curve int, ok $&bool) string {
+    *ok = true
+    << ecdsa.generate_key(curve) >>> (err) {
+        *ok = false
+        << ""
+    }
+}
+
+fn js_v060_ecdsa_pub(priv &string, ok $&bool) string {
+    *ok = true
+    << ecdsa.public(priv) >>> (err) {
+        *ok = false
+        << ""
+    }
+}
+
+fn js_v060_ecdsa_sign_raw(priv &string, digest &string, ok $&bool) string {
+    *ok = true
+    << ecdsa.sign_raw(priv, digest) >>> (err) {
+        *ok = false
+        << ""
+    }
+}
+
+fn js_v060_ecdsa_sign_asn1(priv &string, digest &string, ok $&bool) string {
+    *ok = true
+    << ecdsa.sign_asn1(priv, digest) >>> (err) {
+        *ok = false
+        << ""
+    }
+}
+
+fn js_v060_ecdsa_ecdh(priv &string, peer_pub &string, ok $&bool) string {
+    *ok = true
+    << ecdsa.ecdh(priv, peer_pub) >>> (err) {
+        *ok = false
+        << ""
+    }
+}
+
+fn js_v060_ecdsa_marshal_pkcs8(priv &string, ok $&bool) string {
+    *ok = true
+    << ecdsa.marshal_pkcs8(priv) >>> (err) {
+        *ok = false
+        << ""
+    }
+}
+
+fn js_v060_ecdsa_parse_priv(der &string, ok $&bool) string {
+    *ok = true
+    << ecdsa.parse_private_key(der) >>> (err) {
+        *ok = false
+        << ""
+    }
+}
+
+fn js_v060_ecdsa_marshal_pkix(pub_k &string, ok $&bool) string {
+    *ok = true
+    << ecdsa.marshal_pkix(pub_k) >>> (err) {
+        *ok = false
+        << ""
+    }
+}
+
+fn js_v060_ecdsa_parse_pub(der &string, ok $&bool) string {
+    *ok = true
+    << ecdsa.parse_public_key(der) >>> (err) {
+        *ok = false
+        << ""
+    }
+}
+
+fn js_v060_ed_gen(ok $&bool) string {
+    *ok = true
+    << ed25519.generate_key() >>> (err) {
+        *ok = false
+        << ""
+    }
+}
+
+fn js_v060_ed_from_seed(seed &string, ok $&bool) string {
+    *ok = true
+    << ed25519.new_key_from_seed(*seed + "") >>> (err) {
+        *ok = false
+        << ""
+    }
+}
+
+fn js_v060_ed_pub(priv &string, ok $&bool) string {
+    *ok = true
+    << ed25519.public(priv) >>> (err) {
+        *ok = false
+        << ""
+    }
+}
+
+fn js_v060_ed_seed(priv &string, ok $&bool) string {
+    *ok = true
+    << ed25519.seed(priv) >>> (err) {
+        *ok = false
+        << ""
+    }
+}
+
+fn js_v060_ed_sign(priv &string, msg &string, ok $&bool) string {
+    *ok = true
+    << ed25519.sign(priv, msg) >>> (err) {
+        *ok = false
+        << ""
+    }
+}
+
+fn js_v060_u8_slice_contains_str(arr &[]string, s &string) bool {
+    for i in 0:arr.len {
+        if arr[i] == *s { << true }
+    }
+    << false
+}
+
+fn js_v060_arr_strs(vm &JsVm, v &JsVal) []string {
+    $out := []string{}
+    if v.kind == JS_ARR && v.id >= 0 && v.id < vm.arrs.len {
+        aid := v.id
+        for i in 0:vm.arrs[aid].items.len {
+            if vm.arrs[aid].items[i].kind == JS_STR {
+                out.push(vm.arrs[aid].items[i].s + "")
+            }
+        }
+    }
+    << out
+}
+
+fn js_v060_make_str_arr(vm $&JsVm, items &[]string) JsVal {
+    $vals := []JsVal{}
+    for i in 0:items.len { vals.push(jv_str(items[i] + "")) }
+    << jv_arr(js_new_arr(vm, vals))
+}
+
+fn js_v060_hex_bytes(raw &string) string {
+    hexd := "0123456789abcdef"
+    $out := ""
+    for i in 0:raw.len {
+        b := (*raw)[i] & 255
+        out.push_byte(hexd[(b >> 4) & 15] & 255)
+        out.push_byte(hexd[b & 15] & 255)
+    }
+    << out
+}
+
+fn js_v060_extract_bytes(vm &JsVm, v &JsVal) string {
+    << js_extract_wasm_bytes(vm, v, 0)
+}
+
+fn js_v060_make_ab(vm $&JsVm, raw &string) JsVal {
+    << js_make_ab_obj_bytes(vm, js_raw_str_to_bytes(raw))
+}
+
+fn js_v060_origin_host(vm &JsVm) string {
+    $u := vm.url + ""
+    idx := hcore.br_index_of(&u, "://", 0)
+    if idx >= 0 { u = u[idx + 3 : u.len] }
+    sl := hcore.br_index_of(&u, "/", 0)
+    if sl >= 0 { u = u[0:sl] }
+    cl := hcore.br_index_of(&u, ":", 0)
+    if cl >= 0 { u = u[0:cl] }
+    if u.len == 0 { << "localhost" }
+    << hcore.br_to_lower_ascii(&u)
+}
+
+fn js_v060_origin_str(vm &JsVm) string {
+    orig := hcore.br_storage_origin_key(&vm.url)
+    if orig.len > 0 { << orig }
+    << "https://localhost"
+}
+
+fn js_v060_valid_rp_id(vm &JsVm, rp_id &string) bool {
+    if rp_id.len == 0 { << true }
+    host := js_v060_origin_host(vm)
+    rpl := hcore.br_to_lower_ascii(rp_id)
+    if rpl == host { << true }
+    if host == "localhost" && rpl == "localhost" { << true }
+    if rpl == "home" && host == "home" { << true }
+    if host.len > rpl.len && host[host.len - rpl.len - 1] == 46 {
+        suf := host[host.len - rpl.len : host.len]
+        if suf == rpl { << true }
+    }
+    << false
+}
+
+fn js_v060_key_has_usage(vm &JsVm, koid int, want &string) bool {
+    uv := js_obj_get(vm, koid, &"usages")
+    if uv.kind != JS_ARR || uv.id < 0 || uv.id >= vm.arrs.len { << false }
+    aid := uv.id
+    for i in 0:vm.arrs[aid].items.len {
+        if hcore.br_to_lower_ascii(&vm.arrs[aid].items[i].s) == *want { << true }
+    }
+    << false
+}
+
+fn js_v060_make_cryptokey(
+    vm $&JsVm,
+    ktype string,
+    extractable bool,
+    alg_oid int,
+    usages_arr int,
+    raw_priv string,
+    raw_pub string,
+    alg_kind string,
+    curve_code int
+) int {
+    kobj := js_new_obj(vm, -1)
+    js_obj_set(vm, kobj, "__ctor", jv_str("CryptoKey"))
+    js_obj_set(vm, kobj, "__v6_key_kind", jv_str(alg_kind))
+    js_obj_set(vm, kobj, "__v6_curve", jv_num(f64(curve_code)))
+    js_obj_set(vm, kobj, "__v6_priv_raw", jv_str(raw_priv + ""))
+    js_obj_set(vm, kobj, "__v6_pub_raw", jv_str(raw_pub + ""))
+    js_obj_set(vm, kobj, "__key_raw", jv_str(hcore.aq_sel_s(ktype == "private", raw_priv, raw_pub)))
+    js_obj_set(vm, kobj, "type", jv_str(ktype))
+    js_obj_set(vm, kobj, "extractable", jv_bool(extractable))
+    js_obj_set(vm, kobj, "algorithm", jv_obj(alg_oid))
+    js_obj_set(vm, kobj, "usages", jv_arr(usages_arr))
+    << kobj
+}
+
+fn js_v060_filter_usages(vm $&JsVm, src &JsVal, want_a string, want_b string) int {
+    $items := []JsVal{}
+    if src.kind == JS_ARR && src.id >= 0 && src.id < vm.arrs.len {
+        aid := src.id
+        for i in 0:vm.arrs[aid].items.len {
+            u := hcore.br_to_lower_ascii(&vm.arrs[aid].items[i].s)
+            if u == want_a || (want_b.len > 0 && u == want_b) {
+                items.push(jv_str(u))
+            }
+        }
+    }
+    << js_new_arr(vm, items)
+}
+
+// ============================================================
+// Global initialization for v0.6.0 APIs
+// ============================================================
+
+fn js_v060_init_globals(vm $&JsVm, win int, genv int, nav int, geo int, subtle int) {
+    // Trusted Types factory
+    tt := js_new_obj(vm, -1)
+    js_obj_set(vm, tt, "__ctor", jv_str("TrustedTypePolicyFactory"))
+    js_obj_set(vm, tt, "emptyHTML", jv_str(""))
+    js_obj_set(vm, tt, "emptyScript", jv_str(""))
+    js_obj_set(vm, tt, "defaultPolicy", jv_null())
+    js_obj_set(vm, tt, "createPolicy", jv_native("v6n.tt.createPolicy", 0))
+    js_obj_set(vm, tt, "isHTML", jv_native("v6n.tt.isHTML", 0))
+    js_obj_set(vm, tt, "isScript", jv_native("v6n.tt.isScript", 0))
+    js_obj_set(vm, tt, "isScriptURL", jv_native("v6n.tt.isScriptURL", 0))
+    js_obj_set(vm, tt, "getAttributeType", jv_native("v6n.tt.getAttributeType", 0))
+    js_obj_set(vm, tt, "getPropertyType", jv_native("v6n.tt.getPropertyType", 0))
+    vm.trusted_types_oid = tt
+    js_bind_global(vm, win, genv, "trustedTypes", jv_obj(tt))
+    js_bind_global(vm, win, genv, "TrustedTypePolicyFactory", jv_native("TrustedTypePolicyFactory", 0))
+    js_bind_global(vm, win, genv, "TrustedTypePolicy", jv_native("TrustedTypePolicy", 0))
+    js_bind_global(vm, win, genv, "TrustedHTML", jv_native("TrustedHTML", 0))
+    js_bind_global(vm, win, genv, "TrustedScript", jv_native("TrustedScript", 0))
+    js_bind_global(vm, win, genv, "TrustedScriptURL", jv_native("TrustedScriptURL", 0))
+
+    // HTML Sanitizer & ReportingObserver
+    js_bind_global(vm, win, genv, "Sanitizer", jv_native("Sanitizer", 0))
+    js_bind_global(vm, win, genv, "ReportingObserver", jv_native("ReportingObserver", 0))
+
+    // Asymmetric WebCrypto derive methods
+    js_obj_set(vm, subtle, "deriveBits", jv_native("crypto.subtle.deriveBits", 0))
+    js_obj_set(vm, subtle, "deriveKey", jv_native("crypto.subtle.deriveKey", 0))
+
+    // WebAuthn Level 3
+    creds := js_new_obj(vm, -1)
+    js_obj_set(vm, creds, "create", jv_native("v6n.creds.create", 0))
+    js_obj_set(vm, creds, "get", jv_native("v6n.creds.get", 0))
+    js_obj_set(vm, creds, "store", jv_native("v6n.creds.store", 0))
+    js_obj_set(vm, creds, "preventSilentAccess", jv_native("v6n.creds.preventSilentAccess", 0))
+    js_obj_set(vm, nav, "credentials", jv_obj(creds))
+    js_bind_global(vm, win, genv, "PublicKeyCredential", jv_native("PublicKeyCredential", 0))
+    js_bind_global(vm, win, genv, "Credential", jv_native("Credential", 0))
+    js_bind_global(vm, win, genv, "AuthenticatorResponse", jv_native("AuthenticatorResponse", 0))
+    js_bind_global(vm, win, genv, "AuthenticatorAttestationResponse", jv_native("AuthenticatorAttestationResponse", 0))
+    js_bind_global(vm, win, genv, "AuthenticatorAssertionResponse", jv_native("AuthenticatorAssertionResponse", 0))
+
+    // Responsive <img> / Picture & CloseWatcher & PiP
+    js_bind_global(vm, win, genv, "HTMLPictureElement", jv_native("HTMLPictureElement", 0))
+    js_bind_global(vm, win, genv, "CloseWatcher", jv_native("CloseWatcher", 0))
+    js_bind_global(vm, win, genv, "PictureInPictureWindow", jv_native("PictureInPictureWindow", 0))
+
+    // Web Speech Synthesis
+    sp_syn := js_new_obj(vm, -1)
+    js_obj_set(vm, sp_syn, "speaking", jv_bool(false))
+    js_obj_set(vm, sp_syn, "pending", jv_bool(false))
+    js_obj_set(vm, sp_syn, "paused", jv_bool(false))
+    js_obj_set(vm, sp_syn, "onvoiceschanged", jv_null())
+    js_obj_set(vm, sp_syn, "getVoices", jv_native("v6n.speech.getVoices", 0))
+    js_obj_set(vm, sp_syn, "speak", jv_native("v6n.speech.speak", 0))
+    js_obj_set(vm, sp_syn, "cancel", jv_native("v6n.speech.cancel", 0))
+    js_obj_set(vm, sp_syn, "pause", jv_native("v6n.speech.pause", 0))
+    js_obj_set(vm, sp_syn, "resume", jv_native("v6n.speech.resume", 0))
+    js_bind_global(vm, win, genv, "speechSynthesis", jv_obj(sp_syn))
+    js_bind_global(vm, win, genv, "SpeechSynthesisUtterance", jv_native("SpeechSynthesisUtterance", 0))
+    js_bind_global(vm, win, genv, "SpeechSynthesisEvent", jv_native("SpeechSynthesisEvent", 0))
+
+    // Gamepad API
+    js_obj_set(vm, nav, "getGamepads", jv_native("v6n.nav.getGamepads", 0))
+    js_bind_global(vm, win, genv, "Gamepad", jv_native("Gamepad", 0))
+    js_bind_global(vm, win, genv, "GamepadButton", jv_native("GamepadButton", 0))
+    js_bind_global(vm, win, genv, "GamepadEvent", jv_native("GamepadEvent", 0))
+
+    // Notification API
+    js_bind_global(vm, win, genv, "Notification", jv_native("Notification", 0))
+
+    // Battery Manager & Geolocation
+    js_obj_set(vm, nav, "getBattery", jv_native("v6n.nav.getBattery", 0))
+    js_bind_global(vm, win, genv, "BatteryManager", jv_native("BatteryManager", 0))
+    js_obj_set(vm, geo, "getCurrentPosition", jv_native("v6n.geo.getCurrentPosition", 0))
+    js_obj_set(vm, geo, "watchPosition", jv_native("v6n.geo.watchPosition", 0))
+    js_obj_set(vm, geo, "clearWatch", jv_native("v6n.geo.clearWatch", 0))
+    js_bind_global(vm, win, genv, "Geolocation", jv_native("Geolocation", 0))
+}
+
+// ============================================================
+// Domain 1: ReportingObserver, Trusted Types, HTML Sanitizer
+// ============================================================
+
+fn js_v060_emit_report(vm $&JsVm, rtype string, body_oid int) {
+    u := vm.url + ""
+    if vm.report_entries.len >= 128 {
+        vm.report_entries[0] = JsReportEntry{rtype: rtype + "", url: u + "", body_oid: body_oid}
+    } else {
+        vm.report_entries.push(JsReportEntry{rtype: rtype + "", url: u + "", body_oid: body_oid})
+    }
+    rep := js_new_obj(vm, -1)
+    js_obj_set(vm, rep, "type", jv_str(rtype + ""))
+    js_obj_set(vm, rep, "url", jv_str(u + ""))
+    js_obj_set(vm, rep, "body", jv_obj(body_oid))
+    js_obj_set(vm, rep, "toJSON", jv_native("v6o.rep.toJSON", rep))
+    for i in 0:vm.report_obs_oids.len {
+        obs_oid := vm.report_obs_oids[i]
+        if obs_oid < 0 || obs_oid >= vm.objs.len { -> }
+        if !js_obj_get(vm, obs_oid, &"__v6_obs_active").b { -> }
+        types_v := js_obj_get(vm, obs_oid, &"__v6_obs_types")
+        $matched := false
+        if types_v.kind == JS_ARR && types_v.id >= 0 && types_v.id < vm.arrs.len {
+            taid := types_v.id
+            if vm.arrs[taid].items.len == 0 {
+                matched = true
+            } else {
+                for ti in 0:vm.arrs[taid].items.len {
+                    if vm.arrs[taid].items[ti].s == rtype { matched = true }
+                }
+            }
+        } else {
+            matched = true
+        }
+        if !matched { -> }
+        qv := js_obj_get(vm, obs_oid, &"__v6_obs_queue")
+        if qv.kind == JS_ARR && qv.id >= 0 && qv.id < vm.arrs.len {
+            vm.arrs[qv.id].items.push(jv_obj(rep))
+        }
+        cb := js_obj_get(vm, obs_oid, &"__v6_obs_cb")
+        if cb.kind == JS_FUNC || cb.kind == JS_NATIVE {
+            arr_items := [jv_obj(rep)]
+            rep_arr := js_new_arr(vm, arr_items)
+            cargs := [jv_arr(rep_arr), jv_obj(obs_oid)]
+            _ := js_call_val(vm, jv_clone(&cb), jv_obj(obs_oid), &cargs)
+        }
+    }
+}
+
+fn js_v060_csp_requires_tt(vm &JsVm) bool {
+    for i in 0:vm.csp_policies.len {
+        if vm.csp_policies[i].require_trusted_types { << true }
+    }
+    << false
+}
+
+fn js_v060_csp_allows_tt_policy(vm &JsVm, name &string) bool {
+    $has_dir := false
+    for i in 0:vm.csp_policies.len {
+        if vm.csp_policies[i].has_trusted_types {
+            has_dir = true
+            $allowed := false
+            for j in 0:vm.csp_policies[i].trusted_types.len {
+                ent := &vm.csp_policies[i].trusted_types[j]
+                if *ent == "*" || *ent == *name {
+                    allowed = true
+                    <-
+                }
+            }
+            if !allowed { << false }
+        }
+    }
+    << true || !has_dir
+}
+
+fn js_v060_csp_allows_tt_dup(vm &JsVm) bool {
+    for i in 0:vm.csp_policies.len {
+        if vm.csp_policies[i].has_trusted_types && !vm.csp_policies[i].allow_tt_duplicates {
+            << false
+        }
+    }
+    << true
+}
+
+fn js_v060_make_tt_obj(vm $&JsVm, ctor string, raw string) JsVal {
+    oid := js_new_obj(vm, -1)
+    js_obj_set(vm, oid, "__ctor", jv_str(ctor))
+    js_obj_set(vm, oid, "__v6_tt_val", jv_str(raw))
+    js_obj_set(vm, oid, "toString", jv_native("v6n.tt.toString", 0))
+    js_obj_set(vm, oid, "toJSON", jv_native("v6n.tt.toString", 0))
+    << jv_obj(oid)
+}
+
+fn js_tt_enforce_sink(vm $&JsVm, sink_type string, sink_name string, val &JsVal, out_str $&string) bool {
+    if val.kind == JS_OBJ && val.id >= 0 && val.id < vm.objs.len {
+        if js_obj_get(vm, val.id, &"__ctor").s == sink_type {
+            *out_str = js_obj_get(vm, val.id, &"__v6_tt_val").s + ""
+            << true
+        }
+    }
+    raw_s := js_to_str(vm, val)
+    if !js_v060_csp_requires_tt(vm) {
+        *out_str = raw_s
+        << true
+    }
+    if vm.tt_default_oid >= 0 && vm.tt_default_oid < vm.objs.len {
+        $meth := "createHTML"
+        if sink_type == "TrustedScript" { meth = "createScript" }
+        else if sink_type == "TrustedScriptURL" { meth = "createScriptURL" }
+        cb_key := "__v6_tt_" + meth
+        cb := js_obj_get(vm, vm.tt_default_oid, &cb_key)
+        if cb.kind == JS_FUNC || cb.kind == JS_NATIVE {
+            cargs := [jv_str(raw_s + ""), jv_str(sink_type + ""), jv_str(sink_name + "")]
+            res := js_call_val(vm, jv_clone(&cb), jv_obj(vm.tt_default_oid), &cargs)
+            if vm.sig == JS_SIG_NONE && res.kind != JS_NULL && res.kind != JS_UNDEF {
+                *out_str = js_to_str(vm, &res)
+                << true
+            }
+            if vm.sig != JS_SIG_NONE { << false }
+        }
+    }
+    body := js_new_obj(vm, -1)
+    js_obj_set(vm, body, "effectiveDirective", jv_str("require-trusted-types-for"))
+    js_obj_set(vm, body, "blockedURL", jv_str("trusted-types-sink"))
+    js_obj_set(vm, body, "originalPolicy", jv_str("require-trusted-types-for 'script'"))
+    js_obj_set(vm, body, "sample", jv_str(sink_name + "|" + raw_s))
+    js_obj_set(vm, body, "disposition", jv_str("enforce"))
+    js_obj_set(vm, body, "documentURL", jv_str(vm.url + ""))
+    js_v060_emit_report(vm, "csp-violation", body)
+    _ := js_throw_error(vm, "TypeError", "This document requires '" + sink_type + "' assignment (" + sink_name + ").")
+    << false
+}
+
+fn js_v060_is_dangerous_tag(tag_lo &string) bool {
+    << *tag_lo == "script" || *tag_lo == "iframe" || *tag_lo == "object" ||
+       *tag_lo == "embed" || *tag_lo == "style" || *tag_lo == "link" ||
+       *tag_lo == "meta" || *tag_lo == "base" || *tag_lo == "form" ||
+       *tag_lo == "applet" || *tag_lo == "frame" || *tag_lo == "frameset" ||
+       *tag_lo == "template" || *tag_lo == "noscript"
+}
+
+fn js_v060_is_safe_url(u &string) bool {
+    t := hcore.br_to_lower_ascii(&strings.trim_space(u))
+    if t.len == 0 { << true }
+    if hcore.aq_starts_with(&t, "javascript:") || hcore.aq_starts_with(&t, "vbscript:") || hcore.aq_starts_with(&t, "data:text/html") {
+        << false
+    }
+    << true
+}
+
+fn js_v060_fill_arr_strs(vm &JsVm, v &JsVal, dst $&[]string) {
+    if v.kind == JS_ARR && v.id >= 0 && v.id < vm.arrs.len {
+        aid := v.id
+        for i in 0:vm.arrs[aid].items.len {
+            if vm.arrs[aid].items[i].kind == JS_STR {
+                dst.push(vm.arrs[aid].items[i].s + "")
+            }
+        }
+    }
+}
+
+fn js_v060_sanitizer_cfg(vm &JsVm, v &JsVal, allow_els $&[]string, rem_els $&[]string, allow_attrs $&[]string, rem_attrs $&[]string, has_allow_els $&bool, has_allow_attrs $&bool) {
+    *has_allow_els = false
+    *has_allow_attrs = false
+    if v.kind != JS_OBJ || v.id < 0 || v.id >= vm.objs.len { << }
+    oid := v.id
+    ae := js_obj_get(vm, oid, &"elements")
+    if ae.kind == JS_ARR {
+        *has_allow_els = true
+        js_v060_fill_arr_strs(vm, &ae, allow_els)
+    }
+    re := js_obj_get(vm, oid, &"removeElements")
+    if re.kind == JS_ARR { js_v060_fill_arr_strs(vm, &re, rem_els) }
+    aa := js_obj_get(vm, oid, &"attributes")
+    if aa.kind == JS_ARR {
+        *has_allow_attrs = true
+        js_v060_fill_arr_strs(vm, &aa, allow_attrs)
+    }
+    ra := js_obj_get(vm, oid, &"removeAttributes")
+    if ra.kind == JS_ARR { js_v060_fill_arr_strs(vm, &ra, rem_attrs) }
+}
+
+fn js_v060_sanitize_node(
+    src &hdom.JsDomDoc,
+    nid int,
+    dst $&hdom.JsDomDoc,
+    allow_els &[]string,
+    rem_els &[]string,
+    allow_attrs &[]string,
+    rem_attrs &[]string,
+    has_allow_els bool,
+    has_allow_attrs bool,
+    depth int
+) int {
+    if depth > 64 || nid < 0 || nid >= src.nodes.len { << -1 }
+    if src.nodes[nid].is_text {
+        << hdom.js_dom_create_text(dst, src.nodes[nid].text + "")
+    }
+    tag_lo := hcore.br_to_lower_ascii(&src.nodes[nid].tag)
+    if tag_lo == "#comment" || tag_lo == "!doctype" { << -1 }
+    if js_v060_is_dangerous_tag(&tag_lo) { << -1 }
+    if js_v060_u8_slice_contains_str(rem_els, &tag_lo) { << -1 }
+    if has_allow_els && !js_v060_u8_slice_contains_str(allow_els, &tag_lo) { << -1 }
+    out_id := hdom.js_dom_create_elem(dst, tag_lo + "")
+    for ai in 0:src.nodes[nid].attr_keys.len {
+        ak := hcore.br_to_lower_ascii(&src.nodes[nid].attr_keys[ai])
+        av := src.nodes[nid].attr_vals[ai] + ""
+        if hcore.aq_starts_with(&ak, "on") { -> }
+        if ak == "style" { -> }
+        if js_v060_u8_slice_contains_str(rem_attrs, &ak) { -> }
+        if has_allow_attrs && !js_v060_u8_slice_contains_str(allow_attrs, &ak) { -> }
+        if (ak == "href" || ak == "src" || ak == "xlink:href" || ak == "action" || ak == "formaction") && !js_v060_is_safe_url(&av) {
+            ->
+        }
+        hdom.js_dom_set_attr(dst, out_id, ak + "", av)
+    }
+    for ci in 0:src.nodes[nid].children.len {
+        cid := src.nodes[nid].children[ci]
+        sub := js_v060_sanitize_node(src, cid, dst, allow_els, rem_els, allow_attrs, rem_attrs, has_allow_els, has_allow_attrs, depth + 1)
+        if sub >= 0 { _ := hdom.js_dom_append_child(dst, out_id, sub) }
+    }
+    << out_id
+}
+
+fn js_v060_sanitize_into(vm $&JsVm, target_nid int, html_s &string, san_v &JsVal, into_doc bool) {
+    $allow_els := []string{}
+    $rem_els := []string{}
+    $allow_attrs := []string{}
+    $rem_attrs := []string{}
+    $has_ae := false
+    $has_aa := false
+    js_v060_sanitizer_cfg(vm, san_v, $&allow_els, $&rem_els, $&allow_attrs, $&rem_attrs, $&has_ae, $&has_aa)
+    $fdoc := hdom.js_dom_new()
+    froot := hdom.js_dom_create_elem($&fdoc, "#fragment")
+    hdom.js_dom_parse_fragment($&fdoc, froot, html_s, false)
+    if !into_doc {
+        while vm.dom.nodes[target_nid].children.len > 0 {
+            ch := vm.dom.nodes[target_nid].children[0]
+            _ := hdom.js_dom_remove_child($&vm.dom, target_nid, ch)
+        }
+    }
+    for ci in 0:fdoc.nodes[froot].children.len {
+        cid := fdoc.nodes[froot].children[ci]
+        imp := js_v060_sanitize_node(&fdoc, cid, $&vm.dom, &allow_els, &rem_els, &allow_attrs, &rem_attrs, has_ae, has_aa, 0)
+        if imp >= 0 { _ := hdom.js_dom_append_child($&vm.dom, target_nid, imp) }
+    }
+    vm.dom.dirty = true
+}
+
+// ============================================================
+// Domain 2: Asymmetric WebCrypto & WebAuthn Level 3
+// ============================================================
+
+fn js_v060_cbor_head(out $&string, major int, n int) {
+    mb := (major & 7) << 5
+    if n < 24 {
+        out.push_byte(mb | n)
+    } else if n < 256 {
+        out.push_byte(mb | 24)
+        out.push_byte(n & 255)
+    } else {
+        out.push_byte(mb | 25)
+        out.push_byte((n >> 8) & 255)
+        out.push_byte(n & 255)
+    }
+}
+
+fn js_v060_cbor_neg(out $&string, abs_minus_1 int) {
+    js_v060_cbor_head(out, 1, abs_minus_1)
+}
+
+fn js_v060_cbor_bytes(out $&string, b &string) {
+    js_v060_cbor_head(out, 2, b.len)
+    *out = *out + (*b + "")
+}
+
+fn js_v060_cbor_text(out $&string, s &string) {
+    js_v060_cbor_head(out, 3, s.len)
+    *out = *out + (*s + "")
+}
+
+fn js_v060_build_cose_key(alg int, pub_raw &string) string {
+    $out := ""
+    if alg == -8 {
+        // Ed25519 OKP COSE_Key: {1: 1, 3: -8, -1: 6, -2: pub32}
+        js_v060_cbor_head($&out, 5, 4)
+        js_v060_cbor_head($&out, 0, 1)
+        js_v060_cbor_head($&out, 0, 1)
+        js_v060_cbor_head($&out, 0, 3)
+        js_v060_cbor_neg($&out, 7)
+        js_v060_cbor_neg($&out, 0)
+        js_v060_cbor_head($&out, 0, 6)
+        js_v060_cbor_neg($&out, 1)
+        js_v060_cbor_bytes($&out, pub_raw)
+    } else {
+        // ES256 EC2 COSE_Key: {1: 2, 3: -7, -1: 1, -2: X, -3: Y}
+        $x := ""
+        $y := ""
+        if pub_raw.len == 65 {
+            x = (*pub_raw)[1:33]
+            y = (*pub_raw)[33:65]
+        }
+        js_v060_cbor_head($&out, 5, 5)
+        js_v060_cbor_head($&out, 0, 1)
+        js_v060_cbor_head($&out, 0, 2)
+        js_v060_cbor_head($&out, 0, 3)
+        js_v060_cbor_neg($&out, 6)
+        js_v060_cbor_neg($&out, 0)
+        js_v060_cbor_head($&out, 0, 1)
+        js_v060_cbor_neg($&out, 1)
+        js_v060_cbor_bytes($&out, &x)
+        js_v060_cbor_neg($&out, 2)
+        js_v060_cbor_bytes($&out, &y)
+    }
+    << out
+}
+
+fn js_v060_build_auth_data(rp_id &string, flags int, sign_count int, cred_id &string, cose_key &string, with_attested bool) string {
+    $out := sha256.sum256_bytes(*rp_id + "")
+    out.push_byte(flags & 255)
+    out.push_byte((sign_count >> 24) & 255)
+    out.push_byte((sign_count >> 16) & 255)
+    out.push_byte((sign_count >> 8) & 255)
+    out.push_byte(sign_count & 255)
+    if with_attested {
+        // 16-byte AAGUID (Horizon virtual authenticator)
+        for _ in 0:16 { out.push_byte(0x48) }
+        out.push_byte((cred_id.len >> 8) & 255)
+        out.push_byte(cred_id.len & 255)
+        out = out + (*cred_id + "")
+        out = out + (*cose_key + "")
+    }
+    << out
+}
+
+fn js_v060_build_attestation_obj(auth_data &string) string {
+    $out := ""
+    // CBOR map {"fmt": "none", "attStmt": {}, "authData": bstr}
+    js_v060_cbor_head($&out, 5, 3)
+    js_v060_cbor_text($&out, &"fmt")
+    js_v060_cbor_text($&out, &"none")
+    js_v060_cbor_text($&out, &"attStmt")
+    js_v060_cbor_head($&out, 5, 0)
+    js_v060_cbor_text($&out, &"authData")
+    js_v060_cbor_bytes($&out, auth_data)
+    << out
+}
+
+fn js_v060_make_client_data_json(vm &JsVm, ctype string, challenge_raw &string) string {
+    chal_b64 := js_v060_b64url_enc(challenge_raw)
+    orig := js_v060_origin_str(vm)
+    << "{\"type\":\"" + ctype + "\",\"challenge\":\"" + chal_b64 + "\",\"origin\":\"" + orig + "\",\"crossOrigin\":false}"
+}
+
+fn js_v060_handle_subtle(vm $&JsVm, nm &string, args &[]JsVal, handled $&bool) JsVal {
+    if *nm == "crypto.subtle.generateKey" && args.len >= 3 {
+        $alg_raw := ""
+        $crv_raw := "P-256"
+        if args[0].kind == JS_STR {
+            alg_raw = args[0].s + ""
+        } else if args[0].kind == JS_OBJ && args[0].id >= 0 && args[0].id < vm.objs.len {
+            alg_raw = js_get_prop(vm, jv_clone(&args[0]), &"name").s + ""
+            nc := js_get_prop(vm, jv_clone(&args[0]), &"namedCurve")
+            if nc.kind == JS_STR && nc.s.len > 0 { crv_raw = nc.s + "" }
+        }
+        alg_lo := hcore.br_to_lower_ascii(&alg_raw)
+        if alg_lo != "ecdsa" && alg_lo != "ecdh" && alg_lo != "ed25519" {
+            *handled = false
+            << jv_undef()
+        }
+        *handled = true
+        p := js_make_promise(vm)
+        extractable := js_to_bool(&args[1])
+        if alg_lo == "ed25519" {
+            $ok := false
+            priv := js_v060_ed_gen($&ok)
+            if !ok {
+                js_promise_settle(vm, p, true, js_make_error(vm, "OperationError", "Ed25519 keygen failed"))
+                << jv_obj(p)
+            }
+            $pok := false
+            pub_k := js_v060_ed_pub(&priv, $&pok)
+            if !pok {
+                js_promise_settle(vm, p, true, js_make_error(vm, "OperationError", "Ed25519 pubkey failed"))
+                << jv_obj(p)
+            }
+            aobj1 := js_new_obj(vm, -1)
+            js_obj_set(vm, aobj1, "name", jv_str("Ed25519"))
+            aobj2 := js_new_obj(vm, -1)
+            js_obj_set(vm, aobj2, "name", jv_str("Ed25519"))
+            u_priv := js_v060_filter_usages(vm, &args[2], "sign", "")
+            u_pub := js_v060_filter_usages(vm, &args[2], "verify", "")
+            kpriv := js_v060_make_cryptokey(vm, "private", extractable, aobj1, u_priv, priv, pub_k + "", "ed25519", 0)
+            kpub := js_v060_make_cryptokey(vm, "public", true, aobj2, u_pub, "", pub_k, "ed25519", 0)
+            pair := js_new_obj(vm, -1)
+            js_obj_set(vm, pair, "privateKey", jv_obj(kpriv))
+            js_obj_set(vm, pair, "publicKey", jv_obj(kpub))
+            js_promise_settle(vm, p, false, jv_obj(pair))
+            << jv_obj(p)
+        }
+        cc := js_v060_curve_code(&crv_raw)
+        if cc == 0 {
+            js_promise_settle(vm, p, true, js_make_error(vm, "NotSupportedError", "Unsupported curve: " + crv_raw))
+            << jv_obj(p)
+        }
+        canon_alg := hcore.aq_sel_s(alg_lo == "ecdh", "ECDH", "ECDSA")
+        canon_crv := js_v060_curve_name(cc)
+        $gok := false
+        priv := js_v060_ecdsa_gen(cc, $&gok)
+        if !gok {
+            js_promise_settle(vm, p, true, js_make_error(vm, "OperationError", "EC keygen failed"))
+            << jv_obj(p)
+        }
+        $pok := false
+        pub_k := js_v060_ecdsa_pub(&priv, $&pok)
+        if !pok {
+            js_promise_settle(vm, p, true, js_make_error(vm, "OperationError", "EC pubkey failed"))
+            << jv_obj(p)
+        }
+        aobj1 := js_new_obj(vm, -1)
+        js_obj_set(vm, aobj1, "name", jv_str(canon_alg + ""))
+        js_obj_set(vm, aobj1, "namedCurve", jv_str(canon_crv + ""))
+        aobj2 := js_new_obj(vm, -1)
+        js_obj_set(vm, aobj2, "name", jv_str(canon_alg))
+        js_obj_set(vm, aobj2, "namedCurve", jv_str(canon_crv))
+        $wa := "sign"
+        $wb := ""
+        $pa := "verify"
+        if alg_lo == "ecdh" {
+            wa = "derivebits"
+            wb = "derivekey"
+            pa = ""
+        }
+        u_priv := js_v060_filter_usages(vm, &args[2], wa, wb)
+        u_pub := js_v060_filter_usages(vm, &args[2], pa, "")
+        kpriv := js_v060_make_cryptokey(vm, "private", extractable, aobj1, u_priv, priv, pub_k + "", alg_lo + "", cc)
+        kpub := js_v060_make_cryptokey(vm, "public", true, aobj2, u_pub, "", pub_k, alg_lo, cc)
+        pair := js_new_obj(vm, -1)
+        js_obj_set(vm, pair, "privateKey", jv_obj(kpriv))
+        js_obj_set(vm, pair, "publicKey", jv_obj(kpub))
+        js_promise_settle(vm, p, false, jv_obj(pair))
+        << jv_obj(p)
+    }
+
+    if (*nm == "crypto.subtle.sign" || *nm == "crypto.subtle.verify") && args.len >= 3 {
+        $alg_raw := ""
+        $hash_raw := "SHA-256"
+        if args[0].kind == JS_STR {
+            alg_raw = args[0].s + ""
+        } else if args[0].kind == JS_OBJ && args[0].id >= 0 && args[0].id < vm.objs.len {
+            alg_raw = js_get_prop(vm, jv_clone(&args[0]), &"name").s + ""
+            hv := js_get_prop(vm, jv_clone(&args[0]), &"hash")
+            if hv.kind == JS_STR && hv.s.len > 0 { hash_raw = hv.s + "" }
+            else if hv.kind == JS_OBJ {
+                hn := js_get_prop(vm, jv_clone(&hv), &"name").s + ""
+                if hn.len > 0 { hash_raw = hn }
+            }
+        }
+        alg_lo := hcore.br_to_lower_ascii(&alg_raw)
+        if alg_lo != "ecdsa" && alg_lo != "ed25519" {
+            *handled = false
+            << jv_undef()
+        }
+        *handled = true
+        is_verify := *nm == "crypto.subtle.verify"
+        p := js_make_promise(vm)
+        if args[1].kind != JS_OBJ || js_obj_get(vm, args[1].id, &"__ctor").s != "CryptoKey" {
+            js_promise_settle(vm, p, true, js_make_error(vm, "TypeError", "Invalid CryptoKey"))
+            << jv_obj(p)
+        }
+        koid := args[1].id
+        want_u := hcore.aq_sel_s(is_verify, "verify", "sign")
+        if !js_v060_key_has_usage(vm, koid, &want_u) {
+            js_promise_settle(vm, p, true, js_make_error(vm, "InvalidAccessError", "Key does not allow " + want_u))
+            << jv_obj(p)
+        }
+        if alg_lo == "ed25519" {
+            if is_verify {
+                if args.len < 4 {
+                    js_promise_settle(vm, p, true, js_make_error(vm, "TypeError", "Missing data"))
+                    << jv_obj(p)
+                }
+                pub_k := js_obj_get(vm, koid, &"__v6_pub_raw").s
+                sig_s := js_v060_extract_bytes(vm, &args[2])
+                data_s := js_v060_extract_bytes(vm, &args[3])
+                eq := ed25519.verify(&pub_k, &data_s, &sig_s)
+                js_promise_settle(vm, p, false, jv_bool(eq))
+                << jv_obj(p)
+            }
+            priv_k := js_obj_get(vm, koid, &"__v6_priv_raw").s
+            data_s := js_v060_extract_bytes(vm, &args[2])
+            $sok := false
+            sig_s := js_v060_ed_sign(&priv_k, &data_s, $&sok)
+            if !sok {
+                js_promise_settle(vm, p, true, js_make_error(vm, "OperationError", "Ed25519 sign failed"))
+                << jv_obj(p)
+            }
+            js_promise_settle(vm, p, false, js_v060_make_ab(vm, &sig_s))
+            << jv_obj(p)
+        }
+        hlo := hcore.br_to_lower_ascii(&hash_raw)
+        if is_verify {
+            if args.len < 4 {
+                js_promise_settle(vm, p, true, js_make_error(vm, "TypeError", "Missing data"))
+                << jv_obj(p)
+            }
+            pub_k := js_obj_get(vm, koid, &"__v6_pub_raw").s
+            sig_s := js_v060_extract_bytes(vm, &args[2])
+            data_s := js_v060_extract_bytes(vm, &args[3])
+            digest := js_v060_hash_bytes(&hlo, &data_s)
+            $eq := ecdsa.verify_raw(&pub_k, &digest, &sig_s)
+            if !eq && sig_s.len > 0 && (sig_s[0] & 255) == 0x30 {
+                eq = ecdsa.verify_asn1(&pub_k, &digest, &sig_s)
+            }
+            js_promise_settle(vm, p, false, jv_bool(eq))
+            << jv_obj(p)
+        }
+        priv_k := js_obj_get(vm, koid, &"__v6_priv_raw").s
+        data_s := js_v060_extract_bytes(vm, &args[2])
+        digest := js_v060_hash_bytes(&hlo, &data_s)
+        $sok := false
+        sig_s := js_v060_ecdsa_sign_raw(&priv_k, &digest, $&sok)
+        if !sok {
+            js_promise_settle(vm, p, true, js_make_error(vm, "OperationError", "ECDSA sign failed"))
+            << jv_obj(p)
+        }
+        js_promise_settle(vm, p, false, js_v060_make_ab(vm, &sig_s))
+        << jv_obj(p)
+    }
+
+    if *nm == "crypto.subtle.importKey" && args.len >= 5 {
+        $alg_raw := ""
+        $crv_raw := "P-256"
+        if args[2].kind == JS_STR {
+            alg_raw = args[2].s + ""
+        } else if args[2].kind == JS_OBJ && args[2].id >= 0 && args[2].id < vm.objs.len {
+            alg_raw = js_get_prop(vm, jv_clone(&args[2]), &"name").s + ""
+            nc := js_get_prop(vm, jv_clone(&args[2]), &"namedCurve")
+            if nc.kind == JS_STR && nc.s.len > 0 { crv_raw = nc.s + "" }
+        }
+        alg_lo := hcore.br_to_lower_ascii(&alg_raw)
+        if alg_lo != "ecdsa" && alg_lo != "ecdh" && alg_lo != "ed25519" {
+            *handled = false
+            << jv_undef()
+        }
+        *handled = true
+        p := js_make_promise(vm)
+        fmt := hcore.br_to_lower_ascii(&js_to_str(vm, &args[0]))
+        extractable := js_to_bool(&args[3])
+        raw_in := js_v060_extract_bytes(vm, &args[1])
+        if alg_lo == "ed25519" {
+            aobj := js_new_obj(vm, -1)
+            js_obj_set(vm, aobj, "name", jv_str("Ed25519"))
+            if fmt == "raw" && raw_in.len == 32 {
+                u_pub := js_v060_filter_usages(vm, &args[4], "verify", "")
+                kpub := js_v060_make_cryptokey(vm, "public", extractable, aobj, u_pub, "", raw_in, "ed25519", 0)
+                js_promise_settle(vm, p, false, jv_obj(kpub))
+                << jv_obj(p)
+            }
+            if fmt == "raw" && raw_in.len == 64 {
+                $pok := false
+                pub_k := js_v060_ed_pub(&raw_in, $&pok)
+                if !pok {
+                    js_promise_settle(vm, p, true, js_make_error(vm, "DataError", "Invalid Ed25519 key"))
+                    << jv_obj(p)
+                }
+                u_priv := js_v060_filter_usages(vm, &args[4], "sign", "")
+                kpriv := js_v060_make_cryptokey(vm, "private", extractable, aobj, u_priv, raw_in, pub_k, "ed25519", 0)
+                js_promise_settle(vm, p, false, jv_obj(kpriv))
+                << jv_obj(p)
+            }
+            js_promise_settle(vm, p, true, js_make_error(vm, "DataError", "Unsupported Ed25519 import format/length"))
+            << jv_obj(p)
+        }
+        cc := js_v060_curve_code(&crv_raw)
+        if cc == 0 {
+            js_promise_settle(vm, p, true, js_make_error(vm, "NotSupportedError", "Unsupported curve"))
+            << jv_obj(p)
+        }
+        canon_alg := hcore.aq_sel_s(alg_lo == "ecdh", "ECDH", "ECDSA")
+        canon_crv := js_v060_curve_name(cc)
+        aobj := js_new_obj(vm, -1)
+        js_obj_set(vm, aobj, "name", jv_str(canon_alg))
+        js_obj_set(vm, aobj, "namedCurve", jv_str(canon_crv))
+        if fmt == "raw" || fmt == "spki" {
+            $pub_k := raw_in
+            if fmt == "spki" {
+                $pok := false
+                pub_k = js_v060_ecdsa_parse_pub(&raw_in, $&pok)
+                if !pok {
+                    js_promise_settle(vm, p, true, js_make_error(vm, "DataError", "Invalid SPKI key"))
+                    << jv_obj(p)
+                }
+            }
+            u_pub := js_v060_filter_usages(vm, &args[4], "verify", "")
+            kpub := js_v060_make_cryptokey(vm, "public", extractable, aobj, u_pub, "", pub_k, alg_lo, cc)
+            js_promise_settle(vm, p, false, jv_obj(kpub))
+            << jv_obj(p)
+        }
+        if fmt == "pkcs8" {
+            $pok := false
+            priv_k := js_v060_ecdsa_parse_priv(&raw_in, $&pok)
+            if !pok {
+                js_promise_settle(vm, p, true, js_make_error(vm, "DataError", "Invalid PKCS8 key"))
+                << jv_obj(p)
+            }
+            $pbok := false
+            pub_k := js_v060_ecdsa_pub(&priv_k, $&pbok)
+            if !pbok {
+                js_promise_settle(vm, p, true, js_make_error(vm, "DataError", "Invalid EC key"))
+                << jv_obj(p)
+            }
+            $wa := "sign"
+            $wb := ""
+            if alg_lo == "ecdh" {
+                wa = "derivebits"
+                wb = "derivekey"
+            }
+            u_priv := js_v060_filter_usages(vm, &args[4], wa, wb)
+            kpriv := js_v060_make_cryptokey(vm, "private", extractable, aobj, u_priv, priv_k, pub_k, alg_lo, cc)
+            js_promise_settle(vm, p, false, jv_obj(kpriv))
+            << jv_obj(p)
+        }
+        js_promise_settle(vm, p, true, js_make_error(vm, "NotSupportedError", "Unsupported importKey format: " + fmt))
+        << jv_obj(p)
+    }
+
+    if *nm == "crypto.subtle.exportKey" && args.len >= 2 {
+        if args[1].kind != JS_OBJ || js_obj_get(vm, args[1].id, &"__ctor").s != "CryptoKey" {
+            *handled = false
+            << jv_undef()
+        }
+        akind := js_obj_get(vm, args[1].id, &"__v6_key_kind").s
+        if akind != "ecdsa" && akind != "ecdh" && akind != "ed25519" {
+            *handled = false
+            << jv_undef()
+        }
+        *handled = true
+        p := js_make_promise(vm)
+        koid := args[1].id
+        if !js_obj_get(vm, koid, &"extractable").b {
+            js_promise_settle(vm, p, true, js_make_error(vm, "InvalidAccessError", "Key is not extractable"))
+            << jv_obj(p)
+        }
+        fmt := hcore.br_to_lower_ascii(&js_to_str(vm, &args[0]))
+        priv_k := js_obj_get(vm, koid, &"__v6_priv_raw").s
+        pub_k := js_obj_get(vm, koid, &"__v6_pub_raw").s
+        if fmt == "raw" {
+            js_promise_settle(vm, p, false, js_v060_make_ab(vm, &pub_k))
+            << jv_obj(p)
+        }
+        if fmt == "spki" && (akind == "ecdsa" || akind == "ecdh") {
+            $ok := false
+            der := js_v060_ecdsa_marshal_pkix(&pub_k, $&ok)
+            if !ok {
+                js_promise_settle(vm, p, true, js_make_error(vm, "OperationError", "SPKI export failed"))
+                << jv_obj(p)
+            }
+            js_promise_settle(vm, p, false, js_v060_make_ab(vm, &der))
+            << jv_obj(p)
+        }
+        if fmt == "pkcs8" && (akind == "ecdsa" || akind == "ecdh") {
+            $ok := false
+            der := js_v060_ecdsa_marshal_pkcs8(&priv_k, $&ok)
+            if !ok {
+                js_promise_settle(vm, p, true, js_make_error(vm, "OperationError", "PKCS8 export failed"))
+                << jv_obj(p)
+            }
+            js_promise_settle(vm, p, false, js_v060_make_ab(vm, &der))
+            << jv_obj(p)
+        }
+        js_promise_settle(vm, p, true, js_make_error(vm, "NotSupportedError", "Unsupported exportKey format: " + fmt))
+        << jv_obj(p)
+    }
+
+    if *nm == "crypto.subtle.deriveBits" {
+        *handled = true
+        p := js_make_promise(vm)
+        if args.len < 3 || args[0].kind != JS_OBJ || args[1].kind != JS_OBJ {
+            js_promise_settle(vm, p, true, js_make_error(vm, "TypeError", "Invalid deriveBits arguments"))
+            << jv_obj(p)
+        }
+        alg_lo := hcore.br_to_lower_ascii(&js_get_prop(vm, jv_clone(&args[0]), &"name").s)
+        if alg_lo != "ecdh" {
+            js_promise_settle(vm, p, true, js_make_error(vm, "NotSupportedError", "Unsupported deriveBits algorithm"))
+            << jv_obj(p)
+        }
+        peer_v := js_get_prop(vm, jv_clone(&args[0]), &"public")
+        if peer_v.kind != JS_OBJ || js_obj_get(vm, peer_v.id, &"__ctor").s != "CryptoKey" {
+            js_promise_settle(vm, p, true, js_make_error(vm, "TypeError", "ECDH public key required"))
+            << jv_obj(p)
+        }
+        priv_k := js_obj_get(vm, args[1].id, &"__v6_priv_raw").s
+        peer_pub := js_obj_get(vm, peer_v.id, &"__v6_pub_raw").s
+        $ok := false
+        shared := js_v060_ecdsa_ecdh(&priv_k, &peer_pub, $&ok)
+        if !ok {
+            js_promise_settle(vm, p, true, js_make_error(vm, "OperationError", "ECDH derive failed"))
+            << jv_obj(p)
+        }
+        req_bits := int(js_to_num(&args[2]))
+        req_bytes := hcore.aq_sel_i(req_bits > 0, (req_bits + 7) / 8, shared.len)
+        $out := shared
+        if req_bytes < out.len { out = out[0:req_bytes] }
+        js_promise_settle(vm, p, false, js_v060_make_ab(vm, &out))
+        << jv_obj(p)
+    }
+
+    if *nm == "crypto.subtle.deriveKey" {
+        *handled = true
+        p := js_make_promise(vm)
+        if args.len < 5 || args[0].kind != JS_OBJ || args[1].kind != JS_OBJ {
+            js_promise_settle(vm, p, true, js_make_error(vm, "TypeError", "Invalid deriveKey arguments"))
+            << jv_obj(p)
+        }
+        alg_lo := hcore.br_to_lower_ascii(&js_get_prop(vm, jv_clone(&args[0]), &"name").s)
+        if alg_lo != "ecdh" {
+            js_promise_settle(vm, p, true, js_make_error(vm, "NotSupportedError", "Unsupported deriveKey algorithm"))
+            << jv_obj(p)
+        }
+        peer_v := js_get_prop(vm, jv_clone(&args[0]), &"public")
+        if peer_v.kind != JS_OBJ || js_obj_get(vm, peer_v.id, &"__ctor").s != "CryptoKey" {
+            js_promise_settle(vm, p, true, js_make_error(vm, "TypeError", "ECDH public key required"))
+            << jv_obj(p)
+        }
+        priv_k := js_obj_get(vm, args[1].id, &"__v6_priv_raw").s
+        peer_pub := js_obj_get(vm, peer_v.id, &"__v6_pub_raw").s
+        $ok := false
+        shared := js_v060_ecdsa_ecdh(&priv_k, &peer_pub, $&ok)
+        if !ok {
+            js_promise_settle(vm, p, true, js_make_error(vm, "OperationError", "ECDH deriveKey failed"))
+            << jv_obj(p)
+        }
+        $dk_name := "AES-GCM"
+        $dk_bits := 256
+        if args[2].kind == JS_OBJ {
+            dn := js_get_prop(vm, jv_clone(&args[2]), &"name").s
+            if dn.len > 0 { dk_name = dn }
+            dl := js_get_prop(vm, jv_clone(&args[2]), &"length")
+            if dl.kind == JS_NUM && dl.n > 0.0 { dk_bits = int(dl.n) }
+        }
+        need_b := dk_bits / 8
+        $kraw := shared + ""
+        if kraw.len < need_b {
+            kraw = sha256.sum256_bytes(shared + "")
+        }
+        if kraw.len > need_b && need_b > 0 { kraw = kraw[0:need_b] }
+        aobj := js_new_obj(vm, -1)
+        js_obj_set(vm, aobj, "name", jv_str(dk_name))
+        js_obj_set(vm, aobj, "length", jv_num(f64(dk_bits)))
+        $u_items := []JsVal{}
+        if args[4].kind == JS_ARR && args[4].id >= 0 && args[4].id < vm.arrs.len {
+            ua := args[4].id
+            for ui in 0:vm.arrs[ua].items.len {
+                u_items.push(jv_str(hcore.br_to_lower_ascii(&vm.arrs[ua].items[ui].s)))
+            }
+        }
+        u_arr := js_new_arr(vm, u_items)
+        kobj := js_new_obj(vm, -1)
+        js_obj_set(vm, kobj, "__ctor", jv_str("CryptoKey"))
+        js_obj_set(vm, kobj, "__key_raw", jv_str(kraw))
+        js_obj_set(vm, kobj, "type", jv_str("secret"))
+        js_obj_set(vm, kobj, "extractable", jv_bool(js_to_bool(&args[3])))
+        js_obj_set(vm, kobj, "algorithm", jv_obj(aobj))
+        js_obj_set(vm, kobj, "usages", jv_arr(u_arr))
+        js_promise_settle(vm, p, false, jv_obj(kobj))
+        << jv_obj(p)
+    }
+
+    *handled = false
+    << jv_undef()
+}
+
+fn js_v060_webauthn_create(vm $&JsVm, args &[]JsVal) JsVal {
+    if !vm.webauthn_enabled {
+        << js_v060_rej_dom(vm, "NotAllowedError", 0, "Virtual WebAuthn authenticator disabled")
+    }
+    if args.len < 1 || args[0].kind != JS_OBJ {
+        << js_v060_rej_type(vm, "credentials.create requires options object")
+    }
+    pk := js_get_prop(vm, jv_clone(&args[0]), &"publicKey")
+    if pk.kind != JS_OBJ {
+        << js_v060_rej_type(vm, "publicKey options required")
+    }
+    $rp_id := js_v060_origin_host(vm)
+    rp_v := js_get_prop(vm, jv_clone(&pk), &"rp")
+    if rp_v.kind == JS_OBJ {
+        rid := js_get_prop(vm, jv_clone(&rp_v), &"id")
+        if rid.kind == JS_STR && rid.s.len > 0 { rp_id = rid.s + "" }
+    }
+    if !js_v060_valid_rp_id(vm, &rp_id) {
+        << js_v060_rej_dom(vm, "SecurityError", 18, "rpId does not match origin: " + rp_id)
+    }
+    excl := js_get_prop(vm, jv_clone(&pk), &"excludeCredentials")
+    if excl.kind == JS_ARR && excl.id >= 0 && excl.id < vm.arrs.len {
+        eaid := excl.id
+        for ei in 0:vm.arrs[eaid].items.len {
+            it := jv_clone(&vm.arrs[eaid].items[ei])
+            if it.kind == JS_OBJ {
+                eid := js_v060_extract_bytes(vm, &js_get_prop(vm, jv_clone(&it), &"id"))
+                for ci in 0:vm.webauthn_creds.len {
+                    if vm.webauthn_creds[ci].rp_id == rp_id && vm.webauthn_creds[ci].id == eid {
+                        << js_v060_rej_dom(vm, "InvalidStateError", 11, "Credential already registered")
+                    }
+                }
+            }
+        }
+    }
+    $want_alg := -7
+    params_v := js_get_prop(vm, jv_clone(&pk), &"pubKeyCredParams")
+    if params_v.kind == JS_ARR && params_v.id >= 0 && params_v.id < vm.arrs.len {
+        paid := params_v.id
+        $found_alg := false
+        for pi in 0:vm.arrs[paid].items.len {
+            it := jv_clone(&vm.arrs[paid].items[pi])
+            if it.kind == JS_OBJ {
+                av := int(js_get_prop(vm, jv_clone(&it), &"alg").n)
+                if av == -8 || av == -7 {
+                    want_alg = av
+                    found_alg = true
+                    <-
+                }
+            }
+        }
+        if !found_alg && vm.arrs[paid].items.len > 0 {
+            << js_v060_rej_dom(vm, "NotSupportedError", 9, "No supported COSE algorithm requested")
+        }
+    }
+    $priv := ""
+    $pub_k := ""
+    $kok := false
+    if want_alg == -8 {
+        priv = js_v060_ed_gen($&kok)
+        if kok { pub_k = js_v060_ed_pub(&priv, $&kok) }
+    } else {
+        priv = js_v060_ecdsa_gen(ecdsa.P256, $&kok)
+        if kok { pub_k = js_v060_ecdsa_pub(&priv, $&kok) }
+    }
+    if !kok {
+        << js_v060_rej_dom(vm, "UnknownError", 0, "Failed to generate passkey")
+    }
+    $cred_id := js_try_rand_read(24)
+    if cred_id.len == 0 {
+        cred_id = sha256.sum256_bytes(rp_id + pub_k)[0:24]
+    }
+    $user_id := ""
+    $user_name := ""
+    $disp_name := ""
+    uv := js_get_prop(vm, jv_clone(&pk), &"user")
+    if uv.kind == JS_OBJ {
+        user_id = js_v060_extract_bytes(vm, &js_get_prop(vm, jv_clone(&uv), &"id"))
+        user_name = js_get_prop(vm, jv_clone(&uv), &"name").s + ""
+        disp_name = js_get_prop(vm, jv_clone(&uv), &"displayName").s + ""
+    }
+    $is_res := true
+    asel := js_get_prop(vm, jv_clone(&pk), &"authenticatorSelection")
+    if asel.kind == JS_OBJ {
+        rk := js_get_prop(vm, jv_clone(&asel), &"requireResidentKey")
+        if rk.kind == JS_BOOL { is_res = rk.b }
+    }
+    vm.webauthn_creds.push(JsWebAuthnCred{
+        id: cred_id + "",
+        rp_id: rp_id + "",
+        user_id: user_id + "",
+        user_name: user_name + "",
+        display_name: disp_name + "",
+        alg: want_alg,
+        priv_key: priv + "",
+        pub_key: pub_k + "",
+        sign_count: 1,
+        is_resident: is_res,
+        transports: "internal"
+    })
+    chal_raw := js_v060_extract_bytes(vm, &js_get_prop(vm, jv_clone(&pk), &"challenge"))
+    cdj := js_v060_make_client_data_json(vm, "webauthn.create", &chal_raw)
+    cose := js_v060_build_cose_key(want_alg, &pub_k)
+    // Flags: UP(0x01) | UV(0x04) | BE(0x08) | BS(0x10) | AT(0x40) = 0x5D
+    auth_data := js_v060_build_auth_data(&rp_id, 0x5D, 1, &cred_id, &cose, true)
+    att_obj := js_v060_build_attestation_obj(&auth_data)
+    $spki := pub_k + ""
+    if want_alg == -7 {
+        $spok := false
+        sp_der := js_v060_ecdsa_marshal_pkix(&pub_k, $&spok)
+        if spok { spki = sp_der }
+    }
+    resp := js_new_obj(vm, -1)
+    js_obj_set(vm, resp, "__ctor", jv_str("AuthenticatorAttestationResponse"))
+    js_obj_set(vm, resp, "clientDataJSON", js_v060_make_ab(vm, &cdj))
+    js_obj_set(vm, resp, "attestationObject", js_v060_make_ab(vm, &att_obj))
+    js_obj_set(vm, resp, "__v6_auth_data", jv_str(auth_data))
+    js_obj_set(vm, resp, "__v6_spki", jv_str(spki))
+    js_obj_set(vm, resp, "__v6_alg", jv_num(f64(want_alg)))
+    js_obj_set(vm, resp, "__v6_pub_raw", jv_str(pub_k))
+    js_obj_set(vm, resp, "getAuthenticatorData", jv_native("v6o.wa.getAuthData", resp))
+    js_obj_set(vm, resp, "getPublicKey", jv_native("v6o.wa.getPubKey", resp))
+    js_obj_set(vm, resp, "getPublicKeyAlgorithm", jv_native("v6o.wa.getAlg", resp))
+    js_obj_set(vm, resp, "getTransports", jv_native("v6o.wa.getTransports", resp))
+    cred_id_b64 := js_v060_b64url_enc(&cred_id)
+    pko := js_new_obj(vm, -1)
+    js_obj_set(vm, pko, "__ctor", jv_str("PublicKeyCredential"))
+    js_obj_set(vm, pko, "id", jv_str(cred_id_b64))
+    js_obj_set(vm, pko, "rawId", js_v060_make_ab(vm, &cred_id))
+    js_obj_set(vm, pko, "type", jv_str("public-key"))
+    js_obj_set(vm, pko, "authenticatorAttachment", jv_str("platform"))
+    js_obj_set(vm, pko, "response", jv_obj(resp))
+    js_obj_set(vm, pko, "getClientExtensionResults", jv_native("v6n.wa.getExt", 0))
+    js_obj_set(vm, pko, "toJSON", jv_native("v6o.wa.toJSON", pko))
+    << js_v060_res_prom(vm, jv_obj(pko))
+}
+
+fn js_v060_webauthn_get(vm $&JsVm, args &[]JsVal) JsVal {
+    if !vm.webauthn_enabled {
+        << js_v060_rej_dom(vm, "NotAllowedError", 0, "Virtual WebAuthn authenticator disabled")
+    }
+    if args.len < 1 || args[0].kind != JS_OBJ {
+        << js_v060_rej_type(vm, "credentials.get requires options object")
+    }
+    pk := js_get_prop(vm, jv_clone(&args[0]), &"publicKey")
+    if pk.kind != JS_OBJ {
+        << js_v060_rej_type(vm, "publicKey options required")
+    }
+    $rp_id := js_v060_origin_host(vm)
+    rid_v := js_get_prop(vm, jv_clone(&pk), &"rpId")
+    if rid_v.kind == JS_STR && rid_v.s.len > 0 { rp_id = rid_v.s + "" }
+    if !js_v060_valid_rp_id(vm, &rp_id) {
+        << js_v060_rej_dom(vm, "SecurityError", 18, "rpId does not match origin: " + rp_id)
+    }
+    allow_v := js_get_prop(vm, jv_clone(&pk), &"allowCredentials")
+    $has_allow := false
+    $allow_ids := []string{}
+    if allow_v.kind == JS_ARR && allow_v.id >= 0 && allow_v.id < vm.arrs.len && vm.arrs[allow_v.id].items.len > 0 {
+        has_allow = true
+        aaid := allow_v.id
+        for ai in 0:vm.arrs[aaid].items.len {
+            it := jv_clone(&vm.arrs[aaid].items[ai])
+            if it.kind == JS_OBJ {
+                allow_ids.push(js_v060_extract_bytes(vm, &js_get_prop(vm, jv_clone(&it), &"id")))
+            }
+        }
+    }
+    $hit := -1
+    for ci in 0:vm.webauthn_creds.len {
+        if vm.webauthn_creds[ci].rp_id != rp_id { -> }
+        if has_allow {
+            for ai in 0:allow_ids.len {
+                if allow_ids[ai] == vm.webauthn_creds[ci].id {
+                    hit = ci
+                    <-
+                }
+            }
+            if hit >= 0 { <- }
+        } else {
+            hit = ci
+            <-
+        }
+    }
+    if hit < 0 {
+        << js_v060_rej_dom(vm, "NotAllowedError", 0, "No matching passkey credential found")
+    }
+    vm.webauthn_creds[hit].sign_count += 1
+    sc := vm.webauthn_creds[hit].sign_count
+    cid := vm.webauthn_creds[hit].id + ""
+    uid := vm.webauthn_creds[hit].user_id + ""
+    alg := vm.webauthn_creds[hit].alg
+    priv := vm.webauthn_creds[hit].priv_key + ""
+    chal_raw := js_v060_extract_bytes(vm, &js_get_prop(vm, jv_clone(&pk), &"challenge"))
+    cdj := js_v060_make_client_data_json(vm, "webauthn.get", &chal_raw)
+    cdj_hash := sha256.sum256_bytes(cdj + "")
+    $empty_cose := ""
+    // Flags: UP(0x01) | UV(0x04) | BE(0x08) | BS(0x10) = 0x1D
+    auth_data := js_v060_build_auth_data(&rp_id, 0x1D, sc, &cid, &empty_cose, false)
+    signed_msg := auth_data + cdj_hash
+    $sig := ""
+    $sok := false
+    if alg == -8 {
+        sig = js_v060_ed_sign(&priv, &signed_msg, $&sok)
+    } else {
+        mh := sha256.sum256_bytes(signed_msg + "")
+        sig = js_v060_ecdsa_sign_raw(&priv, &mh, $&sok)
+    }
+    if !sok {
+        << js_v060_rej_dom(vm, "UnknownError", 0, "Failed to sign assertion")
+    }
+    resp := js_new_obj(vm, -1)
+    js_obj_set(vm, resp, "__ctor", jv_str("AuthenticatorAssertionResponse"))
+    js_obj_set(vm, resp, "clientDataJSON", js_v060_make_ab(vm, &cdj))
+    js_obj_set(vm, resp, "authenticatorData", js_v060_make_ab(vm, &auth_data))
+    js_obj_set(vm, resp, "signature", js_v060_make_ab(vm, &sig))
+    js_obj_set(vm, resp, "userHandle", js_v060_make_ab(vm, &uid))
+    cred_id_b64 := js_v060_b64url_enc(&cid)
+    pko := js_new_obj(vm, -1)
+    js_obj_set(vm, pko, "__ctor", jv_str("PublicKeyCredential"))
+    js_obj_set(vm, pko, "id", jv_str(cred_id_b64))
+    js_obj_set(vm, pko, "rawId", js_v060_make_ab(vm, &cid))
+    js_obj_set(vm, pko, "type", jv_str("public-key"))
+    js_obj_set(vm, pko, "authenticatorAttachment", jv_str("platform"))
+    js_obj_set(vm, pko, "response", jv_obj(resp))
+    js_obj_set(vm, pko, "getClientExtensionResults", jv_native("v6n.wa.getExt", 0))
+    js_obj_set(vm, pko, "toJSON", jv_native("v6o.wa.toJSON", pko))
+    << js_v060_res_prom(vm, jv_obj(pko))
+}
+
+// ============================================================
+// Domain 3: Responsive <img>, CloseWatcher, Picture-in-Picture
+// ============================================================
+
+fn js_v060_img_current_src(vm &JsVm, nid int) string {
+    if nid < 0 || nid >= vm.dom.nodes.len { << "" }
+    $src := hdom.js_dom_get_attr(&vm.dom, nid, "src")
+    vw := hcore.aq_sel_i(vm.vp_w > 0, vm.vp_w, 1280)
+    vh := hcore.aq_sel_i(vm.vp_h > 0, vm.vp_h, 800)
+    dpr := 1.0
+    par := vm.dom.nodes[nid].parent
+    if par >= 0 && par < vm.dom.nodes.len && vm.dom.nodes[par].tag == "picture" {
+        for ci in 0:vm.dom.nodes[par].children.len {
+            scid := vm.dom.nodes[par].children[ci]
+            if scid == nid { <- }
+            if scid >= 0 && scid < vm.dom.nodes.len && vm.dom.nodes[scid].tag == "source" {
+                typ_s := hcore.br_to_lower_ascii(&strings.trim_space(&hdom.js_dom_get_attr(&vm.dom, scid, "type")))
+                typ_ok := typ_s.len == 0 || typ_s == "image/png" || typ_s == "image/jpeg" || typ_s == "image/jpg" || typ_s == "image/gif" || typ_s == "image/webp" || typ_s == "image/svg+xml"
+                mq_s := hdom.js_dom_get_attr(&vm.dom, scid, "media")
+                mq_ok := typ_ok && (mq_s.len == 0 || hstyle.br_eval_media_query_vh(&hcore.br_to_lower_ascii(&mq_s), false, vw, vh))
+                if mq_ok {
+                    ss := hdom.js_dom_get_attr(&vm.dom, scid, "srcset")
+                    sz := hdom.js_dom_get_attr(&vm.dom, scid, "sizes")
+                    cand := hcore.aq_sel_s(ss.len > 0, hstyle.br_pick_srcset_url_ex(&ss, &sz, vw, dpr), hdom.js_dom_get_attr(&vm.dom, scid, "src"))
+                    if cand.len > 0 {
+                        src = cand
+                        <-
+                    }
+                }
+            }
+        }
+    } else {
+        ss := hdom.js_dom_get_attr(&vm.dom, nid, "srcset")
+        if ss.len > 0 {
+            sz := hdom.js_dom_get_attr(&vm.dom, nid, "sizes")
+            picked := hstyle.br_pick_srcset_url_ex(&ss, &sz, vw, dpr)
+            if picked.len > 0 { src = picked }
+        }
+    }
+    if src.len == 0 { << "" }
+    src_l := hcore.br_to_lower_ascii(&src)
+    if hcore.aq_starts_with(&src_l, "data:") || hcore.aq_starts_with(&src_l, "blob:") {
+        << src
+    }
+    << hcore.br_resolve_url(&vm.url, &src)
+}
+
+fn js_v060_cw_emit(vm $&JsVm, oid int, ev_name string, cancelable bool) bool {
+    ev := js_make_ev_obj(vm, ev_name + "", false, cancelable)
+    _ := js_et_dispatch(vm, oid, jv_obj(ev))
+    on_key := "on" + ev_name
+    on_fn := js_obj_get(vm, oid, &on_key)
+    if on_fn.kind == JS_FUNC || on_fn.kind == JS_NATIVE {
+        cargs := [jv_obj(ev)]
+        _ := js_call_val(vm, jv_clone(&on_fn), jv_obj(oid), &cargs)
+    }
+    << js_obj_get(vm, ev, &"defaultPrevented").b
+}
+
+fn js_v060_cw_remove(vm $&JsVm, oid int) {
+    $nw := []int{}
+    for i in 0:vm.close_watchers.len {
+        if vm.close_watchers[i] != oid { nw.push(vm.close_watchers[i]) }
+    }
+    vm.close_watchers = nw
+}
+
+fn js_v060_cw_request_close(vm $&JsVm, oid int) bool {
+    if oid < 0 || oid >= vm.objs.len { << false }
+    if js_obj_get(vm, oid, &"__v6_cw_dead").b { << false }
+    canceled := js_v060_cw_emit(vm, oid, "cancel", true)
+    if !canceled {
+        _ := js_v060_cw_emit(vm, oid, "close", false)
+        js_obj_set(vm, oid, "__v6_cw_dead", jv_bool(true))
+        js_v060_cw_remove(vm, oid)
+        << true
+    }
+    << false
+}
+
+fn js_v060_close_watcher_request_esc(vm $&JsVm) bool {
+    if vm.close_watchers.len == 0 { << false }
+    top_oid := vm.close_watchers[vm.close_watchers.len - 1]
+    _ := js_v060_cw_request_close(vm, top_oid)
+    << true
+}
+
+// ============================================================
+// Domain 4: Gamepad, Speech, Notification, Battery, Geolocation
+// ============================================================
+
+fn js_v060_make_gamepad_obj(vm $&JsVm, idx int) JsVal {
+    if idx < 0 || idx >= vm.gamepads.len || !vm.gamepads[idx].connected { << jv_null() }
+    gp_id := vm.gamepads[idx].id + ""
+    gp_idx := vm.gamepads[idx].index
+    gp_conn := vm.gamepads[idx].connected
+    gp_map := vm.gamepads[idx].mapping + ""
+    gp_ts := vm.gamepads[idx].timestamp
+    $ax_cp := []f64{}
+    for ai in 0:vm.gamepads[idx].axes.len { ax_cp.push(vm.gamepads[idx].axes[ai]) }
+    $bt_cp := []f64{}
+    for bi in 0:vm.gamepads[idx].buttons.len { bt_cp.push(vm.gamepads[idx].buttons[bi]) }
+    go := js_new_obj(vm, -1)
+    js_obj_set(vm, go, "__ctor", jv_str("Gamepad"))
+    js_obj_set(vm, go, "id", jv_str(gp_id))
+    js_obj_set(vm, go, "index", jv_num(f64(gp_idx)))
+    js_obj_set(vm, go, "connected", jv_bool(gp_conn))
+    js_obj_set(vm, go, "mapping", jv_str(gp_map))
+    js_obj_set(vm, go, "timestamp", jv_num(gp_ts))
+    $axes_v := []JsVal{}
+    for ai in 0:ax_cp.len { axes_v.push(jv_num(ax_cp[ai])) }
+    js_obj_set(vm, go, "axes", jv_arr(js_new_arr(vm, axes_v)))
+    $btns_v := []JsVal{}
+    for bi in 0:bt_cp.len {
+        bv := bt_cp[bi]
+        bo := js_new_obj(vm, -1)
+        js_obj_set(vm, bo, "__ctor", jv_str("GamepadButton"))
+        js_obj_set(vm, bo, "pressed", jv_bool(bv >= 0.5))
+        js_obj_set(vm, bo, "touched", jv_bool(bv > 0.0))
+        js_obj_set(vm, bo, "value", jv_num(bv))
+        btns_v.push(jv_obj(bo))
+    }
+    js_obj_set(vm, go, "buttons", jv_arr(js_new_arr(vm, btns_v)))
+    << jv_obj(go)
+}
+
+pub fn js_v060_connect_gamepad(vm $&JsVm, id string, index int, axes &[]f64, buttons &[]f64) {
+    $ax_c := []f64{}
+    for i in 0:axes.len { ax_c.push(axes[i]) }
+    $bt_c := []f64{}
+    for i in 0:buttons.len { bt_c.push(buttons[i]) }
+    ts := vm.timer_now_ms
+    $found := -1
+    for i in 0:vm.gamepads.len {
+        if vm.gamepads[i].index == index {
+            found = i
+            <-
+        }
+    }
+    if found >= 0 {
+        vm.gamepads[found].id = id + ""
+        vm.gamepads[found].connected = true
+        vm.gamepads[found].mapping = "standard"
+        vm.gamepads[found].axes = []f64{}
+        for ai in 0:axes.len { vm.gamepads[found].axes.push(axes[ai]) }
+        vm.gamepads[found].buttons = []f64{}
+        for bi in 0:buttons.len { vm.gamepads[found].buttons.push(buttons[bi]) }
+        vm.gamepads[found].timestamp = ts
+    } else {
+        $ax2 := []f64{}
+        for ai in 0:axes.len { ax2.push(axes[ai]) }
+        $bt2 := []f64{}
+        for bi in 0:buttons.len { bt2.push(buttons[bi]) }
+        vm.gamepads.push(JsGamepadState{id: id + "", index: index, connected: true, mapping: "standard", axes: ax2, buttons: bt2, timestamp: ts})
+    }
+    idx_use := hcore.aq_sel_i(found >= 0, found, vm.gamepads.len - 1)
+    gp_v := js_v060_make_gamepad_obj(vm, idx_use)
+    ev := js_make_ev_obj(vm, "gamepadconnected", false, false)
+    js_obj_set(vm, ev, "__ctor", jv_str("GamepadEvent"))
+    js_obj_set(vm, ev, "gamepad", gp_v)
+    _ := js_et_dispatch(vm, vm.window_obj, jv_obj(ev))
+}
+
+pub fn js_v060_disconnect_gamepad(vm $&JsVm, index int) {
+    $found := -1
+    for i in 0:vm.gamepads.len {
+        if vm.gamepads[i].index == index {
+            found = i
+            <-
+        }
+    }
+    if found < 0 { << }
+    gp_v := js_v060_make_gamepad_obj(vm, found)
+    vm.gamepads[found].connected = false
+    ev := js_make_ev_obj(vm, "gamepaddisconnected", false, false)
+    js_obj_set(vm, ev, "__ctor", jv_str("GamepadEvent"))
+    js_obj_set(vm, ev, "gamepad", gp_v)
+    _ := js_et_dispatch(vm, vm.window_obj, jv_obj(ev))
+}
+
+pub fn js_v060_set_geo_override(vm $&JsVm, lat f64, lon f64, acc f64, err_code int) {
+    vm.geo_has_override = true
+    vm.geo_lat = lat
+    vm.geo_lon = lon
+    vm.geo_acc = hcore.aq_sel_f(acc > 0.0, acc, 10.0)
+    vm.geo_err_code = err_code
+}
+
+pub fn js_v060_webauthn_add_cred_raw(vm $&JsVm, rp_id string, cred_id_b64 string, user_name string, alg int) bool {
+    cid := js_v060_b64url_dec(&cred_id_b64)
+    if cid.len == 0 { << false }
+    $priv := ""
+    $pub_k := ""
+    $ok := false
+    if alg == -8 {
+        priv = js_v060_ed_gen($&ok)
+        if ok { pub_k = js_v060_ed_pub(&priv, $&ok) }
+    } else {
+        priv = js_v060_ecdsa_gen(ecdsa.P256, $&ok)
+        if ok { pub_k = js_v060_ecdsa_pub(&priv, $&ok) }
+    }
+    if !ok { << false }
+    vm.webauthn_creds.push(JsWebAuthnCred{
+        id: cid, rp_id: rp_id + "", user_id: user_name + "", user_name: user_name + "",
+        display_name: user_name + "", alg: alg, priv_key: priv, pub_key: pub_k,
+        sign_count: 1, is_resident: true, transports: "internal"
+    })
+    << true
+}
+
+pub fn js_v060_webauthn_creds_json(vm &JsVm, rp_id &string) string {
+    $parts := []string{}
+    for i in 0:vm.webauthn_creds.len {
+        c := &vm.webauthn_creds[i]
+        if rp_id.len > 0 && c.rp_id != *rp_id { -> }
+        cid_b64 := js_v060_b64url_enc(&c.id)
+        uh_b64 := js_v060_b64url_enc(&c.user_id)
+        parts.push("{\"credentialId\":\"" + cid_b64 + "\",\"isResidentCredential\":" +
+            hcore.aq_sel_s(c.is_resident, "true", "false") +
+            ",\"rpId\":\"" + c.rp_id + "\",\"userHandle\":\"" + uh_b64 +
+            "\",\"signCount\":" + str(c.sign_count) + "}")
+    }
+    << "[" + strings.join(parts, ",") + "]"
+}
+
+pub fn js_v060_webauthn_clear(vm $&JsVm, rp_id &string) {
+    if rp_id.len == 0 {
+        vm.webauthn_creds = []JsWebAuthnCred{}
+        <<
+    }
+    $keep := []JsWebAuthnCred{}
+    for i in 0:vm.webauthn_creds.len {
+        if vm.webauthn_creds[i].rp_id != *rp_id {
+            keep.push(vm.webauthn_creds[i])
+        }
+    }
+    vm.webauthn_creds = keep
+}
+
+// ============================================================
+// Unified v0.6.0 Native Dispatch
+// ============================================================
+
+pub fn js_v060_handle_native(vm $&JsVm, nm &string, aux int, this_v &JsVal, args &[]JsVal, handled $&bool) JsVal {
+    if hcore.aq_starts_with(nm, "crypto.subtle.") {
+        << js_v060_handle_subtle(vm, nm, args, handled)
+    }
+
+    *handled = true
+
+    // --- Trusted Types ---
+    if *nm == "TrustedTypePolicyFactory" || *nm == "TrustedTypePolicy" || *nm == "TrustedHTML" || *nm == "TrustedScript" || *nm == "TrustedScriptURL" {
+        << js_throw_error(vm, "TypeError", "Illegal constructor")
+    }
+    if *nm == "v6n.tt.toString" {
+        if this_v.kind == JS_OBJ && this_v.id >= 0 && this_v.id < vm.objs.len {
+            << jv_str(js_obj_get(vm, this_v.id, &"__v6_tt_val").s + "")
+        }
+        << jv_str("")
+    }
+    if *nm == "v6n.tt.isHTML" {
+        << jv_bool(args.len >= 1 && args[0].kind == JS_OBJ && js_obj_get(vm, args[0].id, &"__ctor").s == "TrustedHTML")
+    }
+    if *nm == "v6n.tt.isScript" {
+        << jv_bool(args.len >= 1 && args[0].kind == JS_OBJ && js_obj_get(vm, args[0].id, &"__ctor").s == "TrustedScript")
+    }
+    if *nm == "v6n.tt.isScriptURL" {
+        << jv_bool(args.len >= 1 && args[0].kind == JS_OBJ && js_obj_get(vm, args[0].id, &"__ctor").s == "TrustedScriptURL")
+    }
+    if *nm == "v6n.tt.getPropertyType" {
+        if args.len < 2 { << jv_null() }
+        prop := js_to_str(vm, &args[1])
+        tag := hcore.br_to_lower_ascii(&js_to_str(vm, &args[0]))
+        if prop == "innerHTML" || prop == "outerHTML" || prop == "srcdoc" { << jv_str("TrustedHTML") }
+        if tag == "script" && (prop == "text" || prop == "textContent" || prop == "innerText") { << jv_str("TrustedScript") }
+        if tag == "script" && prop == "src" { << jv_str("TrustedScriptURL") }
+        << jv_null()
+    }
+    if *nm == "v6n.tt.getAttributeType" {
+        if args.len < 2 { << jv_null() }
+        tag := hcore.br_to_lower_ascii(&js_to_str(vm, &args[0]))
+        attr := hcore.br_to_lower_ascii(&js_to_str(vm, &args[1]))
+        if tag == "iframe" && attr == "srcdoc" { << jv_str("TrustedHTML") }
+        if tag == "script" && attr == "src" { << jv_str("TrustedScriptURL") }
+        if hcore.aq_starts_with(&attr, "on") { << jv_str("TrustedScript") }
+        << jv_null()
+    }
+    if *nm == "v6n.tt.createPolicy" {
+        pname := js_arg_str(vm, args, 0, "")
+        if pname.len == 0 { << js_throw_error(vm, "TypeError", "Policy name required") }
+        if !js_v060_csp_allows_tt_policy(vm, &pname) {
+            body := js_new_obj(vm, -1)
+            js_obj_set(vm, body, "effectiveDirective", jv_str("trusted-types"))
+            js_obj_set(vm, body, "sample", jv_str(pname + ""))
+            js_obj_set(vm, body, "disposition", jv_str("enforce"))
+            js_v060_emit_report(vm, "csp-violation", body)
+            << js_throw_error(vm, "TypeError", "TrustedType policy '" + pname + "' violates CSP")
+        }
+        if !js_v060_csp_allows_tt_dup(vm) && js_v060_u8_slice_contains_str(&vm.tt_policy_names, &pname) {
+            << js_throw_error(vm, "TypeError", "Policy with name '" + pname + "' already exists")
+        }
+        vm.tt_policy_names.push(pname + "")
+        pol := js_new_obj(vm, -1)
+        js_obj_set(vm, pol, "__ctor", jv_str("TrustedTypePolicy"))
+        js_obj_set(vm, pol, "name", jv_str(pname + ""))
+        if args.len >= 2 && args[1].kind == JS_OBJ && args[1].id >= 0 && args[1].id < vm.objs.len {
+            opts_id := args[1].id
+            js_obj_set(vm, pol, "__v6_tt_createHTML", js_obj_get(vm, opts_id, &"createHTML"))
+            js_obj_set(vm, pol, "__v6_tt_createScript", js_obj_get(vm, opts_id, &"createScript"))
+            js_obj_set(vm, pol, "__v6_tt_createScriptURL", js_obj_get(vm, opts_id, &"createScriptURL"))
+        }
+        js_obj_set(vm, pol, "createHTML", jv_native("v6o.tt.policyHTML", pol))
+        js_obj_set(vm, pol, "createScript", jv_native("v6o.tt.policyScript", pol))
+        js_obj_set(vm, pol, "createScriptURL", jv_native("v6o.tt.policyScriptURL", pol))
+        if pname == "default" {
+            vm.tt_default_oid = pol
+            if vm.trusted_types_oid >= 0 {
+                js_obj_set(vm, vm.trusted_types_oid, "defaultPolicy", jv_obj(pol))
+            }
+        }
+        << jv_obj(pol)
+    }
+    if *nm == "v6o.tt.policyHTML" || *nm == "v6o.tt.policyScript" || *nm == "v6o.tt.policyScriptURL" {
+        $ctor := "TrustedHTML"
+        $fn_key := "__v6_tt_createHTML"
+        if *nm == "v6o.tt.policyScript" {
+            ctor = "TrustedScript"
+            fn_key = "__v6_tt_createScript"
+        } else if *nm == "v6o.tt.policyScriptURL" {
+            ctor = "TrustedScriptURL"
+            fn_key = "__v6_tt_createScriptURL"
+        }
+        $poid := aux
+        if (poid < 0 || poid >= vm.objs.len) && this_v.kind == JS_OBJ { poid = this_v.id }
+        $out_s := js_arg_str(vm, args, 0, "")
+        if poid >= 0 && poid < vm.objs.len {
+            cb := js_obj_get(vm, poid, &fn_key)
+            if cb.kind == JS_FUNC || cb.kind == JS_NATIVE {
+                $cargs := []JsVal{}
+                for ai in 0:args.len { cargs.push(jv_clone(&args[ai])) }
+                rv := js_call_val(vm, jv_clone(&cb), jv_obj(poid), &cargs)
+                if vm.sig != JS_SIG_NONE { << jv_undef() }
+                out_s = js_to_str(vm, &rv)
+            }
+        }
+        << js_v060_make_tt_obj(vm, ctor, out_s)
+    }
+
+    // --- HTML Sanitizer ---
+    if *nm == "Sanitizer" {
+        so := js_new_obj(vm, -1)
+        js_obj_set(vm, so, "__ctor", jv_str("Sanitizer"))
+        if args.len >= 1 && args[0].kind == JS_OBJ {
+            js_obj_set(vm, so, "__v6_san_cfg", jv_clone(&args[0]))
+        } else {
+            js_obj_set(vm, so, "__v6_san_cfg", jv_obj(js_new_obj(vm, -1)))
+        }
+        js_obj_set(vm, so, "get", jv_native("v6o.san.get", so))
+        << jv_obj(so)
+    }
+    if *nm == "v6o.san.get" {
+        if aux >= 0 && aux < vm.objs.len {
+            << js_obj_get(vm, aux, &"__v6_san_cfg")
+        }
+        << jv_obj(js_new_obj(vm, -1))
+    }
+    if *nm == "v6n.dom.setHTML" {
+        $nid := -1
+        if this_v.kind == JS_DOM { nid = this_v.id }
+        else if aux >= 0 { nid = aux }
+        if nid < 0 || nid >= vm.dom.nodes.len {
+            << jv_undef()
+        }
+        hs := js_arg_str(vm, args, 0, "")
+        $san_v := jv_undef()
+        if args.len >= 2 && args[1].kind == JS_OBJ {
+            sv := js_obj_get(vm, args[1].id, &"sanitizer")
+            if sv.kind == JS_OBJ {
+                scfg := js_obj_get(vm, sv.id, &"__v6_san_cfg")
+                if scfg.kind == JS_OBJ { san_v = jv_clone(&scfg) }
+                else { san_v = jv_clone(&sv) }
+            } else {
+                san_v = jv_clone(&args[1])
+            }
+        }
+        js_v060_sanitize_into(vm, nid, &hs, &san_v, false)
+        << jv_undef()
+    }
+    if *nm == "Document.parseHTML" {
+        hs := js_arg_str(vm, args, 0, "")
+        $san_v := jv_undef()
+        if args.len >= 2 && args[1].kind == JS_OBJ {
+            sv := js_obj_get(vm, args[1].id, &"sanitizer")
+            if sv.kind == JS_OBJ {
+                scfg := js_obj_get(vm, sv.id, &"__v6_san_cfg")
+                if scfg.kind == JS_OBJ { san_v = jv_clone(&scfg) }
+                else { san_v = jv_clone(&sv) }
+            }
+        }
+        doc_nid := hdom.js_dom_create_elem($&vm.dom, "#document")
+        html_nid := hdom.js_dom_create_elem($&vm.dom, "html")
+        head_nid := hdom.js_dom_create_elem($&vm.dom, "head")
+        body_nid := hdom.js_dom_create_elem($&vm.dom, "body")
+        _ := hdom.js_dom_append_child($&vm.dom, doc_nid, html_nid)
+        _ := hdom.js_dom_append_child($&vm.dom, html_nid, head_nid)
+        _ := hdom.js_dom_append_child($&vm.dom, html_nid, body_nid)
+        js_v060_sanitize_into(vm, body_nid, &hs, &san_v, true)
+        << jv_dom(doc_nid)
+    }
+
+    // --- ReportingObserver ---
+    if *nm == "ReportingObserver" {
+        if args.len < 1 { << js_throw_error(vm, "TypeError", "ReportingObserver requires callback") }
+        oo := js_new_obj(vm, -1)
+        js_obj_set(vm, oo, "__ctor", jv_str("ReportingObserver"))
+        js_obj_set(vm, oo, "__v6_obs_cb", jv_clone(&args[0]))
+        js_obj_set(vm, oo, "__v6_obs_active", jv_bool(false))
+        $types_a := js_new_arr(vm, []JsVal{})
+        $buffered := false
+        if args.len >= 2 && args[1].kind == JS_OBJ {
+            tv := js_obj_get(vm, args[1].id, &"types")
+            if tv.kind == JS_ARR { types_a = tv.id }
+            bv := js_obj_get(vm, args[1].id, &"buffered")
+            buffered = bv.b
+        }
+        js_obj_set(vm, oo, "__v6_obs_types", jv_arr(types_a))
+        js_obj_set(vm, oo, "__v6_obs_buffered", jv_bool(buffered))
+        js_obj_set(vm, oo, "__v6_obs_queue", jv_arr(js_new_arr(vm, []JsVal{})))
+        js_obj_set(vm, oo, "observe", jv_native("v6o.ro.observe", oo))
+        js_obj_set(vm, oo, "disconnect", jv_native("v6o.ro.disconnect", oo))
+        js_obj_set(vm, oo, "takeRecords", jv_native("v6o.ro.takeRecords", oo))
+        vm.report_obs_oids.push(oo)
+        << jv_obj(oo)
+    }
+    if *nm == "v6o.ro.observe" {
+        if aux >= 0 && aux < vm.objs.len {
+            js_obj_set(vm, aux, "__v6_obs_active", jv_bool(true))
+            if js_obj_get(vm, aux, &"__v6_obs_buffered").b {
+                js_obj_set(vm, aux, "__v6_obs_buffered", jv_bool(false))
+                tv := js_obj_get(vm, aux, &"__v6_obs_types")
+                qv := js_obj_get(vm, aux, &"__v6_obs_queue")
+                for ri in 0:vm.report_entries.len {
+                    ent_type := vm.report_entries[ri].rtype + ""
+                    ent_url := vm.report_entries[ri].url + ""
+                    ent_body := vm.report_entries[ri].body_oid
+                    $matched := true
+                    if tv.kind == JS_ARR && tv.id >= 0 && tv.id < vm.arrs.len && vm.arrs[tv.id].items.len > 0 {
+                        matched = false
+                        taid := tv.id
+                        for ti in 0:vm.arrs[taid].items.len {
+                            if vm.arrs[taid].items[ti].s == ent_type { matched = true }
+                        }
+                    }
+                    if matched && qv.kind == JS_ARR && qv.id >= 0 && qv.id < vm.arrs.len {
+                        rep := js_new_obj(vm, -1)
+                        js_obj_set(vm, rep, "type", jv_str(ent_type))
+                        js_obj_set(vm, rep, "url", jv_str(ent_url))
+                        js_obj_set(vm, rep, "body", jv_obj(ent_body))
+                        js_obj_set(vm, rep, "toJSON", jv_native("v6o.rep.toJSON", rep))
+                        vm.arrs[qv.id].items.push(jv_obj(rep))
+                    }
+                }
+            }
+        }
+        << jv_undef()
+    }
+    if *nm == "v6o.ro.disconnect" {
+        if aux >= 0 && aux < vm.objs.len {
+            js_obj_set(vm, aux, "__v6_obs_active", jv_bool(false))
+        }
+        << jv_undef()
+    }
+    if *nm == "v6o.ro.takeRecords" {
+        if aux >= 0 && aux < vm.objs.len {
+            qv := js_obj_get(vm, aux, &"__v6_obs_queue")
+            if qv.kind == JS_ARR && qv.id >= 0 && qv.id < vm.arrs.len {
+                $out := []JsVal{}
+                qaid := qv.id
+                for i in 0:vm.arrs[qaid].items.len {
+                    out.push(jv_clone(&vm.arrs[qaid].items[i]))
+                }
+                vm.arrs[qaid].items = []JsVal{}
+                << jv_arr(js_new_arr(vm, out))
+            }
+        }
+        << jv_arr(js_new_arr(vm, []JsVal{}))
+    }
+    if *nm == "v6o.rep.toJSON" {
+        if aux >= 0 && aux < vm.objs.len {
+            jo := js_new_obj(vm, -1)
+            js_obj_set(vm, jo, "type", js_obj_get(vm, aux, &"type"))
+            js_obj_set(vm, jo, "url", js_obj_get(vm, aux, &"url"))
+            js_obj_set(vm, jo, "body", js_obj_get(vm, aux, &"body"))
+            << jv_obj(jo)
+        }
+        << jv_obj(js_new_obj(vm, -1))
+    }
+
+    // --- WebAuthn Level 3 ---
+    if *nm == "PublicKeyCredential" || *nm == "Credential" || *nm == "AuthenticatorResponse" ||
+       *nm == "AuthenticatorAttestationResponse" || *nm == "AuthenticatorAssertionResponse" {
+        << js_throw_error(vm, "TypeError", "Illegal constructor")
+    }
+    if *nm == "PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable" {
+        << js_v060_res_prom(vm, jv_bool(true))
+    }
+    if *nm == "PublicKeyCredential.isConditionalMediationAvailable" {
+        << js_v060_res_prom(vm, jv_bool(true))
+    }
+    if *nm == "PublicKeyCredential.parseCreationOptionsFromJSON" || *nm == "PublicKeyCredential.parseRequestOptionsFromJSON" {
+        if args.len >= 1 && args[0].kind == JS_OBJ {
+            out := js_new_obj(vm, -1)
+            oid := args[0].id
+            for ki in 0:vm.objs[oid].keys.len {
+                k := vm.objs[oid].keys[ki] + ""
+                if k == "challenge" {
+                    dec := js_v060_b64url_dec(&vm.objs[oid].vals[ki].s)
+                    js_obj_set(vm, out, "challenge", js_v060_make_ab(vm, &dec))
+                } else {
+                    js_obj_set(vm, out, k, jv_clone(&vm.objs[oid].vals[ki]))
+                }
+            }
+            << jv_obj(out)
+        }
+        << jv_obj(js_new_obj(vm, -1))
+    }
+    if *nm == "v6n.creds.create" { << js_v060_webauthn_create(vm, args) }
+    if *nm == "v6n.creds.get" { << js_v060_webauthn_get(vm, args) }
+    if *nm == "v6n.creds.store" {
+        if args.len >= 1 { << js_v060_res_prom(vm, jv_clone(&args[0])) }
+        << js_v060_res_prom(vm, jv_undef())
+    }
+    if *nm == "v6n.creds.preventSilentAccess" { << js_v060_res_prom(vm, jv_undef()) }
+    if *nm == "v6o.wa.getAuthData" {
+        raw := js_obj_get(vm, aux, &"__v6_auth_data").s
+        << js_v060_make_ab(vm, &raw)
+    }
+    if *nm == "v6o.wa.getPubKey" {
+        raw := js_obj_get(vm, aux, &"__v6_spki").s
+        << js_v060_make_ab(vm, &raw)
+    }
+    if *nm == "v6o.wa.getAlg" {
+        << js_obj_get(vm, aux, &"__v6_alg")
+    }
+    if *nm == "v6o.wa.getTransports" {
+        << jv_arr(js_new_arr(vm, [jv_str("internal")]))
+    }
+    if *nm == "v6n.wa.getExt" {
+        << jv_obj(js_new_obj(vm, -1))
+    }
+    if *nm == "v6o.wa.toJSON" {
+        jo := js_new_obj(vm, -1)
+        js_obj_set(vm, jo, "id", js_obj_get(vm, aux, &"id"))
+        js_obj_set(vm, jo, "rawId", js_obj_get(vm, aux, &"id"))
+        js_obj_set(vm, jo, "type", jv_str("public-key"))
+        js_obj_set(vm, jo, "authenticatorAttachment", jv_str("platform"))
+        << jv_obj(jo)
+    }
+
+    // --- Responsive <img> & HTMLPictureElement ---
+    if *nm == "HTMLPictureElement" {
+        << js_throw_error(vm, "TypeError", "Illegal constructor")
+    }
+    if *nm == "v6n.img.decode" {
+        << js_v060_res_prom(vm, jv_undef())
+    }
+
+    // --- CloseWatcher ---
+    if *nm == "CloseWatcher" {
+        cw := js_new_obj(vm, -1)
+        js_obj_set(vm, cw, "__ctor", jv_str("CloseWatcher"))
+        js_obj_set(vm, cw, "__v6_cw_dead", jv_bool(false))
+        js_obj_set(vm, cw, "oncancel", jv_null())
+        js_obj_set(vm, cw, "onclose", jv_null())
+        js_obj_set(vm, cw, "addEventListener", jv_native("et.add", cw))
+        js_obj_set(vm, cw, "removeEventListener", jv_native("et.remove", cw))
+        js_obj_set(vm, cw, "dispatchEvent", jv_native("et.dispatch", cw))
+        js_obj_set(vm, cw, "requestClose", jv_native("v6o.cw.requestClose", cw))
+        js_obj_set(vm, cw, "close", jv_native("v6o.cw.close", cw))
+        js_obj_set(vm, cw, "destroy", jv_native("v6o.cw.destroy", cw))
+        vm.close_watchers.push(cw)
+        << jv_obj(cw)
+    }
+    if *nm == "v6o.cw.requestClose" {
+        _ := js_v060_cw_request_close(vm, aux)
+        << jv_undef()
+    }
+    if *nm == "v6o.cw.close" {
+        if aux >= 0 && aux < vm.objs.len && !js_obj_get(vm, aux, &"__v6_cw_dead").b {
+            _ := js_v060_cw_emit(vm, aux, "close", false)
+            js_obj_set(vm, aux, "__v6_cw_dead", jv_bool(true))
+            js_v060_cw_remove(vm, aux)
+        }
+        << jv_undef()
+    }
+    if *nm == "v6o.cw.destroy" {
+        if aux >= 0 && aux < vm.objs.len {
+            js_obj_set(vm, aux, "__v6_cw_dead", jv_bool(true))
+            js_v060_cw_remove(vm, aux)
+        }
+        << jv_undef()
+    }
+
+    // --- Picture-in-Picture ---
+    if *nm == "PictureInPictureWindow" {
+        << js_throw_error(vm, "TypeError", "Illegal constructor")
+    }
+    if *nm == "v6n.video.requestPiP" {
+        $vid := -1
+        if this_v.kind == JS_DOM { vid = this_v.id }
+        else if aux >= 0 { vid = aux }
+        if vid < 0 || vid >= vm.dom.nodes.len {
+            << js_v060_rej_dom(vm, "InvalidStateError", 11, "Not a video element")
+        }
+        if hdom.js_dom_has_attr(&vm.dom, vid, "disablepictureinpicture") {
+            << js_v060_rej_dom(vm, "InvalidStateError", 11, "Picture-in-Picture disabled for this video")
+        }
+        vm.pip_elem_nid = vid
+        pw := js_new_obj(vm, -1)
+        js_obj_set(vm, pw, "__ctor", jv_str("PictureInPictureWindow"))
+        js_obj_set(vm, pw, "width", jv_num(480.0))
+        js_obj_set(vm, pw, "height", jv_num(270.0))
+        js_obj_set(vm, pw, "addEventListener", jv_native("et.add", pw))
+        js_obj_set(vm, pw, "removeEventListener", jv_native("et.remove", pw))
+        js_obj_set(vm, pw, "dispatchEvent", jv_native("et.dispatch", pw))
+        vm.pip_win_oid = pw
+        ev := js_make_ev_obj(vm, "enterpictureinpicture", true, false)
+        js_obj_set(vm, ev, "pictureInPictureWindow", jv_obj(pw))
+        _ := js_dispatch_dom_ev_obj(vm, vid, ev, "enterpictureinpicture", true)
+        << js_v060_res_prom(vm, jv_obj(pw))
+    }
+    if *nm == "v6n.doc.exitPiP" {
+        if vm.pip_elem_nid < 0 {
+            << js_v060_rej_dom(vm, "InvalidStateError", 11, "No Picture-in-Picture element")
+        }
+        vid := vm.pip_elem_nid
+        vm.pip_elem_nid = -1
+        vm.pip_win_oid = -1
+        if vid >= 0 && vid < vm.dom.nodes.len {
+            ev := js_make_ev_obj(vm, "leavepictureinpicture", true, false)
+            _ := js_dispatch_dom_ev_obj(vm, vid, ev, "leavepictureinpicture", true)
+        }
+        << js_v060_res_prom(vm, jv_undef())
+    }
+
+    // --- Speech Synthesis ---
+    if *nm == "SpeechSynthesisUtterance" {
+        u := js_new_obj(vm, -1)
+        js_obj_set(vm, u, "__ctor", jv_str("SpeechSynthesisUtterance"))
+        js_obj_set(vm, u, "text", jv_str(js_arg_str(vm, args, 0, "")))
+        js_obj_set(vm, u, "lang", jv_str("zh-CN"))
+        js_obj_set(vm, u, "volume", jv_num(1.0))
+        js_obj_set(vm, u, "rate", jv_num(1.0))
+        js_obj_set(vm, u, "pitch", jv_num(1.0))
+        js_obj_set(vm, u, "voice", jv_null())
+        js_obj_set(vm, u, "onstart", jv_null())
+        js_obj_set(vm, u, "onend", jv_null())
+        js_obj_set(vm, u, "onerror", jv_null())
+        js_obj_set(vm, u, "onpause", jv_null())
+        js_obj_set(vm, u, "onresume", jv_null())
+        js_obj_set(vm, u, "addEventListener", jv_native("et.add", u))
+        js_obj_set(vm, u, "removeEventListener", jv_native("et.remove", u))
+        js_obj_set(vm, u, "dispatchEvent", jv_native("et.dispatch", u))
+        << jv_obj(u)
+    }
+    if *nm == "SpeechSynthesisEvent" {
+        ev := js_make_ev_obj(vm, js_arg_str(vm, args, 0, "start"), false, false)
+        js_obj_set(vm, ev, "__ctor", jv_str("SpeechSynthesisEvent"))
+        if args.len >= 2 && args[1].kind == JS_OBJ {
+            js_obj_set(vm, ev, "utterance", js_obj_get(vm, args[1].id, &"utterance"))
+            js_obj_set(vm, ev, "charIndex", js_obj_get(vm, args[1].id, &"charIndex"))
+            js_obj_set(vm, ev, "elapsedTime", js_obj_get(vm, args[1].id, &"elapsedTime"))
+            js_obj_set(vm, ev, "name", js_obj_get(vm, args[1].id, &"name"))
+        }
+        << jv_obj(ev)
+    }
+    if *nm == "v6n.speech.getVoices" {
+        v1 := js_new_obj(vm, -1)
+        js_obj_set(vm, v1, "name", jv_str("Horizon ZH"))
+        js_obj_set(vm, v1, "lang", jv_str("zh-CN"))
+        js_obj_set(vm, v1, "localService", jv_bool(true))
+        js_obj_set(vm, v1, "default", jv_bool(true))
+        js_obj_set(vm, v1, "voiceURI", jv_str("horizon:zh-CN"))
+        v2 := js_new_obj(vm, -1)
+        js_obj_set(vm, v2, "name", jv_str("Horizon EN"))
+        js_obj_set(vm, v2, "lang", jv_str("en-US"))
+        js_obj_set(vm, v2, "localService", jv_bool(true))
+        js_obj_set(vm, v2, "default", jv_bool(false))
+        js_obj_set(vm, v2, "voiceURI", jv_str("horizon:en-US"))
+        << jv_arr(js_new_arr(vm, [jv_obj(v1), jv_obj(v2)]))
+    }
+    if *nm == "v6n.speech.speak" {
+        if args.len >= 1 && args[0].kind == JS_OBJ {
+            uoid := args[0].id
+            vm.speech_queue.push(uoid)
+            vm.speech_speaking = true
+            sp_v := js_obj_get(vm, vm.window_obj, &"speechSynthesis")
+            if sp_v.kind == JS_OBJ {
+                js_obj_set(vm, sp_v.id, "speaking", jv_bool(true))
+                js_obj_set(vm, sp_v.id, "pending", jv_bool(false))
+            }
+            ev_s := js_make_ev_obj(vm, "start", false, false)
+            js_obj_set(vm, ev_s, "__ctor", jv_str("SpeechSynthesisEvent"))
+            js_obj_set(vm, ev_s, "utterance", jv_obj(uoid))
+            js_obj_set(vm, ev_s, "charIndex", jv_num(0.0))
+            _ := js_et_dispatch(vm, uoid, jv_obj(ev_s))
+            ons := js_obj_get(vm, uoid, &"onstart")
+            if ons.kind == JS_FUNC || ons.kind == JS_NATIVE {
+                cargs := [jv_obj(ev_s)]
+                _ := js_call_val(vm, jv_clone(&ons), jv_obj(uoid), &cargs)
+            }
+            txt_len := js_obj_get(vm, uoid, &"text").s.len
+            ev_e := js_make_ev_obj(vm, "end", false, false)
+            js_obj_set(vm, ev_e, "__ctor", jv_str("SpeechSynthesisEvent"))
+            js_obj_set(vm, ev_e, "utterance", jv_obj(uoid))
+            js_obj_set(vm, ev_e, "charIndex", jv_num(f64(txt_len)))
+            _ := js_et_dispatch(vm, uoid, jv_obj(ev_e))
+            one := js_obj_get(vm, uoid, &"onend")
+            if one.kind == JS_FUNC || one.kind == JS_NATIVE {
+                cargs := [jv_obj(ev_e)]
+                _ := js_call_val(vm, jv_clone(&one), jv_obj(uoid), &cargs)
+            }
+            vm.speech_queue = []int{}
+            vm.speech_speaking = false
+            vm.speech_paused = false
+            if sp_v.kind == JS_OBJ {
+                js_obj_set(vm, sp_v.id, "speaking", jv_bool(false))
+                js_obj_set(vm, sp_v.id, "paused", jv_bool(false))
+            }
+        }
+        << jv_undef()
+    }
+    if *nm == "v6n.speech.cancel" {
+        vm.speech_queue = []int{}
+        vm.speech_speaking = false
+        vm.speech_paused = false
+        sp_v := js_obj_get(vm, vm.window_obj, &"speechSynthesis")
+        if sp_v.kind == JS_OBJ {
+            js_obj_set(vm, sp_v.id, "speaking", jv_bool(false))
+            js_obj_set(vm, sp_v.id, "pending", jv_bool(false))
+            js_obj_set(vm, sp_v.id, "paused", jv_bool(false))
+        }
+        << jv_undef()
+    }
+    if *nm == "v6n.speech.pause" {
+        vm.speech_paused = true
+        sp_v := js_obj_get(vm, vm.window_obj, &"speechSynthesis")
+        if sp_v.kind == JS_OBJ { js_obj_set(vm, sp_v.id, "paused", jv_bool(true)) }
+        << jv_undef()
+    }
+    if *nm == "v6n.speech.resume" {
+        vm.speech_paused = false
+        sp_v := js_obj_get(vm, vm.window_obj, &"speechSynthesis")
+        if sp_v.kind == JS_OBJ { js_obj_set(vm, sp_v.id, "paused", jv_bool(false)) }
+        << jv_undef()
+    }
+
+    // --- Gamepad ---
+    if *nm == "Gamepad" || *nm == "GamepadButton" {
+        << js_throw_error(vm, "TypeError", "Illegal constructor")
+    }
+    if *nm == "GamepadEvent" {
+        ev := js_make_ev_obj(vm, js_arg_str(vm, args, 0, "gamepadconnected"), false, false)
+        js_obj_set(vm, ev, "__ctor", jv_str("GamepadEvent"))
+        if args.len >= 2 && args[1].kind == JS_OBJ {
+            js_obj_set(vm, ev, "gamepad", js_obj_get(vm, args[1].id, &"gamepad"))
+        } else {
+            js_obj_set(vm, ev, "gamepad", jv_null())
+        }
+        << jv_obj(ev)
+    }
+    if *nm == "v6n.nav.getGamepads" {
+        $items := [jv_null(), jv_null(), jv_null(), jv_null()]
+        for i in 0:vm.gamepads.len {
+            idx := vm.gamepads[i].index
+            if idx >= 0 && idx < 4 && vm.gamepads[i].connected {
+                items[idx] = js_v060_make_gamepad_obj(vm, i)
+            }
+        }
+        << jv_arr(js_new_arr(vm, items))
+    }
+
+    // --- Notification ---
+    if *nm == "Notification" {
+        title := js_arg_str(vm, args, 0, "")
+        no := js_new_obj(vm, -1)
+        js_obj_set(vm, no, "__ctor", jv_str("Notification"))
+        js_obj_set(vm, no, "title", jv_str(title))
+        $body := ""
+        $tag := ""
+        $icon := ""
+        $dir := "auto"
+        $lang := ""
+        if args.len >= 2 && args[1].kind == JS_OBJ {
+            oid := args[1].id
+            b := js_obj_get(vm, oid, &"body")
+            if b.kind == JS_STR { body = b.s + "" }
+            t := js_obj_get(vm, oid, &"tag")
+            if t.kind == JS_STR { tag = t.s + "" }
+            ic := js_obj_get(vm, oid, &"icon")
+            if ic.kind == JS_STR { icon = ic.s + "" }
+            d := js_obj_get(vm, oid, &"dir")
+            if d.kind == JS_STR { dir = d.s + "" }
+            la := js_obj_get(vm, oid, &"lang")
+            if la.kind == JS_STR { lang = la.s + "" }
+        }
+        js_obj_set(vm, no, "body", jv_str(body))
+        js_obj_set(vm, no, "tag", jv_str(tag))
+        js_obj_set(vm, no, "icon", jv_str(icon))
+        js_obj_set(vm, no, "dir", jv_str(dir))
+        js_obj_set(vm, no, "lang", jv_str(lang))
+        js_obj_set(vm, no, "onshow", jv_null())
+        js_obj_set(vm, no, "onclose", jv_null())
+        js_obj_set(vm, no, "onclick", jv_null())
+        js_obj_set(vm, no, "addEventListener", jv_native("et.add", no))
+        js_obj_set(vm, no, "removeEventListener", jv_native("et.remove", no))
+        js_obj_set(vm, no, "dispatchEvent", jv_native("et.dispatch", no))
+        js_obj_set(vm, no, "close", jv_native("v6o.notif.close", no))
+        << jv_obj(no)
+    }
+    if *nm == "Notification.requestPermission" {
+        if args.len >= 1 && (args[0].kind == JS_FUNC || args[0].kind == JS_NATIVE) {
+            cargs := [jv_str("granted")]
+            _ := js_call_val(vm, jv_clone(&args[0]), jv_undef(), &cargs)
+        }
+        << js_v060_res_prom(vm, jv_str("granted"))
+    }
+    if *nm == "v6o.notif.close" {
+        if aux >= 0 && aux < vm.objs.len {
+            ev := js_make_ev_obj(vm, "close", false, false)
+            _ := js_et_dispatch(vm, aux, jv_obj(ev))
+            onc := js_obj_get(vm, aux, &"onclose")
+            if onc.kind == JS_FUNC || onc.kind == JS_NATIVE {
+                cargs := [jv_obj(ev)]
+                _ := js_call_val(vm, jv_clone(&onc), jv_obj(aux), &cargs)
+            }
+        }
+        << jv_undef()
+    }
+
+    // --- Battery & Geolocation ---
+    if *nm == "BatteryManager" || *nm == "Geolocation" {
+        << js_throw_error(vm, "TypeError", "Illegal constructor")
+    }
+    if *nm == "v6n.nav.getBattery" {
+        bm := js_new_obj(vm, -1)
+        js_obj_set(vm, bm, "__ctor", jv_str("BatteryManager"))
+        js_obj_set(vm, bm, "charging", jv_bool(true))
+        js_obj_set(vm, bm, "chargingTime", jv_num(0.0))
+        js_obj_set(vm, bm, "dischargingTime", jv_num(math.inf(1)))
+        js_obj_set(vm, bm, "level", jv_num(1.0))
+        js_obj_set(vm, bm, "addEventListener", jv_native("et.add", bm))
+        js_obj_set(vm, bm, "removeEventListener", jv_native("et.remove", bm))
+        js_obj_set(vm, bm, "dispatchEvent", jv_native("et.dispatch", bm))
+        << js_v060_res_prom(vm, jv_obj(bm))
+    }
+    if *nm == "v6n.geo.getCurrentPosition" || *nm == "v6n.geo.watchPosition" {
+        is_watch := *nm == "v6n.geo.watchPosition"
+        wid := vm.next_geo_watch_id
+        if is_watch { vm.next_geo_watch_id += 1 }
+        if args.len >= 1 && (args[0].kind == JS_FUNC || args[0].kind == JS_NATIVE) {
+            if vm.geo_has_override && vm.geo_err_code == 0 {
+                coords := js_new_obj(vm, -1)
+                js_obj_set(vm, coords, "latitude", jv_num(vm.geo_lat))
+                js_obj_set(vm, coords, "longitude", jv_num(vm.geo_lon))
+                js_obj_set(vm, coords, "accuracy", jv_num(vm.geo_acc))
+                js_obj_set(vm, coords, "altitude", jv_null())
+                js_obj_set(vm, coords, "heading", jv_null())
+                js_obj_set(vm, coords, "speed", jv_null())
+                pos := js_new_obj(vm, -1)
+                js_obj_set(vm, pos, "coords", jv_obj(coords))
+                js_obj_set(vm, pos, "timestamp", jv_num(vm.timer_now_ms))
+                cargs := [jv_obj(pos)]
+                _ := js_call_val(vm, jv_clone(&args[0]), jv_undef(), &cargs)
+            } else if args.len >= 2 && (args[1].kind == JS_FUNC || args[1].kind == JS_NATIVE) {
+                err_o := js_new_obj(vm, -1)
+                code := hcore.aq_sel_i(vm.geo_has_override && vm.geo_err_code > 0, vm.geo_err_code, 2)
+                js_obj_set(vm, err_o, "code", jv_num(f64(code)))
+                js_obj_set(vm, err_o, "message", jv_str("Geolocation position unavailable"))
+                eargs := [jv_obj(err_o)]
+                _ := js_call_val(vm, jv_clone(&args[1]), jv_undef(), &eargs)
+            }
+        }
+        if is_watch { << jv_num(f64(wid)) }
+        << jv_undef()
+    }
+    if *nm == "v6n.geo.clearWatch" {
+        << jv_undef()
+    }
+
+    *handled = false
+    << jv_undef()
+}
