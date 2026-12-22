@@ -30,14 +30,14 @@ Horizon 通过 `horizon --serve-stdio` 提供基于换行分隔 JSON（NDJSON）
 | `close_page` | `page_id` | `closed` |
 | `sync_context` | `page_id?` | `context_id`, `cookie_count`（若配置了 `profile_dir` 则持久化至 `cookies.tsv`，并同步至非隐私同级页面） |
 
-## 3. 页面与自动化方法（55 个）
+## 3. 页面与自动化方法（58 个）
 
 所有页面方法均接受可选的 `page_id`：
 
 - **生命周期**：`ping`（`pong`、`version`、`multi_page`、`contexts`、`pages`）、`quit`（`bye`）
 - **导航与历史**：`navigate`（`url`）、`back`、`forward`、`reload`、`load_html`（`url?`、`html`）
 - **DOM 与 JS**：`eval_js`（`code`）、`wait_js`（`expr`、`max_ticks?`、`step_ms?`）、`query`（`selector`、`attr?`）、`query_all`（`selector`、`limit?`）、`wait_selector`（`selector`、`max_ticks?`、`step_ms?`）、`html`、`text`、`console_logs`（`limit?`、`clear?`）
-- **交互与输入**：`click`（`x`、`y`）、`click_selector`（`selector`）、`fill_selector`（`selector`、`value`）、`touch`（`phase`、`touch_id`、`x`、`y`）、`wheel`（`x`、`y`、`dx`、`dy`）、`key`（`key`、`mods?`）、`ime_start`、`ime_update`（`text`）、`ime_commit`（`text`）、`ime_cancel`
+- **交互与输入**：`click`（`x`、`y`）、`click_selector`（`selector`）、`fill_selector`（`selector`、`value`）、`set_input_files`（`selector`、`files`）、`drag_and_drop`（`source`、`target`）、`get_ax_tree`、`touch`（`phase`、`touch_id`、`x`、`y`）、`wheel`（`x`、`y`、`dx`、`dy`）、`key`（`key`、`mods?`）、`ime_start`、`ime_update`（`text`）、`ime_commit`（`text`）、`ime_cancel`
 - **视口与形态预设**：`resize`（`width`、`height`、`dpr?`）、`set_form_factor`（`preset`：`desktop|mobile|tablet|headless`）、`set_dark_mode`（`dark`）、`set_zoom`（`zoom_pct`）
 - **策略、路由、扩展与脚本**：`add_policy`（`pattern`、`action`、`hdr_name?`、`hdr_val?`）、`clear_policies`、`add_user_script`（`pattern?`、`code`、`run_at?`）、`add_user_style`（`pattern?`、`css`）、`register_route`（`prefix`、`mime?`、`body`）、`register_route_file`（`prefix`、`path`）、`load_extension`（`dir`）、`list_extensions`、`set_extension_enabled`（`name`、`enabled`）、`reload_extension`（`name`）、`unload_extension`（`name`）
 - **Cookie、存储与宿主桥**：`cookies`、`set_cookie`（`domain`、`path?`、`name`、`value`、`secure?`、`http_only?`）、`clear_cookies`、`local_storage`、`set_local_storage`（`key`、`value`）、`clear_local_storage`、`drain_host_messages`、`emit_host_event`（`event`、`payload`）
@@ -47,7 +47,7 @@ Horizon 通过 `horizon --serve-stdio` 提供基于换行分隔 JSON（NDJSON）
 
 同一个 `--serve-stdio` NDJSON 数据流也会自动识别并分发以下标准自动化协议：
 
-- **Chrome DevTools Protocol（CDP）**（`Domain.method`，首字母大写）：返回 `{"id": ..., "result": {...}}` 或 `{"id": ..., "error": {"code": -32601, "message": "..."}}`。已支持域：`Browser.getVersion`、`Target.{getTargets,createTarget,closeTarget,attachToTarget}`、`Page.{enable,navigate,reload,getFrameTree,captureScreenshot}`、`Runtime.{enable,evaluate}`、`DOM.{enable,getDocument,querySelector,querySelectorAll,getOuterHTML}`、`Input.{dispatchMouseEvent,dispatchKeyEvent,imeSetComposition,insertText}`、`Network.{enable,getCookies,setCookie,clearBrowserCookies}`、`Emulation.setDeviceMetricsOverride`。
+- **Chrome DevTools Protocol（CDP）**（`Domain.method`，首字母大写）：返回 `{"id": ..., "result": {...}}` 或 `{"id": ..., "error": {"code": -32601, "message": "..."}}`。已支持域：`Browser.getVersion`、`Target.{getTargets,createTarget,closeTarget,attachToTarget}`、`Page.{enable,navigate,reload,getFrameTree,captureScreenshot}`、`Runtime.{enable,evaluate}`、`DOM.{enable,getDocument,querySelector,querySelectorAll,getOuterHTML,setFileInputFiles}`、`Accessibility.{enable,getFullAXTree,queryAXTree}`、`Input.{dispatchMouseEvent,dispatchKeyEvent,dispatchDragEvent,imeSetComposition,insertText}`、`Network.{enable,getCookies,setCookie,clearBrowserCookies}`、`Emulation.setDeviceMetricsOverride`。
 - **W3C WebDriver BiDi**（`session.*`、`browsingContext.*`、`script.*`、`input.*`、`storage.*`）：返回 `{"type": "success", "id": ..., "result": {...}}` 或 `{"type": "error", "id": ..., "error": "...", "message": "..."}`。已支持命令：`session.{status,new}`、`browsingContext.{create,close,getTree,navigate,reload,captureScreenshot,locateNodes}`、`script.evaluate`、`input.performActions`、`storage.{getCookies,setCookie,deleteCookies}`。
 
 ## 5. 参考 SDK 示例

@@ -1,0 +1,459 @@
+@"github.com/xulang-org/horizon/style"
+
+hcore #"github.com/xulang-org/horizon/core"
+hdom #"github.com/xulang-org/horizon/dom"
+#math
+#strings
+
+// Pure-Xu W3C MathML Core 2D formula layout -> SVG synthesizer.
+
+struct BrMathMetrics {
+    w f64
+    asc f64
+    desc f64
+}
+
+struct BrMathBox {
+    m BrMathMetrics
+    svg string
+}
+
+fn br_math_xml_esc(raw &string) string {
+    $out := ""
+    for i in 0:raw.len {
+        b := (*raw)[i] & 255
+        if b == 38 { out = out + "&amp;" }
+        else if b == 60 { out = out + "&lt;" }
+        else if b == 62 { out = out + "&gt;" }
+        else if b == 34 { out = out + "&quot;" }
+        else { out = out + hcore.aq_ascii_char(b) }
+    }
+    << out
+}
+
+fn br_math_hex_color(col int) string {
+    << br_lay_rgb_hex(col)
+}
+
+fn br_math_fmt_f(v f64) string {
+    iv := int(v * 10.0 + hcore.aq_sel_f(v >= 0.0, 0.5, -0.5))
+    $neg := ""
+    $av := iv
+    if av < 0 {
+        neg = "-"
+        av = -av
+    }
+    wh := av / 10
+    fr := av % 10
+    if fr == 0 { << neg + str(wh) }
+    << neg + str(wh) + "." + str(fr)
+}
+
+fn br_math_is_big_op(txt &string) bool {
+    t := strings.trim_space(txt)
+    << t == "∑" || t == "∏" || t == "∫" || t == "∮" || t == "⋃" || t == "⋂" || t == "⨁" || t == "⨂"
+}
+
+fn br_math_is_bin_or_rel_op(txt &string) bool {
+    t := strings.trim_space(txt)
+    << t == "+" || t == "-" || t == "−" || t == "±" || t == "×" || t == "÷" || t == "·" ||
+       t == "=" || t == "≠" || t == "<" || t == ">" || t == "≤" || t == "≥" || t == "≈" ||
+       t == "≡" || t == "→" || t == "←" || t == "↔" || t == "⇒" || t == "∈" || t == "∉"
+}
+
+fn br_math_parse_len_px(raw &string, fsz f64) f64 {
+    t := strings.trim_space(raw)
+    if t.len == 0 { << 0.0 }
+    tl := hcore.br_to_lower_ascii(&t)
+    v := hcore.br_css_parse_f64(&tl)
+    if hcore.aq_ends_with(&tl, "em") { << v * fsz }
+    if hcore.aq_ends_with(&tl, "ex") { << v * fsz * 0.5 }
+    if hcore.aq_ends_with(&tl, "pt") { << v * 1.3333 }
+    << v
+}
+
+fn br_math_elem_children(doc &hdom.JsDomDoc, nid int) []int {
+    $out := []int{}
+    if nid < 0 || nid >= doc.nodes.len { << out }
+    for ci in 0:doc.nodes[nid].children.len {
+        cid := doc.nodes[nid].children[ci]
+        if cid >= 0 && cid < doc.nodes.len && !doc.nodes[cid].is_text {
+            out.push(cid)
+        }
+    }
+    << out
+}
+
+fn br_math_wrap_g(tx f64, ty f64, inner &string) string {
+    if inner.len == 0 { << "" }
+    << "<g transform=\"translate(" + br_math_fmt_f(tx) + "," + br_math_fmt_f(ty) + ")\">" + *inner + "</g>"
+}
+
+fn br_math_child_or_empty(ctx &BrLayCtx, kids &[]int, idx int, fsz f64, col &string, disp bool, slevel int, depth int) BrMathBox {
+    if idx < 0 || idx >= kids.len {
+        << BrMathBox{m: BrMathMetrics{w: 0.0, asc: fsz * 0.4, desc: 0.0}, svg: ""}
+    }
+    << br_math_layout_node(ctx, kids[idx], fsz, col, disp, slevel, depth + 1)
+}
+
+fn br_math_layout_row(ctx &BrLayCtx, kids &[]int, fsz f64, col &string, disp bool, slevel int, depth int) BrMathBox {
+    $x := 0.0
+    $max_a := fsz * 0.72
+    $max_d := fsz * 0.22
+    $svg := ""
+    for i in 0:kids.len {
+        b := br_math_layout_node(ctx, kids[i], fsz, col, disp, slevel, depth + 1)
+        if b.m.asc > max_a { max_a = b.m.asc }
+        if b.m.desc > max_d { max_d = b.m.desc }
+        if b.svg.len > 0 {
+            svg = svg + br_math_wrap_g(x, 0.0, &b.svg)
+        }
+        x += b.m.w
+    }
+    << BrMathBox{m: BrMathMetrics{w: x, asc: max_a, desc: max_d}, svg: svg}
+}
+
+fn br_math_layout_node(ctx &BrLayCtx, nid int, fsz f64, col &string, disp bool, slevel int, depth int) BrMathBox {
+    if nid < 0 || nid >= ctx.doc.nodes.len || depth > 24 {
+        << BrMathBox{m: BrMathMetrics{w: 0.0, asc: fsz * 0.7, desc: fsz * 0.2}, svg: ""}
+    }
+    n := &ctx.doc.nodes[nid]
+    if n.is_text {
+        txt := strings.trim_space(&n.text)
+        if txt.len == 0 {
+            << BrMathBox{m: BrMathMetrics{w: 0.0, asc: 0.0, desc: 0.0}, svg: ""}
+        }
+        tw := br_lay_text_width(&txt, fsz, false, false, 0)
+        el := "<text x=\"0\" y=\"0\" font-size=\"" + br_math_fmt_f(fsz) + "\" fill=\"" + *col + "\">" + br_math_xml_esc(&txt) + "</text>"
+        << BrMathBox{m: BrMathMetrics{w: tw, asc: fsz * 0.80, desc: fsz * 0.22}, svg: el}
+    }
+
+    tg := hcore.br_to_lower_ascii(&n.tag)
+    kids := br_math_elem_children(ctx.doc, nid)
+
+    // Token elements: <mi>, <mn>, <mo>, <mtext>
+    if tg == "mi" || tg == "mn" || tg == "mo" || tg == "mtext" || tg == "ms" {
+        raw_t := hdom.js_dom_get_text(ctx.doc, nid)
+        txt := strings.trim_space(&raw_t)
+        if txt.len == 0 {
+            << BrMathBox{m: BrMathMetrics{w: fsz * 0.15, asc: fsz * 0.7, desc: fsz * 0.2}, svg: ""}
+        }
+        $eff_fsz := fsz
+        $pad_l := 0.0
+        $pad_r := 0.0
+        $is_italic := false
+        if tg == "mi" && txt.len == 1 {
+            b0 := txt[0] & 255
+            if (b0 >= 65 && b0 <= 90) || (b0 >= 97 && b0 <= 122) { is_italic = true }
+        }
+        if tg == "mo" {
+            if disp && slevel == 0 && br_math_is_big_op(&txt) {
+                eff_fsz = fsz * 1.45
+                pad_l = fsz * 0.12
+                pad_r = fsz * 0.16
+            } else if slevel == 0 && br_math_is_bin_or_rel_op(&txt) {
+                pad_l = fsz * 0.22
+                pad_r = fsz * 0.22
+            } else {
+                pad_l = fsz * 0.06
+                pad_r = fsz * 0.06
+            }
+        }
+        tw := br_lay_text_width(&txt, eff_fsz, false, false, 0) + hcore.aq_sel_f(is_italic, eff_fsz * 0.08, 0.0)
+        tot_w := pad_l + tw + pad_r
+        $extra_style := ""
+        if is_italic { extra_style = " font-style=\"italic\"" }
+        el := "<text x=\"" + br_math_fmt_f(pad_l) + "\" y=\"0\" font-size=\"" + br_math_fmt_f(eff_fsz) + "\"" + extra_style + " fill=\"" + *col + "\">" + br_math_xml_esc(&txt) + "</text>"
+        << BrMathBox{m: BrMathMetrics{w: tot_w, asc: eff_fsz * 0.80, desc: eff_fsz * 0.22}, svg: el}
+    }
+
+    if tg == "mspace" {
+        $mw := br_math_parse_len_px(&hdom.js_dom_get_attr(ctx.doc, nid, "width"), fsz)
+        $mh := br_math_parse_len_px(&hdom.js_dom_get_attr(ctx.doc, nid, "height"), fsz)
+        $md := br_math_parse_len_px(&hdom.js_dom_get_attr(ctx.doc, nid, "depth"), fsz)
+        if mw < 0.0 { mw = 0.0 }
+        if mh < 0.0 { mh = 0.0 }
+        if md < 0.0 { md = 0.0 }
+        << BrMathBox{m: BrMathMetrics{w: mw, asc: mh, desc: md}, svg: ""}
+    }
+
+    if tg == "mphantom" {
+        b := br_math_layout_row(ctx, &kids, fsz, col, disp, slevel, depth + 1)
+        << BrMathBox{m: b.m, svg: ""}
+    }
+
+    if tg == "mrow" || tg == "mstyle" || tg == "mpadded" || tg == "math" {
+        $eff_col := *col + ""
+        mc := strings.trim_space(&hdom.js_dom_get_attr(ctx.doc, nid, "mathcolor"))
+        if mc.len > 0 { eff_col = mc }
+        if kids.len == 0 {
+            txt := strings.trim_space(&hdom.js_dom_get_text(ctx.doc, nid))
+            if txt.len > 0 {
+                tw := br_lay_text_width(&txt, fsz, false, false, 0)
+                el := "<text x=\"0\" y=\"0\" font-size=\"" + br_math_fmt_f(fsz) + "\" fill=\"" + eff_col + "\">" + br_math_xml_esc(&txt) + "</text>"
+                << BrMathBox{m: BrMathMetrics{w: tw, asc: fsz * 0.80, desc: fsz * 0.22}, svg: el}
+            }
+        }
+        << br_math_layout_row(ctx, &kids, fsz, &eff_col, disp, slevel, depth + 1)
+    }
+
+    if tg == "mfrac" {
+        $sub_fsz := fsz * hcore.aq_sel_f(disp && slevel == 0, 0.84, 0.72)
+        if sub_fsz < 8.5 { sub_fsz = 8.5 }
+        num_b := br_math_child_or_empty(ctx, &kids, 0, sub_fsz, col, false, slevel + 1, depth)
+        den_b := br_math_child_or_empty(ctx, &kids, 1, sub_fsz, col, false, slevel + 1, depth)
+        lt_s := strings.trim_space(&hdom.js_dom_get_attr(ctx.doc, nid, "linethickness"))
+        $rule_t := math.max(1.2, fsz * 0.068)
+        if lt_s.len > 0 {
+            lt_lo := hcore.br_to_lower_ascii(&lt_s)
+            if lt_lo == "0" || lt_lo == "0px" || lt_lo == "none" { rule_t = 0.0 }
+            else { rule_t = math.max(0.5, br_math_parse_len_px(&lt_s, fsz)) }
+        }
+        axis := -fsz * 0.28
+        gap := math.max(2.0, fsz * 0.16)
+        inner_w := math.max(num_b.m.w, den_b.m.w)
+        pad_x := math.max(2.0, fsz * 0.14)
+        tot_w := inner_w + pad_x * 2.0
+        num_x := pad_x + (inner_w - num_b.m.w) * 0.5
+        den_x := pad_x + (inner_w - den_b.m.w) * 0.5
+        num_y := axis - rule_t * 0.5 - gap - num_b.m.desc
+        den_y := axis + rule_t * 0.5 + gap + den_b.m.asc
+        $svg := br_math_wrap_g(num_x, num_y, &num_b.svg) + br_math_wrap_g(den_x, den_y, &den_b.svg)
+        if rule_t > 0.0 {
+            svg = svg + "<rect x=\"1\" y=\"" + br_math_fmt_f(axis - rule_t * 0.5) + "\" width=\"" + br_math_fmt_f(tot_w - 2.0) + "\" height=\"" + br_math_fmt_f(rule_t) + "\" fill=\"" + *col + "\"/>"
+        }
+        asc := -(num_y - num_b.m.asc)
+        desc := den_y + den_b.m.desc
+        << BrMathBox{m: BrMathMetrics{w: tot_w, asc: math.max(asc, fsz * 0.8), desc: math.max(desc, fsz * 0.3)}, svg: svg}
+    }
+
+    if tg == "msqrt" || tg == "mroot" {
+        $rad := BrMathBox{m: BrMathMetrics{w: 0.0, asc: fsz * 0.7, desc: fsz * 0.2}, svg: ""}
+        $idx_b := BrMathBox{m: BrMathMetrics{w: 0.0, asc: 0.0, desc: 0.0}, svg: ""}
+        if tg == "msqrt" {
+            rad = br_math_layout_row(ctx, &kids, fsz, col, false, slevel, depth + 1)
+        } else {
+            rad = br_math_child_or_empty(ctx, &kids, 0, fsz, col, false, slevel, depth)
+            if kids.len >= 2 {
+                idx_fsz := math.max(7.5, fsz * 0.58)
+                idx_b = br_math_layout_node(ctx, kids[1], idx_fsz, col, false, slevel + 1, depth + 1)
+            }
+        }
+        rule_t := math.max(1.2, fsz * 0.068)
+        top_gap := math.max(2.0, fsz * 0.14)
+        top_y := -(rad.m.asc + top_gap)
+        bot_y := rad.m.desc + 1.0
+        surd_w := math.max(8.0, fsz * 0.58)
+        $idx_off := 0.0
+        $idx_svg := ""
+        if tg == "mroot" && idx_b.m.w > 0.0 {
+            idx_off = math.max(0.0, idx_b.m.w - surd_w * 0.32)
+            idx_y := top_y + (bot_y - top_y) * 0.36
+            idx_svg = br_math_wrap_g(0.0, idx_y, &idx_b.svg)
+        }
+        sx0 := idx_off + 1.0
+        sx1 := idx_off + surd_w * 0.26
+        sx2 := idx_off + surd_w * 0.56
+        sx3 := idx_off + surd_w
+        end_x := sx3 + rad.m.w + 3.0
+        mid_y := top_y + (bot_y - top_y) * 0.52
+        rad_path := "M " + br_math_fmt_f(sx0) + " " + br_math_fmt_f(mid_y) +
+            " L " + br_math_fmt_f(sx1) + " " + br_math_fmt_f(mid_y - fsz * 0.08) +
+            " L " + br_math_fmt_f(sx2) + " " + br_math_fmt_f(bot_y) +
+            " L " + br_math_fmt_f(sx3) + " " + br_math_fmt_f(top_y) +
+            " L " + br_math_fmt_f(end_x) + " " + br_math_fmt_f(top_y)
+        svg := idx_svg +
+            "<path d=\"" + rad_path + "\" fill=\"none\" stroke=\"" + *col + "\" stroke-width=\"" + br_math_fmt_f(rule_t) + "\" stroke-linejoin=\"round\"/>" +
+            br_math_wrap_g(sx3 + 1.5, 0.0, &rad.svg)
+        tot_w := end_x + 1.5
+        $asc := -(top_y - rule_t)
+        if tg == "mroot" && idx_b.m.w > 0.0 {
+            asc = math.max(asc, -(top_y + (bot_y - top_y) * 0.36 - idx_b.m.asc))
+        }
+        << BrMathBox{m: BrMathMetrics{w: tot_w, asc: asc, desc: math.max(bot_y + 1.0, rad.m.desc)}, svg: svg}
+    }
+
+    if tg == "msup" || tg == "msub" || tg == "msubsup" {
+        base := br_math_child_or_empty(ctx, &kids, 0, fsz, col, disp, slevel, depth)
+        sc_fsz := math.max(8.0, fsz * 0.72)
+        $svg := base.svg
+        $tot_w := base.m.w
+        $asc := base.m.asc
+        $desc := base.m.desc
+        if tg == "msup" {
+            sup := br_math_child_or_empty(ctx, &kids, 1, sc_fsz, col, false, slevel + 1, depth)
+            sy := -math.max(fsz * 0.44, base.m.asc - sc_fsz * 0.32)
+            svg = svg + br_math_wrap_g(base.m.w + 0.5, sy, &sup.svg)
+            tot_w = base.m.w + sup.m.w + 1.5
+            asc = math.max(asc, -sy + sup.m.asc)
+        } else if tg == "msub" {
+            sub := br_math_child_or_empty(ctx, &kids, 1, sc_fsz, col, false, slevel + 1, depth)
+            sy := math.max(fsz * 0.24, base.m.desc + sc_fsz * 0.22)
+            svg = svg + br_math_wrap_g(base.m.w + 0.5, sy, &sub.svg)
+            tot_w = base.m.w + sub.m.w + 1.5
+            desc = math.max(desc, sy + sub.m.desc)
+        } else {
+            sub := br_math_child_or_empty(ctx, &kids, 1, sc_fsz, col, false, slevel + 1, depth)
+            sup := br_math_child_or_empty(ctx, &kids, 2, sc_fsz, col, false, slevel + 1, depth)
+            sub_y := math.max(fsz * 0.26, base.m.desc + sc_fsz * 0.22)
+            sup_y := -math.max(fsz * 0.46, base.m.asc - sc_fsz * 0.32)
+            svg = svg + br_math_wrap_g(base.m.w + 0.5, sub_y, &sub.svg) + br_math_wrap_g(base.m.w + 0.5, sup_y, &sup.svg)
+            tot_w = base.m.w + math.max(sub.m.w, sup.m.w) + 1.5
+            asc = math.max(asc, -sup_y + sup.m.asc)
+            desc = math.max(desc, sub_y + sub.m.desc)
+        }
+        << BrMathBox{m: BrMathMetrics{w: tot_w, asc: asc, desc: desc}, svg: svg}
+    }
+
+    if tg == "munder" || tg == "mover" || tg == "munderover" {
+        base := br_math_child_or_empty(ctx, &kids, 0, fsz, col, disp, slevel, depth)
+        sc_fsz := math.max(8.0, fsz * 0.72)
+        gap := math.max(1.5, fsz * 0.12)
+        $under_b := BrMathBox{m: BrMathMetrics{w: 0.0, asc: 0.0, desc: 0.0}, svg: ""}
+        $over_b := BrMathBox{m: BrMathMetrics{w: 0.0, asc: 0.0, desc: 0.0}, svg: ""}
+        if tg == "munder" {
+            under_b = br_math_child_or_empty(ctx, &kids, 1, sc_fsz, col, false, slevel + 1, depth)
+        } else if tg == "mover" {
+            over_b = br_math_child_or_empty(ctx, &kids, 1, sc_fsz, col, false, slevel + 1, depth)
+        } else {
+            under_b = br_math_child_or_empty(ctx, &kids, 1, sc_fsz, col, false, slevel + 1, depth)
+            over_b = br_math_child_or_empty(ctx, &kids, 2, sc_fsz, col, false, slevel + 1, depth)
+        }
+        tot_w := math.max(base.m.w, math.max(under_b.m.w, over_b.m.w))
+        $svg := br_math_wrap_g((tot_w - base.m.w) * 0.5, 0.0, &base.svg)
+        $asc := base.m.asc
+        $desc := base.m.desc
+        if tg == "mover" || tg == "munderover" {
+            oy := -(base.m.asc + gap + over_b.m.desc)
+            svg = svg + br_math_wrap_g((tot_w - over_b.m.w) * 0.5, oy, &over_b.svg)
+            asc = -oy + over_b.m.asc
+        }
+        if tg == "munder" || tg == "munderover" {
+            uy := base.m.desc + gap + under_b.m.asc
+            svg = svg + br_math_wrap_g((tot_w - under_b.m.w) * 0.5, uy, &under_b.svg)
+            desc = uy + under_b.m.desc
+        }
+        << BrMathBox{m: BrMathMetrics{w: tot_w, asc: asc, desc: desc}, svg: svg}
+    }
+
+    if tg == "menclose" {
+        b := br_math_layout_row(ctx, &kids, fsz, col, false, slevel, depth + 1)
+        not_s := hcore.br_to_lower_ascii(&hdom.js_dom_get_attr(ctx.doc, nid, "notation"))
+        pad := 3.0
+        bx_w := b.m.w + pad * 2.0
+        top_y := -(b.m.asc + pad)
+        bx_h := b.m.asc + b.m.desc + pad * 2.0
+        $extra := ""
+        if not_s.len == 0 || hcore.br_index_of(&not_s, "box", 0) >= 0 {
+            extra = "<rect x=\"0.5\" y=\"" + br_math_fmt_f(top_y) + "\" width=\"" + br_math_fmt_f(bx_w - 1.0) + "\" height=\"" + br_math_fmt_f(bx_h) + "\" fill=\"none\" stroke=\"" + *col + "\" stroke-width=\"1\"/>"
+        }
+        if hcore.br_index_of(&not_s, "top", 0) >= 0 {
+            extra = extra + "<line x1=\"0\" y1=\"" + br_math_fmt_f(top_y) + "\" x2=\"" + br_math_fmt_f(bx_w) + "\" y2=\"" + br_math_fmt_f(top_y) + "\" stroke=\"" + *col + "\" stroke-width=\"1\"/>"
+        }
+        if hcore.br_index_of(&not_s, "bottom", 0) >= 0 {
+            by := b.m.desc + pad
+            extra = extra + "<line x1=\"0\" y1=\"" + br_math_fmt_f(by) + "\" x2=\"" + br_math_fmt_f(bx_w) + "\" y2=\"" + br_math_fmt_f(by) + "\" stroke=\"" + *col + "\" stroke-width=\"1\"/>"
+        }
+        if hcore.br_index_of(&not_s, "updiagonalstrike", 0) >= 0 {
+            extra = extra + "<line x1=\"0\" y1=\"" + br_math_fmt_f(b.m.desc + pad) + "\" x2=\"" + br_math_fmt_f(bx_w) + "\" y2=\"" + br_math_fmt_f(top_y) + "\" stroke=\"" + *col + "\" stroke-width=\"1\"/>"
+        }
+        << BrMathBox{m: BrMathMetrics{w: bx_w, asc: b.m.asc + pad, desc: b.m.desc + pad}, svg: extra + br_math_wrap_g(pad, 0.0, &b.svg)}
+    }
+
+    if tg == "mtable" {
+        $rows := []int{}
+        $max_cols := 0
+        for ri in 0:kids.len {
+            knid := kids[ri]
+            if hcore.br_to_lower_ascii(&ctx.doc.nodes[knid].tag) == "mtr" {
+                rows.push(knid)
+                cells := br_math_elem_children(ctx.doc, knid)
+                if cells.len > max_cols { max_cols = cells.len }
+            }
+        }
+        if rows.len == 0 || max_cols == 0 {
+            << BrMathBox{m: BrMathMetrics{w: 0.0, asc: fsz * 0.7, desc: fsz * 0.2}, svg: ""}
+        }
+        $col_ws := []f64{}
+        for _ in 0:max_cols { col_ws.push(0.0) }
+        $row_ascs := []f64{}
+        $row_descs := []f64{}
+        $all_boxes := []BrMathBox{}
+        for ri in 0:rows.len {
+            cells := br_math_elem_children(ctx.doc, rows[ri])
+            $ra := fsz * 0.75
+            $rd := fsz * 0.25
+            for ci in 0:max_cols {
+                $cb := BrMathBox{m: BrMathMetrics{w: 0.0, asc: 0.0, desc: 0.0}, svg: ""}
+                if ci < cells.len {
+                    $ckids := br_math_elem_children(ctx.doc, cells[ci])
+                    if ckids.len > 0 { cb = br_math_layout_row(ctx, &ckids, fsz * 0.92, col, false, slevel, depth + 1) }
+                    else { cb = br_math_layout_node(ctx, cells[ci], fsz * 0.92, col, false, slevel, depth + 1) }
+                }
+                if cb.m.w > col_ws[ci] { col_ws[ci] = cb.m.w }
+                if cb.m.asc > ra { ra = cb.m.asc }
+                if cb.m.desc > rd { rd = cb.m.desc }
+                all_boxes.push(cb)
+            }
+            row_ascs.push(ra)
+            row_descs.push(rd)
+        }
+        col_gap := fsz * 0.65
+        row_gap := fsz * 0.35
+        $tot_w := 0.0
+        for ci in 0:max_cols {
+            if ci > 0 { tot_w += col_gap }
+            tot_w += col_ws[ci]
+        }
+        $tot_h := 0.0
+        for ri in 0:rows.len {
+            if ri > 0 { tot_h += row_gap }
+            tot_h += row_ascs[ri] + row_descs[ri]
+        }
+        half_h := tot_h * 0.5
+        axis := fsz * 0.28
+        $cur_y := -half_h - axis
+        $svg := ""
+        for ri in 0:rows.len {
+            base_y := cur_y + row_ascs[ri]
+            $cur_x := 0.0
+            for ci in 0:max_cols {
+                bidx := ri * max_cols + ci
+                cb := &all_boxes[bidx]
+                ox := cur_x + (col_ws[ci] - cb.m.w) * 0.5
+                svg = svg + br_math_wrap_g(ox, base_y, &cb.svg)
+                cur_x += col_ws[ci] + col_gap
+            }
+            cur_y += row_ascs[ri] + row_descs[ri] + row_gap
+        }
+        << BrMathBox{m: BrMathMetrics{w: tot_w, asc: half_h + axis, desc: half_h - axis}, svg: svg}
+    }
+
+    // Fallback: lay out element children horizontally
+    << br_math_layout_row(ctx, &kids, fsz, col, disp, slevel, depth + 1)
+}
+
+pub fn br_lay_mathml_render_svg(
+    ctx &BrLayCtx,
+    nid int,
+    fsz f64,
+    col int,
+    is_block bool,
+    out_w $&int,
+    out_h $&int
+) string {
+    col_hex := br_math_hex_color(col)
+    eff_fsz := math.max(10.0, fsz)
+    b := br_math_layout_node(ctx, nid, eff_fsz, &col_hex, is_block, 0, 0)
+    pad_x := 4.0
+    pad_y := 3.0
+    wf := math.max(8.0, b.m.w + pad_x * 2.0)
+    hf := math.max(12.0, b.m.asc + b.m.desc + pad_y * 2.0)
+    iw := hcore.aq_clamp_i(int(math.ceil(wf)), 8, 1280)
+    ih := hcore.aq_clamp_i(int(math.ceil(hf)), 12, 640)
+    *out_w = iw
+    *out_h = ih
+    base_y := b.m.asc + pad_y
+    inner := br_math_wrap_g(pad_x, base_y, &b.svg)
+    << "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" + str(iw) + "\" height=\"" + str(ih) + "\" viewBox=\"0 0 " + str(iw) + " " + str(ih) + "\">" + inner + "</svg>"
+}

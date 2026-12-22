@@ -81,7 +81,7 @@ fn eng_norm_cfg(in_cfg EngineConfig) EngineConfig {
     if c.viewport_h < 64 { c.viewport_h = 800 }
     c.dpr = hcore.aq_clamp_i(c.dpr, 1, 2)
     c.zoom_pct = hcore.aq_clamp_i(c.zoom_pct, 50, 200)
-    if c.user_agent.len == 0 { c.user_agent = "Horizon/0.3" }
+    if c.user_agent.len == 0 { c.user_agent = "Horizon/0.4" }
     if c.max_dom_nodes <= 0 { c.max_dom_nodes = 20000 }
     if c.max_consecutive_errors <= 0 { c.max_consecutive_errors = 8 }
     if c.max_nav_redirects <= 0 { c.max_nav_redirects = 6 }
@@ -2126,7 +2126,7 @@ pub fn (v &WebView) export_har_json() string {
             "\"_setCookieCount\":" + str(e.set_ck_cnt) + "," +
             "\"_tlsVerified\":" + hcore.aq_sel_s(e.tls_verified, "true", "false") + "}"
     }
-    << "{\"log\":{\"version\":\"1.2\",\"creator\":{\"name\":\"Horizon\",\"version\":\"0.3.0\"},\"entries\":[" + entries + "]}}"
+    << "{\"log\":{\"version\":\"1.2\",\"creator\":{\"name\":\"Horizon\",\"version\":\"0.4.0\"},\"entries\":[" + entries + "]}}"
 }
 
 pub fn (v $&WebView) reload() bool {
@@ -2633,4 +2633,181 @@ pub fn (v &WebView) extensions_json() string {
         arr = arr + eng_ext_info_json(&v.extensions[i])
     }
     << "[" + arr + "]"
+}
+
+// ============================================================
+// File Inputs, Drag & Drop, and W3C Accessibility Tree (v0.4.0)
+// ============================================================
+
+pub fn (v $&WebView) set_input_files(selector string, names &[]string, mimes &[]string, datas &[]string) bool {
+    if !v.cfg.enable_js || v.health_st.status == ENG_HEALTH_TRIPPED { << false }
+    nid := hdom.js_dom_query_one(&v.js_vm.dom, 0, &selector)
+    if nid < 0 { << false }
+    ok := hjs.js_set_file_input_files($&v.js_vm, nid, names, mimes, datas)
+    hjs.js_drain_microtasks($&v.js_vm)
+    if v.js_vm.dom.dirty {
+        v.dom_html_dirty = true
+        v.js_vm.dom.dirty = false
+        v.layout_dirty = true
+        eng_sync_title(v)
+    }
+    << ok
+}
+
+pub fn (v $&WebView) set_input_files_nid(nid int, names &[]string, mimes &[]string, datas &[]string) bool {
+    if !v.cfg.enable_js || v.health_st.status == ENG_HEALTH_TRIPPED { << false }
+    ok := hjs.js_set_file_input_files($&v.js_vm, nid, names, mimes, datas)
+    hjs.js_drain_microtasks($&v.js_vm)
+    if v.js_vm.dom.dirty {
+        v.dom_html_dirty = true
+        v.js_vm.dom.dirty = false
+        v.layout_dirty = true
+        eng_sync_title(v)
+    }
+    << ok
+}
+
+pub fn (v $&WebView) drag_and_drop(src_sel string, dst_sel string) bool {
+    if !v.cfg.enable_js || v.health_st.status == ENG_HEALTH_TRIPPED { << false }
+    src_nid := hdom.js_dom_query_one(&v.js_vm.dom, 0, &src_sel)
+    dst_nid := hdom.js_dom_query_one(&v.js_vm.dom, 0, &dst_sel)
+    if dst_nid < 0 { << false }
+    en := []string{}
+    em := []string{}
+    ed := []string{}
+    ok := hjs.js_perform_drag_drop($&v.js_vm, src_nid, dst_nid, 0, 0, &en, &em, &ed)
+    hjs.js_drain_microtasks($&v.js_vm)
+    if v.js_vm.dom.dirty {
+        v.dom_html_dirty = true
+        v.js_vm.dom.dirty = false
+        v.layout_dirty = true
+        eng_sync_title(v)
+    }
+    << ok
+}
+
+pub fn (v $&WebView) drop_files(dst_sel string, names &[]string, mimes &[]string, datas &[]string) bool {
+    if !v.cfg.enable_js || v.health_st.status == ENG_HEALTH_TRIPPED { << false }
+    dst_nid := hdom.js_dom_query_one(&v.js_vm.dom, 0, &dst_sel)
+    if dst_nid < 0 { << false }
+    ok := hjs.js_perform_drag_drop($&v.js_vm, -1, dst_nid, 0, 0, names, mimes, datas)
+    hjs.js_drain_microtasks($&v.js_vm)
+    if v.js_vm.dom.dirty {
+        v.dom_html_dirty = true
+        v.js_vm.dom.dirty = false
+        v.layout_dirty = true
+        eng_sync_title(v)
+    }
+    << ok
+}
+
+fn eng_ax_node_json(doc &hdom.JsDomDoc, nid int, focused_nid int) string {
+    ignored := hdom.js_dom_is_ax_ignored(doc, nid)
+    role := hdom.js_dom_computed_role(doc, nid)
+    name := hdom.js_dom_computed_name(doc, nid)
+    desc := hdom.js_dom_computed_description(doc, nid)
+    $props := ""
+    lv := hdom.js_dom_heading_level(doc, nid)
+    if lv > 0 {
+        props = props + "{\"name\":\"level\",\"value\":{\"type\":\"integer\",\"value\":" + str(lv) + "}}"
+    }
+    if nid >= 0 && nid < doc.nodes.len && !doc.nodes[nid].is_text {
+        ac := hdom.js_dom_get_attr(doc, nid, "aria-checked")
+        if ac.len > 0 {
+            if props.len > 0 { props = props + "," }
+            props = props + "{\"name\":\"checked\",\"value\":{\"type\":\"tristate\",\"value\":\"" + eng_json_escape(&ac) + "\"}}"
+        }
+        ad := hdom.js_dom_get_attr(doc, nid, "aria-disabled")
+        if ad == "true" || hdom.js_dom_has_attr(doc, nid, "disabled") {
+            if props.len > 0 { props = props + "," }
+            props = props + "{\"name\":\"disabled\",\"value\":{\"type\":\"boolean\",\"value\":true}}"
+        }
+        ae := hdom.js_dom_get_attr(doc, nid, "aria-expanded")
+        if ae == "true" || ae == "false" {
+            if props.len > 0 { props = props + "," }
+            props = props + "{\"name\":\"expanded\",\"value\":{\"type\":\"boolean\",\"value\":" + ae + "}}"
+        }
+        if nid == focused_nid {
+            if props.len > 0 { props = props + "," }
+            props = props + "{\"name\":\"focused\",\"value\":{\"type\":\"boolean\",\"value\":true}}"
+        }
+        am := hdom.js_dom_get_attr(doc, nid, "aria-modal")
+        if am == "true" {
+            if props.len > 0 { props = props + "," }
+            props = props + "{\"name\":\"modal\",\"value\":{\"type\":\"boolean\",\"value\":true}}"
+        }
+        avt := hdom.js_dom_get_attr(doc, nid, "aria-valuetext")
+        if avt.len > 0 {
+            if props.len > 0 { props = props + "," }
+            props = props + "{\"name\":\"valuetext\",\"value\":{\"type\":\"string\",\"value\":\"" + eng_json_escape(&avt) + "\"}}"
+        }
+    }
+    $cids := ""
+    if nid >= 0 && nid < doc.nodes.len {
+        for ci in 0:doc.nodes[nid].children.len {
+            if ci > 0 { cids = cids + "," }
+            cids = cids + "\"" + str(doc.nodes[nid].children[ci] + 1) + "\""
+        }
+    }
+    ign_s := hcore.aq_sel_s(ignored, "true", "false")
+    << "{\"nodeId\":\"" + str(nid + 1) +
+        "\",\"ignored\":" + ign_s +
+        ",\"role\":{\"type\":\"role\",\"value\":\"" + eng_json_escape(&role) + "\"}" +
+        ",\"name\":{\"type\":\"computedString\",\"value\":\"" + eng_json_escape(&name) + "\"}" +
+        ",\"description\":{\"type\":\"computedString\",\"value\":\"" + eng_json_escape(&desc) + "\"}" +
+        ",\"properties\":[" + props + "]" +
+        ",\"backendDOMNodeId\":" + str(nid + 1) +
+        ",\"childIds\":[" + cids + "]}"
+}
+
+pub fn (v &WebView) accessibility_tree_json() string {
+    doc := &v.js_vm.dom
+    $out := ""
+    $first := true
+    for i in 0:doc.nodes.len {
+        if i > 0 && hdom.js_dom_is_ax_ignored(doc, i) { -> }
+        if !first { out = out + "," }
+        first = false
+        out = out + eng_ax_node_json(doc, i, v.focused_nid)
+    }
+    << "[" + out + "]"
+}
+
+fn eng_ax_collect_subtree_rec(doc &hdom.JsDomDoc, nid int, focused_nid int, role_f &string, name_f &string, out $&string, first $&bool, depth int) {
+    if nid < 0 || nid >= doc.nodes.len || depth > 32 { << }
+    if !hdom.js_dom_is_ax_ignored(doc, nid) {
+        r := hdom.js_dom_computed_role(doc, nid)
+        nm := hdom.js_dom_computed_name(doc, nid)
+        r_ok := role_f.len == 0 || hcore.br_to_lower_ascii(&r) == hcore.br_to_lower_ascii(role_f)
+        n_ok := name_f.len == 0 || nm == *name_f
+        if r_ok && n_ok {
+            if !*first { *out = *out + "," }
+            *first = false
+            *out = *out + eng_ax_node_json(doc, nid, focused_nid)
+        }
+    }
+    for ci in 0:doc.nodes[nid].children.len {
+        eng_ax_collect_subtree_rec(doc, doc.nodes[nid].children[ci], focused_nid, role_f, name_f, out, first, depth + 1)
+    }
+}
+
+pub fn (v &WebView) query_ax_tree_json(root_nid int, role_filter &string, name_filter &string) string {
+    $rn := root_nid
+    if rn < 0 || rn >= v.js_vm.dom.nodes.len { rn = 0 }
+    $out := ""
+    $first := true
+    eng_ax_collect_subtree_rec(&v.js_vm.dom, rn, v.focused_nid, role_filter, name_filter, $&out, $&first, 0)
+    << "[" + out + "]"
+}
+
+pub fn eng_ax_role_to_hz_role(role &string) int {
+    if *role == "button" { << HZ_ROLE_BUTTON }
+    if *role == "link" { << HZ_ROLE_LINK }
+    if *role == "textbox" || *role == "searchbox" || *role == "checkbox" ||
+       *role == "radio" || *role == "combobox" || *role == "slider" || *role == "spinbutton" {
+        << HZ_ROLE_INPUT
+    }
+    if *role == "text" { << HZ_ROLE_TEXT }
+    if *role == "RootWebArea" || *role == "document" { << HZ_ROLE_DOCUMENT }
+    << HZ_ROLE_CONTAINER
 }

@@ -60,7 +60,7 @@ def main() -> int:
     cli = HorizonClient(args.bin, ["--mobile", "--host-bridge"])
     try:
         pong = cli.call("ping")
-        assert pong["pong"] is True and pong["version"] == "0.3.0"
+        assert pong["pong"] is True and pong["version"] == "0.4.0"
 
         pol = cli.call("add_policy", {"pattern": "*://ads.test/*", "action": 1})
         assert pol["added"] is True
@@ -208,9 +208,9 @@ def main() -> int:
         assert unl["unloaded"] is True
         assert cli.call("list_extensions")["extensions"] == []
 
-        # M36 standard CDP & W3C WebDriver BiDi adapter smoke checks
+        # M36/M37 standard CDP & W3C WebDriver BiDi adapter smoke checks
         cdp_ver = cli.raw_call("Browser.getVersion")
-        assert cdp_ver["result"]["product"] == "Horizon/0.3.0"
+        assert cdp_ver["result"]["product"] == "Horizon/0.4.0"
         cdp_ev = cli.raw_call("Runtime.evaluate", {"expression": "20 + 22"})
         assert cdp_ev["result"]["result"]["type"] == "number" and cdp_ev["result"]["result"]["value"] == 42
         cdp_doc = cli.raw_call("DOM.getDocument")
@@ -218,6 +218,14 @@ def main() -> int:
         assert root_nid == 1
         cdp_q = cli.raw_call("DOM.querySelector", {"nodeId": root_nid, "selector": "body"})
         assert cdp_q["result"]["nodeId"] > 0
+        cdp_ax = cli.raw_call("Accessibility.getFullAXTree")
+        assert isinstance(cdp_ax["result"]["nodes"], list) and len(cdp_ax["result"]["nodes"]) >= 1
+        cli.call("load_html", {"url": "app://rpc/v040", "html": "<!doctype html><html><body><input id='up' type='file'><button aria-label='Go'>x</button></body></html>"})
+        cdp_axq = cli.raw_call("Accessibility.queryAXTree", {"role": "button", "accessibleName": "Go"})
+        assert len(cdp_axq["result"]["nodes"]) == 1
+        cdp_sf = cli.raw_call("DOM.setFileInputFiles", {"selector": "#up", "files": [{"name": "note.txt", "mimeType": "text/plain", "content": "hi"}]})
+        assert "error" not in cdp_sf
+        assert cli.call("eval_js", {"code": "document.getElementById('up').files[0].name"})["result"] == "note.txt"
 
         bidi_st = cli.raw_call("session.status")
         assert bidi_st["type"] == "success" and bidi_st["result"]["ready"] is True

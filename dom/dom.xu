@@ -4893,3 +4893,436 @@ pub fn js_dom_node_assigned_slot(doc &JsDomDoc, nid int) int {
 pub fn js_dom_is_popover_open(doc &JsDomDoc, nid int) bool {
     << js_dom_has_attr(doc, nid, "__xjs_popover_open")
 }
+
+// ============================================================
+// W3C Accessibility Engine (WAI-ARIA 1.2 + ACCNAME 1.2 + HTML-AAM 1.0)
+// ============================================================
+
+fn js_ax_attr_or_ei(doc &JsDomDoc, nid int, attr string) string {
+    v := js_dom_get_attr(doc, nid, attr + "")
+    if v.len > 0 { << v }
+    << js_dom_get_attr(doc, nid, "__xjs_ei_" + attr)
+}
+
+fn js_ax_has_attr_or_ei(doc &JsDomDoc, nid int, attr string) bool {
+    << js_dom_has_attr(doc, nid, attr + "") || js_dom_has_attr(doc, nid, "__xjs_ei_" + attr)
+}
+
+fn js_ax_is_valid_role(tok &string) bool {
+    << *tok == "alert" || *tok == "alertdialog" || *tok == "application" || *tok == "article" ||
+       *tok == "banner" || *tok == "blockquote" || *tok == "button" || *tok == "caption" ||
+       *tok == "cell" || *tok == "checkbox" || *tok == "code" || *tok == "columnheader" ||
+       *tok == "combobox" || *tok == "complementary" || *tok == "contentinfo" || *tok == "definition" ||
+       *tok == "deletion" || *tok == "dialog" || *tok == "directory" || *tok == "document" ||
+       *tok == "emphasis" || *tok == "feed" || *tok == "figure" || *tok == "form" ||
+       *tok == "generic" || *tok == "grid" || *tok == "gridcell" || *tok == "group" ||
+       *tok == "heading" || *tok == "img" || *tok == "insertion" || *tok == "link" ||
+       *tok == "list" || *tok == "listbox" || *tok == "listitem" || *tok == "log" ||
+       *tok == "main" || *tok == "marquee" || *tok == "math" || *tok == "meter" ||
+       *tok == "menu" || *tok == "menubar" || *tok == "menuitem" || *tok == "menuitemcheckbox" ||
+       *tok == "menuitemradio" || *tok == "navigation" || *tok == "none" || *tok == "note" ||
+       *tok == "option" || *tok == "paragraph" || *tok == "presentation" || *tok == "progressbar" ||
+       *tok == "radio" || *tok == "radiogroup" || *tok == "region" || *tok == "row" ||
+       *tok == "rowgroup" || *tok == "rowheader" || *tok == "scrollbar" || *tok == "search" ||
+       *tok == "searchbox" || *tok == "separator" || *tok == "slider" || *tok == "spinbutton" ||
+       *tok == "status" || *tok == "strong" || *tok == "subscript" || *tok == "superscript" ||
+       *tok == "switch" || *tok == "tab" || *tok == "table" || *tok == "tablist" ||
+       *tok == "tabpanel" || *tok == "term" || *tok == "textbox" || *tok == "time" ||
+       *tok == "timer" || *tok == "toolbar" || *tok == "tooltip" || *tok == "tree" ||
+       *tok == "treegrid" || *tok == "treeitem" || *tok == "graphics-document"
+}
+
+fn js_ax_in_sectioning(doc &JsDomDoc, nid int) bool {
+    $cur := doc.nodes[nid].parent
+    for _ in 0:64 {
+        if cur < 0 || cur >= doc.nodes.len { <- }
+        t := &doc.nodes[cur].tag
+        if *t == "article" || *t == "section" || *t == "main" || *t == "nav" || *t == "aside" {
+            << true
+        }
+        cur = doc.nodes[cur].parent
+    }
+    << false
+}
+
+fn js_ax_collapse_ws(raw &string) string {
+    $out := ""
+    $in_ws := true
+    for i in 0:raw.len {
+        b := (*raw)[i] & 255
+        if b == 32 || b == 9 || b == 10 || b == 13 || b == 12 {
+            if !in_ws {
+                out = out + " "
+                in_ws = true
+            }
+        } else {
+            out = out + hcore.aq_ascii_char(b)
+            in_ws = false
+        }
+    }
+    if out.len > 0 && (out[out.len - 1] & 255) == 32 {
+        out = out[0:(out.len - 1)]
+    }
+    << out
+}
+
+fn js_ax_role_supports_content_name(role &string) bool {
+    << *role == "button" || *role == "link" || *role == "heading" || *role == "checkbox" ||
+       *role == "radio" || *role == "switch" || *role == "tab" || *role == "menuitem" ||
+       *role == "menuitemcheckbox" || *role == "menuitemradio" || *role == "option" ||
+       *role == "cell" || *role == "columnheader" || *role == "rowheader" || *role == "gridcell" ||
+       *role == "tooltip" || *role == "treeitem" || *role == "listitem"
+}
+
+fn js_ax_has_explicit_name(doc &JsDomDoc, nid int) bool {
+    if strings.trim_space(&js_ax_attr_or_ei(doc, nid, "aria-labelledby")).len > 0 { << true }
+    if strings.trim_space(&js_ax_attr_or_ei(doc, nid, "aria-label")).len > 0 { << true }
+    if strings.trim_space(&js_dom_get_attr(doc, nid, "title")).len > 0 { << true }
+    << false
+}
+
+pub fn js_dom_computed_role(doc &JsDomDoc, nid int) string {
+    if nid < 0 || nid >= doc.nodes.len { << "" }
+    if nid == 0 { << "RootWebArea" }
+    n := &doc.nodes[nid]
+    if n.is_text { << "text" }
+    // Explicit role / ElementInternals role
+    raw_role := js_ax_attr_or_ei(doc, nid, "role")
+    if raw_role.len > 0 {
+        toks := js_dom_split_ascii_ws(&raw_role)
+        for ti in 0:toks.len {
+            rt := hcore.br_to_lower_ascii(&toks[ti])
+            if js_ax_is_valid_role(&rt) { << rt }
+        }
+    }
+    tg := &n.tag
+    if *tg == "button" || *tg == "summary" { << "button" }
+    if *tg == "a" || *tg == "area" {
+        if js_dom_has_attr(doc, nid, "href") { << "link" }
+        << "generic"
+    }
+    if *tg == "h1" || *tg == "h2" || *tg == "h3" || *tg == "h4" || *tg == "h5" || *tg == "h6" { << "heading" }
+    if *tg == "nav" { << "navigation" }
+    if *tg == "main" { << "main" }
+    if *tg == "aside" { << "complementary" }
+    if *tg == "header" {
+        if js_ax_in_sectioning(doc, nid) { << "generic" }
+        << "banner"
+    }
+    if *tg == "footer" {
+        if js_ax_in_sectioning(doc, nid) { << "generic" }
+        << "contentinfo"
+    }
+    if *tg == "ul" || *tg == "ol" || *tg == "menu" { << "list" }
+    if *tg == "li" { << "listitem" }
+    if *tg == "dialog" { << "dialog" }
+    if *tg == "details" || *tg == "fieldset" || *tg == "optgroup" { << "group" }
+    if *tg == "progress" { << "progressbar" }
+    if *tg == "meter" { << "meter" }
+    if *tg == "hr" { << "separator" }
+    if *tg == "math" { << "math" }
+    if *tg == "svg" { << "graphics-document" }
+    if *tg == "table" { << "table" }
+    if *tg == "thead" || *tg == "tbody" || *tg == "tfoot" { << "rowgroup" }
+    if *tg == "tr" { << "row" }
+    if *tg == "th" {
+        sc := hcore.br_to_lower_ascii(&js_dom_get_attr(doc, nid, "scope"))
+        if sc == "row" || sc == "rowgroup" { << "rowheader" }
+        << "columnheader"
+    }
+    if *tg == "td" { << "cell" }
+    if *tg == "textarea" { << "textbox" }
+    if *tg == "select" {
+        if js_dom_has_attr(doc, nid, "multiple") { << "listbox" }
+        sz := hcore.aq_parse_int(&js_dom_get_attr(doc, nid, "size"))
+        if sz > 1 { << "listbox" }
+        << "combobox"
+    }
+    if *tg == "option" { << "option" }
+    if *tg == "article" { << "article" }
+    if *tg == "figure" { << "figure" }
+    if *tg == "p" { << "paragraph" }
+    if *tg == "blockquote" { << "blockquote" }
+    if *tg == "section" {
+        if js_ax_has_explicit_name(doc, nid) { << "region" }
+        << "generic"
+    }
+    if *tg == "form" {
+        if js_ax_has_explicit_name(doc, nid) { << "form" }
+        << "generic"
+    }
+    if *tg == "img" {
+        has_alt := js_dom_has_attr(doc, nid, "alt")
+        alt_v := js_dom_get_attr(doc, nid, "alt")
+        if has_alt && alt_v.len == 0 && !js_ax_has_explicit_name(doc, nid) {
+            << "presentation"
+        }
+        << "img"
+    }
+    if *tg == "input" {
+        itp := hcore.br_to_lower_ascii(&strings.trim_space(&js_dom_get_attr(doc, nid, "type")))
+        if itp == "hidden" { << "" }
+        if itp == "button" || itp == "submit" || itp == "reset" || itp == "image" { << "button" }
+        if itp == "checkbox" { << "checkbox" }
+        if itp == "radio" { << "radio" }
+        if itp == "range" { << "slider" }
+        if itp == "number" { << "spinbutton" }
+        if itp == "search" { << "searchbox" }
+        << "textbox"
+    }
+    << "generic"
+}
+
+fn js_ax_visited_has(visited &[]int, nid int) bool {
+    for i in 0:visited.len {
+        if visited[i] == nid { << true }
+    }
+    << false
+}
+
+fn js_ax_collect_content_rec(doc &JsDomDoc, nid int, visited $&[]int, depth int, ignore_hidden bool) string {
+    if nid < 0 || nid >= doc.nodes.len || depth > 24 { << "" }
+    if js_ax_visited_has(visited, nid) { << "" }
+    n := &doc.nodes[nid]
+    if n.is_text { << n.text + "" }
+    if !ignore_hidden {
+        if js_dom_has_attr(doc, nid, "hidden") { << "" }
+        if hcore.br_to_lower_ascii(&js_ax_attr_or_ei(doc, nid, "aria-hidden")) == "true" { << "" }
+    }
+    if n.tag == "script" || n.tag == "style" || n.tag == "template" || n.tag == "noscript" { << "" }
+    if n.tag == "img" {
+        alt_v := js_dom_get_attr(doc, nid, "alt")
+        if alt_v.len > 0 { << alt_v }
+        << js_ax_attr_or_ei(doc, nid, "aria-label")
+    }
+    visited.push(nid)
+    $buf := ""
+    for ci in 0:n.children.len {
+        part := js_ax_collect_content_rec(doc, n.children[ci], visited, depth + 1, ignore_hidden)
+        if part.len > 0 {
+            if buf.len > 0 { buf = buf + " " }
+            buf = buf + part
+        }
+    }
+    << buf
+}
+
+fn js_ax_compute_name_rec(doc &JsDomDoc, nid int, allow_labelledby bool, ignore_hidden bool, visited $&[]int, depth int) string {
+    if nid < 0 || nid >= doc.nodes.len || depth > 20 { << "" }
+    if js_ax_visited_has(visited, nid) { << "" }
+    visited.push(nid)
+    n := &doc.nodes[nid]
+    if n.is_text { << js_ax_collapse_ws(&n.text) }
+
+    // Step A: aria-labelledby
+    if allow_labelledby {
+        lby := strings.trim_space(&js_ax_attr_or_ei(doc, nid, "aria-labelledby"))
+        if lby.len > 0 {
+            ids := js_dom_split_ascii_ws(&lby)
+            $acc := ""
+            for i in 0:ids.len {
+                tnid := js_dom_get_by_id(doc, &ids[i])
+                if tnid >= 0 {
+                    $sub_vis := []int{}
+                    for vi in 0:visited.len { sub_vis.push(visited[vi]) }
+                    part := js_ax_compute_name_rec(doc, tnid, false, true, $&sub_vis, depth + 1)
+                    if part.len > 0 {
+                        if acc.len > 0 { acc = acc + " " }
+                        acc = acc + part
+                    }
+                }
+            }
+            if acc.len > 0 { << js_ax_collapse_ws(&acc) }
+        }
+    }
+
+    // Step B: aria-label
+    al := strings.trim_space(&js_ax_attr_or_ei(doc, nid, "aria-label"))
+    if al.len > 0 { << js_ax_collapse_ws(&al) }
+
+    // Step C: Native host-language labeling
+    tg := &n.tag
+    if *tg == "input" || *tg == "textarea" || *tg == "select" || *tg == "meter" || *tg == "progress" {
+        my_id := js_dom_get_attr(doc, nid, "id")
+        if my_id.len > 0 {
+            $lacc := ""
+            for li in 1:doc.nodes.len {
+                if !doc.nodes[li].is_text && doc.nodes[li].tag == "label" {
+                    if js_dom_get_attr(doc, li, "for") == my_id {
+                        $lvis := []int{}
+                        for vi in 0:visited.len { lvis.push(visited[vi]) }
+                        lp := js_ax_collect_content_rec(doc, li, $&lvis, depth + 1, false)
+                        if lp.len > 0 {
+                            if lacc.len > 0 { lacc = lacc + " " }
+                            lacc = lacc + lp
+                        }
+                    }
+                }
+            }
+            if lacc.len > 0 { << js_ax_collapse_ws(&lacc) }
+        }
+        // Ancestor <label>
+        $par := n.parent
+        for _ in 0:8 {
+            if par < 0 || par >= doc.nodes.len { <- }
+            if !doc.nodes[par].is_text && doc.nodes[par].tag == "label" {
+                $lvis2 := []int{}
+                for vi in 0:visited.len { lvis2.push(visited[vi]) }
+                lvis2.push(nid)
+                lp2 := js_ax_collect_content_rec(doc, par, $&lvis2, depth + 1, false)
+                if lp2.len > 0 { << js_ax_collapse_ws(&lp2) }
+                <-
+            }
+            par = doc.nodes[par].parent
+        }
+        if *tg == "input" {
+            itp := hcore.br_to_lower_ascii(&strings.trim_space(&js_dom_get_attr(doc, nid, "type")))
+            if itp == "button" || itp == "submit" || itp == "reset" {
+                iv := js_dom_get_attr(doc, nid, "value")
+                if iv.len > 0 { << js_ax_collapse_ws(&iv) }
+                if itp == "submit" { << "Submit" }
+                if itp == "reset" { << "Reset" }
+            }
+            if itp == "image" {
+                ia := js_dom_get_attr(doc, nid, "alt")
+                if ia.len > 0 { << js_ax_collapse_ws(&ia) }
+            }
+        }
+    }
+    if *tg == "img" || *tg == "area" {
+        av := js_dom_get_attr(doc, nid, "alt")
+        if av.len > 0 { << js_ax_collapse_ws(&av) }
+    }
+    if *tg == "fieldset" {
+        for ci in 0:n.children.len {
+            cn := n.children[ci]
+            if cn >= 0 && cn < doc.nodes.len && !doc.nodes[cn].is_text && doc.nodes[cn].tag == "legend" {
+                $lvis := []int{}
+                for vi in 0:visited.len { lvis.push(visited[vi]) }
+                ls := js_ax_collect_content_rec(doc, cn, $&lvis, depth + 1, false)
+                if ls.len > 0 { << js_ax_collapse_ws(&ls) }
+            }
+        }
+    }
+    if *tg == "table" {
+        for ci in 0:n.children.len {
+            cn := n.children[ci]
+            if cn >= 0 && cn < doc.nodes.len && !doc.nodes[cn].is_text && doc.nodes[cn].tag == "caption" {
+                $lvis := []int{}
+                for vi in 0:visited.len { lvis.push(visited[vi]) }
+                cs := js_ax_collect_content_rec(doc, cn, $&lvis, depth + 1, false)
+                if cs.len > 0 { << js_ax_collapse_ws(&cs) }
+            }
+        }
+    }
+    if *tg == "figure" {
+        for ci in 0:n.children.len {
+            cn := n.children[ci]
+            if cn >= 0 && cn < doc.nodes.len && !doc.nodes[cn].is_text && doc.nodes[cn].tag == "figcaption" {
+                $lvis := []int{}
+                for vi in 0:visited.len { lvis.push(visited[vi]) }
+                fs := js_ax_collect_content_rec(doc, cn, $&lvis, depth + 1, false)
+                if fs.len > 0 { << js_ax_collapse_ws(&fs) }
+            }
+        }
+    }
+
+    // Step D: Name from content (also when called via aria-labelledby)
+    role := js_dom_computed_role(doc, nid)
+    if ignore_hidden || js_ax_role_supports_content_name(&role) || *tg == "summary" || *tg == "label" {
+        $cvis := []int{}
+        for vi in 0:visited.len { cvis.push(visited[vi]) }
+        $buf := ""
+        for ci in 0:n.children.len {
+            part := js_ax_collect_content_rec(doc, n.children[ci], $&cvis, depth + 1, ignore_hidden)
+            if part.len > 0 {
+                if buf.len > 0 { buf = buf + " " }
+                buf = buf + part
+            }
+        }
+        col := js_ax_collapse_ws(&buf)
+        if col.len > 0 { << col }
+    }
+
+    // Step E: title / placeholder fallback
+    ttl := strings.trim_space(&js_dom_get_attr(doc, nid, "title"))
+    if ttl.len > 0 { << js_ax_collapse_ws(&ttl) }
+    if *tg == "input" || *tg == "textarea" {
+        ph := strings.trim_space(&js_dom_get_attr(doc, nid, "placeholder"))
+        if ph.len > 0 { << js_ax_collapse_ws(&ph) }
+    }
+    << ""
+}
+
+pub fn js_dom_computed_name(doc &JsDomDoc, nid int) string {
+    $visited := []int{}
+    << js_ax_compute_name_rec(doc, nid, true, false, $&visited, 0)
+}
+
+pub fn js_dom_computed_description(doc &JsDomDoc, nid int) string {
+    if nid < 0 || nid >= doc.nodes.len || doc.nodes[nid].is_text { << "" }
+    dby := strings.trim_space(&js_ax_attr_or_ei(doc, nid, "aria-describedby"))
+    if dby.len > 0 {
+        ids := js_dom_split_ascii_ws(&dby)
+        $acc := ""
+        for i in 0:ids.len {
+            tnid := js_dom_get_by_id(doc, &ids[i])
+            if tnid >= 0 {
+                $vis := []int{}
+                p := js_ax_collect_content_rec(doc, tnid, $&vis, 0, true)
+                if p.len > 0 {
+                    if acc.len > 0 { acc = acc + " " }
+                    acc = acc + p
+                }
+            }
+        }
+        if acc.len > 0 { << js_ax_collapse_ws(&acc) }
+    }
+    ad := strings.trim_space(&js_ax_attr_or_ei(doc, nid, "aria-description"))
+    if ad.len > 0 { << js_ax_collapse_ws(&ad) }
+    ttl := strings.trim_space(&js_dom_get_attr(doc, nid, "title"))
+    if ttl.len > 0 {
+        c := js_ax_collapse_ws(&ttl)
+        nm := js_dom_computed_name(doc, nid)
+        if c != nm { << c }
+    }
+    << ""
+}
+
+pub fn js_dom_heading_level(doc &JsDomDoc, nid int) int {
+    if nid < 0 || nid >= doc.nodes.len || doc.nodes[nid].is_text { << 0 }
+    al := strings.trim_space(&js_ax_attr_or_ei(doc, nid, "aria-level"))
+    if al.len > 0 {
+        lv := hcore.aq_parse_int(&al)
+        if lv > 0 { << lv }
+    }
+    tg := &doc.nodes[nid].tag
+    if *tg == "h1" { << 1 }
+    if *tg == "h2" { << 2 }
+    if *tg == "h3" { << 3 }
+    if *tg == "h4" { << 4 }
+    if *tg == "h5" { << 5 }
+    if *tg == "h6" { << 6 }
+    << 0
+}
+
+pub fn js_dom_is_ax_ignored(doc &JsDomDoc, nid int) bool {
+    if nid < 0 || nid >= doc.nodes.len { << true }
+    if nid == 0 { << false }
+    n := &doc.nodes[nid]
+    if n.is_text { << strings.trim_space(&n.text).len == 0 }
+    tg := &n.tag
+    if *tg == "head" || *tg == "script" || *tg == "style" || *tg == "meta" ||
+       *tg == "link" || *tg == "template" || *tg == "title" || *tg == "noscript" ||
+       *tg == "!doctype" || *tg == "#comment" {
+        << true
+    }
+    if *tg == "input" && hcore.br_to_lower_ascii(&strings.trim_space(&js_dom_get_attr(doc, nid, "type"))) == "hidden" {
+        << true
+    }
+    if js_dom_has_attr(doc, nid, "hidden") || js_dom_is_inert(doc, nid) { << true }
+    if hcore.br_to_lower_ascii(&js_ax_attr_or_ei(doc, nid, "aria-hidden")) == "true" { << true }
+    role := js_dom_computed_role(doc, nid)
+    if (role == "presentation" || role == "none") && !js_ax_has_explicit_name(doc, nid) { << true }
+    << false
+}

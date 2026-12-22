@@ -1,0 +1,1886 @@
+@"github.com/xulang-org/horizon/js"
+
+hcore #"github.com/xulang-org/horizon/core"
+hdom #"github.com/xulang-org/horizon/dom"
+#math
+#strings
+
+// ============================================================
+// File / FileList & DataTransfer / DragEvent / ClipboardEvent
+// ============================================================
+
+fn js_dnd_norm_fmt(raw &string) string {
+    lo := hcore.br_to_lower_ascii(&strings.trim_space(raw))
+    if lo == "text" { << "text/plain" }
+    if lo == "url" { << "text/uri-list" }
+    << lo
+}
+
+pub fn js_make_file_val(vm $&JsVm, name string, mime string, body string) JsVal {
+    bid := js_new_blob_slot(vm, body + "", mime + "")
+    eo := js_new_obj(vm, -1)
+    js_obj_set(vm, eo, "__ctor", jv_str("File"))
+    js_obj_set(vm, eo, "__bid", jv_num(f64(bid)))
+    js_obj_set(vm, eo, "name", jv_str(name + ""))
+    js_obj_set(vm, eo, "type", jv_str(mime + ""))
+    js_obj_set(vm, eo, "size", jv_num(f64(body.len)))
+    js_obj_set(vm, eo, "lastModified", jv_num(vm.timer_now_ms))
+    js_obj_set(vm, eo, "text", jv_native("blob.text", bid))
+    js_obj_set(vm, eo, "arrayBuffer", jv_native("blob.ab", bid))
+    js_obj_set(vm, eo, "bytes", jv_native("blob.bytes", bid))
+    js_obj_set(vm, eo, "slice", jv_native("blob.slice", bid))
+    js_obj_set(vm, eo, "stream", jv_native("blob.stream", bid))
+    << jv_obj(eo)
+}
+
+fn js_make_blob_val_raw(vm $&JsVm, mime string, body string) JsVal {
+    bid := js_new_blob_slot(vm, body + "", mime + "")
+    eo := js_new_obj(vm, -1)
+    js_obj_set(vm, eo, "__ctor", jv_str("Blob"))
+    js_obj_set(vm, eo, "__bid", jv_num(f64(bid)))
+    js_obj_set(vm, eo, "type", jv_str(mime + ""))
+    js_obj_set(vm, eo, "size", jv_num(f64(body.len)))
+    js_obj_set(vm, eo, "text", jv_native("blob.text", bid))
+    js_obj_set(vm, eo, "arrayBuffer", jv_native("blob.ab", bid))
+    js_obj_set(vm, eo, "bytes", jv_native("blob.bytes", bid))
+    js_obj_set(vm, eo, "slice", jv_native("blob.slice", bid))
+    js_obj_set(vm, eo, "stream", jv_native("blob.stream", bid))
+    << jv_obj(eo)
+}
+
+fn js_extract_blob_body_and_mime(vm $&JsVm, v &JsVal, out_mime $&string, out_body $&string) bool {
+    if v.kind == JS_STR {
+        *out_mime = "text/plain"
+        *out_body = v.s + ""
+        << true
+    }
+    if v.kind == JS_OBJ && v.id >= 0 && v.id < vm.objs.len {
+        bv := js_obj_get(vm, v.id, &"__bid")
+        if bv.kind == JS_NUM {
+            bid := int(bv.n)
+            if bid >= 0 && bid < vm.blobs.len {
+                *out_body = vm.blobs[bid] + ""
+                if bid < vm.blob_types.len { *out_mime = vm.blob_types[bid] + "" }
+                else { *out_mime = js_obj_get(vm, v.id, &"type").s + "" }
+                << true
+            }
+        }
+    }
+    << false
+}
+
+pub fn js_make_filelist(vm $&JsVm, files &[]JsVal) int {
+    fl := js_new_obj(vm, -1)
+    js_obj_set(vm, fl, "__ctor", jv_str("FileList"))
+    js_obj_set(vm, fl, "length", jv_num(f64(files.len)))
+    for i in 0:files.len {
+        js_obj_set(vm, fl, str(i), jv_clone(&files[i]))
+    }
+    js_obj_set(vm, fl, "item", jv_native("fl.item", fl))
+    js_obj_set(vm, fl, js_sym_key(JS_SYM_ITERATOR), jv_native("fl.values", fl))
+    << fl
+}
+
+fn js_dt_sync_views(vm $&JsVm, dt_oid int) {
+    if dt_oid < 0 || dt_oid >= vm.objs.len { << }
+    tv := js_obj_get(vm, dt_oid, &"__dt_types")
+    vv := js_obj_get(vm, dt_oid, &"__dt_vals")
+    fv := js_obj_get(vm, dt_oid, &"__dt_files")
+    if tv.kind != JS_ARR || vv.kind != JS_ARR || fv.kind != JS_ARR { << }
+    ta := tv.id
+    va := vv.id
+    fa := fv.id
+    if ta < 0 || ta >= vm.arrs.len || va < 0 || va >= vm.arrs.len || fa < 0 || fa >= vm.arrs.len { << }
+
+    $types_out := []JsVal{}
+    $item_objs := []JsVal{}
+    $file_vals := []JsVal{}
+
+    n_str := hcore.aq_min_i(vm.arrs[ta].items.len, vm.arrs[va].items.len)
+    for i in 0:n_str {
+        fmt := vm.arrs[ta].items[i].s + ""
+        types_out.push(jv_str(fmt + ""))
+        dti := js_new_obj(vm, -1)
+        js_obj_set(vm, dti, "__ctor", jv_str("DataTransferItem"))
+        js_obj_set(vm, dti, "kind", jv_str("string"))
+        js_obj_set(vm, dti, "type", jv_str(fmt + ""))
+        js_obj_set(vm, dti, "__dt_val", jv_clone(&vm.arrs[va].items[i]))
+        js_obj_set(vm, dti, "getAsString", jv_native("dti.getAsString", dti))
+        js_obj_set(vm, dti, "getAsFile", jv_native("dti.getAsFile", dti))
+        item_objs.push(jv_obj(dti))
+    }
+
+    n_fl := vm.arrs[fa].items.len
+    if n_fl > 0 { types_out.push(jv_str("Files")) }
+    for fi in 0:n_fl {
+        fv_i := jv_clone(&vm.arrs[fa].items[fi])
+        $fmime := ""
+        if fv_i.kind == JS_OBJ && fv_i.id >= 0 && fv_i.id < vm.objs.len {
+            fmime = js_obj_get(vm, fv_i.id, &"type").s + ""
+        }
+        dti := js_new_obj(vm, -1)
+        js_obj_set(vm, dti, "__ctor", jv_str("DataTransferItem"))
+        js_obj_set(vm, dti, "kind", jv_str("file"))
+        js_obj_set(vm, dti, "type", jv_str(fmime))
+        js_obj_set(vm, dti, "__dt_file", jv_clone(&fv_i))
+        js_obj_set(vm, dti, "getAsString", jv_native("dti.getAsString", dti))
+        js_obj_set(vm, dti, "getAsFile", jv_native("dti.getAsFile", dti))
+        item_objs.push(jv_obj(dti))
+        file_vals.push(fv_i)
+    }
+
+    js_obj_set(vm, dt_oid, "types", jv_arr(js_new_arr(vm, types_out)))
+    fl_oid := js_make_filelist(vm, &file_vals)
+    js_obj_set(vm, dt_oid, "files", jv_obj(fl_oid))
+
+    il_o := js_new_obj(vm, -1)
+    js_obj_set(vm, il_o, "__ctor", jv_str("DataTransferItemList"))
+    js_obj_set(vm, il_o, "__dt_oid", jv_num(f64(dt_oid)))
+    js_obj_set(vm, il_o, "length", jv_num(f64(item_objs.len)))
+    for ii in 0:item_objs.len {
+        js_obj_set(vm, il_o, str(ii), jv_clone(&item_objs[ii]))
+    }
+    js_obj_set(vm, il_o, "add", jv_native("dtil.add", dt_oid))
+    js_obj_set(vm, il_o, "remove", jv_native("dtil.remove", dt_oid))
+    js_obj_set(vm, il_o, "clear", jv_native("dtil.clear", dt_oid))
+    js_obj_set(vm, il_o, js_sym_key(JS_SYM_ITERATOR), jv_native("dtil.values", dt_oid))
+    js_obj_set(vm, dt_oid, "items", jv_obj(il_o))
+}
+
+pub fn js_make_datatransfer(vm $&JsVm) int {
+    dt := js_new_obj(vm, -1)
+    js_obj_set(vm, dt, "__ctor", jv_str("DataTransfer"))
+    js_obj_set(vm, dt, "dropEffect", jv_str("none"))
+    js_obj_set(vm, dt, "effectAllowed", jv_str("all"))
+    js_obj_set(vm, dt, "__dt_types", jv_arr(js_new_arr(vm, []JsVal{})))
+    js_obj_set(vm, dt, "__dt_vals", jv_arr(js_new_arr(vm, []JsVal{})))
+    js_obj_set(vm, dt, "__dt_files", jv_arr(js_new_arr(vm, []JsVal{})))
+    js_obj_set(vm, dt, "setData", jv_native("dt.setData", dt))
+    js_obj_set(vm, dt, "getData", jv_native("dt.getData", dt))
+    js_obj_set(vm, dt, "clearData", jv_native("dt.clearData", dt))
+    js_obj_set(vm, dt, "setDragImage", jv_native("noop", 0))
+    js_dt_sync_views(vm, dt)
+    << dt
+}
+
+fn js_dt_set_data_str(vm $&JsVm, dt_oid int, fmt_raw &string, val_s string) {
+    fmt := js_dnd_norm_fmt(fmt_raw)
+    tv := js_obj_get(vm, dt_oid, &"__dt_types")
+    vv := js_obj_get(vm, dt_oid, &"__dt_vals")
+    if tv.kind != JS_ARR || vv.kind != JS_ARR { << }
+    ta := tv.id
+    va := vv.id
+    $found := -1
+    for i in 0:vm.arrs[ta].items.len {
+        if vm.arrs[ta].items[i].s == fmt {
+            found = i
+            <-
+        }
+    }
+    if found >= 0 {
+        vm.arrs[va].items[found] = jv_str(val_s)
+    } else {
+        vm.arrs[ta].items.push(jv_str(fmt))
+        vm.arrs[va].items.push(jv_str(val_s))
+    }
+    js_dt_sync_views(vm, dt_oid)
+}
+
+fn js_dt_get_data_str(vm $&JsVm, dt_oid int, fmt_raw &string) string {
+    fmt := js_dnd_norm_fmt(fmt_raw)
+    tv := js_obj_get(vm, dt_oid, &"__dt_types")
+    vv := js_obj_get(vm, dt_oid, &"__dt_vals")
+    if tv.kind != JS_ARR || vv.kind != JS_ARR { << "" }
+    ta := tv.id
+    va := vv.id
+    lim := hcore.aq_min_i(vm.arrs[ta].items.len, vm.arrs[va].items.len)
+    for i in 0:lim {
+        if vm.arrs[ta].items[i].s == fmt { << vm.arrs[va].items[i].s + "" }
+    }
+    << ""
+}
+
+fn js_dt_push_file(vm $&JsVm, dt_oid int, fval JsVal) {
+    fv := js_obj_get(vm, dt_oid, &"__dt_files")
+    if fv.kind != JS_ARR || fv.id < 0 || fv.id >= vm.arrs.len { << }
+    vm.arrs[fv.id].items.push(fval)
+    js_dt_sync_views(vm, dt_oid)
+}
+
+fn js_make_ev_base(vm $&JsVm, ctor string, etype string, init_v &JsVal, def_bub bool, def_can bool) int {
+    ev := js_new_obj(vm, -1)
+    $bub := def_bub
+    $can := def_can
+    $comp := false
+    if init_v.kind == JS_OBJ && init_v.id >= 0 && init_v.id < vm.objs.len {
+        bv := js_obj_get(vm, init_v.id, &"bubbles")
+        if bv.kind != JS_UNDEF { bub = js_to_bool(&bv) }
+        cv := js_obj_get(vm, init_v.id, &"cancelable")
+        if cv.kind != JS_UNDEF { can = js_to_bool(&cv) }
+        cpv := js_obj_get(vm, init_v.id, &"composed")
+        if cpv.kind != JS_UNDEF { comp = js_to_bool(&cpv) }
+    }
+    js_obj_set(vm, ev, "__ctor", jv_str(ctor))
+    js_obj_set(vm, ev, "type", jv_str(etype))
+    js_obj_set(vm, ev, "bubbles", jv_bool(bub))
+    js_obj_set(vm, ev, "cancelable", jv_bool(can))
+    js_obj_set(vm, ev, "composed", jv_bool(comp))
+    js_obj_set(vm, ev, "defaultPrevented", jv_bool(false))
+    js_obj_set(vm, ev, "target", jv_null())
+    js_obj_set(vm, ev, "currentTarget", jv_null())
+    js_obj_set(vm, ev, "eventPhase", jv_num(0.0))
+    js_obj_set(vm, ev, "timeStamp", jv_num(vm.timer_now_ms))
+    js_obj_set(vm, ev, "preventDefault", jv_native("ev.preventDefault", ev))
+    js_obj_set(vm, ev, "stopPropagation", jv_native("ev.stopPropagation", ev))
+    js_obj_set(vm, ev, "stopImmediatePropagation", jv_native("ev.stopImmediatePropagation", ev))
+    js_obj_set(vm, ev, "composedPath", jv_native("ev.composedPath", ev))
+    << ev
+}
+
+pub fn js_make_drag_event(vm $&JsVm, etype string, dt_oid int, x int, y int, init_v &JsVal, can bool) int {
+    ev := js_make_ev_base(vm, "DragEvent", etype, init_v, true, can)
+    $cx := f64(x)
+    $cy := f64(y)
+    $btn := 0.0
+    $btns := 0.0
+    $use_dt := dt_oid
+    if init_v.kind == JS_OBJ && init_v.id >= 0 && init_v.id < vm.objs.len {
+        xv := js_obj_get(vm, init_v.id, &"clientX")
+        if xv.kind == JS_NUM { cx = xv.n }
+        yv := js_obj_get(vm, init_v.id, &"clientY")
+        if yv.kind == JS_NUM { cy = yv.n }
+        btv := js_obj_get(vm, init_v.id, &"button")
+        if btv.kind == JS_NUM { btn = btv.n }
+        bsv := js_obj_get(vm, init_v.id, &"buttons")
+        if bsv.kind == JS_NUM { btns = bsv.n }
+        dtv := js_obj_get(vm, init_v.id, &"dataTransfer")
+        if dtv.kind == JS_OBJ && dtv.id >= 0 && dtv.id < vm.objs.len { use_dt = dtv.id }
+    }
+    if use_dt < 0 { use_dt = js_make_datatransfer(vm) }
+    js_obj_set(vm, ev, "clientX", jv_num(cx))
+    js_obj_set(vm, ev, "clientY", jv_num(cy))
+    js_obj_set(vm, ev, "button", jv_num(btn))
+    js_obj_set(vm, ev, "buttons", jv_num(btns))
+    js_obj_set(vm, ev, "dataTransfer", jv_obj(use_dt))
+    << ev
+}
+
+pub fn js_make_clipboard_event(vm $&JsVm, etype string, dt_oid int, init_v &JsVal) int {
+    ev := js_make_ev_base(vm, "ClipboardEvent", etype, init_v, true, true)
+    $use_dt := dt_oid
+    if init_v.kind == JS_OBJ && init_v.id >= 0 && init_v.id < vm.objs.len {
+        cdv := js_obj_get(vm, init_v.id, &"clipboardData")
+        if cdv.kind == JS_OBJ && cdv.id >= 0 && cdv.id < vm.objs.len { use_dt = cdv.id }
+    }
+    if use_dt < 0 { use_dt = js_make_datatransfer(vm) }
+    js_obj_set(vm, ev, "clipboardData", jv_obj(use_dt))
+    << ev
+}
+
+pub fn js_clipboard_item_supports(mime &string) bool {
+    m := hcore.br_to_lower_ascii(&strings.trim_space(mime))
+    << m == "text/plain" || m == "text/html" || m == "text/uri-list" ||
+       m == "image/png" || m == "image/svg+xml" || hcore.aq_starts_with(&m, "web ")
+}
+
+fn js_make_clipboard_item_from_pairs(vm $&JsVm, mimes &[]string, blobs &[]JsVal, pres_style string) int {
+    ci := js_new_obj(vm, -1)
+    js_obj_set(vm, ci, "__ctor", jv_str("ClipboardItem"))
+    js_obj_set(vm, ci, "presentationStyle", jv_str(pres_style))
+    $tarr := []JsVal{}
+    $marr := []JsVal{}
+    $barr := []JsVal{}
+    for i in 0:hcore.aq_min_i(mimes.len, blobs.len) {
+        tarr.push(jv_str(mimes[i] + ""))
+        marr.push(jv_str(mimes[i] + ""))
+        barr.push(jv_clone(&blobs[i]))
+    }
+    js_obj_set(vm, ci, "types", jv_arr(js_new_arr(vm, tarr)))
+    js_obj_set(vm, ci, "__ci_mimes", jv_arr(js_new_arr(vm, marr)))
+    js_obj_set(vm, ci, "__ci_blobs", jv_arr(js_new_arr(vm, barr)))
+    js_obj_set(vm, ci, "getType", jv_native("ci.getType", ci))
+    << ci
+}
+
+fn js_clipboard_item_ctor(vm $&JsVm, args &[]JsVal) JsVal {
+    if args.len < 1 || args[0].kind != JS_OBJ || args[0].id < 0 || args[0].id >= vm.objs.len {
+        << js_throw_error(vm, "TypeError", "ClipboardItem requires a non-empty record object")
+    }
+    rec_oid := args[0].id
+    $mimes := []string{}
+    $blobs := []JsVal{}
+    n_k := vm.objs[rec_oid].keys.len
+    for i in 0:n_k {
+        k := vm.objs[rec_oid].keys[i] + ""
+        if js_is_internal_key(&k) { -> }
+        $v := jv_clone(&vm.objs[rec_oid].vals[i])
+        if v.kind == JS_OBJ && v.id >= 0 && v.id < vm.objs.len && js_obj_get(vm, v.id, &"__is_promise").b {
+            pv := js_obj_get(vm, v.id, &"__pval")
+            v = pv
+        }
+        $bm := k + ""
+        $bb := ""
+        if js_extract_blob_body_and_mime(vm, &v, $&bm, $&bb) {
+            eff_m := hcore.aq_sel_s(bm.len > 0, bm, k + "")
+            mimes.push(k + "")
+            blobs.push(js_make_blob_val_raw(vm, eff_m, bb))
+        } else {
+            s := js_to_str(vm, &v)
+            mimes.push(k + "")
+            blobs.push(js_make_blob_val_raw(vm, k + "", s))
+        }
+    }
+    if mimes.len == 0 {
+        << js_throw_error(vm, "TypeError", "Failed to construct 'ClipboardItem': Empty dictionary")
+    }
+    $ps := "unspecified"
+    if args.len >= 2 && args[1].kind == JS_OBJ && args[1].id >= 0 && args[1].id < vm.objs.len {
+        pv := js_obj_get(vm, args[1].id, &"presentationStyle")
+        if pv.kind == JS_STR && pv.s.len > 0 { ps = pv.s + "" }
+    }
+    << jv_obj(js_make_clipboard_item_from_pairs(vm, &mimes, &blobs, ps))
+}
+
+pub fn js_set_file_input_files(vm $&JsVm, nid int, names &[]string, mimes &[]string, datas &[]string) bool {
+    if nid < 0 || nid >= vm.dom.nodes.len || vm.dom.nodes[nid].is_text { << false }
+    $fvals := []JsVal{}
+    for i in 0:names.len {
+        $mm := "application/octet-stream"
+        if i < mimes.len && mimes[i].len > 0 { mm = mimes[i] + "" }
+        $dd := ""
+        if i < datas.len { dd = datas[i] + "" }
+        fvals.push(js_make_file_val(vm, names[i] + "", mm, dd))
+    }
+    fl_oid := js_make_filelist(vm, &fvals)
+    eoid := js_dom_ensure_exp(vm, nid)
+    js_obj_set(vm, eoid, "__xjs_files", jv_obj(fl_oid))
+    if names.len > 0 {
+        hdom.js_dom_set_attr($&vm.dom, nid, "value", "C:\\fakepath\\" + names[0])
+    } else {
+        hdom.js_dom_set_attr($&vm.dom, nid, "value", "")
+    }
+    vm.dom.dirty = true
+    _ := js_dispatch_event(vm, nid, "input", "")
+    _ := js_dispatch_event(vm, nid, "change", "")
+    << true
+}
+
+pub fn js_perform_drag_drop(
+    vm $&JsVm,
+    src_nid int,
+    dst_nid int,
+    x int,
+    y int,
+    names &[]string,
+    mimes &[]string,
+    datas &[]string
+) bool {
+    if dst_nid < 0 || dst_nid >= vm.dom.nodes.len { << false }
+    dt := js_make_datatransfer(vm)
+    for i in 0:names.len {
+        $mm := "application/octet-stream"
+        if i < mimes.len && mimes[i].len > 0 { mm = mimes[i] + "" }
+        $dd := ""
+        if i < datas.len { dd = datas[i] + "" }
+        js_dt_push_file(vm, dt, js_make_file_val(vm, names[i] + "", mm, dd))
+    }
+    undef_v := jv_undef()
+    $ds_canceled := false
+    if src_nid >= 0 && src_nid < vm.dom.nodes.len {
+        ev_ds := js_make_drag_event(vm, "dragstart", dt, x, y, &undef_v, true)
+        ds_canceled = js_dispatch_dom_ev_obj(vm, src_nid, ev_ds, "dragstart", true)
+        if ds_canceled { << false }
+    }
+    ev_de := js_make_drag_event(vm, "dragenter", dt, x, y, &undef_v, true)
+    de_prev := js_dispatch_dom_ev_obj(vm, dst_nid, ev_de, "dragenter", true)
+    ev_do := js_make_drag_event(vm, "dragover", dt, x, y, &undef_v, true)
+    do_prev := js_dispatch_dom_ev_obj(vm, dst_nid, ev_do, "dragover", true)
+    is_file_inp := !vm.dom.nodes[dst_nid].is_text &&
+        vm.dom.nodes[dst_nid].tag == "input" &&
+        hcore.br_to_lower_ascii(&hdom.js_dom_get_attr(&vm.dom, dst_nid, "type")) == "file"
+    $dropped := false
+    if de_prev || do_prev || is_file_inp {
+        ev_dr := js_make_drag_event(vm, "drop", dt, x, y, &undef_v, true)
+        dr_prev := js_dispatch_dom_ev_obj(vm, dst_nid, ev_dr, "drop", true)
+        dropped = true
+        if is_file_inp && !dr_prev && names.len > 0 {
+            _ := js_set_file_input_files(vm, dst_nid, names, mimes, datas)
+        }
+    } else {
+        ev_dl := js_make_drag_event(vm, "dragleave", dt, x, y, &undef_v, false)
+        _ := js_dispatch_dom_ev_obj(vm, dst_nid, ev_dl, "dragleave", true)
+    }
+    if src_nid >= 0 && src_nid < vm.dom.nodes.len {
+        ev_end := js_make_drag_event(vm, "dragend", dt, x, y, &undef_v, false)
+        _ := js_dispatch_dom_ev_obj(vm, src_nid, ev_end, "dragend", true)
+    }
+    vm.dom.dirty = true
+    << dropped
+}
+
+// ============================================================
+// WAI-ARIA AOM Reflection Helper (Element & ElementInternals)
+// ============================================================
+
+pub fn js_aria_prop_to_attr(prop &string) string {
+    if *prop == "role" { << "role" }
+    if *prop == "ariaLabel" { << "aria-label" }
+    if *prop == "ariaLabelledByElements" { << "" }
+    if *prop == "ariaChecked" { << "aria-checked" }
+    if *prop == "ariaDisabled" { << "aria-disabled" }
+    if *prop == "ariaExpanded" { << "aria-expanded" }
+    if *prop == "ariaHidden" { << "aria-hidden" }
+    if *prop == "ariaPressed" { << "aria-pressed" }
+    if *prop == "ariaSelected" { << "aria-selected" }
+    if *prop == "ariaModal" { << "aria-modal" }
+    if *prop == "ariaLevel" { << "aria-level" }
+    if *prop == "ariaValueNow" { << "aria-valuenow" }
+    if *prop == "ariaValueMin" { << "aria-valuemin" }
+    if *prop == "ariaValueMax" { << "aria-valuemax" }
+    if *prop == "ariaValueText" { << "aria-valuetext" }
+    if *prop == "ariaDescription" { << "aria-description" }
+    if *prop == "ariaPlaceholder" { << "aria-placeholder" }
+    if *prop == "ariaReadOnly" { << "aria-readonly" }
+    if *prop == "ariaRequired" { << "aria-required" }
+    if *prop == "ariaBusy" { << "aria-busy" }
+    if *prop == "ariaLive" { << "aria-live" }
+    if *prop == "ariaCurrent" { << "aria-current" }
+    if *prop == "ariaHasPopup" { << "aria-haspopup" }
+    if *prop == "ariaOrientation" { << "aria-orientation" }
+    if *prop == "ariaAutoComplete" { << "aria-autocomplete" }
+    if *prop == "ariaMultiSelectable" { << "aria-multiselectable" }
+    << ""
+}
+
+// ============================================================
+// Web Animations API (KeyframeEffect, Animation, Timeline)
+// ============================================================
+
+fn js_waapi_camel_to_kebab(k_raw &string) string {
+    $out := ""
+    for ci in 0:k_raw.len {
+        ch_i := (*k_raw)[ci] & 255
+        if ch_i >= 65 && ch_i <= 90 { out = out + "-" + hcore.aq_ascii_char(ch_i + 32) }
+        else { out = out + hcore.aq_ascii_char(ch_i) }
+    }
+    << out
+}
+
+fn js_waapi_parse_timing_obj(vm $&JsVm, opt &JsVal) int {
+    to := js_new_obj(vm, -1)
+    $dur := 0.0
+    $delay := 0.0
+    $end_delay := 0.0
+    $iters := 1.0
+    $dir := "normal"
+    $fill := "none"
+    $ease := "linear"
+    if opt.kind == JS_NUM {
+        if opt.n >= 0.0 { dur = opt.n }
+    } else if opt.kind == JS_OBJ && opt.id >= 0 && opt.id < vm.objs.len {
+        dv := js_obj_get(vm, opt.id, &"duration")
+        if dv.kind == JS_NUM && dv.n >= 0.0 { dur = dv.n }
+        else if dv.kind == JS_STR {
+            dn := js_to_num(&dv)
+            if dn >= 0.0 { dur = dn }
+        }
+        dlv := js_obj_get(vm, opt.id, &"delay")
+        if dlv.kind == JS_NUM { delay = dlv.n }
+        edv := js_obj_get(vm, opt.id, &"endDelay")
+        if edv.kind == JS_NUM { end_delay = edv.n }
+        itv := js_obj_get(vm, opt.id, &"iterations")
+        if itv.kind == JS_NUM && itv.n >= 0.0 { iters = itv.n }
+        else if itv.kind == JS_STR {
+            itl := hcore.br_to_lower_ascii(&itv.s)
+            if itl == "infinity" || itl == "infinite" { iters = 1.0e12 }
+        }
+        drv := js_obj_get(vm, opt.id, &"direction")
+        if drv.kind == JS_STR && drv.s.len > 0 { dir = drv.s + "" }
+        flv := js_obj_get(vm, opt.id, &"fill")
+        if flv.kind == JS_STR && flv.s.len > 0 { fill = flv.s + "" }
+        esv := js_obj_get(vm, opt.id, &"easing")
+        if esv.kind == JS_STR && esv.s.len > 0 { ease = esv.s + "" }
+    }
+    js_obj_set(vm, to, "duration", jv_num(dur))
+    js_obj_set(vm, to, "delay", jv_num(delay))
+    js_obj_set(vm, to, "endDelay", jv_num(end_delay))
+    js_obj_set(vm, to, "iterations", jv_num(iters))
+    js_obj_set(vm, to, "direction", jv_str(dir))
+    js_obj_set(vm, to, "fill", jv_str(fill))
+    js_obj_set(vm, to, "easing", jv_str(ease))
+    << to
+}
+
+fn js_waapi_norm_keyframes(vm $&JsVm, kf_v &JsVal) int {
+    $out := []JsVal{}
+    if kf_v.kind == JS_ARR && kf_v.id >= 0 && kf_v.id < vm.arrs.len {
+        aid := kf_v.id
+        n := vm.arrs[aid].items.len
+        for i in 0:n {
+            it := jv_clone(&vm.arrs[aid].items[i])
+            if it.kind == JS_OBJ && it.id >= 0 && it.id < vm.objs.len {
+                co := js_new_obj(vm, -1)
+                $off := 1.0
+                if n > 1 { off = f64(i) / f64(n - 1) }
+                ov := js_obj_get(vm, it.id, &"offset")
+                if ov.kind == JS_NUM { off = ov.n }
+                js_obj_set(vm, co, "offset", jv_num(off))
+                js_obj_set(vm, co, "computedOffset", jv_num(off))
+                it_oid := it.id
+                nk := vm.objs[it_oid].keys.len
+                for ki in 0:nk {
+                    kr := vm.objs[it_oid].keys[ki] + ""
+                    if kr == "offset" || js_is_internal_key(&kr) { -> }
+                    js_obj_set(vm, co, kr, jv_clone(&vm.objs[it_oid].vals[ki]))
+                }
+                out.push(jv_obj(co))
+            }
+        }
+    } else if kf_v.kind == JS_OBJ && kf_v.id >= 0 && kf_v.id < vm.objs.len {
+        koid := kf_v.id
+        nk := vm.objs[koid].keys.len
+        f0 := js_new_obj(vm, -1)
+        f1 := js_new_obj(vm, -1)
+        js_obj_set(vm, f0, "offset", jv_num(0.0))
+        js_obj_set(vm, f0, "computedOffset", jv_num(0.0))
+        js_obj_set(vm, f1, "offset", jv_num(1.0))
+        js_obj_set(vm, f1, "computedOffset", jv_num(1.0))
+        $has_any := false
+        for ki in 0:nk {
+            kr := vm.objs[koid].keys[ki] + ""
+            if js_is_internal_key(&kr) { -> }
+            vv := jv_clone(&vm.objs[koid].vals[ki])
+            if vv.kind == JS_ARR && vv.id >= 0 && vv.id < vm.arrs.len && vm.arrs[vv.id].items.len >= 2 {
+                has_any = true
+                vaid := vv.id
+                js_obj_set(vm, f0, kr + "", jv_clone(&vm.arrs[vaid].items[0]))
+                li := vm.arrs[vaid].items.len - 1
+                js_obj_set(vm, f1, kr + "", jv_clone(&vm.arrs[vaid].items[li]))
+            }
+        }
+        if has_any {
+            out.push(jv_obj(f0))
+            out.push(jv_obj(f1))
+        }
+    }
+    << js_new_arr(vm, out)
+}
+
+fn js_waapi_kf_sheet_body(vm $&JsVm, kf_aid int) string {
+    if kf_aid < 0 || kf_aid >= vm.arrs.len { << "" }
+    $body := ""
+    n := vm.arrs[kf_aid].items.len
+    for i in 0:n {
+        it_k := vm.arrs[kf_aid].items[i].kind
+        oid := vm.arrs[kf_aid].items[i].id
+        if it_k != JS_OBJ || oid < 0 || oid >= vm.objs.len { -> }
+        off := js_obj_get(vm, oid, &"offset").n
+        pct := hcore.aq_clamp_i(int(off * 100.0 + 0.5), 0, 100)
+        $decls := ""
+        nk := vm.objs[oid].keys.len
+        for ki in 0:nk {
+            kr := vm.objs[oid].keys[ki] + ""
+            if kr == "offset" || kr == "computedOffset" || kr == "easing" || kr == "composite" || js_is_internal_key(&kr) { -> }
+            kc := js_waapi_camel_to_kebab(&kr)
+            v_tmp := jv_clone(&vm.objs[oid].vals[ki])
+            vs := js_to_str(vm, &v_tmp)
+            decls = decls + kc + ":" + vs + ";"
+        }
+        if decls.len > 0 { body = body + str(pct) + "%{" + decls + "}" }
+    }
+    << body
+}
+
+pub fn js_make_keyframe_effect(vm $&JsVm, target JsVal, kf_v &JsVal, opt &JsVal) int {
+    kfe := js_new_obj(vm, -1)
+    js_obj_set(vm, kfe, "__ctor", jv_str("KeyframeEffect"))
+    if target.kind == JS_DOM { js_obj_set(vm, kfe, "target", jv_dom(target.id)) }
+    else { js_obj_set(vm, kfe, "target", jv_null()) }
+    kfa := js_waapi_norm_keyframes(vm, kf_v)
+    to := js_waapi_parse_timing_obj(vm, opt)
+    js_obj_set(vm, kfe, "__kfs", jv_arr(kfa))
+    js_obj_set(vm, kfe, "__timing", jv_obj(to))
+    js_obj_set(vm, kfe, "getKeyframes", jv_native("kfe.getKeyframes", kfe))
+    js_obj_set(vm, kfe, "setKeyframes", jv_native("kfe.setKeyframes", kfe))
+    js_obj_set(vm, kfe, "getTiming", jv_native("kfe.getTiming", kfe))
+    js_obj_set(vm, kfe, "updateTiming", jv_native("kfe.updateTiming", kfe))
+    js_obj_set(vm, kfe, "getComputedTiming", jv_native("kfe.getComputedTiming", kfe))
+    << kfe
+}
+
+fn js_waapi_total_ms(vm $&JsVm, ao int) f64 {
+    eff := js_obj_get(vm, ao, &"effect")
+    if eff.kind != JS_OBJ || eff.id < 0 || eff.id >= vm.objs.len { << 0.0 }
+    to := js_obj_get(vm, eff.id, &"__timing")
+    if to.kind != JS_OBJ || to.id < 0 || to.id >= vm.objs.len { << 0.0 }
+    dur := js_obj_get(vm, to.id, &"duration").n
+    dl := js_obj_get(vm, to.id, &"delay").n
+    ed := js_obj_get(vm, to.id, &"endDelay").n
+    iters := js_obj_get(vm, to.id, &"iterations").n
+    if iters >= 1.0e11 { << 1.0e12 }
+    tot := dl + dur * iters + ed
+    if tot < 0.0 { << 0.0 }
+    << tot
+}
+
+fn js_waapi_apply_frame(vm $&JsVm, ao int, progress f64) {
+    eff := js_obj_get(vm, ao, &"effect")
+    if eff.kind != JS_OBJ || eff.id < 0 || eff.id >= vm.objs.len { << }
+    tgt := js_obj_get(vm, eff.id, &"target")
+    if tgt.kind != JS_DOM || tgt.id < 0 || tgt.id >= vm.dom.nodes.len { << }
+    kfv := js_obj_get(vm, eff.id, &"__kfs")
+    if kfv.kind != JS_ARR || kfv.id < 0 || kfv.id >= vm.arrs.len { << }
+    aid := kfv.id
+    n := vm.arrs[aid].items.len
+    if n == 0 { << }
+    $p := progress
+    if p < 0.0 { p = 0.0 }
+    if p > 1.0 { p = 1.0 }
+    $f0 := 0
+    $f1 := 0
+    for i in 0:n {
+        if vm.arrs[aid].items[i].kind != JS_OBJ { -> }
+        ov := js_obj_get(vm, vm.arrs[aid].items[i].id, &"offset").n
+        if ov <= p { f0 = i }
+        if ov >= p {
+            f1 = i
+            <-
+        }
+        f1 = i
+    }
+    o0 := vm.arrs[aid].items[f0].id
+    o1 := vm.arrs[aid].items[f1].id
+    if o0 < 0 || o0 >= vm.objs.len { << }
+    if o1 < 0 || o1 >= vm.objs.len { << }
+    if p >= 0.999 || f0 == f1 {
+        nk := vm.objs[o1].keys.len
+        for ki in 0:nk {
+            kr := vm.objs[o1].keys[ki] + ""
+            if kr == "offset" || kr == "computedOffset" || kr == "easing" || kr == "composite" || js_is_internal_key(&kr) { -> }
+            kc := js_waapi_camel_to_kebab(&kr)
+            v1_tmp := jv_clone(&vm.objs[o1].vals[ki])
+            v1_str := js_to_str(vm, &v1_tmp)
+            hdom.js_dom_style_set($&vm.dom, tgt.id, kc, v1_str)
+        }
+    } else {
+        t0 := js_obj_get(vm, o0, &"offset").n
+        t1 := js_obj_get(vm, o1, &"offset").n
+        $u := 0.0
+        if t1 > t0 { u = (p - t0) / (t1 - t0) }
+        nk := vm.objs[o0].keys.len
+        for ki in 0:nk {
+            kr := vm.objs[o0].keys[ki] + ""
+            if kr == "offset" || kr == "computedOffset" || kr == "easing" || kr == "composite" || js_is_internal_key(&kr) { -> }
+            kc := js_waapi_camel_to_kebab(&kr)
+            v0_tmp := jv_clone(&vm.objs[o0].vals[ki])
+            v0s := js_to_str(vm, &v0_tmp)
+            v1v := js_obj_get(vm, o1, &kr)
+            if v1v.kind == JS_NUM && v0_tmp.kind == JS_NUM {
+                lv := v0_tmp.n + (v1v.n - v0_tmp.n) * u
+                lvn := jv_num(lv)
+                lvs := js_to_str(vm, &lvn)
+                hdom.js_dom_style_set($&vm.dom, tgt.id, kc, lvs)
+            } else if u >= 0.5 && v1v.kind != JS_UNDEF {
+                v1s := js_to_str(vm, &v1v)
+                hdom.js_dom_style_set($&vm.dom, tgt.id, kc, v1s)
+            } else {
+                hdom.js_dom_style_set($&vm.dom, tgt.id, kc, v0s)
+            }
+        }
+    }
+    vm.dom.dirty = true
+}
+
+fn js_waapi_finish_obj(vm $&JsVm, ao int, fire_ev bool) {
+    if ao < 0 || ao >= vm.objs.len { << }
+    tot := js_waapi_total_ms(vm, ao)
+    if tot < 1.0e11 { js_obj_set(vm, ao, "currentTime", jv_num(tot)) }
+    js_obj_set(vm, ao, "playState", jv_str("finished"))
+    eff := js_obj_get(vm, ao, &"effect")
+    if eff.kind == JS_OBJ && eff.id >= 0 && eff.id < vm.objs.len {
+        to := js_obj_get(vm, eff.id, &"__timing")
+        if to.kind == JS_OBJ && to.id >= 0 {
+            fl := js_obj_get(vm, to.id, &"fill").s + ""
+            if fl == "forwards" || fl == "both" {
+                rate := js_obj_get(vm, ao, &"playbackRate").n
+                js_waapi_apply_frame(vm, ao, hcore.aq_sel_f(rate < 0.0, 0.0, 1.0))
+            }
+        }
+    }
+    fp := js_obj_get(vm, ao, &"finished")
+    if fp.kind == JS_OBJ && fp.id >= 0 && fp.id < vm.objs.len {
+        if int(js_obj_get(vm, fp.id, &"__state").n) == 0 {
+            js_promise_settle(vm, fp.id, false, jv_obj(ao))
+        }
+    }
+    if fire_ev {
+        ev := js_new_obj(vm, -1)
+        js_obj_set(vm, ev, "__ctor", jv_str("AnimationPlaybackEvent"))
+        js_obj_set(vm, ev, "type", jv_str("finish"))
+        js_obj_set(vm, ev, "currentTime", jv_num(js_obj_get(vm, ao, &"currentTime").n))
+        js_obj_set(vm, ev, "timelineTime", jv_num(vm.timer_now_ms))
+        js_obj_set(vm, ev, "target", jv_obj(ao))
+        ofn := js_obj_get(vm, ao, &"onfinish")
+        if js_is_callable_vm(vm, &ofn) {
+            _ := js_call_val(vm, jv_clone(&ofn), jv_obj(ao), &[jv_obj(ev)])
+        }
+        _ := js_et_dispatch(vm, ao, jv_obj(ev))
+    }
+}
+
+fn js_waapi_install_sheet(vm $&JsVm, tgt_nid int, kf_name &string, kf_aid int, to_oid int) {
+    if tgt_nid < 0 || tgt_nid >= vm.dom.nodes.len { << }
+    kf_body := js_waapi_kf_sheet_body(vm, kf_aid)
+    if kf_body.len == 0 { << }
+    $st_nid := hdom.js_dom_get_by_id(&vm.dom, &"__waapi_sheet")
+    if st_nid < 0 {
+        st_nid = hdom.js_dom_create_elem($&vm.dom, "style")
+        hdom.js_dom_set_attr($&vm.dom, st_nid, "id", "__waapi_sheet")
+        tp := hcore.aq_sel_i(vm.dom.head_id >= 0, vm.dom.head_id, hcore.aq_sel_i(vm.dom.html_id >= 0, vm.dom.html_id, 0))
+        _ := hdom.js_dom_append_child($&vm.dom, tp, st_nid)
+    }
+    prev_css := hdom.js_dom_get_text(&vm.dom, st_nid)
+    hdom.js_dom_set_text($&vm.dom, st_nid, prev_css + "\n@keyframes " + *kf_name + "{" + kf_body + "}")
+    dur_ms := int(js_obj_get(vm, to_oid, &"duration").n)
+    delay_ms := int(js_obj_get(vm, to_oid, &"delay").n)
+    iters := js_obj_get(vm, to_oid, &"iterations").n
+    iters_s := hcore.aq_sel_s(iters > 1.0e9, "infinite", str(int(iters)))
+    dir_s := js_obj_get(vm, to_oid, &"direction").s + ""
+    ease_s := js_obj_get(vm, to_oid, &"easing").s + ""
+    fill_s := js_obj_get(vm, to_oid, &"fill").s + ""
+    anim_val := *kf_name + " " + str(dur_ms) + "ms " + ease_s + " " + str(delay_ms) + "ms " + iters_s + " " + dir_s + " " + fill_s
+    hdom.js_dom_style_set($&vm.dom, tgt_nid, "animation", anim_val)
+    hdom.js_dom_style_set($&vm.dom, tgt_nid, "animation-play-state", "running")
+    vm.dom.dirty = true
+}
+
+pub fn js_make_doc_timeline(vm $&JsVm) JsVal {
+    tl := js_new_obj(vm, -1)
+    js_obj_set(vm, tl, "__ctor", jv_str("DocumentTimeline"))
+    js_obj_set(vm, tl, "currentTime", jv_num(vm.timer_now_ms))
+    << jv_obj(tl)
+}
+
+pub fn js_make_animation(vm $&JsVm, effect_oid int, tl_v JsVal, auto_play bool) int {
+    ao := js_new_obj(vm, -1)
+    js_et_init(vm, ao)
+    $tgt_nid := -1
+    $kf_aid := -1
+    $to_oid := -1
+    if effect_oid >= 0 && effect_oid < vm.objs.len {
+        tv := js_obj_get(vm, effect_oid, &"target")
+        if tv.kind == JS_DOM { tgt_nid = tv.id }
+        kv := js_obj_get(vm, effect_oid, &"__kfs")
+        if kv.kind == JS_ARR { kf_aid = kv.id }
+        tov := js_obj_get(vm, effect_oid, &"__timing")
+        if tov.kind == JS_OBJ { to_oid = tov.id }
+    }
+    kf_name := "__waapi_" + str(ao) + "_" + str(hcore.aq_max_i(0, tgt_nid))
+    js_obj_set(vm, ao, "__ctor", jv_str("Animation"))
+    js_obj_set(vm, ao, "id", jv_str(kf_name + ""))
+    js_obj_set(vm, ao, "__animName", jv_str(kf_name + ""))
+    js_obj_set(vm, ao, "__nid", jv_num(f64(tgt_nid)))
+    if effect_oid >= 0 { js_obj_set(vm, ao, "effect", jv_obj(effect_oid)) }
+    else { js_obj_set(vm, ao, "effect", jv_null()) }
+    if tl_v.kind == JS_OBJ { js_obj_set(vm, ao, "timeline", jv_clone(&tl_v)) }
+    else { js_obj_set(vm, ao, "timeline", js_make_doc_timeline(vm)) }
+    js_obj_set(vm, ao, "playbackRate", jv_num(1.0))
+    js_obj_set(vm, ao, "currentTime", jv_num(0.0))
+    js_obj_set(vm, ao, "startTime", jv_num(vm.timer_now_ms))
+    js_obj_set(vm, ao, "onfinish", jv_null())
+    js_obj_set(vm, ao, "oncancel", jv_null())
+    rdy_p := js_make_promise(vm)
+    js_promise_settle(vm, rdy_p, false, jv_obj(ao))
+    js_obj_set(vm, ao, "ready", jv_obj(rdy_p))
+    fin_p := js_make_promise(vm)
+    js_obj_set(vm, ao, "finished", jv_obj(fin_p))
+    js_obj_set(vm, ao, "playState", jv_str(hcore.aq_sel_s(auto_play, "running", "idle")))
+    js_obj_set(vm, ao, "play", jv_native("waapi.play", ao))
+    js_obj_set(vm, ao, "pause", jv_native("waapi.pause", ao))
+    js_obj_set(vm, ao, "reverse", jv_native("waapi.reverse", ao))
+    js_obj_set(vm, ao, "cancel", jv_native("waapi.cancel", ao))
+    js_obj_set(vm, ao, "finish", jv_native("waapi.finish", ao))
+    js_obj_set(vm, ao, "commitStyles", jv_native("waapi.commitStyles", ao))
+    js_obj_set(vm, ao, "addEventListener", jv_native("et.add", ao))
+    js_obj_set(vm, ao, "removeEventListener", jv_native("et.remove", ao))
+    js_obj_set(vm, ao, "dispatchEvent", jv_native("et.dispatch", ao))
+    if auto_play && tgt_nid >= 0 && kf_aid >= 0 && to_oid >= 0 {
+        js_waapi_install_sheet(vm, tgt_nid, &kf_name, kf_aid, to_oid)
+    }
+    if auto_play && js_waapi_total_ms(vm, ao) <= 0.0 {
+        js_waapi_finish_obj(vm, ao, false)
+    }
+    vm.waapi_oids.push(ao)
+    << ao
+}
+
+pub fn js_waapi_tick(vm $&JsVm) {
+    if vm.waapi_oids.len == 0 { << }
+    $i := 0
+    while i < vm.waapi_oids.len {
+        ao := vm.waapi_oids[i]
+        i += 1
+        if ao < 0 || ao >= vm.objs.len { -> }
+        if js_obj_get(vm, ao, &"playState").s != "running" { -> }
+        st := js_obj_get(vm, ao, &"startTime").n
+        rate := js_obj_get(vm, ao, &"playbackRate").n
+        tot := js_waapi_total_ms(vm, ao)
+        elapsed := (vm.timer_now_ms - st) * math.abs(rate)
+        if tot < 1.0e11 && elapsed >= tot {
+            js_waapi_finish_obj(vm, ao, true)
+        } else if elapsed >= 0.0 {
+            js_obj_set(vm, ao, "currentTime", jv_num(elapsed))
+        }
+    }
+}
+
+pub fn js_waapi_get_animations_for(vm $&JsVm, aux int) JsVal {
+    $items := []JsVal{}
+    for i in 0:vm.waapi_oids.len {
+        ao := vm.waapi_oids[i]
+        if ao < 0 || ao >= vm.objs.len { -> }
+        ps := js_obj_get(vm, ao, &"playState").s + ""
+        if ps != "running" && ps != "paused" { -> }
+        anid := int(js_obj_get(vm, ao, &"__nid").n)
+        if aux == 0 {
+            if anid < 0 || hdom.js_dom_is_connected(&vm.dom, anid) {
+                items.push(jv_obj(ao))
+            }
+        } else if anid == aux {
+            items.push(jv_obj(ao))
+        }
+    }
+    if aux > 0 && items.len == 0 && aux < vm.dom.nodes.len {
+        cur_an := hdom.js_dom_style_get(&vm.dom, aux, "animation")
+        cur_an_nm := hdom.js_dom_style_get(&vm.dom, aux, "animation-name")
+        if cur_an.len > 0 || (cur_an_nm.len > 0 && cur_an_nm != "none") {
+            ao := js_new_obj(vm, -1)
+            fin_p := js_make_promise(vm)
+            js_promise_settle(vm, fin_p, false, jv_obj(ao))
+            ps_s := hcore.aq_sel_s(hdom.js_dom_style_get(&vm.dom, aux, "animation-play-state") == "paused", "paused", "running")
+            js_obj_set(vm, ao, "id", jv_str(cur_an_nm))
+            js_obj_set(vm, ao, "playState", jv_str(ps_s))
+            js_obj_set(vm, ao, "currentTime", jv_num(0.0))
+            js_obj_set(vm, ao, "playbackRate", jv_num(1.0))
+            js_obj_set(vm, ao, "__nid", jv_num(f64(aux)))
+            js_obj_set(vm, ao, "__animName", jv_str(cur_an_nm))
+            js_obj_set(vm, ao, "finished", jv_obj(fin_p))
+            js_obj_set(vm, ao, "play", jv_native("waapi.play", ao))
+            js_obj_set(vm, ao, "pause", jv_native("waapi.pause", ao))
+            js_obj_set(vm, ao, "reverse", jv_native("waapi.reverse", ao))
+            js_obj_set(vm, ao, "cancel", jv_native("waapi.cancel", ao))
+            js_obj_set(vm, ao, "finish", jv_native("waapi.finish", ao))
+            js_obj_set(vm, ao, "commitStyles", jv_native("waapi.commitStyles", ao))
+            items.push(jv_obj(ao))
+        }
+    }
+    << jv_arr(js_new_arr(vm, items))
+}
+
+// ============================================================
+// Modern Intl: Segmenter, PluralRules, ListFormat, DisplayNames
+// ============================================================
+
+fn js_seg_is_comb_or_vs(cp int) bool {
+    << (cp >= 0x0300 && cp <= 0x036F) ||
+       (cp >= 0xFE00 && cp <= 0xFE0F) ||
+       (cp >= 0x1F3FB && cp <= 0x1F3FF) ||
+       cp == 0x200D
+}
+
+fn js_seg_is_ri(cp int) bool {
+    << cp >= 0x1F1E6 && cp <= 0x1F1FF
+}
+
+fn js_seg_is_cjk(cp int) bool {
+    << (cp >= 0x4E00 && cp <= 0x9FFF) ||
+       (cp >= 0x3400 && cp <= 0x4DBF) ||
+       (cp >= 0x3040 && cp <= 0x309F) ||
+       (cp >= 0x30A0 && cp <= 0x30FF) ||
+       (cp >= 0xAC00 && cp <= 0xD7AF)
+}
+
+fn js_seg_is_word_char(cp int) bool {
+    << (cp >= 48 && cp <= 57) ||
+       (cp >= 65 && cp <= 90) ||
+       (cp >= 97 && cp <= 122) ||
+       cp == 95 ||
+       (cp >= 0x00C0 && cp <= 0x024F) ||
+       (cp >= 0x0400 && cp <= 0x04FF) ||
+       (cp >= 0x0600 && cp <= 0x06FF)
+}
+
+fn js_seg_utf8_at(s &string, i int, out_len $&int) int {
+    if i < 0 || i >= s.len {
+        *out_len = 1
+        << 0
+    }
+    b0 := (*s)[i] & 255
+    if b0 < 0x80 {
+        *out_len = 1
+        << b0
+    }
+    if (b0 & 0xE0) == 0xC0 && i + 1 < s.len {
+        b1 := (*s)[i + 1] & 255
+        if (b1 & 0xC0) == 0x80 {
+            *out_len = 2
+            << ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+        }
+    }
+    if (b0 & 0xF0) == 0xE0 && i + 2 < s.len {
+        b1 := (*s)[i + 1] & 255
+        b2 := (*s)[i + 2] & 255
+        if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 {
+            *out_len = 3
+            << ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+        }
+    }
+    if (b0 & 0xF8) == 0xF0 && i + 3 < s.len {
+        b1 := (*s)[i + 1] & 255
+        b2 := (*s)[i + 2] & 255
+        b3 := (*s)[i + 3] & 255
+        if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80 {
+            *out_len = 4
+            << ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+        }
+    }
+    *out_len = 1
+    << b0
+}
+
+fn js_seg_to_upper(s &string) string {
+    $out := ""
+    for i in 0:s.len {
+        ch := (*s)[i] & 255
+        if ch >= 97 && ch <= 122 { out = out + hcore.aq_ascii_char(ch - 32) }
+        else { out = out + hcore.aq_ascii_char(ch) }
+    }
+    << out
+}
+
+fn js_seg_utf16_len(cp int) int {
+    if cp > 0xFFFF { << 2 }
+    << 1
+}
+
+fn js_seg_make_list(vm $&JsVm, input &string, gran &string) int {
+    $cps := []int{}
+    $bpos := []int{}
+    $upos := []int{}
+    $pos := 0
+    $u16 := 0
+    while pos < input.len {
+        bpos.push(pos)
+        upos.push(u16)
+        $adv := 1
+        cp := js_seg_utf8_at(input, pos, $&adv)
+        cps.push(cp)
+        u16 += js_seg_utf16_len(cp)
+        pos += hcore.aq_max_i(1, adv)
+    }
+    bpos.push(input.len)
+    upos.push(u16)
+
+    $out := []JsVal{}
+    n := cps.len
+    $i := 0
+    while i < n {
+        $j := i + 1
+        $word_like := false
+        if *gran == "grapheme" {
+            if js_seg_is_ri(cps[i]) && j < n && js_seg_is_ri(cps[j]) {
+                j += 1
+            }
+            while j < n {
+                if cps[j] == 0x200D && j + 1 < n {
+                    j += 2
+                } else if js_seg_is_comb_or_vs(cps[j]) {
+                    j += 1
+                } else {
+                    <-
+                }
+            }
+            word_like = js_seg_is_word_char(cps[i]) || js_seg_is_cjk(cps[i])
+        } else if *gran == "word" {
+            if js_seg_is_cjk(cps[i]) {
+                word_like = true
+            } else if js_seg_is_word_char(cps[i]) {
+                word_like = true
+                while j < n && js_seg_is_word_char(cps[j]) { j += 1 }
+            } else {
+                word_like = false
+                while j < n && !js_seg_is_cjk(cps[j]) && !js_seg_is_word_char(cps[j]) { j += 1 }
+            }
+        } else {
+            // sentence
+            while j < n {
+                pc := cps[j - 1]
+                if pc == 46 || pc == 33 || pc == 63 || pc == 0x3002 || pc == 0xFF01 || pc == 0xFF1F || pc == 10 {
+                    while j < n && (cps[j] == 32 || cps[j] == 9) { j += 1 }
+                    <-
+                }
+                j += 1
+            }
+        }
+        seg_s := (*input)[bpos[i]:bpos[j]]
+        so := js_new_obj(vm, -1)
+        js_obj_set(vm, so, "segment", jv_str(seg_s))
+        js_obj_set(vm, so, "index", jv_num(f64(upos[i])))
+        js_obj_set(vm, so, "input", jv_str(*input + ""))
+        if *gran == "word" {
+            js_obj_set(vm, so, "isWordLike", jv_bool(word_like))
+        }
+        out.push(jv_obj(so))
+        i = j
+    }
+    << js_new_arr(vm, out)
+}
+
+fn js_intl_plural_select(loc &string, typ &string, n f64) string {
+    ll := hcore.br_to_lower_ascii(loc)
+    if hcore.aq_starts_with(&ll, "zh") || hcore.aq_starts_with(&ll, "ja") || hcore.aq_starts_with(&ll, "ko") {
+        << "other"
+    }
+    ai := int(math.abs(n))
+    if *typ == "ordinal" {
+        m100 := ai % 100
+        m10 := ai % 10
+        if m10 == 1 && m100 != 11 { << "one" }
+        if m10 == 2 && m100 != 12 { << "two" }
+        if m10 == 3 && m100 != 13 { << "few" }
+        << "other"
+    }
+    if hcore.aq_starts_with(&ll, "ar") {
+        if n == 0.0 { << "zero" }
+        if n == 1.0 { << "one" }
+        if n == 2.0 { << "two" }
+        << "other"
+    }
+    if n == 1.0 { << "one" }
+    << "other"
+}
+
+fn js_intl_display_name(loc &string, typ &string, code &string) string {
+    is_zh := hcore.aq_starts_with(&hcore.br_to_lower_ascii(loc), "zh")
+    c := *code + ""
+    if *typ == "language" {
+        if c == "en" { << hcore.aq_sel_s(is_zh, "英语", "English") }
+        if c == "zh" || c == "zh-CN" { << hcore.aq_sel_s(is_zh, "中文", "Chinese") }
+        if c == "ja" { << hcore.aq_sel_s(is_zh, "日语", "Japanese") }
+        if c == "fr" { << hcore.aq_sel_s(is_zh, "法语", "French") }
+        if c == "de" { << hcore.aq_sel_s(is_zh, "德语", "German") }
+        if c == "es" { << hcore.aq_sel_s(is_zh, "西班牙语", "Spanish") }
+        if c == "ar" { << hcore.aq_sel_s(is_zh, "阿拉伯语", "Arabic") }
+        if c == "ru" { << hcore.aq_sel_s(is_zh, "俄语", "Russian") }
+        << c
+    }
+    if *typ == "region" {
+        cu := js_seg_to_upper(&c)
+        if cu == "US" { << hcore.aq_sel_s(is_zh, "美国", "United States") }
+        if cu == "CN" { << hcore.aq_sel_s(is_zh, "中国", "China") }
+        if cu == "JP" { << hcore.aq_sel_s(is_zh, "日本", "Japan") }
+        if cu == "GB" { << hcore.aq_sel_s(is_zh, "英国", "United Kingdom") }
+        if cu == "DE" { << hcore.aq_sel_s(is_zh, "德国", "Germany") }
+        if cu == "FR" { << hcore.aq_sel_s(is_zh, "法国", "France") }
+        << cu
+    }
+    if *typ == "currency" {
+        cu := js_seg_to_upper(&c)
+        if cu == "USD" { << hcore.aq_sel_s(is_zh, "美元", "US Dollar") }
+        if cu == "CNY" { << hcore.aq_sel_s(is_zh, "人民币", "Chinese Yuan") }
+        if cu == "EUR" { << hcore.aq_sel_s(is_zh, "欧元", "Euro") }
+        if cu == "JPY" { << hcore.aq_sel_s(is_zh, "日元", "Japanese Yen") }
+        << cu
+    }
+    if *typ == "script" {
+        if c == "Latn" { << hcore.aq_sel_s(is_zh, "拉丁文", "Latin") }
+        if c == "Hans" { << hcore.aq_sel_s(is_zh, "简体中文", "Simplified Han") }
+        if c == "Hant" { << hcore.aq_sel_s(is_zh, "繁体中文", "Traditional Han") }
+        if c == "Arab" { << hcore.aq_sel_s(is_zh, "阿拉伯文", "Arabic") }
+        << c
+    }
+    << c
+}
+
+// ============================================================
+// CookieStore API (WHATWG Cookie Store Standard)
+// ============================================================
+
+fn js_ckstore_parse_pairs(raw &string, out_k $&[]string, out_v $&[]string) {
+    $pos := 0
+    while pos < raw.len {
+        $semi := hcore.br_index_of(raw, ";", pos)
+        if semi < 0 { semi = raw.len }
+        part := strings.trim_space(&(*raw)[pos:semi])
+        pos = semi + 1
+        if part.len == 0 { -> }
+        eq := hcore.br_index_of(&part, "=", 0)
+        if eq <= 0 { -> }
+        k := strings.trim_space(&part[0:eq])
+        v := strings.trim_space(&part[(eq + 1):part.len])
+        if k.len > 0 {
+            out_k.push(k)
+            out_v.push(v)
+        }
+    }
+}
+
+fn js_ckstore_build_header(ks &[]string, vs &[]string) string {
+    $out := ""
+    for i in 0:hcore.aq_min_i(ks.len, vs.len) {
+        if i > 0 { out = out + "; " }
+        out = out + ks[i] + "=" + vs[i]
+    }
+    << out
+}
+
+fn js_ckstore_make_item(vm $&JsVm, name string, val string, dom string, pth string, ss string) int {
+    co := js_new_obj(vm, -1)
+    js_obj_set(vm, co, "name", jv_str(name))
+    js_obj_set(vm, co, "value", jv_str(val))
+    js_obj_set(vm, co, "domain", jv_str(dom))
+    js_obj_set(vm, co, "path", jv_str(pth))
+    js_obj_set(vm, co, "sameSite", jv_str(ss))
+    << co
+}
+
+pub fn js_make_cookie_change_event(vm $&JsVm, changed &[]JsVal, deleted &[]JsVal) int {
+    ev := js_new_obj(vm, -1)
+    js_obj_set(vm, ev, "__ctor", jv_str("CookieChangeEvent"))
+    js_obj_set(vm, ev, "type", jv_str("change"))
+    js_obj_set(vm, ev, "bubbles", jv_bool(false))
+    js_obj_set(vm, ev, "cancelable", jv_bool(false))
+    $ch_cp := []JsVal{}
+    for i in 0:changed.len { ch_cp.push(jv_clone(&changed[i])) }
+    $dl_cp := []JsVal{}
+    for i in 0:deleted.len { dl_cp.push(jv_clone(&deleted[i])) }
+    js_obj_set(vm, ev, "changed", jv_arr(js_new_arr(vm, ch_cp)))
+    js_obj_set(vm, ev, "deleted", jv_arr(js_new_arr(vm, dl_cp)))
+    << ev
+}
+
+pub fn js_init_cookie_store(vm $&JsVm) int {
+    cs := js_new_obj(vm, -1)
+    js_et_init(vm, cs)
+    js_obj_set(vm, cs, "__ctor", jv_str("CookieStore"))
+    js_obj_set(vm, cs, "onchange", jv_null())
+    js_obj_set(vm, cs, "get", jv_native("ckstore.get", cs))
+    js_obj_set(vm, cs, "getAll", jv_native("ckstore.getAll", cs))
+    js_obj_set(vm, cs, "set", jv_native("ckstore.set", cs))
+    js_obj_set(vm, cs, "delete", jv_native("ckstore.delete", cs))
+    js_obj_set(vm, cs, "addEventListener", jv_native("et.add", cs))
+    js_obj_set(vm, cs, "removeEventListener", jv_native("et.remove", cs))
+    js_obj_set(vm, cs, "dispatchEvent", jv_native("et.dispatch", cs))
+    << cs
+}
+
+// ============================================================
+// Unified Native Dispatcher for v0.4.0 APIs
+// ============================================================
+
+fn js_dnd_a11y_handle_native(vm $&JsVm, nm &string, aux int, this_v &JsVal, args &[]JsVal, handled $&bool) JsVal {
+    _ := this_v
+    *handled = true
+
+    // FileList
+    if *nm == "fl.item" {
+        if aux < 0 || aux >= vm.objs.len || args.len < 1 { << jv_null() }
+        idx := int(js_to_num(&args[0]))
+        len_v := int(js_obj_get(vm, aux, &"length").n)
+        if idx < 0 || idx >= len_v { << jv_null() }
+        << js_obj_get(vm, aux, &str(idx))
+    }
+    if *nm == "fl.values" {
+        $items := []JsVal{}
+        if aux >= 0 && aux < vm.objs.len {
+            len_v := int(js_obj_get(vm, aux, &"length").n)
+            for i in 0:len_v {
+                ik := str(i)
+                items.push(js_obj_get(vm, aux, &ik))
+            }
+        }
+        << js_make_arr_iter(vm, items)
+    }
+
+    // DataTransfer / DataTransferItemList / DataTransferItem
+    if *nm == "DataTransfer" {
+        << jv_obj(js_make_datatransfer(vm))
+    }
+    if *nm == "dt.setData" {
+        if aux >= 0 && aux < vm.objs.len && args.len >= 2 {
+            fmt := js_to_str(vm, &args[0])
+            val := js_to_str(vm, &args[1])
+            js_dt_set_data_str(vm, aux, &fmt, val)
+        }
+        << jv_undef()
+    }
+    if *nm == "dt.getData" {
+        if aux >= 0 && aux < vm.objs.len && args.len >= 1 {
+            fmt := js_to_str(vm, &args[0])
+            << jv_str(js_dt_get_data_str(vm, aux, &fmt))
+        }
+        << jv_str("")
+    }
+    if *nm == "dt.clearData" {
+        if aux >= 0 && aux < vm.objs.len {
+            tv := js_obj_get(vm, aux, &"__dt_types")
+            vv := js_obj_get(vm, aux, &"__dt_vals")
+            if tv.kind == JS_ARR && vv.kind == JS_ARR {
+                ta := tv.id
+                va := vv.id
+                if args.len == 0 || args[0].kind == JS_UNDEF {
+                    vm.arrs[ta].items = []JsVal{}
+                    vm.arrs[va].items = []JsVal{}
+                } else {
+                    fmt := js_dnd_norm_fmt(&js_to_str(vm, &args[0]))
+                    $nt := []JsVal{}
+                    $nv := []JsVal{}
+                    lim := hcore.aq_min_i(vm.arrs[ta].items.len, vm.arrs[va].items.len)
+                    for i in 0:lim {
+                        if vm.arrs[ta].items[i].s != fmt {
+                            nt.push(jv_clone(&vm.arrs[ta].items[i]))
+                            nv.push(jv_clone(&vm.arrs[va].items[i]))
+                        }
+                    }
+                    vm.arrs[ta].items = nt
+                    vm.arrs[va].items = nv
+                }
+                js_dt_sync_views(vm, aux)
+            }
+        }
+        << jv_undef()
+    }
+    if *nm == "dtil.add" {
+        if aux >= 0 && aux < vm.objs.len && args.len >= 1 {
+            a0 := &args[0]
+            is_f := a0.kind == JS_OBJ && a0.id >= 0 && a0.id < vm.objs.len && js_obj_get(vm, a0.id, &"__ctor").s == "File"
+            if is_f {
+                js_dt_push_file(vm, aux, jv_clone(a0))
+            } else if args.len >= 2 {
+                fmt := js_dnd_norm_fmt(&js_to_str(vm, &args[1]))
+                tv := js_obj_get(vm, aux, &"__dt_types")
+                if tv.kind == JS_ARR && tv.id >= 0 && tv.id < vm.arrs.len {
+                    for i in 0:vm.arrs[tv.id].items.len {
+                        if vm.arrs[tv.id].items[i].s == fmt {
+                            << js_throw_dom_exc(vm, "InvalidStateError", 11, "An entry for format '" + fmt + "' already exists")
+                        }
+                    }
+                }
+                js_dt_set_data_str(vm, aux, &fmt, js_to_str(vm, a0))
+            }
+        }
+        << jv_undef()
+    }
+    if *nm == "dtil.remove" {
+        if aux >= 0 && aux < vm.objs.len && args.len >= 1 {
+            idx := int(js_to_num(&args[0]))
+            tv := js_obj_get(vm, aux, &"__dt_types")
+            vv := js_obj_get(vm, aux, &"__dt_vals")
+            fv := js_obj_get(vm, aux, &"__dt_files")
+            if tv.kind == JS_ARR && vv.kind == JS_ARR && fv.kind == JS_ARR {
+                ta := tv.id
+                va := vv.id
+                fa := fv.id
+                n_str := hcore.aq_min_i(vm.arrs[ta].items.len, vm.arrs[va].items.len)
+                if idx >= 0 && idx < n_str {
+                    $nt := []JsVal{}
+                    $nv := []JsVal{}
+                    for i in 0:n_str {
+                        if i != idx {
+                            nt.push(jv_clone(&vm.arrs[ta].items[i]))
+                            nv.push(jv_clone(&vm.arrs[va].items[i]))
+                        }
+                    }
+                    vm.arrs[ta].items = nt
+                    vm.arrs[va].items = nv
+                } else if idx >= n_str && (idx - n_str) < vm.arrs[fa].items.len {
+                    fidx := idx - n_str
+                    $nf := []JsVal{}
+                    for i in 0:vm.arrs[fa].items.len {
+                        if i != fidx { nf.push(jv_clone(&vm.arrs[fa].items[i])) }
+                    }
+                    vm.arrs[fa].items = nf
+                }
+                js_dt_sync_views(vm, aux)
+            }
+        }
+        << jv_undef()
+    }
+    if *nm == "dtil.clear" {
+        if aux >= 0 && aux < vm.objs.len {
+            tv := js_obj_get(vm, aux, &"__dt_types")
+            vv := js_obj_get(vm, aux, &"__dt_vals")
+            fv := js_obj_get(vm, aux, &"__dt_files")
+            if tv.kind == JS_ARR { vm.arrs[tv.id].items = []JsVal{} }
+            if vv.kind == JS_ARR { vm.arrs[vv.id].items = []JsVal{} }
+            if fv.kind == JS_ARR { vm.arrs[fv.id].items = []JsVal{} }
+            js_dt_sync_views(vm, aux)
+        }
+        << jv_undef()
+    }
+    if *nm == "dtil.values" {
+        $items := []JsVal{}
+        if aux >= 0 && aux < vm.objs.len {
+            il_v := js_obj_get(vm, aux, &"items")
+            if il_v.kind == JS_OBJ && il_v.id >= 0 {
+                len_v := int(js_obj_get(vm, il_v.id, &"length").n)
+                for i in 0:len_v {
+                    ik := str(i)
+                    items.push(js_obj_get(vm, il_v.id, &ik))
+                }
+            }
+        }
+        << js_make_arr_iter(vm, items)
+    }
+    if *nm == "dti.getAsString" {
+        if aux >= 0 && aux < vm.objs.len && args.len >= 1 && js_is_callable_vm(vm, &args[0]) {
+            if js_obj_get(vm, aux, &"kind").s == "string" {
+                sv := js_obj_get(vm, aux, &"__dt_val")
+                _ := js_call_val(vm, jv_clone(&args[0]), jv_undef(), &[sv])
+            }
+        }
+        << jv_undef()
+    }
+    if *nm == "dti.getAsFile" {
+        if aux >= 0 && aux < vm.objs.len && js_obj_get(vm, aux, &"kind").s == "file" {
+            << js_obj_get(vm, aux, &"__dt_file")
+        }
+        << jv_null()
+    }
+
+    // DragEvent / ClipboardEvent / ClipboardItem / clipboard.write/read
+    if *nm == "DragEvent" {
+        et := hcore.aq_sel_s(args.len >= 1, js_to_str(vm, &args[0]), "")
+        $iv := jv_undef()
+        if args.len >= 2 { iv = jv_clone(&args[1]) }
+        << jv_obj(js_make_drag_event(vm, et, -1, 0, 0, &iv, false))
+    }
+    if *nm == "ClipboardEvent" {
+        et := hcore.aq_sel_s(args.len >= 1, js_to_str(vm, &args[0]), "")
+        $iv := jv_undef()
+        if args.len >= 2 { iv = jv_clone(&args[1]) }
+        << jv_obj(js_make_clipboard_event(vm, et, -1, &iv))
+    }
+    if *nm == "ClipboardItem" {
+        << js_clipboard_item_ctor(vm, args)
+    }
+    if *nm == "ClipboardItem.supports" {
+        if args.len < 1 { << jv_bool(false) }
+        << jv_bool(js_clipboard_item_supports(&js_to_str(vm, &args[0])))
+    }
+    if *nm == "ci.getType" {
+        p := js_make_promise(vm)
+        if aux >= 0 && aux < vm.objs.len && args.len >= 1 {
+            want := js_to_str(vm, &args[0])
+            mv := js_obj_get(vm, aux, &"__ci_mimes")
+            bv := js_obj_get(vm, aux, &"__ci_blobs")
+            if mv.kind == JS_ARR && bv.kind == JS_ARR {
+                maid := mv.id
+                baid := bv.id
+                lim := hcore.aq_min_i(vm.arrs[maid].items.len, vm.arrs[baid].items.len)
+                for i in 0:lim {
+                    if vm.arrs[maid].items[i].s == want {
+                        js_promise_settle(vm, p, false, jv_clone(&vm.arrs[baid].items[i]))
+                        << jv_obj(p)
+                    }
+                }
+            }
+        }
+        eobj := js_new_obj(vm, -1)
+        js_obj_set(vm, eobj, "name", jv_str("NotFoundError"))
+        js_obj_set(vm, eobj, "message", jv_str("The type was not found"))
+        js_promise_settle(vm, p, true, jv_obj(eobj))
+        << jv_obj(p)
+    }
+    if *nm == "clip.write" {
+        p := js_make_promise(vm)
+        if args.len >= 1 && args[0].kind == JS_ARR && args[0].id >= 0 && args[0].id < vm.arrs.len {
+            vm.clip_mimes = []string{}
+            vm.clip_payloads = []string{}
+            aid := args[0].id
+            for i in 0:vm.arrs[aid].items.len {
+                it_k := vm.arrs[aid].items[i].kind
+                it_id := vm.arrs[aid].items[i].id
+                if it_k != JS_OBJ || it_id < 0 || it_id >= vm.objs.len { -> }
+                mv := js_obj_get(vm, it_id, &"__ci_mimes")
+                bv := js_obj_get(vm, it_id, &"__ci_blobs")
+                if mv.kind != JS_ARR || bv.kind != JS_ARR { -> }
+                maid := mv.id
+                baid := bv.id
+                lim := hcore.aq_min_i(vm.arrs[maid].items.len, vm.arrs[baid].items.len)
+                for mi in 0:lim {
+                    mk := vm.arrs[maid].items[mi].s + ""
+                    $bm := ""
+                    $bb := ""
+                    bval := jv_clone(&vm.arrs[baid].items[mi])
+                    _ := js_extract_blob_body_and_mime(vm, &bval, $&bm, $&bb)
+                    vm.clip_mimes.push(mk + "")
+                    vm.clip_payloads.push(bb + "")
+                    if mk == "text/plain" {
+                        vm.clip_text = bb + ""
+                        vm.pending_clip = bb + ""
+                    }
+                }
+            }
+        }
+        js_promise_settle(vm, p, false, jv_undef())
+        << jv_obj(p)
+    }
+    if *nm == "clip.read" {
+        p := js_make_promise(vm)
+        $out := []JsVal{}
+        if vm.clip_mimes.len > 0 && vm.clip_mimes.len == vm.clip_payloads.len {
+            $mimes_cp := []string{}
+            $blobs := []JsVal{}
+            for i in 0:vm.clip_mimes.len {
+                mimes_cp.push(vm.clip_mimes[i] + "")
+                blobs.push(js_make_blob_val_raw(vm, vm.clip_mimes[i] + "", vm.clip_payloads[i] + ""))
+            }
+            out.push(jv_obj(js_make_clipboard_item_from_pairs(vm, &mimes_cp, &blobs, "unspecified")))
+        } else if vm.clip_text.len > 0 {
+            ms := ["text/plain"]
+            bs := [js_make_blob_val_raw(vm, "text/plain", vm.clip_text + "")]
+            out.push(jv_obj(js_make_clipboard_item_from_pairs(vm, &ms, &bs, "unspecified")))
+        }
+        js_promise_settle(vm, p, false, jv_arr(js_new_arr(vm, out)))
+        << jv_obj(p)
+    }
+
+    // WAAPI: KeyframeEffect, Animation & methods
+    if *nm == "KeyframeEffect" {
+        $tgt := jv_null()
+        if args.len >= 1 { tgt = jv_clone(&args[0]) }
+        $kf := jv_undef()
+        if args.len >= 2 { kf = jv_clone(&args[1]) }
+        $opt := jv_undef()
+        if args.len >= 3 { opt = jv_clone(&args[2]) }
+        << jv_obj(js_make_keyframe_effect(vm, tgt, &kf, &opt))
+    }
+    if *nm == "Animation" {
+        $eff := -1
+        if args.len >= 1 && args[0].kind == JS_OBJ && args[0].id >= 0 && args[0].id < vm.objs.len {
+            eff = args[0].id
+        }
+        $tl := jv_undef()
+        if args.len >= 2 { tl = jv_clone(&args[1]) }
+        << jv_obj(js_make_animation(vm, eff, tl, false))
+    }
+    if *nm == "kfe.getKeyframes" {
+        if aux >= 0 && aux < vm.objs.len { << js_obj_get(vm, aux, &"__kfs") }
+        << jv_arr(js_new_arr(vm, []JsVal{}))
+    }
+    if *nm == "kfe.setKeyframes" {
+        if aux >= 0 && aux < vm.objs.len && args.len >= 1 {
+            js_obj_set(vm, aux, "__kfs", jv_arr(js_waapi_norm_keyframes(vm, &args[0])))
+        }
+        << jv_undef()
+    }
+    if *nm == "kfe.getTiming" {
+        if aux >= 0 && aux < vm.objs.len { << js_obj_get(vm, aux, &"__timing") }
+        << jv_obj(js_new_obj(vm, -1))
+    }
+    if *nm == "kfe.updateTiming" {
+        if aux >= 0 && aux < vm.objs.len && args.len >= 1 && args[0].kind == JS_OBJ && args[0].id >= 0 {
+            to := js_obj_get(vm, aux, &"__timing")
+            if to.kind == JS_OBJ && to.id >= 0 {
+                src_o := args[0].id
+                for ki in 0:vm.objs[src_o].keys.len {
+                    k := vm.objs[src_o].keys[ki] + ""
+                    if !js_is_internal_key(&k) { js_obj_set(vm, to.id, k, jv_clone(&vm.objs[src_o].vals[ki])) }
+                }
+            }
+        }
+        << jv_undef()
+    }
+    if *nm == "kfe.getComputedTiming" {
+        co := js_new_obj(vm, -1)
+        if aux >= 0 && aux < vm.objs.len {
+            to := js_obj_get(vm, aux, &"__timing")
+            if to.kind == JS_OBJ && to.id >= 0 {
+                dur := js_obj_get(vm, to.id, &"duration").n
+                dl := js_obj_get(vm, to.id, &"delay").n
+                ed := js_obj_get(vm, to.id, &"endDelay").n
+                iters := js_obj_get(vm, to.id, &"iterations").n
+                ad := dur * iters
+                et := dl + ad + ed
+                js_obj_set(vm, co, "duration", jv_num(dur))
+                js_obj_set(vm, co, "delay", jv_num(dl))
+                js_obj_set(vm, co, "endDelay", jv_num(ed))
+                js_obj_set(vm, co, "iterations", jv_num(iters))
+                js_obj_set(vm, co, "activeDuration", jv_num(ad))
+                js_obj_set(vm, co, "endTime", jv_num(et))
+                js_obj_set(vm, co, "localTime", jv_num(0.0))
+                js_obj_set(vm, co, "progress", jv_num(0.0))
+                js_obj_set(vm, co, "currentIteration", jv_num(0.0))
+            }
+        }
+        << jv_obj(co)
+    }
+    if *nm == "waapi.reverse" {
+        if aux >= 0 && aux < vm.objs.len {
+            $rate := js_obj_get(vm, aux, &"playbackRate").n
+            if rate == 0.0 { rate = 1.0 }
+            js_obj_set(vm, aux, "playbackRate", jv_num(-rate))
+            js_obj_set(vm, aux, "playState", jv_str("running"))
+            js_obj_set(vm, aux, "startTime", jv_num(vm.timer_now_ms))
+        }
+        << jv_undef()
+    }
+    if *nm == "waapi.commitStyles" {
+        if aux >= 0 && aux < vm.objs.len {
+            tot := js_waapi_total_ms(vm, aux)
+            cur := js_obj_get(vm, aux, &"currentTime").n
+            $prog := 1.0
+            if tot > 0.0 && tot < 1.0e11 { prog = cur / tot }
+            if js_obj_get(vm, aux, &"playState").s == "finished" { prog = 1.0 }
+            js_waapi_apply_frame(vm, aux, prog)
+        }
+        << jv_undef()
+    }
+
+    // Modern Intl
+    if *nm == "Intl.Segmenter" {
+        $loc := "en"
+        if args.len >= 1 && args[0].kind != JS_UNDEF { loc = js_to_str(vm, &args[0]) }
+        $gran := "grapheme"
+        if args.len >= 2 && args[1].kind == JS_OBJ && args[1].id >= 0 {
+            gv := js_obj_get(vm, args[1].id, &"granularity")
+            if gv.kind == JS_STR && gv.s.len > 0 { gran = gv.s + "" }
+        }
+        if gran != "grapheme" && gran != "word" && gran != "sentence" {
+            << js_throw_error(vm, "RangeError", "Invalid granularity: " + gran)
+        }
+        so := js_new_obj(vm, -1)
+        js_obj_set(vm, so, "__ctor", jv_str("Intl.Segmenter"))
+        js_obj_set(vm, so, "__loc", jv_str(loc))
+        js_obj_set(vm, so, "__gran", jv_str(gran))
+        js_obj_set(vm, so, "resolvedOptions", jv_native("seg.resolved", so))
+        js_obj_set(vm, so, "segment", jv_native("seg.segment", so))
+        << jv_obj(so)
+    }
+    if *nm == "seg.resolved" {
+        ro := js_new_obj(vm, -1)
+        if aux >= 0 && aux < vm.objs.len {
+            js_obj_set(vm, ro, "locale", js_obj_get(vm, aux, &"__loc"))
+            js_obj_set(vm, ro, "granularity", js_obj_get(vm, aux, &"__gran"))
+        }
+        << jv_obj(ro)
+    }
+    if *nm == "seg.segment" {
+        $inp := ""
+        if args.len >= 1 { inp = js_to_str(vm, &args[0]) }
+        $gran := "grapheme"
+        if aux >= 0 && aux < vm.objs.len { gran = js_obj_get(vm, aux, &"__gran").s + "" }
+        list_aid := js_seg_make_list(vm, &inp, &gran)
+        sg := js_new_obj(vm, -1)
+        js_obj_set(vm, sg, "__ctor", jv_str("Segments"))
+        js_obj_set(vm, sg, "__list", jv_arr(list_aid))
+        js_obj_set(vm, sg, "__input", jv_str(inp))
+        js_obj_set(vm, sg, "containing", jv_native("segs.containing", sg))
+        js_obj_set(vm, sg, js_sym_key(JS_SYM_ITERATOR), jv_native("segs.iter", sg))
+        << jv_obj(sg)
+    }
+    if *nm == "segs.iter" {
+        $sitems := []JsVal{}
+        if aux >= 0 && aux < vm.objs.len {
+            lv := js_obj_get(vm, aux, &"__list")
+            if lv.kind == JS_ARR && lv.id >= 0 && lv.id < vm.arrs.len {
+                la := lv.id
+                for i in 0:vm.arrs[la].items.len {
+                    sitems.push(jv_clone(&vm.arrs[la].items[i]))
+                }
+            }
+        }
+        << js_make_arr_iter(vm, sitems)
+    }
+    if *nm == "segs.containing" {
+        if aux < 0 || aux >= vm.objs.len || args.len < 1 { << jv_undef() }
+        idx := int(js_to_num(&args[0]))
+        if idx < 0 { << jv_undef() }
+        lv := js_obj_get(vm, aux, &"__list")
+        if lv.kind != JS_ARR || lv.id < 0 || lv.id >= vm.arrs.len { << jv_undef() }
+        aid := lv.id
+        $i := vm.arrs[aid].items.len - 1
+        while i >= 0 {
+            it_k := vm.arrs[aid].items[i].kind
+            it_id := vm.arrs[aid].items[i].id
+            if it_k == JS_OBJ && it_id >= 0 && it_id < vm.objs.len {
+                s_idx := int(js_obj_get(vm, it_id, &"index").n)
+                seg_s := js_obj_get(vm, it_id, &"segment").s + ""
+                $s_u16 := 0
+                $p := 0
+                while p < seg_s.len {
+                    $adv := 1
+                    cp := js_seg_utf8_at(&seg_s, p, $&adv)
+                    s_u16 += js_seg_utf16_len(cp)
+                    p += hcore.aq_max_i(1, adv)
+                }
+                if idx >= s_idx && idx < s_idx + s_u16 {
+                    << jv_obj(it_id)
+                }
+            }
+            i -= 1
+        }
+        << jv_undef()
+    }
+    if *nm == "Intl.PluralRules" {
+        $loc := "en"
+        if args.len >= 1 && args[0].kind != JS_UNDEF { loc = js_to_str(vm, &args[0]) }
+        $typ := "cardinal"
+        if args.len >= 2 && args[1].kind == JS_OBJ && args[1].id >= 0 {
+            tv := js_obj_get(vm, args[1].id, &"type")
+            if tv.kind == JS_STR && tv.s.len > 0 { typ = tv.s + "" }
+        }
+        po := js_new_obj(vm, -1)
+        js_obj_set(vm, po, "__loc", jv_str(loc))
+        js_obj_set(vm, po, "__type", jv_str(typ))
+        js_obj_set(vm, po, "select", jv_native("pr.select", po))
+        js_obj_set(vm, po, "resolvedOptions", jv_native("pr.resolved", po))
+        << jv_obj(po)
+    }
+    if *nm == "pr.select" {
+        if aux < 0 || aux >= vm.objs.len || args.len < 1 { << jv_str("other") }
+        loc := js_obj_get(vm, aux, &"__loc").s + ""
+        typ := js_obj_get(vm, aux, &"__type").s + ""
+        << jv_str(js_intl_plural_select(&loc, &typ, js_to_num(&args[0])))
+    }
+    if *nm == "pr.resolved" {
+        ro := js_new_obj(vm, -1)
+        if aux >= 0 && aux < vm.objs.len {
+            js_obj_set(vm, ro, "locale", js_obj_get(vm, aux, &"__loc"))
+            js_obj_set(vm, ro, "type", js_obj_get(vm, aux, &"__type"))
+        }
+        << jv_obj(ro)
+    }
+    if *nm == "Intl.ListFormat" {
+        $loc := "en"
+        if args.len >= 1 && args[0].kind != JS_UNDEF { loc = js_to_str(vm, &args[0]) }
+        $typ := "conjunction"
+        if args.len >= 2 && args[1].kind == JS_OBJ && args[1].id >= 0 {
+            tv := js_obj_get(vm, args[1].id, &"type")
+            if tv.kind == JS_STR && tv.s.len > 0 { typ = tv.s + "" }
+        }
+        lo := js_new_obj(vm, -1)
+        js_obj_set(vm, lo, "__loc", jv_str(loc))
+        js_obj_set(vm, lo, "__type", jv_str(typ))
+        js_obj_set(vm, lo, "format", jv_native("lf.format", lo))
+        js_obj_set(vm, lo, "formatToParts", jv_native("lf.parts", lo))
+        << jv_obj(lo)
+    }
+    if *nm == "lf.format" || *nm == "lf.parts" {
+        $els := []string{}
+        if args.len >= 1 && args[0].kind == JS_ARR && args[0].id >= 0 && args[0].id < vm.arrs.len {
+            la_id := args[0].id
+            for i in 0:vm.arrs[la_id].items.len {
+                itv_l := jv_clone(&vm.arrs[la_id].items[i])
+                els.push(js_to_str(vm, &itv_l))
+            }
+        }
+        $loc := "en"
+        $typ := "conjunction"
+        if aux >= 0 && aux < vm.objs.len {
+            loc = js_obj_get(vm, aux, &"__loc").s + ""
+            typ = js_obj_get(vm, aux, &"__type").s + ""
+        }
+        is_zh := hcore.aq_starts_with(&hcore.br_to_lower_ascii(&loc), "zh")
+        $mid := hcore.aq_sel_s(is_zh, "、", ", ")
+        $last_s := hcore.aq_sel_s(is_zh, "和", ", and ")
+        $pair_s := hcore.aq_sel_s(is_zh, "和", " and ")
+        if typ == "disjunction" {
+            last_s = hcore.aq_sel_s(is_zh, "或", ", or ")
+            pair_s = hcore.aq_sel_s(is_zh, "或", " or ")
+        } else if typ == "unit" {
+            last_s = hcore.aq_sel_s(is_zh, " ", ", ")
+            pair_s = hcore.aq_sel_s(is_zh, " ", ", ")
+        }
+        if *nm == "lf.format" {
+            if els.len == 0 { << jv_str("") }
+            if els.len == 1 { << jv_str(els[0]) }
+            if els.len == 2 { << jv_str(els[0] + pair_s + els[1]) }
+            $res := els[0]
+            for i in 1:(els.len - 1) { res = res + mid + els[i] }
+            res = res + last_s + els[els.len - 1]
+            << jv_str(res)
+        }
+        $parts := []JsVal{}
+        for i in 0:els.len {
+            if i > 0 {
+                lit := hcore.aq_sel_s(i == els.len - 1, hcore.aq_sel_s(els.len == 2, pair_s, last_s), mid)
+                lo_p := js_new_obj(vm, -1)
+                js_obj_set(vm, lo_p, "type", jv_str("literal"))
+                js_obj_set(vm, lo_p, "value", jv_str(lit))
+                parts.push(jv_obj(lo_p))
+            }
+            eo_p := js_new_obj(vm, -1)
+            js_obj_set(vm, eo_p, "type", jv_str("element"))
+            js_obj_set(vm, eo_p, "value", jv_str(els[i]))
+            parts.push(jv_obj(eo_p))
+        }
+        << jv_arr(js_new_arr(vm, parts))
+    }
+    if *nm == "Intl.DisplayNames" {
+        $loc := "en"
+        if args.len >= 1 && args[0].kind != JS_UNDEF { loc = js_to_str(vm, &args[0]) }
+        $typ := "language"
+        if args.len >= 2 && args[1].kind == JS_OBJ && args[1].id >= 0 {
+            tv := js_obj_get(vm, args[1].id, &"type")
+            if tv.kind == JS_STR && tv.s.len > 0 { typ = tv.s + "" }
+        }
+        dno := js_new_obj(vm, -1)
+        js_obj_set(vm, dno, "__loc", jv_str(loc))
+        js_obj_set(vm, dno, "__type", jv_str(typ))
+        js_obj_set(vm, dno, "of", jv_native("dn.of", dno))
+        << jv_obj(dno)
+    }
+    if *nm == "dn.of" {
+        if aux < 0 || aux >= vm.objs.len || args.len < 1 { << jv_undef() }
+        loc := js_obj_get(vm, aux, &"__loc").s + ""
+        typ := js_obj_get(vm, aux, &"__type").s + ""
+        code := js_to_str(vm, &args[0])
+        << jv_str(js_intl_display_name(&loc, &typ, &code))
+    }
+
+    // CookieStore & CookieChangeEvent
+    if *nm == "CookieChangeEvent" {
+        $ch := []JsVal{}
+        $dl := []JsVal{}
+        if args.len >= 2 && args[1].kind == JS_OBJ && args[1].id >= 0 {
+            cv := js_obj_get(vm, args[1].id, &"changed")
+            if cv.kind == JS_ARR && cv.id >= 0 && cv.id < vm.arrs.len {
+                caid := cv.id
+                for i in 0:vm.arrs[caid].items.len { ch.push(jv_clone(&vm.arrs[caid].items[i])) }
+            }
+            dv := js_obj_get(vm, args[1].id, &"deleted")
+            if dv.kind == JS_ARR && dv.id >= 0 && dv.id < vm.arrs.len {
+                daid := dv.id
+                for i in 0:vm.arrs[daid].items.len { dl.push(jv_clone(&vm.arrs[daid].items[i])) }
+            }
+        }
+        << jv_obj(js_make_cookie_change_event(vm, &ch, &dl))
+    }
+    if *nm == "ckstore.get" || *nm == "ckstore.getAll" {
+        p := js_make_promise(vm)
+        $ks := []string{}
+        $vs := []string{}
+        js_ckstore_parse_pairs(&vm.doc_cookie, $&ks, $&vs)
+        $want := ""
+        if args.len >= 1 && args[0].kind == JS_STR { want = args[0].s + "" }
+        else if args.len >= 1 && args[0].kind == JS_OBJ && args[0].id >= 0 {
+            nv := js_obj_get(vm, args[0].id, &"name")
+            if nv.kind == JS_STR { want = nv.s + "" }
+        }
+        dom := hcore.br_host_from_url(&vm.url)
+        if *nm == "ckstore.get" {
+            for i in 0:ks.len {
+                if want.len == 0 || ks[i] == want {
+                    js_promise_settle(vm, p, false, jv_obj(js_ckstore_make_item(vm, ks[i], vs[i], dom, "/", "lax")))
+                    << jv_obj(p)
+                }
+            }
+            js_promise_settle(vm, p, false, jv_null())
+            << jv_obj(p)
+        }
+        $arr := []JsVal{}
+        for i in 0:ks.len {
+            if want.len == 0 || ks[i] == want {
+                arr.push(jv_obj(js_ckstore_make_item(vm, ks[i], vs[i], dom, "/", "lax")))
+            }
+        }
+        js_promise_settle(vm, p, false, jv_arr(js_new_arr(vm, arr)))
+        << jv_obj(p)
+    }
+    if *nm == "ckstore.set" {
+        p := js_make_promise(vm)
+        $ck_n := ""
+        $ck_v := ""
+        $ck_p := "/"
+        $ck_ss := "lax"
+        if args.len >= 2 && args[0].kind == JS_STR {
+            ck_n = args[0].s + ""
+            ck_v = js_to_str(vm, &args[1])
+        } else if args.len >= 1 && args[0].kind == JS_OBJ && args[0].id >= 0 {
+            ck_n = js_obj_get(vm, args[0].id, &"name").s + ""
+            ck_v = js_to_str(vm, &js_obj_get(vm, args[0].id, &"value"))
+            pv := js_obj_get(vm, args[0].id, &"path")
+            if pv.kind == JS_STR && pv.s.len > 0 { ck_p = pv.s + "" }
+            sv := js_obj_get(vm, args[0].id, &"sameSite")
+            if sv.kind == JS_STR && sv.s.len > 0 { ck_ss = sv.s + "" }
+        }
+        if ck_n.len > 0 {
+            $ks := []string{}
+            $vs := []string{}
+            js_ckstore_parse_pairs(&vm.doc_cookie, $&ks, $&vs)
+            $found := false
+            for i in 0:ks.len {
+                if ks[i] == ck_n {
+                    vs[i] = ck_v + ""
+                    found = true
+                    <-
+                }
+            }
+            if !found {
+                ks.push(ck_n + "")
+                vs.push(ck_v + "")
+            }
+            vm.doc_cookie = js_ckstore_build_header(&ks, &vs)
+            vm.pending_cookies.push(ck_n + "=" + ck_v + "; Path=" + ck_p + "; SameSite=" + ck_ss)
+            dom := hcore.br_host_from_url(&vm.url)
+            ch_arr := [jv_obj(js_ckstore_make_item(vm, ck_n + "", ck_v + "", dom, ck_p, ck_ss))]
+            dl_arr := []JsVal{}
+            ev_oid := js_make_cookie_change_event(vm, &ch_arr, &dl_arr)
+            if aux >= 0 && aux < vm.objs.len {
+                onch := js_obj_get(vm, aux, &"onchange")
+                if js_is_callable_vm(vm, &onch) {
+                    _ := js_call_val(vm, jv_clone(&onch), jv_obj(aux), &[jv_obj(ev_oid)])
+                }
+                _ := js_et_dispatch(vm, aux, jv_obj(ev_oid))
+            }
+        }
+        js_promise_settle(vm, p, false, jv_undef())
+        << jv_obj(p)
+    }
+    if *nm == "ckstore.delete" {
+        p := js_make_promise(vm)
+        $ck_n := ""
+        if args.len >= 1 && args[0].kind == JS_STR { ck_n = args[0].s + "" }
+        else if args.len >= 1 && args[0].kind == JS_OBJ && args[0].id >= 0 {
+            ck_n = js_obj_get(vm, args[0].id, &"name").s + ""
+        }
+        if ck_n.len > 0 {
+            $ks := []string{}
+            $vs := []string{}
+            js_ckstore_parse_pairs(&vm.doc_cookie, $&ks, $&vs)
+            $nk := []string{}
+            $nv := []string{}
+            $removed := false
+            for i in 0:ks.len {
+                if ks[i] == ck_n { removed = true }
+                else {
+                    nk.push(ks[i])
+                    nv.push(vs[i])
+                }
+            }
+            if removed {
+                vm.doc_cookie = js_ckstore_build_header(&nk, &nv)
+                vm.pending_cookies.push(ck_n + "=; Path=/; Max-Age=0")
+                ch_arr := []JsVal{}
+                do_i := js_new_obj(vm, -1)
+                js_obj_set(vm, do_i, "name", jv_str(ck_n + ""))
+                dl_arr := [jv_obj(do_i)]
+                ev_oid := js_make_cookie_change_event(vm, &ch_arr, &dl_arr)
+                if aux >= 0 && aux < vm.objs.len {
+                    onch := js_obj_get(vm, aux, &"onchange")
+                    if js_is_callable_vm(vm, &onch) {
+                        _ := js_call_val(vm, jv_clone(&onch), jv_obj(aux), &[jv_obj(ev_oid)])
+                    }
+                    _ := js_et_dispatch(vm, aux, jv_obj(ev_oid))
+                }
+            }
+        }
+        js_promise_settle(vm, p, false, jv_undef())
+        << jv_obj(p)
+    }
+
+    *handled = false
+    << jv_undef()
+}
