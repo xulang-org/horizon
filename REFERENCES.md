@@ -29,3 +29,9 @@
 ## Automation & Remote Debugging Protocols
 
 - **WebDriver BiDi & Chrome DevTools Protocol**: W3C [*WebDriver BiDi*](https://www.w3.org/TR/webdriver-bidi/) and [*Chrome DevTools Protocol (CDP)*](https://chromedevtools.github.io/devtools-protocol/) — `engine/rpc.xu`.
+- **Origin Private File System (OPFS) & Storage**: WHATWG [*File System Standard*](https://fs.spec.whatwg.org/) and [*Storage Standard*](https://storage.spec.whatwg.org/) — `js/web_apis_v050.xu`, `js/worker.xu`.
+- **Web Locks API**: W3C [*Web Locks API*](https://w3c.github.io/web-locks/) — `js/web_apis_v050.xu`.
+- **Navigation API & URL Standard**: WHATWG [*HTML Living Standard — Navigation API*](https://html.spec.whatwg.org/multipage/nav-history-apis.html#navigation-api) and [*URL Standard*](https://url.spec.whatwg.org/) (`URL.parse`, `URL.canParse`) — `js/web_apis_v050.xu`, `js/builtins.xu`, `js/webapi.xu`.
+- **CSS Houdini, Typed OM & Custom Highlights**: W3C [*CSS Typed OM Level 1*](https://www.w3.org/TR/css-typed-om-1/), [*CSS Painting API Level 1*](https://www.w3.org/TR/css-paint-api-1/), and [*CSS Custom Highlight API Module Level 1*](https://www.w3.org/TR/css-highlight-api-1/) — `js/web_apis_v050.xu`, `style/css.xu`, `style/layout.xu`, `net/net.xu`, `engine/doc_init.xu`.
+- **MediaStream Recording & WebCodecs**: W3C [*MediaStream Recording*](https://www.w3.org/TR/mediastream-recording/) (`MediaRecorder`, `BlobEvent`) and [*WebCodecs*](https://www.w3.org/TR/webcodecs/) (`VideoFrame`, `AudioData`, `EncodedVideoChunk`, `EncodedAudioChunk`, `VideoEncoder`/`VideoDecoder`, `AudioEncoder`/`AudioDecoder`) — `js/web_apis_v050.xu`, `js/canvas.xu`.
+- **Permissions, Wake Lock & Screen Orientation**: W3C [*Permissions*](https://www.w3.org/TR/permissions/), [*Screen Wake Lock API*](https://www.w3.org/TR/screen-wake-lock/), and [*Screen Orientation*](https://www.w3.org/TR/screen-orientation/) — `js/web_apis_v050.xu`, `js/vm.xu`.

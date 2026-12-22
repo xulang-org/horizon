@@ -215,7 +215,23 @@ pub fn js_vm_bare() JsVm {
         shared_workers: []JsSharedWorkerRec{},
         clip_mimes: []string{},
         clip_payloads: []string{},
-        waapi_oids: []int{}
+        waapi_oids: []int{},
+        opfs_entries: []JsOpfsEntry{},
+        opfs_persisted: false,
+        lock_reqs: []JsLockReq{},
+        next_lock_id: 1,
+        nav_api_oid: -1,
+        nav_keys: []string{},
+        nav_ids: []string{},
+        next_nav_seq: 1,
+        css_highlights_oid: -1,
+        paint_worklet_oid: -1,
+        paint_names: []string{},
+        paint_ctors: []JsVal{},
+        paint_ver: 0,
+        paint_synced_ver: 0,
+        video_frames: []JsVideoFrame{},
+        audio_datas: []JsAudioDataBuf{}
     }
 }
 
@@ -456,7 +472,23 @@ pub fn js_vm_new_ex_quota(url string, html &string, page_dark bool, is_private b
         shared_workers: []JsSharedWorkerRec{},
         clip_mimes: []string{},
         clip_payloads: []string{},
-        waapi_oids: []int{}
+        waapi_oids: []int{},
+        opfs_entries: []JsOpfsEntry{},
+        opfs_persisted: false,
+        lock_reqs: []JsLockReq{},
+        next_lock_id: 1,
+        nav_api_oid: -1,
+        nav_keys: ["nav-k-0"],
+        nav_ids: ["nav-id-0"],
+        next_nav_seq: 1,
+        css_highlights_oid: -1,
+        paint_worklet_oid: -1,
+        paint_names: []string{},
+        paint_ctors: []JsVal{},
+        paint_ver: 0,
+        paint_synced_ver: 0,
+        video_frames: []JsVideoFrame{},
+        audio_datas: []JsAudioDataBuf{}
     }
     vm.perf_entries.push(JsPerfEntry{
         name: url + "", entry_type: "navigation", start_time: 0.0, duration: 0.0, detail: jv_null()
@@ -753,13 +785,14 @@ pub fn js_vm_new_ex_quota(url string, html &string, page_dark bool, is_private b
     js_obj_set($&vm, ss, "removeItem", jv_native("ss.removeItem", 0))
     js_obj_set($&vm, ss, "clear", jv_native("ss.clear", 0))
 
-    // CSSOM
+    // CSSOM & Houdini (Typed OM, Custom Highlights, Paint Worklet)
     css_obj := js_new_obj($&vm, -1)
     reg_props_arr := js_new_arr($&vm, []JsVal{})
     js_obj_set($&vm, css_obj, "supports", jv_native("CSS.supports", 0))
     js_obj_set($&vm, css_obj, "escape", jv_native("CSS.escape", 0))
     js_obj_set($&vm, css_obj, "__reg_props", jv_arr(reg_props_arr))
     js_obj_set($&vm, css_obj, "registerProperty", jv_native("CSS.registerProperty", css_obj))
+    js_v050_init_css($&vm, css_obj)
 
     // History API
     hist := js_new_obj($&vm, -1)
@@ -807,6 +840,8 @@ pub fn js_vm_new_ex_quota(url string, html &string, page_dark bool, is_private b
     js_obj_set($&vm, scr, "availHeight", jv_num(760.0))
     js_obj_set($&vm, scr, "colorDepth", jv_num(24.0))
     js_obj_set($&vm, scr, "pixelDepth", jv_num(24.0))
+    scr_ori := js_v050_make_screen_orientation($&vm)
+    js_obj_set($&vm, scr, "orientation", jv_obj(scr_ori))
 
     // navigator + HTML5Test device/platform APIs
     clip := js_new_obj($&vm, -1)
@@ -823,9 +858,18 @@ pub fn js_vm_new_ex_quota(url string, html &string, page_dark bool, is_private b
     js_obj_set($&vm, mdev, "getDisplayMedia", jv_native("mdevices.getDisplayMedia", 0))
     js_obj_set($&vm, mdev, "enumerateDevices", jv_native("mdevices.enumerate", 0))
     perms := js_new_obj($&vm, -1)
-    js_obj_set($&vm, perms, "query", jv_native("Promise.resolve", 0))
+    js_obj_set($&vm, perms, "query", jv_native("v5n.perms.query", 0))
     n_stor := js_new_obj($&vm, -1)
-    js_obj_set($&vm, n_stor, "estimate", jv_native("Promise.resolve", 0))
+    js_obj_set($&vm, n_stor, "estimate", jv_native("v5n.stor.estimate", 0))
+    js_obj_set($&vm, n_stor, "getDirectory", jv_native("v5n.stor.getDirectory", 0))
+    js_obj_set($&vm, n_stor, "persist", jv_native("v5n.stor.persist", 0))
+    js_obj_set($&vm, n_stor, "persisted", jv_native("v5n.stor.persisted", 0))
+    n_locks := js_new_obj($&vm, -1)
+    js_obj_set($&vm, n_locks, "__ctor", jv_str("LockManager"))
+    js_obj_set($&vm, n_locks, "request", jv_native("v5n.locks.request", 0))
+    js_obj_set($&vm, n_locks, "query", jv_native("v5n.locks.query", 0))
+    n_wake := js_new_obj($&vm, -1)
+    js_obj_set($&vm, n_wake, "request", jv_native("v5n.wake.request", 0))
     nav := js_new_obj($&vm, -1)
     js_obj_set($&vm, nav, "userAgent", jv_str("XUBrowser/2.0 (XUOS; x86_64; Pure-Xu JS/WASM/CSS3)"))
     js_obj_set($&vm, nav, "platform", jv_str("MacIntel"))
@@ -843,6 +887,8 @@ pub fn js_vm_new_ex_quota(url string, html &string, page_dark bool, is_private b
     js_obj_set($&vm, nav, "mediaDevices", jv_obj(mdev))
     js_obj_set($&vm, nav, "permissions", jv_obj(perms))
     js_obj_set($&vm, nav, "storage", jv_obj(n_stor))
+    js_obj_set($&vm, nav, "locks", jv_obj(n_locks))
+    js_obj_set($&vm, nav, "wakeLock", jv_obj(n_wake))
     js_obj_set($&vm, nav, "sendBeacon", jv_native("nav.sendBeacon", 0))
     js_obj_set($&vm, nav, "vibrate", jv_native("nav.sendBeacon", 0))
     js_obj_set($&vm, nav, "getBattery", jv_native("Promise.resolve", 0))
@@ -1113,7 +1159,9 @@ pub fn js_vm_new_ex_quota(url string, html &string, page_dark bool, is_private b
     js_bind_global($&vm, win, genv, "createImageBitmap", jv_native("createImageBitmap", 0))
     js_bind_global($&vm, win, genv, "ViewTransition", jv_native("ViewTransition", 0))
     js_bind_global($&vm, win, genv, "MediaSource", jv_native("MediaSource", 0))
-    js_bind_global($&vm, win, genv, "MediaRecorder", jv_native("Event", 0))
+    js_bind_global($&vm, win, genv, "MediaRecorder", jv_native("MediaRecorder", 0))
+    js_bind_global($&vm, win, genv, "BlobEvent", jv_native("BlobEvent", 0))
+    js_v050_bind_globals($&vm, win, genv)
     js_bind_global($&vm, win, genv, "RTCPeerConnection", jv_native("RTCPeerConnection", 0))
     js_bind_global($&vm, win, genv, "webkitRTCPeerConnection", jv_native("RTCPeerConnection", 0))
     js_bind_global($&vm, win, genv, "RTCSessionDescription", jv_native("RTCSessionDescription", 0))
@@ -1862,7 +1910,23 @@ pub fn js_vm_clone(src &JsVm) JsVm {
         shared_workers: []JsSharedWorkerRec{},
         clip_mimes: []string{},
         clip_payloads: []string{},
-        waapi_oids: []int{}
+        waapi_oids: []int{},
+        opfs_entries: []JsOpfsEntry{},
+        opfs_persisted: false,
+        lock_reqs: []JsLockReq{},
+        next_lock_id: 1,
+        nav_api_oid: -1,
+        nav_keys: ["nav-k-0"],
+        nav_ids: ["nav-id-0"],
+        next_nav_seq: 1,
+        css_highlights_oid: -1,
+        paint_worklet_oid: -1,
+        paint_names: []string{},
+        paint_ctors: []JsVal{},
+        paint_ver: 0,
+        paint_synced_ver: 0,
+        video_frames: []JsVideoFrame{},
+        audio_datas: []JsAudioDataBuf{}
     }
 }
 
@@ -3769,9 +3833,22 @@ fn js_get_prop_recv_impl(vm $&JsVm, obj JsVal, key &string, receiver JsVal) JsVa
         if obj.kind == JS_NATIVE && obj.s == "URL" {
             if *key == "createObjectURL" { << jv_native("URL.createObjectURL", 0) }
             if *key == "revokeObjectURL" { << jv_native("noop", 0) }
+            if *key == "parse" { << jv_native("URL.parse", 0) }
+            if *key == "canParse" { << jv_native("URL.canParse", 0) }
         }
         if obj.kind == JS_NATIVE && obj.s == "MediaSource" && *key == "isTypeSupported" {
             << jv_native("MediaSource.isTypeSupported", 0)
+        }
+        if obj.kind == JS_NATIVE && obj.s == "MediaRecorder" && *key == "isTypeSupported" {
+            << jv_native("MediaRecorder.isTypeSupported", 0)
+        }
+        if obj.kind == JS_NATIVE && obj.s == "CSSStyleValue" {
+            if *key == "parse" { << jv_native("CSSStyleValue.parse", 0) }
+            if *key == "parseAll" { << jv_native("CSSStyleValue.parseAll", 0) }
+        }
+        if obj.kind == JS_NATIVE && (*key == "isConfigSupported") &&
+           (obj.s == "VideoEncoder" || obj.s == "VideoDecoder" || obj.s == "AudioEncoder" || obj.s == "AudioDecoder") {
+            << jv_native(obj.s + ".isConfigSupported", 0)
         }
         if obj.kind == JS_NATIVE && obj.s == "Number" {
             if *key == "isNaN" { << jv_native("Number.isNaN", 0) }
@@ -5050,6 +5127,9 @@ fn js_get_prop_recv_impl(vm $&JsVm, obj JsVal, key &string, receiver JsVal) JsVa
         if *key == "computedName" {
             << jv_str(hdom.js_dom_computed_name(&vm.dom, nid))
         }
+        if *key == "attributeStyleMap" {
+            << js_v050_make_style_prop_map(vm, nid, false)
+        }
         dom_aria := js_aria_prop_to_attr(key)
         if dom_aria.len > 0 {
             if hdom.js_dom_has_attr(&vm.dom, nid, dom_aria) {
@@ -5160,6 +5240,7 @@ fn js_get_prop_recv_impl(vm $&JsVm, obj JsVal, key &string, receiver JsVal) JsVa
            *key == "createTHead" || *key == "deleteTHead" || *key == "createTFoot" || *key == "deleteTFoot" || *key == "createCaption" || *key == "deleteCaption" ||
            *key == "insertRow" || *key == "deleteRow" || *key == "insertCell" || *key == "deleteCell" || *key == "add" || *key == "submit" || *key == "requestSubmit" ||
            *key == "attachInternals" || *key == "moveBefore" || *key == "setHTMLUnsafe" || *key == "getHTML" || *key == "startViewTransition" ||
+           *key == "computedStyleMap" ||
            *key == "batchMutations" || *key == "applyBatch" {
             << jv_native("dom." + *key, nid)
         }
@@ -5958,7 +6039,18 @@ pub fn br_sync_vm_imgs_out(vm $&JsVm, img_cache $&[]himg.AqImgCacheEntry) {
         u := &vm.pending_img_urls[i]
         if u.len == 0 || vm.pending_img_bodies[i].len == 0 { -> }
         rkey := "raw:" + *u
-        if himg.br_cache_find(img_cache, &rkey) < 0 {
+        if hcore.aq_starts_with(u, "paint://") {
+            himg.br_cache_store_raw(img_cache, rkey, vm.pending_img_bodies[i] + "")
+            for ci in 0:img_cache.len {
+                if hcore.aq_starts_with(&img_cache[ci].key, *u + "|") {
+                    img_cache[ci].key = ""
+                    img_cache[ci].ok = false
+                    img_cache[ci].w = 0
+                    img_cache[ci].h = 0
+                    img_cache[ci].pixels = []u32{}
+                }
+            }
+        } else if himg.br_cache_find(img_cache, &rkey) < 0 {
             himg.br_cache_store_raw(img_cache, rkey, vm.pending_img_bodies[i] + "")
         }
     }
