@@ -30,20 +30,27 @@ Horizon exposes a newline-delimited JSON (NDJSON) stdio RPC daemon via `horizon 
 | `close_page` | `page_id` | `closed` |
 | `sync_context` | `page_id?` | `context_id`, `cookie_count` (persists to `cookies.tsv` if `profile_dir` set & propagates across non-private sibling pages) |
 
-## 3. Page & Automation Methods (51)
+## 3. Page & Automation Methods (55)
 
 All page methods accept optional `page_id`:
 
 - **Lifecycle**: `ping` (`pong`, `version`, `multi_page`, `contexts`, `pages`), `quit` (`bye`)
 - **Navigation & History**: `navigate` (`url`), `back`, `forward`, `reload`, `load_html` (`url?`, `html`)
 - **DOM & JS**: `eval_js` (`code`), `wait_js` (`expr`, `max_ticks?`, `step_ms?`), `query` (`selector`, `attr?`), `query_all` (`selector`, `limit?`), `wait_selector` (`selector`, `max_ticks?`, `step_ms?`), `html`, `text`, `console_logs` (`limit?`, `clear?`)
-- **Actions & Input**: `click` (`x`, `y`), `click_selector` (`selector`), `fill_selector` (`selector`, `value`), `touch` (`phase`, `touch_id`, `x`, `y`), `wheel` (`x`, `y`, `dx`, `dy`), `key` (`key`, `mods?`)
+- **Actions & Input**: `click` (`x`, `y`), `click_selector` (`selector`), `fill_selector` (`selector`, `value`), `touch` (`phase`, `touch_id`, `x`, `y`), `wheel` (`x`, `y`, `dx`, `dy`), `key` (`key`, `mods?`), `ime_start`, `ime_update` (`text`), `ime_commit` (`text`), `ime_cancel`
 - **Viewport & Preset**: `resize` (`width`, `height`, `dpr?`), `set_form_factor` (`preset`: `desktop|mobile|tablet|headless`), `set_dark_mode` (`dark`), `set_zoom` (`zoom_pct`)
 - **Policies, Routes, Extensions & Scripts**: `add_policy` (`pattern`, `action`, `hdr_name?`, `hdr_val?`), `clear_policies`, `add_user_script` (`pattern?`, `code`, `run_at?`), `add_user_style` (`pattern?`, `css`), `register_route` (`prefix`, `mime?`, `body`), `register_route_file` (`prefix`, `path`), `load_extension` (`dir`), `list_extensions`, `set_extension_enabled` (`name`, `enabled`), `reload_extension` (`name`), `unload_extension` (`name`)
 - **Cookies, Storage & Host Bridge**: `cookies`, `set_cookie` (`domain`, `path?`, `name`, `value`, `secure?`, `http_only?`), `clear_cookies`, `local_storage`, `set_local_storage` (`key`, `value`), `clear_local_storage`, `drain_host_messages`, `emit_host_event` (`event`, `payload`)
 - **Loop, Render, HAR & HA**: `tick` (`dt_ms?`), `screenshot` (`path`), `screenshot_base64`, `health`, `recover`, `diagnostics`, `har`
 
-## 4. Reference SDK Examples
+## 4. Standard Protocol Adapters (CDP & W3C WebDriver BiDi)
+
+The same `--serve-stdio` NDJSON stream also auto-detects and dispatches standard automation protocols:
+
+- **Chrome DevTools Protocol (CDP)** (`Domain.method`, uppercase initial): responds with `{"id": ..., "result": {...}}` or `{"id": ..., "error": {"code": -32601, "message": "..."}}`. Supported domains: `Browser.getVersion`, `Target.{getTargets,createTarget,closeTarget,attachToTarget}`, `Page.{enable,navigate,reload,getFrameTree,captureScreenshot}`, `Runtime.{enable,evaluate}`, `DOM.{enable,getDocument,querySelector,querySelectorAll,getOuterHTML}`, `Input.{dispatchMouseEvent,dispatchKeyEvent,imeSetComposition,insertText}`, `Network.{enable,getCookies,setCookie,clearBrowserCookies}`, `Emulation.setDeviceMetricsOverride`.
+- **W3C WebDriver BiDi** (`session.*`, `browsingContext.*`, `script.*`, `input.*`, `storage.*`): responds with `{"type": "success", "id": ..., "result": {...}}` or `{"type": "error", "id": ..., "error": "...", "message": "..."}`. Supported commands: `session.{status,new}`, `browsingContext.{create,close,getTree,navigate,reload,captureScreenshot,locateNodes}`, `script.evaluate`, `input.performActions`, `storage.{getCookies,setCookie,deleteCookies}`.
+
+## 5. Reference SDK Examples
 
 - **Python** (zero deps): `python3 examples/rpc_client.py --bin ./build/horizon`
 - **Node.js ESM** (zero deps): `node examples/rpc_client.mjs --bin ./build/horizon`

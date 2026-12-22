@@ -66,7 +66,7 @@ Horizon 采用独立、严格无环的纯 Xu 代码库架构（`github.com/xulan
   - `EngineContext` 在相互隔离的子 `WebView` 实例之间共享 Cookie 罐、`BrHttpCache`、网络策略规则及用户脚本/样式。
   - `storage.xu` 通过防崩溃原子 TSV 文件（`atomic_write_file`）持久化 Cookie 与 `localStorage`，并提供 MIME 类型映射（`eng_mime_for_path`）。
   - `webview.xu` 提供 `query_selector_*`、`query_selector_all_json`、`wait_for_selector`、`wait_for_js`、`click_selector`、`fill_selector`、`set_form_factor`、`reload`、`register_route_file`、`console_logs_json`、`cookies_json`、`local_storage_json`/`set_local_storage`/`clear_local_storage`、`set_cookie`、`screenshot_png_base64` 与 `export_har_json`。
-  - `engine/rpc.xu` 提供 `EngineRpcSession`，用于多上下文（`<= 16`）、多页面（`<= 32`）的 NDJSON stdio RPC 自动化控制（`horizon --serve-stdio`，参见 [RPC_PROTOCOL.zh-CN.md](RPC_PROTOCOL.zh-CN.md)），具备延迟字体加载机制及 Python/Node.js SDK 客户端（`examples/rpc_client.py`、`examples/rpc_client.mjs`）。
+  - `engine/rpc.xu` 提供 `EngineRpcSession`，用于多上下文（`<= 16`）、多页面（`<= 32`）的 NDJSON stdio RPC 自动化控制（`horizon --serve-stdio`，参见 [RPC_PROTOCOL.zh-CN.md](RPC_PROTOCOL.zh-CN.md)），内置 **Chrome DevTools Protocol（CDP）** 与 **W3C WebDriver BiDi** JSON-RPC 适配层，具备延迟字体加载机制及 Python/Node.js SDK 客户端（`examples/rpc_client.py`、`examples/rpc_client.mjs`）。
 
 ## 5. 浏览器外壳 UI 架构与高可用对齐（`browser/`）
 
@@ -84,6 +84,6 @@ Horizon 采用独立、严格无环的纯 Xu 代码库架构（`github.com/xulan
 ## 6. Web 平台与引擎统一（`engine/doc_init.xu`、`style/`、`js/`、`img/`、`media/`）
 
 - **统一文档引导（`engine/doc_init.xu`）**：`WebView`（`engine/webview.xu`）与桌面/OS 浏览器外壳（`browser/ui.xu`）共用同一套 HTML5/SVG/MathML 解析、表单校验状态、样式表级联（`@layer`/`@import`）、WOFF2 Web 字体注册、延迟/模块脚本执行以及 `<audio>`/`<video>` 初始化通路。
-- **CSS3 层叠、布局与合成（`style/`、`gfx/`、`img/`）**：多级 `@layer` 与 `@import` 循环检测、`:has()`/`:is()`/`:where()`/动态悬停重样式、复杂 `@media` 范围查询、`@supports selector(...)`、BFC/IFC/Flexbox/Grid（`auto-fit`/`minmax`）/Table 布局、层叠上下文交错绘制、`object-fit`/`background-repeat`、2D 仿射变换与命中测试、零重排内部滚动、动画 GIF/ICO/SVG CSS 裁剪以及完整 RGBA Canvas 2D（`js/canvas.xu`）。
-- **ES2025 运行时、异步网络、存储与 Worker（`js/`）**：ES2025 + ES 模块（实时绑定、重导出、`import.meta`、动态 `import()`、顶层 `await`）、带弱引用 ephemeron 的标记-清除 GC（`js/gc.xu`）、非阻塞异步 `fetch` + `AbortController`/XHR2/`EventSource`（`js/async_net.xu`）、真实 `MutationObserver`/`IntersectionObserver`/`ResizeObserver`、`CacheStorage`/`Cache`、按源持久化 `IndexedDB` + `PerformanceObserver`（`js/storage_api.xu`）以及隔离 JS `Worker` + `BroadcastChannel`（`js/worker.xu`）。
+- **CSS3 层叠、布局与合成（`style/`、`gfx/`、`img/`）**：多级 `@layer` 与 `@import` 循环检测、`:has()`/`:is()`/`:where()`/`:dir(rtl)`/动态悬停重样式、复杂 `@media` 范围查询、`@supports selector(...)`、BFC/IFC/Flexbox/Grid（`auto-fit`/`minmax`）/Table 布局、层叠上下文交错绘制、`object-fit`/`background-repeat`、带透视缩放与背面剔除的 CSS 2D/3D 变换、外部 `<iframe src>` 子文档视觉合成、Unicode UAX #9 双向文本（RTL）重排与 Flex 反向排列、零重排内部滚动、动画 GIF/ICO/SVG CSS 裁剪以及支持 `Path2D` 矢量路径的完整 RGBA Canvas 2D（`js/canvas.xu`）。
+- **ES2025 运行时、异步网络、存储与 Worker（`js/`）**：ES2025 + ES 模块（实时绑定、重导出、`import.meta`、动态 `import()`、顶层 `await`、`<script type="importmap">`）、子资源完整性校验 SRI（`net/csp.xu`）、IME 组合输入生命周期（`CompositionEvent`）与支持可取消 `beforeinput` 的富文本 `contenteditable` 编辑、带弱引用 ephemeron 的标记-清除 GC（`js/gc.xu`）、非阻塞异步 `fetch` + `AbortController`/XHR2/`EventSource`（`js/async_net.xu`）、真实 `MutationObserver`/`IntersectionObserver`/`ResizeObserver`、`CacheStorage`/`Cache`、按源持久化 `IndexedDB` + `PerformanceObserver`（`js/storage_api.xu`）以及隔离 JS `Worker`、同源 `SharedWorker` 与 `BroadcastChannel`（`js/worker.xu`）。
 - **媒体（`media/`）**：HLS/WebVTT 字幕轨、`canPlayType`、`TimeRanges`、按源隔离以及 `#media/xumbridge` 编解码器遥测。

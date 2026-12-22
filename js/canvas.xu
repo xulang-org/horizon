@@ -1869,6 +1869,596 @@ fn js_canvas_fill_rect_grad(pix $&[]u32, w int, h int, x0 int, y0 int, rw int, r
     }
 }
 
+fn js_p2d_is_num_start(s &string, pos int) bool {
+    if pos >= s.len { << false }
+    c := (*s)[pos] & 255
+    << (c >= 48 && c <= 57) || c == 45 || c == 43 || c == 46
+}
+
+fn js_p2d_skip_sep(s &string, pos $&int) {
+    while *pos < s.len {
+        c := (*s)[*pos] & 255
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 44 { *pos += 1 }
+        else { <- }
+    }
+}
+
+fn js_p2d_read_num(s &string, pos $&int, out $&f64) bool {
+    js_p2d_skip_sep(s, pos)
+    if *pos >= s.len || !js_p2d_is_num_start(s, *pos) { << false }
+    st := *pos
+    c0 := (*s)[*pos] & 255
+    if c0 == 45 || c0 == 43 { *pos += 1 }
+    $has_dot := false
+    while *pos < s.len {
+        ch := (*s)[*pos] & 255
+        if ch >= 48 && ch <= 57 { *pos += 1 }
+        else if ch == 46 && !has_dot {
+            has_dot = true
+            *pos += 1
+        } else { <- }
+    }
+    if *pos < s.len && (((*s)[*pos] & 255) == 101 || ((*s)[*pos] & 255) == 69) {
+        *pos += 1
+        if *pos < s.len && (((*s)[*pos] & 255) == 45 || ((*s)[*pos] & 255) == 43) { *pos += 1 }
+        while *pos < s.len && (((*s)[*pos] & 255) >= 48 && ((*s)[*pos] & 255) <= 57) { *pos += 1 }
+    }
+    if *pos <= st { << false }
+    *out = hcore.br_css_parse_f64(&(*s)[st : *pos])
+    << true
+}
+
+fn js_p2d_read_flag(s &string, pos $&int, out $&int) bool {
+    js_p2d_skip_sep(s, pos)
+    if *pos >= s.len { << false }
+    ch := (*s)[*pos] & 255
+    if ch == 48 {
+        *out = 0
+        *pos += 1
+        << true
+    }
+    if ch == 49 {
+        *out = 1
+        *pos += 1
+        << true
+    }
+    << false
+}
+
+fn js_p2d_push_pt(p $&JsPath2D, x f64, y f64, is_break bool) {
+    p.path_x.push(x)
+    p.path_y.push(y)
+    p.path_break.push(is_break)
+    if is_break {
+        p.start_x = x
+        p.start_y = y
+    }
+    p.cur_x = x
+    p.cur_y = y
+}
+
+fn js_p2d_add_arc(p $&JsPath2D, cx f64, cy f64, rx f64, ry f64, rot f64, a0 f64, a1 f64, ccw bool, force_move bool) {
+    if rx <= 0.0 || ry <= 0.0 { << }
+    tau := 6.283185307179586
+    $sweep := 0.0
+    if !ccw {
+        if a1 - a0 >= tau { sweep = tau }
+        else {
+            $d := a1 - a0
+            while d < 0.0 { d += tau }
+            while d > tau { d -= tau }
+            sweep = d
+        }
+    } else {
+        if a0 - a1 >= tau { sweep = -tau }
+        else {
+            $d := a1 - a0
+            while d > 0.0 { d -= tau }
+            while d < -tau { d += tau }
+            sweep = d
+        }
+    }
+    cr := math.cos(rot)
+    sr := math.sin(rot)
+    segs := hcore.aq_clamp_i(int(math.ceil(math.abs(sweep) * 18.0 / 3.141592653589793)), 8, 64)
+    for si in 0:(segs + 1) {
+        ang := a0 + sweep * f64(si) / f64(segs)
+        lx := rx * math.cos(ang)
+        ly := ry * math.sin(ang)
+        px := cx + lx * cr - ly * sr
+        py := cy + lx * sr + ly * cr
+        is_brk := si == 0 && (force_move || p.path_x.len == 0)
+        js_p2d_push_pt(p, px, py, is_brk)
+    }
+}
+
+fn js_p2d_parse_svg(p $&JsPath2D, d &string) {
+    $pos := 0
+    $cmd := 0
+    $last_cx := 0.0
+    $last_cy := 0.0
+    $last_cmd := 0
+    for _ in 0:8192 {
+        js_p2d_skip_sep(d, $&pos)
+        if pos >= d.len { <- }
+        ch := (*d)[pos] & 255
+        if (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) {
+            cmd = ch
+            pos += 1
+        } else if cmd == 0 {
+            <-
+        }
+        rel := cmd >= 97
+        up := hcore.aq_sel_i(rel, cmd - 32, cmd)
+        if up == 90 { // Z / z
+            if p.path_x.len > 0 {
+                js_p2d_push_pt(p, p.start_x, p.start_y, false)
+            }
+            last_cmd = up
+            cmd = 0
+            ->
+        }
+        if up == 77 { // M / m
+            $x := 0.0
+            $y := 0.0
+            if !js_p2d_read_num(d, $&pos, $&x) || !js_p2d_read_num(d, $&pos, $&y) { <- }
+            if rel {
+                x += p.cur_x
+                y += p.cur_y
+            }
+            js_p2d_push_pt(p, x, y, true)
+            last_cmd = 77
+            cmd = hcore.aq_sel_i(rel, 108, 76)
+        } else if up == 76 { // L / l
+            $x := 0.0
+            $y := 0.0
+            if !js_p2d_read_num(d, $&pos, $&x) || !js_p2d_read_num(d, $&pos, $&y) { <- }
+            if rel {
+                x += p.cur_x
+                y += p.cur_y
+            }
+            js_p2d_push_pt(p, x, y, p.path_x.len == 0)
+            last_cmd = 76
+        } else if up == 72 { // H / h
+            $x := 0.0
+            if !js_p2d_read_num(d, $&pos, $&x) { <- }
+            if rel { x += p.cur_x }
+            js_p2d_push_pt(p, x, p.cur_y, p.path_x.len == 0)
+            last_cmd = 72
+        } else if up == 86 { // V / v
+            $y := 0.0
+            if !js_p2d_read_num(d, $&pos, $&y) { <- }
+            if rel { y += p.cur_y }
+            js_p2d_push_pt(p, p.cur_x, y, p.path_x.len == 0)
+            last_cmd = 86
+        } else if up == 81 { // Q / q
+            $cx := 0.0
+            $cy := 0.0
+            $ex := 0.0
+            $ey := 0.0
+            if !js_p2d_read_num(d, $&pos, $&cx) || !js_p2d_read_num(d, $&pos, $&cy) ||
+               !js_p2d_read_num(d, $&pos, $&ex) || !js_p2d_read_num(d, $&pos, $&ey) { <- }
+            if rel {
+                cx += p.cur_x
+                cy += p.cur_y
+                ex += p.cur_x
+                ey += p.cur_y
+            }
+            sx := p.cur_x
+            sy := p.cur_y
+            for si in 1:13 {
+                t := f64(si) / 12.0
+                mt := 1.0 - t
+                js_p2d_push_pt(p, mt * mt * sx + 2.0 * mt * t * cx + t * t * ex, mt * mt * sy + 2.0 * mt * t * cy + t * t * ey, false)
+            }
+            last_cx = cx
+            last_cy = cy
+            last_cmd = 81
+        } else if up == 84 { // T / t
+            $ex := 0.0
+            $ey := 0.0
+            if !js_p2d_read_num(d, $&pos, $&ex) || !js_p2d_read_num(d, $&pos, $&ey) { <- }
+            if rel {
+                ex += p.cur_x
+                ey += p.cur_y
+            }
+            $cx := p.cur_x
+            $cy := p.cur_y
+            if last_cmd == 81 || last_cmd == 84 {
+                cx = 2.0 * p.cur_x - last_cx
+                cy = 2.0 * p.cur_y - last_cy
+            }
+            sx := p.cur_x
+            sy := p.cur_y
+            for si in 1:13 {
+                t := f64(si) / 12.0
+                mt := 1.0 - t
+                js_p2d_push_pt(p, mt * mt * sx + 2.0 * mt * t * cx + t * t * ex, mt * mt * sy + 2.0 * mt * t * cy + t * t * ey, false)
+            }
+            last_cx = cx
+            last_cy = cy
+            last_cmd = 84
+        } else if up == 67 { // C / c
+            $c1x := 0.0
+            $c1y := 0.0
+            $c2x := 0.0
+            $c2y := 0.0
+            $ex := 0.0
+            $ey := 0.0
+            if !js_p2d_read_num(d, $&pos, $&c1x) || !js_p2d_read_num(d, $&pos, $&c1y) ||
+               !js_p2d_read_num(d, $&pos, $&c2x) || !js_p2d_read_num(d, $&pos, $&c2y) ||
+               !js_p2d_read_num(d, $&pos, $&ex) || !js_p2d_read_num(d, $&pos, $&ey) { <- }
+            if rel {
+                c1x += p.cur_x
+                c1y += p.cur_y
+                c2x += p.cur_x
+                c2y += p.cur_y
+                ex += p.cur_x
+                ey += p.cur_y
+            }
+            sx := p.cur_x
+            sy := p.cur_y
+            for si in 1:17 {
+                t := f64(si) / 16.0
+                mt := 1.0 - t
+                bx := mt * mt * mt * sx + 3.0 * mt * mt * t * c1x + 3.0 * mt * t * t * c2x + t * t * t * ex
+                by := mt * mt * mt * sy + 3.0 * mt * mt * t * c1y + 3.0 * mt * t * t * c2y + t * t * t * ey
+                js_p2d_push_pt(p, bx, by, false)
+            }
+            last_cx = c2x
+            last_cy = c2y
+            last_cmd = 67
+        } else if up == 83 { // S / s
+            $c2x := 0.0
+            $c2y := 0.0
+            $ex := 0.0
+            $ey := 0.0
+            if !js_p2d_read_num(d, $&pos, $&c2x) || !js_p2d_read_num(d, $&pos, $&c2y) ||
+               !js_p2d_read_num(d, $&pos, $&ex) || !js_p2d_read_num(d, $&pos, $&ey) { <- }
+            if rel {
+                c2x += p.cur_x
+                c2y += p.cur_y
+                ex += p.cur_x
+                ey += p.cur_y
+            }
+            $c1x := p.cur_x
+            $c1y := p.cur_y
+            if last_cmd == 67 || last_cmd == 83 {
+                c1x = 2.0 * p.cur_x - last_cx
+                c1y = 2.0 * p.cur_y - last_cy
+            }
+            sx := p.cur_x
+            sy := p.cur_y
+            for si in 1:17 {
+                t := f64(si) / 16.0
+                mt := 1.0 - t
+                bx := mt * mt * mt * sx + 3.0 * mt * mt * t * c1x + 3.0 * mt * t * t * c2x + t * t * t * ex
+                by := mt * mt * mt * sy + 3.0 * mt * mt * t * c1y + 3.0 * mt * t * t * c2y + t * t * t * ey
+                js_p2d_push_pt(p, bx, by, false)
+            }
+            last_cx = c2x
+            last_cy = c2y
+            last_cmd = 83
+        } else if up == 65 { // A / a
+            $rx := 0.0
+            $ry := 0.0
+            $xrot := 0.0
+            $laf := 0
+            $swf := 0
+            $ex := 0.0
+            $ey := 0.0
+            if !js_p2d_read_num(d, $&pos, $&rx) || !js_p2d_read_num(d, $&pos, $&ry) ||
+               !js_p2d_read_num(d, $&pos, $&xrot) || !js_p2d_read_flag(d, $&pos, $&laf) ||
+               !js_p2d_read_flag(d, $&pos, $&swf) || !js_p2d_read_num(d, $&pos, $&ex) ||
+               !js_p2d_read_num(d, $&pos, $&ey) { <- }
+            if rel {
+                ex += p.cur_x
+                ey += p.cur_y
+            }
+            rx = math.abs(rx)
+            ry = math.abs(ry)
+            if rx < 0.001 || ry < 0.001 {
+                js_p2d_push_pt(p, ex, ey, false)
+            } else {
+                mx := (p.cur_x + ex) * 0.5
+                my := (p.cur_y + ey) * 0.5
+                dx := (p.cur_x - ex) * 0.5
+                dy := (p.cur_y - ey) * 0.5
+                phi := xrot * 3.141592653589793 / 180.0
+                cphi := math.cos(phi)
+                sphi := math.sin(phi)
+                x1p := cphi * dx + sphi * dy
+                y1p := -sphi * dx + cphi * dy
+                lam := (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry)
+                if lam > 1.0 {
+                    sl := math.sqrt(lam)
+                    rx = rx * sl
+                    ry = ry * sl
+                }
+                num := math.max(0.0, rx * rx * ry * ry - rx * rx * y1p * y1p - ry * ry * x1p * x1p)
+                den := math.max(0.00001, rx * rx * y1p * y1p + ry * ry * x1p * x1p)
+                coef := math.sqrt(num / den) * hcore.aq_sel_f(laf == swf, -1.0, 1.0)
+                cxp := coef * (rx * y1p / ry)
+                cyp := coef * -(ry * x1p / rx)
+                cx := cphi * cxp - sphi * cyp + mx
+                cy := sphi * cxp + cphi * cyp + my
+                a0 := math.atan2((y1p - cyp) / ry, (x1p - cxp) / rx)
+                a1 := math.atan2((-y1p - cyp) / ry, (-x1p - cxp) / rx)
+                js_p2d_add_arc(p, cx, cy, rx, ry, phi, a0, a1, swf == 0, false)
+            }
+            last_cmd = 65
+        } else {
+            <-
+        }
+    }
+}
+
+fn js_p2d_construct(vm $&JsVm, args &[]JsVal) JsVal {
+    $p := JsPath2D{
+        path_x: []f64{}, path_y: []f64{}, path_break: []bool{},
+        cur_x: 0.0, cur_y: 0.0, start_x: 0.0, start_y: 0.0
+    }
+    if args.len >= 1 {
+        if args[0].kind == JS_OBJ && args[0].id >= 0 && args[0].id < vm.objs.len && js_obj_get(vm, args[0].id, &"__ctor").s == "Path2D" {
+            spid := int(js_obj_get(vm, args[0].id, &"__p2d_id").n)
+            if spid >= 0 && spid < vm.path2ds.len {
+                sp := &vm.path2ds[spid]
+                for i in 0:sp.path_x.len {
+                    p.path_x.push(sp.path_x[i])
+                    p.path_y.push(sp.path_y[i])
+                    p.path_break.push(sp.path_break[i])
+                }
+                p.cur_x = sp.cur_x
+                p.cur_y = sp.cur_y
+                p.start_x = sp.start_x
+                p.start_y = sp.start_y
+            }
+        } else if args[0].kind == JS_STR && args[0].s.len > 0 {
+            js_p2d_parse_svg($&p, &args[0].s)
+        }
+    }
+    pid := vm.path2ds.len
+    vm.path2ds.push(p)
+    po := js_new_obj(vm, -1)
+    js_obj_set(vm, po, "__ctor", jv_str("Path2D"))
+    js_obj_set(vm, po, "__p2d_id", jv_num(f64(pid)))
+    js_obj_set(vm, po, "moveTo", jv_native("path2d.moveTo", pid))
+    js_obj_set(vm, po, "lineTo", jv_native("path2d.lineTo", pid))
+    js_obj_set(vm, po, "closePath", jv_native("path2d.closePath", pid))
+    js_obj_set(vm, po, "rect", jv_native("path2d.rect", pid))
+    js_obj_set(vm, po, "roundRect", jv_native("path2d.roundRect", pid))
+    js_obj_set(vm, po, "arc", jv_native("path2d.arc", pid))
+    js_obj_set(vm, po, "arcTo", jv_native("path2d.arcTo", pid))
+    js_obj_set(vm, po, "ellipse", jv_native("path2d.ellipse", pid))
+    js_obj_set(vm, po, "quadraticCurveTo", jv_native("path2d.quadraticCurveTo", pid))
+    js_obj_set(vm, po, "bezierCurveTo", jv_native("path2d.bezierCurveTo", pid))
+    js_obj_set(vm, po, "addPath", jv_native("path2d.addPath", pid))
+    << jv_obj(po)
+}
+
+fn js_p2d_dispatch(vm $&JsVm, nm &string, pid int, args &[]JsVal) JsVal {
+    if pid < 0 || pid >= vm.path2ds.len { << jv_undef() }
+    if *nm == "path2d.moveTo" || *nm == "path2d.lineTo" {
+        js_p2d_push_pt($&vm.path2ds[pid], js_canvas_arg_f64(args, 0, 0.0), js_canvas_arg_f64(args, 1, 0.0), *nm == "path2d.moveTo")
+        << jv_undef()
+    }
+    if *nm == "path2d.closePath" {
+        if vm.path2ds[pid].path_x.len > 1 {
+            sx_p := vm.path2ds[pid].start_x
+            sy_p := vm.path2ds[pid].start_y
+            js_p2d_push_pt($&vm.path2ds[pid], sx_p, sy_p, false)
+        }
+        << jv_undef()
+    }
+    if *nm == "path2d.rect" {
+        x := js_canvas_arg_f64(args, 0, 0.0)
+        y := js_canvas_arg_f64(args, 1, 0.0)
+        rw := js_canvas_arg_f64(args, 2, 0.0)
+        rh := js_canvas_arg_f64(args, 3, 0.0)
+        js_p2d_push_pt($&vm.path2ds[pid], x, y, true)
+        js_p2d_push_pt($&vm.path2ds[pid], x + rw, y, false)
+        js_p2d_push_pt($&vm.path2ds[pid], x + rw, y + rh, false)
+        js_p2d_push_pt($&vm.path2ds[pid], x, y + rh, false)
+        js_p2d_push_pt($&vm.path2ds[pid], x, y, false)
+        << jv_undef()
+    }
+    if *nm == "path2d.roundRect" {
+        x := js_canvas_arg_f64(args, 0, 0.0)
+        y := js_canvas_arg_f64(args, 1, 0.0)
+        rw := js_canvas_arg_f64(args, 2, 0.0)
+        rh := js_canvas_arg_f64(args, 3, 0.0)
+        $rr := 0.0
+        if args.len >= 5 && args[4].kind == JS_NUM { rr = math.max(0.0, args[4].n) }
+        max_r := math.min(math.abs(rw), math.abs(rh)) * 0.5
+        if rr > max_r { rr = max_r }
+        if rr <= 0.001 {
+            js_p2d_push_pt($&vm.path2ds[pid], x, y, true)
+            js_p2d_push_pt($&vm.path2ds[pid], x + rw, y, false)
+            js_p2d_push_pt($&vm.path2ds[pid], x + rw, y + rh, false)
+            js_p2d_push_pt($&vm.path2ds[pid], x, y + rh, false)
+            js_p2d_push_pt($&vm.path2ds[pid], x, y, false)
+        } else {
+            hf := 1.5707963267948966
+            js_p2d_add_arc($&vm.path2ds[pid], x + rw - rr, y + rr, rr, rr, 0.0, -hf, 0.0, false, true)
+            js_p2d_add_arc($&vm.path2ds[pid], x + rw - rr, y + rh - rr, rr, rr, 0.0, 0.0, hf, false, false)
+            js_p2d_add_arc($&vm.path2ds[pid], x + rr, y + rh - rr, rr, rr, 0.0, hf, hf * 2.0, false, false)
+            js_p2d_add_arc($&vm.path2ds[pid], x + rr, y + rr, rr, rr, 0.0, hf * 2.0, hf * 3.0, false, false)
+            sx_p := vm.path2ds[pid].start_x
+            sy_p := vm.path2ds[pid].start_y
+            js_p2d_push_pt($&vm.path2ds[pid], sx_p, sy_p, false)
+        }
+        << jv_undef()
+    }
+    if *nm == "path2d.arc" || *nm == "path2d.ellipse" {
+        cx := js_canvas_arg_f64(args, 0, 0.0)
+        cy := js_canvas_arg_f64(args, 1, 0.0)
+        rx := js_canvas_arg_f64(args, 2, 0.0)
+        $ry := rx
+        $rot := 0.0
+        $a0 := js_canvas_arg_f64(args, 3, 0.0)
+        $a1 := js_canvas_arg_f64(args, 4, 6.283185307179586)
+        $ccw := args.len >= 6 && js_to_bool(&args[5])
+        if *nm == "path2d.ellipse" {
+            ry = js_canvas_arg_f64(args, 3, rx)
+            rot = js_canvas_arg_f64(args, 4, 0.0)
+            a0 = js_canvas_arg_f64(args, 5, 0.0)
+            a1 = js_canvas_arg_f64(args, 6, 6.283185307179586)
+            ccw = args.len >= 8 && js_to_bool(&args[7])
+        }
+        is_empty_p := vm.path2ds[pid].path_x.len == 0
+        js_p2d_add_arc($&vm.path2ds[pid], cx, cy, rx, ry, rot, a0, a1, ccw, is_empty_p)
+        << jv_undef()
+    }
+    if *nm == "path2d.arcTo" {
+        x1 := js_canvas_arg_f64(args, 0, 0.0)
+        y1 := js_canvas_arg_f64(args, 1, 0.0)
+        is_empty_p := vm.path2ds[pid].path_x.len == 0
+        js_p2d_push_pt($&vm.path2ds[pid], x1, y1, is_empty_p)
+        << jv_undef()
+    }
+    if *nm == "path2d.quadraticCurveTo" {
+        cx := js_canvas_arg_f64(args, 0, 0.0)
+        cy := js_canvas_arg_f64(args, 1, 0.0)
+        ex := js_canvas_arg_f64(args, 2, 0.0)
+        ey := js_canvas_arg_f64(args, 3, 0.0)
+        sx := vm.path2ds[pid].cur_x
+        sy := vm.path2ds[pid].cur_y
+        for si in 1:13 {
+            t := f64(si) / 12.0
+            mt := 1.0 - t
+            js_p2d_push_pt($&vm.path2ds[pid], mt * mt * sx + 2.0 * mt * t * cx + t * t * ex, mt * mt * sy + 2.0 * mt * t * cy + t * t * ey, false)
+        }
+        << jv_undef()
+    }
+    if *nm == "path2d.bezierCurveTo" {
+        c1x := js_canvas_arg_f64(args, 0, 0.0)
+        c1y := js_canvas_arg_f64(args, 1, 0.0)
+        c2x := js_canvas_arg_f64(args, 2, 0.0)
+        c2y := js_canvas_arg_f64(args, 3, 0.0)
+        ex := js_canvas_arg_f64(args, 4, 0.0)
+        ey := js_canvas_arg_f64(args, 5, 0.0)
+        sx := vm.path2ds[pid].cur_x
+        sy := vm.path2ds[pid].cur_y
+        for si in 1:17 {
+            t := f64(si) / 16.0
+            mt := 1.0 - t
+            bx := mt * mt * mt * sx + 3.0 * mt * mt * t * c1x + 3.0 * mt * t * t * c2x + t * t * t * ex
+            by := mt * mt * mt * sy + 3.0 * mt * mt * t * c1y + 3.0 * mt * t * t * c2y + t * t * t * ey
+            js_p2d_push_pt($&vm.path2ds[pid], bx, by, false)
+        }
+        << jv_undef()
+    }
+    if *nm == "path2d.addPath" && args.len >= 1 && args[0].kind == JS_OBJ && args[0].id >= 0 && args[0].id < vm.objs.len {
+        if js_obj_get(vm, args[0].id, &"__ctor").s == "Path2D" {
+            spid := int(js_obj_get(vm, args[0].id, &"__p2d_id").n)
+            if spid >= 0 && spid < vm.path2ds.len {
+                $ma := 1.0
+                $mb := 0.0
+                $mc := 0.0
+                $md := 1.0
+                $me := 0.0
+                $mf := 0.0
+                if args.len >= 2 && args[1].kind == JS_OBJ && args[1].id >= 0 && args[1].id < vm.objs.len {
+                    moid := args[1].id
+                    av := js_obj_get(vm, moid, &"a")
+                    bv := js_obj_get(vm, moid, &"b")
+                    cv := js_obj_get(vm, moid, &"c")
+                    dv := js_obj_get(vm, moid, &"d")
+                    ev := js_obj_get(vm, moid, &"e")
+                    fv := js_obj_get(vm, moid, &"f")
+                    if av.kind == JS_NUM { ma = av.n } else {
+                        m11 := js_obj_get(vm, moid, &"m11")
+                        if m11.kind == JS_NUM { ma = m11.n }
+                    }
+                    if bv.kind == JS_NUM { mb = bv.n } else {
+                        m12 := js_obj_get(vm, moid, &"m12")
+                        if m12.kind == JS_NUM { mb = m12.n }
+                    }
+                    if cv.kind == JS_NUM { mc = cv.n } else {
+                        m21 := js_obj_get(vm, moid, &"m21")
+                        if m21.kind == JS_NUM { mc = m21.n }
+                    }
+                    if dv.kind == JS_NUM { md = dv.n } else {
+                        m22 := js_obj_get(vm, moid, &"m22")
+                        if m22.kind == JS_NUM { md = m22.n }
+                    }
+                    if ev.kind == JS_NUM { me = ev.n } else {
+                        m41 := js_obj_get(vm, moid, &"m41")
+                        if m41.kind == JS_NUM { me = m41.n }
+                    }
+                    if fv.kind == JS_NUM { mf = fv.n } else {
+                        m42 := js_obj_get(vm, moid, &"m42")
+                        if m42.kind == JS_NUM { mf = m42.n }
+                    }
+                }
+                src_n := vm.path2ds[spid].path_x.len
+                $xs := []f64{}
+                $ys := []f64{}
+                $bs := []bool{}
+                for si in 0:src_n {
+                    sx := vm.path2ds[spid].path_x[si]
+                    sy := vm.path2ds[spid].path_y[si]
+                    xs.push(ma * sx + mc * sy + me)
+                    ys.push(mb * sx + md * sy + mf)
+                    bs.push(vm.path2ds[spid].path_break[si] || si == 0)
+                }
+                for si in 0:xs.len {
+                    js_p2d_push_pt($&vm.path2ds[pid], xs[si], ys[si], bs[si])
+                }
+            }
+        }
+        << jv_undef()
+    }
+    << jv_undef()
+}
+
+fn js_canvas_maybe_p2d_pid(vm &JsVm, args &[]JsVal) int {
+    if args.len >= 1 && args[0].kind == JS_OBJ && args[0].id >= 0 && args[0].id < vm.objs.len {
+        if js_obj_get(vm, args[0].id, &"__ctor").s == "Path2D" {
+            pid := int(js_obj_get(vm, args[0].id, &"__p2d_id").n)
+            if pid >= 0 && pid < vm.path2ds.len { << pid }
+        }
+    }
+    << -1
+}
+
+fn js_canvas_swap_p2d_in(vm $&JsVm, cid int, pid int, out_x $&[]f64, out_y $&[]f64, out_b $&[]bool) {
+    for i in 0:vm.canvases[cid].path_x.len {
+        out_x.push(vm.canvases[cid].path_x[i])
+        out_y.push(vm.canvases[cid].path_y[i])
+        out_b.push(vm.canvases[cid].path_break[i])
+    }
+    $nx := []f64{}
+    $ny := []f64{}
+    $nb := []bool{}
+    pn := vm.path2ds[pid].path_x.len
+    for i in 0:pn {
+        $ox := 0.0
+        $oy := 0.0
+        js_canvas_xf(&vm.canvases[cid], vm.path2ds[pid].path_x[i], vm.path2ds[pid].path_y[i], $&ox, $&oy)
+        nx.push(ox)
+        ny.push(oy)
+        nb.push(vm.path2ds[pid].path_break[i])
+    }
+    vm.canvases[cid].path_x = nx
+    vm.canvases[cid].path_y = ny
+    vm.canvases[cid].path_break = nb
+}
+
+fn js_canvas_swap_p2d_out(vm $&JsVm, cid int, old_x &[]f64, old_y &[]f64, old_b &[]bool) {
+    $rx := []f64{}
+    $ry := []f64{}
+    $rb := []bool{}
+    for i in 0:old_x.len {
+        rx.push(old_x[i])
+        ry.push(old_y[i])
+        rb.push(old_b[i])
+    }
+    vm.canvases[cid].path_x = rx
+    vm.canvases[cid].path_y = ry
+    vm.canvases[cid].path_break = rb
+}
+
 fn js_canvas_dispatch(vm $&JsVm, nm &string, ctx_id int, args &[]JsVal) JsVal {
     cid_v := js_obj_get(vm, ctx_id, &"__cid")
     cid := int(cid_v.n)
@@ -2039,7 +2629,13 @@ fn js_canvas_dispatch(vm $&JsVm, nm &string, ctx_id int, args &[]JsVal) JsVal {
         << jv_obj(mo)
     }
     if *nm == "ctx.clip" {
-        is_evenodd := args.len >= 1 && hcore.br_to_lower_ascii(&js_to_str(vm, &args[0])) == "evenodd"
+        p2d_id := js_canvas_maybe_p2d_pid(vm, args)
+        $old_px := []f64{}
+        $old_py := []f64{}
+        $old_pb := []bool{}
+        if p2d_id >= 0 { js_canvas_swap_p2d_in(vm, cid, p2d_id, $&old_px, $&old_py, $&old_pb) }
+        rule_idx := hcore.aq_sel_i(p2d_id >= 0, 1, 0)
+        is_evenodd := args.len > rule_idx && hcore.br_to_lower_ascii(&js_to_str(vm, &args[rule_idx])) == "evenodd"
         n_cp := vm.canvases[cid].path_x.len
         if n_cp >= 2 && cw > 0 && ch > 0 {
             total := cw * ch
@@ -2144,6 +2740,7 @@ fn js_canvas_dispatch(vm $&JsVm, nm &string, ctx_id int, args &[]JsVal) JsVal {
                 vm.canvases[cid].clip_y1 = ny1
             }
         }
+        if p2d_id >= 0 { js_canvas_swap_p2d_out(vm, cid, &old_px, &old_py, &old_pb) }
         << jv_undef()
     }
     if *nm == "ctx.createPattern" {
@@ -2517,6 +3114,18 @@ fn js_canvas_dispatch(vm $&JsVm, nm &string, ctx_id int, args &[]JsVal) JsVal {
         << jv_undef()
     }
     if *nm == "ctx.isPointInPath" {
+        p2d_id := js_canvas_maybe_p2d_pid(vm, args)
+        if p2d_id >= 0 {
+            px := js_canvas_arg_f64(args, 1, 0.0)
+            py := js_canvas_arg_f64(args, 2, 0.0)
+            $old_px := []f64{}
+            $old_py := []f64{}
+            $old_pb := []bool{}
+            js_canvas_swap_p2d_in(vm, cid, p2d_id, $&old_px, $&old_py, $&old_pb)
+            hit := js_canvas_point_in_path(&vm.canvases[cid], px, py)
+            js_canvas_swap_p2d_out(vm, cid, &old_px, &old_py, &old_pb)
+            << jv_bool(hit)
+        }
         px := js_canvas_arg_f64(args, 0, 0.0)
         py := js_canvas_arg_f64(args, 1, 0.0)
         << jv_bool(js_canvas_point_in_path(&vm.canvases[cid], px, py))
@@ -2976,6 +3585,11 @@ fn js_canvas_dispatch(vm $&JsVm, nm &string, ctx_id int, args &[]JsVal) JsVal {
         << jv_undef()
     }
     if *nm == "ctx.fill" {
+        p2d_id := js_canvas_maybe_p2d_pid(vm, args)
+        $old_px := []f64{}
+        $old_py := []f64{}
+        $old_pb := []bool{}
+        if p2d_id >= 0 { js_canvas_swap_p2d_in(vm, cid, p2d_id, $&old_px, $&old_py, $&old_pb) }
         $rgb := 0
         $a := 255
         js_canvas_ctx_color(vm, ctx_id, "fillStyle", $&rgb, $&a)
@@ -2988,7 +3602,8 @@ fn js_canvas_dispatch(vm $&JsVm, nm &string, ctx_id int, args &[]JsVal) JsVal {
             rgb = int(js_obj_get(vm, fs_v.id, &"c0").n)
             a = (int(js_obj_get(vm, fs_v.id, &"a0").n) * ga_255 + 127) / 255
         }
-        is_eo := args.len >= 1 && hcore.br_to_lower_ascii(&js_to_str(vm, &args[0])) == "evenodd"
+        rule_idx := hcore.aq_sel_i(p2d_id >= 0, 1, 0)
+        is_eo := args.len > rule_idx && hcore.br_to_lower_ascii(&js_to_str(vm, &args[rule_idx])) == "evenodd"
         $cx0 := 0
         $cy0 := 0
         $cx1 := cw
@@ -3156,10 +3771,16 @@ fn js_canvas_dispatch(vm $&JsVm, nm &string, ctx_id int, args &[]JsVal) JsVal {
                 }
             }
         }
+        if p2d_id >= 0 { js_canvas_swap_p2d_out(vm, cid, &old_px, &old_py, &old_pb) }
         vm.canvases[cid].dirty = true
         << jv_undef()
     }
     if *nm == "ctx.stroke" {
+        p2d_id := js_canvas_maybe_p2d_pid(vm, args)
+        $old_px := []f64{}
+        $old_py := []f64{}
+        $old_pb := []bool{}
+        if p2d_id >= 0 { js_canvas_swap_p2d_in(vm, cid, p2d_id, $&old_px, $&old_py, $&old_pb) }
         $rgb := 0
         $a := 255
         js_canvas_ctx_color(vm, ctx_id, "strokeStyle", $&rgb, $&a)
@@ -3188,6 +3809,7 @@ fn js_canvas_dispatch(vm $&JsVm, nm &string, ctx_id int, args &[]JsVal) JsVal {
                 js_canvas_draw_line_op($&vm.canvases[cid], x0, y0, x1, y1, rgb, a, lw, cx0, cy0, cx1, cy1, &gco_s)
             }
         }
+        if p2d_id >= 0 { js_canvas_swap_p2d_out(vm, cid, &old_px, &old_py, &old_pb) }
         vm.canvases[cid].dirty = true
         << jv_undef()
     }

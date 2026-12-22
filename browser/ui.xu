@@ -5042,6 +5042,17 @@ pub fn (d $&AqDesktop) browser_on_text_input(txt &string) bool {
         }
         << true
     }
+    if d.br.dom_input_nid < 0 && d.br.tabs.len > 0 {
+        ti_ce := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
+        foc_ce := d.br.tabs[ti_ce].focus_nid
+        if foc_ce > 0 && foc_ce < d.br.tabs[ti_ce].js_vm.dom.nodes.len && hdom.js_dom_is_editable(&d.br.tabs[ti_ce].js_vm.dom, foc_ce) {
+            if hjs.js_edit_contenteditable_key_mod($&d.br.tabs[ti_ce].js_vm, foc_ce, clean + "", false) {
+                _ := d.br_sync_tab_after_js(ti_ce)
+                d.invalidate_win_content(5)
+            }
+            << true
+        }
+    }
     if clean == " " {
         if d.br.tabs.len > 0 && d.br_tab_has_modal_overlay(hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)) {
             << true
@@ -5979,6 +5990,36 @@ pub fn (d $&AqDesktop) browser_on_key(key int, mods int, has_cmd bool) bool {
         << true
     }
 
+    if !has_cmd && d.br.dom_input_nid < 0 && d.br.tabs.len > 0 {
+        ti_ce := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
+        foc_ce := d.br.tabs[ti_ce].focus_nid
+        if foc_ce > 0 && foc_ce < d.br.tabs[ti_ce].js_vm.dom.nodes.len && hdom.js_dom_is_editable(&d.br.tabs[ti_ce].js_vm.dom, foc_ce) {
+            $ce_key := ""
+            if key == 8 || key == 127 { ce_key = "Backspace" }
+            else if key == hcore.AQ_KEY_DEL { ce_key = "Delete" }
+            else if key == 13 || key == 10 { ce_key = "Enter" }
+            else if key >= 32 && key < 127 { ce_key = hcore.aq_ascii_char(key) }
+            if ce_key.len > 0 {
+                $ce_sync := false
+                if true {
+                    tab_ce := $&d.br.tabs[ti_ce]
+                    kd_p := hjs.js_dispatch_keydown_ex($&tab_ce.js_vm, foc_ce, ce_key + "", (mods & hcore.AQ_MOD_CTRL) != 0, (mods & hcore.AQ_MOD_SHIFT) != 0, (mods & hcore.AQ_MOD_ALT) != 0, (mods & hcore.AQ_MOD_CMD) != 0)
+                    if !kd_p {
+                        _ := hjs.js_edit_contenteditable_key_mod($&tab_ce.js_vm, foc_ce, ce_key + "", (mods & hcore.AQ_MOD_SHIFT) != 0)
+                    }
+                    _ := hjs.js_drain_timers_budget($&tab_ce.js_vm, 16.0, 16)
+                    hjs.js_tick_raf($&tab_ce.js_vm, 2)
+                    ce_sync = true
+                }
+                if ce_sync {
+                    _ := d.br_sync_tab_after_js(ti_ce)
+                }
+                d.invalidate_win_content(5)
+                << true
+            }
+        }
+    }
+
     if key == 27 && d.br.tabs.len > 0 {
         ti_esc := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
         $closed_dlg := false
@@ -6246,6 +6287,47 @@ pub fn (d $&AqDesktop) browser_term_wasm(words &[]string, out $&[]string) {
         out.push("[WASM] " + entry + "() -> " + rv + " (ok=" + hcore.aq_sel_s(rep.ok, "true", rep.err) + ", steps=" + str(rep.steps) + ")")
         if rep.stdout.len > 0 { out.push(strings.trim_space(&rep.stdout)) }
     }
+}
+
+pub fn (d $&AqDesktop) browser_ime_update(preedit string) bool {
+    if d.br.tabs.len == 0 { << false }
+    ti := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
+    if d.br.dom_input_nid >= 0 { d.br.tabs[ti].js_vm.dom.focus_nid = d.br.dom_input_nid }
+    ok := hjs.js_ime_update($&d.br.tabs[ti].js_vm, preedit + "")
+    d.br.ime_composing = ok
+    d.br.ime_preedit = hcore.aq_sel_s(ok, preedit + "", "")
+    if ok {
+        d.br.tabs[ti].layout_w = -1
+        d.invalidate_win_content(5)
+    }
+    << ok
+}
+
+pub fn (d $&AqDesktop) browser_ime_commit(committed string) bool {
+    if d.br.tabs.len == 0 { << false }
+    ti := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
+    if d.br.dom_input_nid >= 0 { d.br.tabs[ti].js_vm.dom.focus_nid = d.br.dom_input_nid }
+    ok := hjs.js_ime_commit($&d.br.tabs[ti].js_vm, committed)
+    d.br.ime_composing = false
+    d.br.ime_preedit = ""
+    if ok {
+        d.br.tabs[ti].layout_w = -1
+        d.invalidate_win_content(5)
+    }
+    << ok
+}
+
+pub fn (d $&AqDesktop) browser_ime_cancel() bool {
+    d.br.ime_composing = false
+    d.br.ime_preedit = ""
+    if d.br.tabs.len == 0 { << false }
+    ti := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
+    ok := hjs.js_ime_cancel($&d.br.tabs[ti].js_vm)
+    if ok {
+        d.br.tabs[ti].layout_w = -1
+        d.invalidate_win_content(5)
+    }
+    << ok
 }
 
 pub fn (d $&AqDesktop) browser_term_js(words &[]string, out $&[]string) {

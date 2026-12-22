@@ -298,6 +298,7 @@ pub struct BrLayCtx {
     pub tl_progs []f64
     pub near_scroll_top int
     pub near_scroll_max int
+    pub is_iframe bool
 }
 
 pub fn br_font_metrics_calibrated() bool {
@@ -2433,6 +2434,20 @@ fn br_lay_compute_node_style_rec(
             r.margin_r_auto = true
         }
     }
+    if !r.has_dir && hdom.js_dom_has_attr(ctx.doc, nid, "dir") {
+        dir_a := hcore.br_to_lower_ascii(&strings.trim_space(&hdom.js_dom_get_attr(ctx.doc, nid, "dir")))
+        if dir_a == "rtl" {
+            r.dir_mode = 2
+            r.has_dir = true
+        } else if dir_a == "ltr" {
+            r.dir_mode = 1
+            r.has_dir = true
+        } else if dir_a == "auto" {
+            dtxt := hdom.js_dom_get_text(ctx.doc, nid)
+            r.dir_mode = hcore.br_detect_auto_dir(&dtxt)
+            r.has_dir = true
+        }
+    }
     if (tag == "td" || tag == "th" || tag == "p" || tag == "div" || tag == "h1" || tag == "h2" || tag == "h3" || tag == "h4" || tag == "h5" || tag == "h6" || tag == "tr" || tag == "thead" || tag == "tbody" || tag == "header" || tag == "section" || tag == "article" || tag == "footer" || tag == "figure" || tag == "caption") && !r.has_align {
         al_a := hcore.br_to_lower_ascii(&strings.trim_space(&hdom.js_dom_get_attr(ctx.doc, nid, "align")))
         if al_a == "center" {
@@ -2501,6 +2516,10 @@ fn br_lay_compute_node_style_rec(
         if !r.has_align && pr.has_align {
             r.align = pr.align
             r.has_align = true
+        }
+        if !r.has_dir && pr.has_dir {
+            r.dir_mode = pr.dir_mode
+            r.has_dir = true
         }
         if r.line_h_pct <= 0 && r.line_h_px <= 0 {
             if pr.line_h_px > 0 { r.line_h_px = pr.line_h_px }
@@ -3235,6 +3254,8 @@ fn br_lay_anon_inline_rule(src &AqCssRule) AqCssRule {
     r.cursor_kind = src.cursor_kind
     r.writing_mode = src.writing_mode
     r.has_writing_mode = src.has_writing_mode
+    r.dir_mode = src.dir_mode
+    r.has_dir = src.has_dir
     << r
 }
 
@@ -4088,14 +4109,57 @@ fn br_lay_build_boxes_rec(
     }
 
     if tag == "iframe" {
-        srcdoc := hdom.js_dom_get_attr(ctx.doc, nid, "srcdoc")
-        if srcdoc.len > 0 {
+        if !ctx.is_iframe {
+            $if_html := hdom.js_dom_get_attr(ctx.doc, nid, "__xjs_iframe_html")
+            $if_base := hdom.js_dom_get_attr(ctx.doc, nid, "__xjs_iframe_url")
+            if if_base.len == 0 { if_base = ctx.base_url + "" }
+            if if_html.len == 0 {
+                srcdoc := hdom.js_dom_get_attr(ctx.doc, nid, "srcdoc")
+                if srcdoc.len > 0 {
+                    if_html = srcdoc
+                    if_base = ctx.base_url + ""
+                } else {
+                    src_raw := strings.trim_space(&hdom.js_dom_get_attr(ctx.doc, nid, "src"))
+                    src_low := hcore.br_to_lower_ascii(&src_raw)
+                    if src_raw.len == 0 || src_low == "about:blank" {
+                        if_html = "<html><body></body></html>"
+                    } else if hcore.aq_starts_with(&src_low, "data:") {
+                        if_html = hnet.br_decode_data_uri_asset(&src_raw)
+                        if_base = src_raw + ""
+                    } else {
+                        ctx_base := ctx.base_url + ""
+                        $res_u := hcore.br_resolve_url(&ctx_base, &src_raw)
+                        if res_u.len == 0 && hcore.aq_starts_with(&src_low, "app://") { res_u = src_raw + "" }
+                        if res_u.len > 0 {
+                            ck_if := "raw:" + res_u
+                            hit_if := br_lay_cache_find(ctx.img_cache, &ck_if)
+                            if hit_if >= 0 {
+                                if_html = ctx.img_cache[hit_if].raw_body + ""
+                            }
+                            if_base = res_u + ""
+                        }
+                    }
+                }
+            }
             fb := br_lay_new_box(ctx, nid, parent_bid, BR_BOX_REPLACED, br_clone_rule(&r))
             ctx.boxes[fb].is_inline = false
             ctx.boxes[fb].rep_kind = BR_REP_IFRAME
-            ctx.boxes[fb].iframe_html = srcdoc
-            iw := hcore.aq_sel_i(r.has_width && r.width_px > 0, r.width_px, hcore.aq_max_i(160, ctx.vw - 48))
-            ih := hcore.aq_sel_i(r.has_height && r.height_px > 0, r.height_px, 140)
+            ctx.boxes[fb].iframe_html = if_html
+            ctx.boxes[fb].href = if_base
+            $def_iw := hcore.aq_max_i(160, ctx.vw - 48)
+            $def_ih := 140
+            wa_if := hdom.js_dom_get_attr(ctx.doc, nid, "width")
+            if wa_if.len > 0 {
+                pw_if := hcore.br_parse_px_int(&wa_if, 0)
+                if pw_if > 0 { def_iw = pw_if }
+            }
+            ha_if := hdom.js_dom_get_attr(ctx.doc, nid, "height")
+            if ha_if.len > 0 {
+                ph_if := hcore.br_parse_px_int(&ha_if, 0)
+                if ph_if > 0 { def_ih = ph_if }
+            }
+            iw := hcore.aq_sel_i(r.has_width && r.width_px > 0, r.width_px, def_iw)
+            ih := hcore.aq_sel_i(r.has_height && r.height_px > 0, r.height_px, def_ih)
             ctx.boxes[fb].nat_w = iw
             ctx.boxes[fb].nat_h = ih
             ctx.boxes[fb].id_attr = id_attr
@@ -5210,11 +5274,19 @@ fn br_lay_ifc_pure_text(
             }
             spi += 1
         }
+        $eff_align_l := align
+        if eff_align_l == 3 { eff_align_l = hcore.aq_sel_i(par_rule.dir_mode == 2, 2, 0) }
+        else if eff_align_l == 4 { eff_align_l = hcore.aq_sel_i(par_rule.dir_mode == 2, 0, 2) }
+        else if !par_rule.has_align && par_rule.dir_mode == 2 { eff_align_l = 2 }
+        $emit_sub := sub + ""
+        if !is_pre && (par_rule.dir_mode == 2 || hcore.br_has_rtl_utf8(&sub)) {
+            emit_sub = hcore.br_bidi_visual_reorder(&sub, par_rule.dir_mode == 2)
+        }
         br_lay_emit_text_line_ex(
             $&ctx.boxes[bid].local_lines, start_x, cy, hcore.aq_max_i(1, avail_px), line_h,
-            dom_sz, dom_bold, align, td_mask, dom_lsp,
+            dom_sz, dom_bold, eff_align_l, td_mask, dom_lsp,
             dom_fg, dom_has_fg, is_pre,
-            sub, line_links, line_spans, dom_fam + ""
+            emit_sub, line_links, line_spans, dom_fam + ""
         )
         cy += line_h
     }
@@ -6041,7 +6113,8 @@ fn br_lay_flex(ctx $&BrLayCtx, bid int, ix int, iy int, iw int, forced_w int, in
     rgap := hcore.aq_sel_i(r.row_gap > 0, r.row_gap, r.gap)
     cgap := hcore.aq_sel_i(r.col_gap > 0, r.col_gap, r.gap)
     is_col := r.flex_dir == 2 || r.flex_dir == 4
-    is_rev := r.flex_dir == 3 || r.flex_dir == 4
+    $is_rev := r.flex_dir == 3 || r.flex_dir == 4
+    if !is_col && r.dir_mode == 2 { is_rev = !is_rev }
     align_it := r.align_items
     $just := r.justify
     if is_rev && !is_col {
@@ -7828,7 +7901,7 @@ fn br_lay_replaced(ctx $&BrLayCtx, bid int, rel_x int, rel_y int, iw int, bw int
             filter_css: "", backdrop_filter_css: "", clip_path_css: "", mix_blend_mode: 0,
             scroll_snap_type: 0, scroll_pad_t: 0, scroll_snap_points: []int{}
         })
-        base_u := ctx.base_url + ""
+        base_u := hcore.aq_sel_s(ctx.boxes[bid].href.len > 0, ctx.boxes[bid].href + "", ctx.base_url + "")
         is_dk := ctx.dark
         $sub_css := br_css_cache_new()
         _ := br_layout_document(&b_iframe, &base_u, "iframe", hcore.aq_max_i(120, frame_w - 16), false, is_dk, 100, ctx.img_cache, $&sub_css, $&sub_ttl, $&sub_l, $&sub_b, $&sub_i, $&sub_bar, $&sub_aids, $&sub_ays, $&sub_pbg)
@@ -7846,6 +7919,43 @@ fn br_lay_replaced(ctx $&BrLayCtx, bid int, rel_x int, rel_y int, iw int, bw int
                 sl.x += rel_x + 4
                 sl.y += rel_y + 4
                 ctx.boxes[bid].local_lines.push(sl)
+            }
+        }
+        for ii in 0:sub_i.len {
+            if sub_i[ii].y + sub_i[ii].h <= frame_h - 6 {
+                si_src := &sub_i[ii]
+                ctx.boxes[bid].local_imgs.push(AqDomImg{
+                    x: si_src.x + rel_x + 4, y: si_src.y + rel_y + 4, w: si_src.w, h: si_src.h,
+                    cache_idx: si_src.cache_idx, href: si_src.href + "", radius: si_src.radius,
+                    has_clip: si_src.has_clip, clip_x0: si_src.clip_x0, clip_y0: si_src.clip_y0,
+                    clip_x1: si_src.clip_x1, clip_y1: si_src.clip_y1, clip_radius: si_src.clip_radius,
+                    paint_layer: si_src.paint_layer, paint_sub: si_src.paint_sub, paint_seq: si_src.paint_seq,
+                    sticky_mode: si_src.sticky_mode, sticky_top: si_src.sticky_top,
+                    sticky_orig_y: si_src.sticky_orig_y, sticky_max_y: si_src.sticky_max_y,
+                    dom_nid: si_src.dom_nid, motion_id: si_src.motion_id,
+                    scroll_host_bidx: si_src.scroll_host_bidx, inner_clip_moves: si_src.inner_clip_moves,
+                    cursor_kind: si_src.cursor_kind,
+                    filter_css: si_src.filter_css + "", clip_path_css: si_src.clip_path_css + "",
+                    mix_blend_mode: si_src.mix_blend_mode
+                })
+            }
+        }
+        for ri in 0:sub_bar.len {
+            if sub_bar[ri].y + sub_bar[ri].h <= frame_h - 6 {
+                sr_src := &sub_bar[ri]
+                ctx.boxes[bid].local_bars.push(AqDomBar{
+                    x: sr_src.x + rel_x + 4, y: sr_src.y + rel_y + 4, w: sr_src.w, h: sr_src.h,
+                    pct: sr_src.pct, parity_pct: sr_src.parity_pct,
+                    fill_rgb: sr_src.fill_rgb, track_rgb: sr_src.track_rgb, is_xu: sr_src.is_xu,
+                    dom_nid: sr_src.dom_nid, motion_id: sr_src.motion_id,
+                    scroll_host_bidx: sr_src.scroll_host_bidx, inner_clip_moves: sr_src.inner_clip_moves,
+                    has_clip: sr_src.has_clip, clip_x0: sr_src.clip_x0, clip_y0: sr_src.clip_y0,
+                    clip_x1: sr_src.clip_x1, clip_y1: sr_src.clip_y1, clip_radius: sr_src.clip_radius,
+                    paint_layer: sr_src.paint_layer, paint_sub: sr_src.paint_sub, paint_seq: sr_src.paint_seq,
+                    sticky_mode: sr_src.sticky_mode, sticky_top: sr_src.sticky_top,
+                    sticky_orig_y: sr_src.sticky_orig_y, sticky_max_y: sr_src.sticky_max_y,
+                    cursor_kind: sr_src.cursor_kind
+                })
             }
         }
         << rel_y + frame_h
@@ -8599,7 +8709,7 @@ fn br_lay_box(ctx $&BrLayCtx, bid int, avail_x int, avail_y int, avail_w int, fo
         }
     }
 
-    // Apply CSS relative position & transform translate offsets (never offset position: sticky at scroll 0!)
+    // Apply CSS relative position, transform translate offsets & 3D perspective foreshortening (never offset position: sticky at scroll 0!)
     $rel_dx := r.tx_dx + br_lay_pct_px(w, r.tx_dx_pct)
     $rel_dy := r.tx_dy + br_lay_pct_px(h, r.tx_dy_pct)
     if r.pos_kind == 1 {
@@ -8610,6 +8720,33 @@ fn br_lay_box(ctx $&BrLayCtx, bid int, avail_x int, avail_y int, avail_w int, fo
     }
     if rel_dx != 0 || rel_dy != 0 {
         br_lay_shift_box_rec(ctx, bid, rel_dx, rel_dy, 0)
+    }
+    if r.has_3d_tx && !r.backface_hidden {
+        // Compute perspective foreshortening on layout box bounds around transform-origin
+        $eff_pd := r.tx_persp_px
+        if eff_pd <= 0.0 && ctx.boxes[bid].parent >= 0 && ctx.boxes[bid].parent < ctx.boxes.len {
+            pp := ctx.boxes[ctx.boxes[bid].parent].rule.persp_px
+            if pp > 0.0 { eff_pd = pp }
+        }
+        $p_sc := 1.0
+        if eff_pd > 1.0 && eff_pd - r.tx_dz > 1.0 {
+            p_sc = hcore.aq_clamp_f(eff_pd / (eff_pd - r.tx_dz), 0.05, 8.0)
+        }
+        deg_r := 3.141592653589793 / 180.0
+        fs_x := math.abs(math.cos(r.rot_y_deg * deg_r)) * p_sc
+        fs_y := math.abs(math.cos(r.rot_x_deg * deg_r)) * p_sc
+        old_w := ctx.boxes[bid].w
+        old_h := ctx.boxes[bid].h
+        new_w := hcore.aq_max_i(0, int(math.round(f64(old_w) * fs_x)))
+        new_h := hcore.aq_max_i(0, int(math.round(f64(old_h) * fs_y)))
+        if new_w != old_w || new_h != old_h {
+            ox_px := int(math.round(f64(old_w - new_w) * r.origin_x_pct))
+            oy_px := int(math.round(f64(old_h - new_h) * r.origin_y_pct))
+            ctx.boxes[bid].x += ox_px
+            ctx.boxes[bid].y += oy_px
+            ctx.boxes[bid].w = new_w
+            ctx.boxes[bid].h = new_h
+        }
     }
 
     if pushed_cq && ctx.active_cq_depth > 0 {
@@ -9368,6 +9505,11 @@ fn br_lay_emit_rec_ex(
     }
 
     if bx_kind == BR_BOX_TEXT || bx_kind == BR_BOX_BR { << }
+    if r.backface_hidden && r.has_3d_tx {
+        deg_r := 3.141592653589793 / 180.0
+        nz := math.cos(r.rot_x_deg * deg_r) * math.cos(r.rot_y_deg * deg_r)
+        if nz < -0.0001 { << }
+    }
     hit_dom_nid := hcore.aq_sel_i(r.pointer_events_none, hcore.aq_sel_i(eff_motion_id >= 0, -2, -3), bx_dom_nid)
     skip_self_paint := r.vis_hidden || (eff_a == 0 && cur_motion_id < 0)
     box_alpha := hcore.aq_clamp_i((eff_a * hcore.aq_sel_i(r.bg_alpha > 0 && r.has_bg, r.bg_alpha, 255)) / 255, 0, 255)
@@ -9835,7 +9977,8 @@ fn br_layout_run_stages(
     out_anchor_ys $&[]int,
     out_page_bg $&int,
     out_kfs $&[]BrKeyframeRule,
-    out_motions $&[]BrMotionNode
+    out_motions $&[]BrMotionNode,
+    is_iframe bool
 ) int {
     $styles := []BrComputedStyle{}
     styles.reserve(hcore.aq_min_i(doc.nodes.len, 1600))
@@ -9962,7 +10105,8 @@ fn br_layout_run_stages(
         tl_names: []string{},
         tl_progs: []f64{},
         near_scroll_top: 0,
-        near_scroll_max: 1
+        near_scroll_max: 1,
+        is_iframe: is_iframe
     }
 
     // Stage 2: Cascade & Computed Styles
@@ -10634,7 +10778,7 @@ pub fn br_layout_live_dom_vh(
         << br_layout_run_stages(
             &css_cache.rules, &css_cache.vars, &css_cache.ridx, doc, &css_cache.keyframes,
             eff_base, viewport_w, eff_vh, dark, zoom_pct, img_cache,
-            out_lines, out_boxes, out_imgs, out_bars, out_anchor_ids, out_anchor_ys, out_page_bg, out_kfs, out_motions
+            out_lines, out_boxes, out_imgs, out_bars, out_anchor_ids, out_anchor_ys, out_page_bg, out_kfs, out_motions, false
         )
     }
 
@@ -10666,7 +10810,7 @@ pub fn br_layout_live_dom_vh(
     << br_layout_run_stages(
         &css_cache.rules, &css_cache.vars, &css_cache.ridx, doc, &css_cache.keyframes,
         eff_base, viewport_w, eff_vh, dark, zoom_pct, img_cache,
-        out_lines, out_boxes, out_imgs, out_bars, out_anchor_ids, out_anchor_ys, out_page_bg, out_kfs, out_motions
+        out_lines, out_boxes, out_imgs, out_bars, out_anchor_ids, out_anchor_ys, out_page_bg, out_kfs, out_motions, false
     )
 }
 
@@ -10729,6 +10873,7 @@ pub fn br_layout_document_vh(
     out_motions $&[]BrMotionNode
 ) int {
     _ := is_source
+    is_if_doc := fallback_title == "iframe"
     _ := fallback_title
     _ := out_title
 
@@ -10788,7 +10933,7 @@ pub fn br_layout_document_vh(
         << br_layout_run_stages(
             &css_cache.rules, &css_cache.vars, &css_cache.ridx, &css_cache.dom, &css_cache.keyframes,
             eff_base, viewport_w, eff_vh, dark, zoom_pct, img_cache,
-            out_lines, out_boxes, out_imgs, out_bars, out_anchor_ids, out_anchor_ys, out_page_bg, out_kfs, out_motions
+            out_lines, out_boxes, out_imgs, out_bars, out_anchor_ids, out_anchor_ys, out_page_bg, out_kfs, out_motions, is_if_doc
         )
     }
 
@@ -10879,7 +11024,7 @@ pub fn br_layout_document_vh(
     << br_layout_run_stages(
         &css_cache.rules, &css_cache.vars, &css_cache.ridx, &css_cache.dom, &css_cache.keyframes,
         eff_base, viewport_w, eff_vh, dark, zoom_pct, img_cache,
-        out_lines, out_boxes, out_imgs, out_bars, out_anchor_ids, out_anchor_ys, out_page_bg, out_kfs, out_motions
+        out_lines, out_boxes, out_imgs, out_bars, out_anchor_ids, out_anchor_ys, out_page_bg, out_kfs, out_motions, is_if_doc
     )
 }
 
@@ -11326,6 +11471,20 @@ fn br_lay_eval_chain_rule(
             if !r.has_italic && !r.is_italic && parent_r.is_italic { r.is_italic = true }
             if !r.is_mono && parent_r.is_mono { r.is_mono = true }
             if r.font_fam.len == 0 && parent_r.font_fam.len > 0 { r.font_fam = parent_r.font_fam + "" }
+            if !r.has_dir && hdom.js_dom_has_attr(doc, nid, "dir") {
+                dir_a := hcore.br_to_lower_ascii(&strings.trim_space(&hdom.js_dom_get_attr(doc, nid, "dir")))
+                if dir_a == "rtl" {
+                    r.dir_mode = 2
+                    r.has_dir = true
+                } else if dir_a == "ltr" {
+                    r.dir_mode = 1
+                    r.has_dir = true
+                } else if dir_a == "auto" {
+                    dtxt := hdom.js_dom_get_text(doc, nid)
+                    r.dir_mode = hcore.br_detect_auto_dir(&dtxt)
+                    r.has_dir = true
+                }
+            }
             if (tag == "td" || tag == "th" || tag == "p" || tag == "div" || tag == "h1" || tag == "h2" || tag == "h3" || tag == "h4" || tag == "h5" || tag == "h6" || tag == "tr" || tag == "thead" || tag == "tbody" || tag == "header" || tag == "section" || tag == "article" || tag == "footer" || tag == "figure" || tag == "caption") && !r.has_align {
                 al_a := hcore.br_to_lower_ascii(&strings.trim_space(&hdom.js_dom_get_attr(doc, nid, "align")))
                 if al_a == "center" {

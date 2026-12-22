@@ -81,7 +81,7 @@ fn eng_norm_cfg(in_cfg EngineConfig) EngineConfig {
     if c.viewport_h < 64 { c.viewport_h = 800 }
     c.dpr = hcore.aq_clamp_i(c.dpr, 1, 2)
     c.zoom_pct = hcore.aq_clamp_i(c.zoom_pct, 50, 200)
-    if c.user_agent.len == 0 { c.user_agent = "Horizon/0.2" }
+    if c.user_agent.len == 0 { c.user_agent = "Horizon/0.3" }
     if c.max_dom_nodes <= 0 { c.max_dom_nodes = 20000 }
     if c.max_consecutive_errors <= 0 { c.max_consecutive_errors = 8 }
     if c.max_nav_redirects <= 0 { c.max_nav_redirects = 6 }
@@ -535,6 +535,12 @@ fn eng_run_scripts(v $&WebView, base_url &string) {
             if sc_defers[i] != want_defer { -> }
             if i < sc_nids.len && hdom.js_dom_has_attr(&v.js_vm.dom, sc_nids[i], "nomodule") { -> }
             tp := &sc_typs[i]
+            if *tp == "importmap" {
+                if pass == 0 && sc_srcs[i].len == 0 && hjs.js_vm_csp_allows_inline(&v.js_vm, "script-src") {
+                    _ := hjs.js_register_importmap($&v.js_vm, &sc_bodies[i], base_url)
+                }
+                ->
+            }
             if tp.len > 0 && *tp != "text/javascript" && *tp != "application/javascript" && *tp != "module" { -> }
             v.js_vm.cur_script_nid = sc_nids[i]
             $code := ""
@@ -601,6 +607,14 @@ fn eng_run_scripts(v $&WebView, base_url &string) {
                 }
             }
             if code.len > 0 {
+                if s_src.len > 0 {
+                    sinteg := strings.trim_space(&hdom.js_dom_get_attr(&v.js_vm.dom, sc_nids[i], "integrity"))
+                    if sinteg.len > 0 && !hnet.br_verify_sri_integrity(&code, &sinteg) {
+                        _ := hjs.js_dispatch_event($&v.js_vm, sc_nids[i], "error", "")
+                        v.js_vm.cur_script_nid = -1
+                        ->
+                    }
+                }
                 if *tp == "module" {
                     _ := hjs.js_eval_module_ast($&v.js_vm, hjs.js_parse(&code), src_eff)
                 } else {
@@ -718,6 +732,65 @@ fn eng_sync_subresources(v $&WebView, base_url &string) {
                     }
                 } else if !v.cfg.enable_net {
                     himg.br_cache_store_raw($&v.img_cache, "raw:" + res_u, "")
+                }
+            }
+        } else if tag_l == "iframe" {
+            srcdoc_i := hdom.js_dom_get_attr(&v.js_vm.dom, ni, "srcdoc")
+            src_i := strings.trim_space(&hdom.js_dom_get_attr(&v.js_vm.dom, ni, "src"))
+            src_il := hcore.br_to_lower_ascii(&src_i)
+            if srcdoc_i.len == 0 && src_i.len > 0 && src_il != "about:blank" && !hcore.aq_starts_with(&src_il, "data:") {
+                $res_i := hcore.br_resolve_url(base_url, &src_i)
+                if res_i.len == 0 && eng_match_route(&v.routes, &src_i) >= 0 {
+                    res_i = src_i + ""
+                }
+                if res_i.len > 0 && res_i != *base_url {
+                    ri_i := eng_match_route(&v.routes, &res_i)
+                    if ri_i >= 0 {
+                        himg.br_cache_store_raw($&v.img_cache, "raw:" + res_i, v.routes[ri_i].body + "")
+                    } else if !hcore.br_is_allowed_target_url_sandbox(base_url, &res_i, v.cfg.block_private_net, v.cfg.allow_file_urls) {
+                        himg.br_cache_store_raw($&v.img_cache, "raw:" + res_i, "")
+                        if !v.cfg.is_private {
+                            hnet.br_push_net_log($&v.net_log, hcore.AqNetLogEntry{
+                                method: "GET", url: hnet.br_strip_url_userinfo(&res_i),
+                                status: 403, remote_ip: "sandbox-blocked", bytes: 0,
+                                hops: 0, set_ck_cnt: 0, has_auth: false, tls_verified: false
+                            })
+                        }
+                    } else {
+                        $if_hdrs := ""
+                        if !hjs.js_vm_csp_allows_url(&v.js_vm, "frame-src", &res_i) || !eng_eval_net_policy(&v.net_rules, &res_i, $&if_hdrs) {
+                            himg.br_cache_store_raw($&v.img_cache, "raw:" + res_i, "")
+                            if !v.cfg.is_private {
+                                hnet.br_push_net_log($&v.net_log, hcore.AqNetLogEntry{
+                                    method: "GET", url: hnet.br_strip_url_userinfo(&res_i),
+                                    status: 403, remote_ip: "policy-blocked", bytes: 0,
+                                    hops: 0, set_ck_cnt: 0, has_auth: false, tls_verified: false
+                                })
+                            }
+                        } else if hcore.aq_starts_with(&hcore.br_to_lower_ascii(&res_i), "file://") {
+                            if v.cfg.allow_file_urls {
+                                $fp_i := res_i[7 : res_i.len]
+                                qm_i := hcore.br_index_of(&fp_i, "?", 0)
+                                if qm_i >= 0 { fp_i = fp_i[0:qm_i] }
+                                if hcore.br_is_safe_file_url_path(&fp_i) {
+                                    fb_i := hplat.try_read(fp_i + "", "")
+                                    if fb_i.len > 0 { himg.br_cache_store_raw($&v.img_cache, "raw:" + res_i, fb_i) }
+                                }
+                            }
+                        } else if v.cfg.enable_net {
+                            ck_i := "raw:" + res_i
+                            if himg.br_cache_find(&v.img_cache, &ck_i) < 0 {
+                                $st_i := 0
+                                $err_i := ""
+                                fb_i := hnet.br_fetch_binary_asset_for(base_url, &res_i, $&st_i, $&err_i)
+                                if st_i >= 200 && st_i < 400 && fb_i.len > 0 {
+                                    himg.br_cache_store_raw($&v.img_cache, ck_i, fb_i)
+                                } else {
+                                    himg.br_cache_store_raw($&v.img_cache, ck_i, "")
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1181,6 +1254,9 @@ pub fn (v $&WebView) eval_js_val(code &string) hjs.JsVal {
         v.layout_dirty = true
         eng_sync_title(v)
     }
+    if v.js_vm.dom.focus_nid >= 0 && v.js_vm.dom.focus_nid < v.js_vm.dom.nodes.len {
+        v.focused_nid = v.js_vm.dom.focus_nid
+    }
     if v.js_vm.has_pending_scroll {
         psy := v.js_vm.pending_scroll_y
         psx := v.js_vm.pending_scroll_x
@@ -1498,7 +1574,7 @@ pub fn (v $&WebView) send_key(key string, mods int) bool {
        v.focused_nid >= 0 && v.focused_nid < v.js_vm.dom.nodes.len &&
        hdom.js_dom_is_editable(&v.js_vm.dom, v.focused_nid) &&
        (mods & (hcore.AQ_MOD_CTRL | hcore.AQ_MOD_CMD | hcore.AQ_MOD_ALT)) == 0 {
-        if hjs.js_edit_contenteditable_key($&v.js_vm, v.focused_nid, key + "") {
+        if hjs.js_edit_contenteditable_key_mod($&v.js_vm, v.focused_nid, key + "", (mods & hcore.AQ_MOD_SHIFT) != 0) {
             if v.js_vm.dom.dirty {
                 v.dom_html_dirty = true
                 v.js_vm.dom.dirty = false
@@ -1611,7 +1687,61 @@ pub fn (v $&WebView) send_key_up(key string, mods int) bool {
         v.layout_dirty = true
         eng_sync_title(v)
     }
+    if v.js_vm.dom.focus_nid >= 0 && v.js_vm.dom.focus_nid < v.js_vm.dom.nodes.len {
+        v.focused_nid = v.js_vm.dom.focus_nid
+    }
     << res
+}
+
+pub fn (v $&WebView) ime_start() bool {
+    if !v.cfg.enable_js || v.health_st.status == ENG_HEALTH_TRIPPED { << false }
+    if v.focused_nid >= 0 { v.js_vm.dom.focus_nid = v.focused_nid }
+    ok := hjs.js_ime_start($&v.js_vm)
+    hjs.js_drain_microtasks($&v.js_vm)
+    eng_collect_host_messages(v)
+    if ok {
+        v.dom_html_dirty = true
+        v.layout_dirty = true
+    }
+    << ok
+}
+
+pub fn (v $&WebView) ime_update(text string) bool {
+    if !v.cfg.enable_js || v.health_st.status == ENG_HEALTH_TRIPPED { << false }
+    if v.focused_nid >= 0 { v.js_vm.dom.focus_nid = v.focused_nid }
+    ok := hjs.js_ime_update($&v.js_vm, text)
+    hjs.js_drain_microtasks($&v.js_vm)
+    eng_collect_host_messages(v)
+    if ok {
+        v.dom_html_dirty = true
+        v.layout_dirty = true
+    }
+    << ok
+}
+
+pub fn (v $&WebView) ime_commit(text string) bool {
+    if !v.cfg.enable_js || v.health_st.status == ENG_HEALTH_TRIPPED { << false }
+    if v.focused_nid >= 0 { v.js_vm.dom.focus_nid = v.focused_nid }
+    ok := hjs.js_ime_commit($&v.js_vm, text)
+    hjs.js_drain_microtasks($&v.js_vm)
+    eng_collect_host_messages(v)
+    if ok {
+        v.dom_html_dirty = true
+        v.layout_dirty = true
+    }
+    << ok
+}
+
+pub fn (v $&WebView) ime_cancel() bool {
+    if !v.cfg.enable_js || v.health_st.status == ENG_HEALTH_TRIPPED { << false }
+    ok := hjs.js_ime_cancel($&v.js_vm)
+    hjs.js_drain_microtasks($&v.js_vm)
+    eng_collect_host_messages(v)
+    if ok {
+        v.dom_html_dirty = true
+        v.layout_dirty = true
+    }
+    << ok
 }
 
 pub fn (v $&WebView) tick(dt_ms int) bool {
@@ -1996,7 +2126,7 @@ pub fn (v &WebView) export_har_json() string {
             "\"_setCookieCount\":" + str(e.set_ck_cnt) + "," +
             "\"_tlsVerified\":" + hcore.aq_sel_s(e.tls_verified, "true", "false") + "}"
     }
-    << "{\"log\":{\"version\":\"1.2\",\"creator\":{\"name\":\"Horizon\",\"version\":\"0.2.0\"},\"entries\":[" + entries + "]}}"
+    << "{\"log\":{\"version\":\"1.2\",\"creator\":{\"name\":\"Horizon\",\"version\":\"0.3.0\"},\"entries\":[" + entries + "]}}"
 }
 
 pub fn (v $&WebView) reload() bool {

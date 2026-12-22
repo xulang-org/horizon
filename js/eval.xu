@@ -4113,12 +4113,138 @@ fn js_mod_bind_into_env(vm $&JsVm, env_id int, loc_name string, mod_oid int, ori
     }
 }
 
+fn js_imap_resolve_target(raw &string, base_url &string) string {
+    lo := hcore.br_to_lower_ascii(raw)
+    if hcore.aq_starts_with(&lo, "data:") || hcore.aq_starts_with(&lo, "blob:") {
+        << *raw + ""
+    }
+    res := hcore.br_resolve_url(base_url, raw)
+    if res.len > 0 { << res }
+    << *raw + ""
+}
+
+pub fn js_register_importmap(vm $&JsVm, json_src &string, base_url &string) bool {
+    if json_src.len == 0 { << false }
+    prev_sig := vm.sig
+    prev_sval := jv_clone(&vm.sig_val)
+    vm.sig = JS_SIG_NONE
+    vm.sig_val = jv_undef()
+    $jp := 0
+    root := js_json_parse_val(vm, json_src, $&jp, 0)
+    if vm.sig != JS_SIG_NONE || root.kind != JS_OBJ || root.id < 0 || root.id >= vm.objs.len {
+        vm.sig = prev_sig
+        vm.sig_val = prev_sval
+        << false
+    }
+    imp_v := js_obj_get(vm, root.id, &"imports")
+    if imp_v.kind == JS_OBJ && imp_v.id >= 0 && imp_v.id < vm.objs.len {
+        imp_oid := imp_v.id
+        $iks := []string{}
+        for ki in 0:vm.objs[imp_oid].keys.len { iks.push(vm.objs[imp_oid].keys[ki] + "") }
+        for ki in 0:iks.len {
+            k := iks[ki] + ""
+            if k.len == 0 { -> }
+            vv := js_obj_get(vm, imp_oid, &k)
+            if vv.kind == JS_STR && vv.s.len > 0 {
+                res_v := js_imap_resolve_target(&vv.s, base_url)
+                $found := -1
+                for ei in 0:vm.imap_keys.len {
+                    if vm.imap_keys[ei] == k {
+                        found = ei
+                        <-
+                    }
+                }
+                if found >= 0 { vm.imap_vals[found] = res_v }
+                else {
+                    vm.imap_keys.push(k)
+                    vm.imap_vals.push(res_v)
+                }
+            }
+        }
+    }
+    sc_v := js_obj_get(vm, root.id, &"scopes")
+    if sc_v.kind == JS_OBJ && sc_v.id >= 0 && sc_v.id < vm.objs.len {
+        sc_oid := sc_v.id
+        $spfx_ks := []string{}
+        for si in 0:vm.objs[sc_oid].keys.len { spfx_ks.push(vm.objs[sc_oid].keys[si] + "") }
+        for si in 0:spfx_ks.len {
+            sk_raw := spfx_ks[si] + ""
+            if sk_raw.len == 0 { -> }
+            smap_v := js_obj_get(vm, sc_oid, &sk_raw)
+            if smap_v.kind == JS_OBJ && smap_v.id >= 0 && smap_v.id < vm.objs.len {
+                res_pfx := js_imap_resolve_target(&sk_raw, base_url)
+                smap_oid := smap_v.id
+                $sks := []string{}
+                for ki in 0:vm.objs[smap_oid].keys.len { sks.push(vm.objs[smap_oid].keys[ki] + "") }
+                for ki in 0:sks.len {
+                    sk := sks[ki] + ""
+                    if sk.len == 0 { -> }
+                    sv := js_obj_get(vm, smap_oid, &sk)
+                    if sv.kind == JS_STR && sv.s.len > 0 {
+                        res_sv := js_imap_resolve_target(&sv.s, base_url)
+                        vm.imap_scope_pfxs.push(res_pfx + "")
+                        vm.imap_scope_keys.push(sk)
+                        vm.imap_scope_vals.push(res_sv)
+                    }
+                }
+            }
+        }
+    }
+    vm.sig = prev_sig
+    vm.sig_val = prev_sval
+    << true
+}
+
 fn js_mod_resolve_url(vm &JsVm, spec &string) string {
     $base_u := vm.cur_script_url + ""
     if base_u.len == 0 { base_u = vm.url + "" }
     sp_l := hcore.br_to_lower_ascii(spec)
     if hcore.aq_starts_with(&sp_l, "data:") { << *spec + "" }
-    << hcore.br_resolve_url(&base_u, spec)
+    // 1. Check longest matching import map scope prefix
+    $best_scope_len := -1
+    $best_scope_hit := ""
+    $best_key_len := -1
+    for si in 0:vm.imap_scope_pfxs.len {
+        pfx := &vm.imap_scope_pfxs[si]
+        if pfx.len > 0 && hcore.aq_starts_with(&base_u, *pfx + "") {
+            sk := &vm.imap_scope_keys[si]
+            sv := &vm.imap_scope_vals[si]
+            if *sk == *spec {
+                if pfx.len > best_scope_len || (pfx.len == best_scope_len && sk.len > best_key_len) {
+                    best_scope_len = pfx.len
+                    best_key_len = sk.len
+                    best_scope_hit = *sv + ""
+                }
+            } else if hcore.aq_ends_with(sk, "/") && hcore.aq_starts_with(spec, *sk + "") {
+                if pfx.len > best_scope_len || (pfx.len == best_scope_len && sk.len > best_key_len) {
+                    best_scope_len = pfx.len
+                    best_key_len = sk.len
+                    best_scope_hit = *sv + (*spec)[sk.len : spec.len]
+                }
+            }
+        }
+    }
+    if best_scope_hit.len > 0 { << best_scope_hit }
+    // 2. Check top-level imports (exact first, then longest trailing-'/' prefix)
+    for ki in 0:vm.imap_keys.len {
+        if vm.imap_keys[ki] == *spec {
+            << vm.imap_vals[ki] + ""
+        }
+    }
+    $best_pk_len := -1
+    $best_pk_hit := ""
+    for ki in 0:vm.imap_keys.len {
+        mk := &vm.imap_keys[ki]
+        if hcore.aq_ends_with(mk, "/") && hcore.aq_starts_with(spec, *mk + "") && mk.len > best_pk_len {
+            best_pk_len = mk.len
+            best_pk_hit = vm.imap_vals[ki] + (*spec)[mk.len : spec.len]
+        }
+    }
+    if best_pk_hit.len > 0 { << best_pk_hit }
+    res := hcore.br_resolve_url(&base_u, spec)
+    if res.len > 0 { << res }
+    if hcore.aq_starts_with(&sp_l, "app://") { << *spec + "" }
+    << ""
 }
 
 fn js_load_module_source(vm $&JsVm, res_u &string, out_ok $&bool) string {
@@ -6471,6 +6597,30 @@ pub fn js_fire_dom_ready(vm $&JsVm) {
         }
     }
     _ := js_dispatch_dom_ev_obj(vm, 0, ev_dcl, "DOMContentLoaded", false)
+    for fi in 1:vm.dom.nodes.len {
+        if !vm.dom.nodes[fi].is_text && vm.dom.nodes[fi].tag == "iframe" && hdom.js_dom_is_connected(&vm.dom, fi) {
+            if hdom.js_dom_has_attr(&vm.dom, fi, "srcdoc") {
+                js_schedule_subdocs_in_subtree(vm, fi)
+            } else {
+                src_f := strings.trim_space(&hdom.js_dom_get_attr(&vm.dom, fi, "src"))
+                if src_f.len > 0 {
+                    src_fl := hcore.br_to_lower_ascii(&src_f)
+                    $should_sch := hcore.aq_starts_with(&src_fl, "data:") || hcore.aq_starts_with(&src_fl, "app://")
+                    if !should_sch {
+                        for ri in 0:vm.mod_route_urls.len {
+                            if vm.mod_route_urls[ri] == src_f {
+                                should_sch = true
+                                <-
+                            }
+                        }
+                    }
+                    if should_sch {
+                        js_schedule_subdocs_in_subtree(vm, fi)
+                    }
+                }
+            }
+        }
+    }
     js_drain_microtasks(vm)
     vm.ready_state = 2
     ev_load := js_make_ev_obj(vm, "load", false, false)
@@ -7470,6 +7620,10 @@ pub fn js_dispatch_keydown(vm $&JsVm, nid int, key_name string) bool {
 }
 
 pub fn js_edit_contenteditable_key(vm $&JsVm, nid int, key string) bool {
+    << js_edit_contenteditable_key_mod(vm, nid, key, false)
+}
+
+pub fn js_edit_contenteditable_key_mod(vm $&JsVm, nid int, key string, shift_mod bool) bool {
     if nid <= 0 || nid >= vm.dom.nodes.len || !hdom.js_dom_is_editable(&vm.dom, nid) { << false }
     $it := ""
     $dt := ""
@@ -7478,7 +7632,7 @@ pub fn js_edit_contenteditable_key(vm $&JsVm, nid int, key string) bool {
     } else if key == "Delete" {
         it = "deleteContentForward"
     } else if key == "Enter" {
-        it = "insertParagraph"
+        it = hcore.aq_sel_s(shift_mod, "insertLineBreak", "insertParagraph")
     } else if key.len >= 1 {
         b0 := key[0] & 255
         if (key.len == 1 && b0 >= 32 && b0 < 127) || b0 >= 128 {
@@ -7493,6 +7647,7 @@ pub fn js_edit_contenteditable_key(vm $&JsVm, nid int, key string) bool {
     bev := js_make_ev_obj(vm, "beforeinput", true, true)
     js_obj_set(vm, bev, "__ctor", jv_str("InputEvent"))
     js_obj_set(vm, bev, "composed", jv_bool(true))
+    js_obj_set(vm, bev, "isComposing", jv_bool(vm.ime_composing))
     js_obj_set(vm, bev, "inputType", jv_str(it + ""))
     $bev_d := jv_null()
     if dt.len > 0 { bev_d = jv_str(dt + "") }
@@ -7507,7 +7662,8 @@ pub fn js_edit_contenteditable_key(vm $&JsVm, nid int, key string) bool {
             $op := it + ""
             if it == "deleteContentBackward" { op = "delete" }
             else if it == "deleteContentForward" { op = "forwarddelete" }
-            else if it == "insertParagraph" { op = "insertbr" }
+            else if it == "insertLineBreak" { op = "insertbr" }
+            else if it == "insertParagraph" { op = "insertparagraph" }
             else { op = "inserttext" }
             applied = js_edit_apply_caret_op(vm, vm.sel_range_oid, nid, op, dt + "")
         }
@@ -7532,11 +7688,13 @@ pub fn js_edit_contenteditable_key(vm $&JsVm, nid int, key string) bool {
         } else if it == "deleteContentBackward" {
             if last_t >= 0 && vm.dom.nodes[last_t].text.len > 0 {
                 cur_s := vm.dom.nodes[last_t].text + ""
-                vm.dom.nodes[last_t].text = cur_s[0 : cur_s.len - 1]
+                $cut := cur_s.len - 1
+                while cut > 0 && (cur_s[cut] & 192) == 128 { cut -= 1 }
+                vm.dom.nodes[last_t].text = cur_s[0:cut]
                 hdom.js_dom_bump_style_ver_if_needed($&vm.dom, last_t)
                 applied = true
             }
-        } else if it == "insertParagraph" {
+        } else if it == "insertParagraph" || it == "insertLineBreak" {
             br_n := hdom.js_dom_create_elem($&vm.dom, "br")
             _ := hdom.js_dom_append_child($&vm.dom, nid, br_n)
             applied = true
@@ -7546,6 +7704,7 @@ pub fn js_edit_contenteditable_key(vm $&JsVm, nid int, key string) bool {
     iev := js_make_ev_obj(vm, "input", true, false)
     js_obj_set(vm, iev, "__ctor", jv_str("InputEvent"))
     js_obj_set(vm, iev, "composed", jv_bool(true))
+    js_obj_set(vm, iev, "isComposing", jv_bool(vm.ime_composing))
     js_obj_set(vm, iev, "inputType", jv_str(it + ""))
     $iev_d := jv_null()
     if dt.len > 0 { iev_d = jv_str(dt + "") }

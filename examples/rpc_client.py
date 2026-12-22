@@ -24,7 +24,7 @@ class HorizonClient:
         )
         self._next_id = 1
 
-    def call(self, method: str, params: dict | None = None) -> dict:
+    def raw_call(self, method: str, params: dict | None = None) -> dict:
         if not self.proc.stdin or not self.proc.stdout:
             raise RuntimeError("stdio pipes unavailable")
         req_id = self._next_id
@@ -36,7 +36,10 @@ class HorizonClient:
         if not line:
             err = self.proc.stderr.read() if self.proc.stderr else ""
             raise RuntimeError(f"Horizon EOF on {method}: {err}")
-        resp = json.loads(line)
+        return json.loads(line)
+
+    def call(self, method: str, params: dict | None = None) -> dict:
+        resp = self.raw_call(method, params)
         if not resp.get("ok"):
             raise RuntimeError(f"RPC {method} failed: {resp}")
         return resp
@@ -57,7 +60,7 @@ def main() -> int:
     cli = HorizonClient(args.bin, ["--mobile", "--host-bridge"])
     try:
         pong = cli.call("ping")
-        assert pong["pong"] is True and pong["version"] == "0.2.0"
+        assert pong["pong"] is True and pong["version"] == "0.3.0"
 
         pol = cli.call("add_policy", {"pattern": "*://ads.test/*", "action": 1})
         assert pol["added"] is True
@@ -204,6 +207,24 @@ def main() -> int:
         unl = cli.call("unload_extension", {"name": "horizon-sample-ext"})
         assert unl["unloaded"] is True
         assert cli.call("list_extensions")["extensions"] == []
+
+        # M36 standard CDP & W3C WebDriver BiDi adapter smoke checks
+        cdp_ver = cli.raw_call("Browser.getVersion")
+        assert cdp_ver["result"]["product"] == "Horizon/0.3.0"
+        cdp_ev = cli.raw_call("Runtime.evaluate", {"expression": "20 + 22"})
+        assert cdp_ev["result"]["result"]["type"] == "number" and cdp_ev["result"]["result"]["value"] == 42
+        cdp_doc = cli.raw_call("DOM.getDocument")
+        root_nid = cdp_doc["result"]["root"]["nodeId"]
+        assert root_nid == 1
+        cdp_q = cli.raw_call("DOM.querySelector", {"nodeId": root_nid, "selector": "body"})
+        assert cdp_q["result"]["nodeId"] > 0
+
+        bidi_st = cli.raw_call("session.status")
+        assert bidi_st["type"] == "success" and bidi_st["result"]["ready"] is True
+        bidi_ev = cli.raw_call("script.evaluate", {"expression": "7 * 6"})
+        assert bidi_ev["type"] == "success" and bidi_ev["result"]["result"]["value"] == 42
+        bidi_loc = cli.raw_call("browsingContext.locateNodes", {"locator": {"type": "css", "value": "body"}})
+        assert bidi_loc["type"] == "success" and len(bidi_loc["result"]["nodes"]) >= 1
     finally:
         rc = cli.close()
 

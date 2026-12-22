@@ -213,7 +213,23 @@ pub fn js_async_net_start_fetch(
     creds string,
     signal_oid int
 ) int {
+    << js_async_net_start_fetch_sri(vm, req_url, method, req_body, req_hdrs, creds, signal_oid, "")
+}
+
+pub fn js_async_net_start_fetch_sri(
+    vm $&JsVm,
+    req_url string,
+    method string,
+    req_body string,
+    req_hdrs string,
+    creds string,
+    signal_oid int,
+    integrity string
+) int {
     p := js_make_promise(vm)
+    if integrity.len > 0 {
+        js_obj_set(vm, p, "__sri", jv_str(integrity + ""))
+    }
     if signal_oid >= 0 && signal_oid < vm.objs.len && js_obj_get(vm, signal_oid, &"aborted").b {
         $reason := js_obj_get(vm, signal_oid, &"reason")
         if reason.kind == JS_UNDEF {
@@ -236,6 +252,10 @@ pub fn js_async_net_start_fetch(
     }
     rbody := js_an_match_route(vm, &req_url)
     if rbody != "__NONE__" {
+        if integrity.len > 0 && !hnet.br_verify_sri_integrity(&rbody, &integrity) {
+            js_promise_settle(vm, p, true, js_make_error(vm, "TypeError", "Failed to fetch: Subresource Integrity mismatch"))
+            << p
+        }
         rh := "content-type: text/plain; charset=utf-8\r\ncontent-length: " + str(rbody.len) + "\r\n"
         hdrs_o := js_make_headers_from_raw(vm, &rh)
         resp := js_make_response_obj(vm, rbody, 200, js_http_status_text(200), req_url, hdrs_o, "")
@@ -545,9 +565,14 @@ pub fn js_async_net_tick(vm $&JsVm) bool {
                     if st <= 0 {
                         js_promise_settle(vm, pid, true, js_make_error(vm, "TypeError", "Failed to fetch"))
                     } else {
-                        hdrs_o := js_make_headers_from_raw(vm, &rhdrs)
-                        resp := js_make_response_obj(vm, rbody, st, js_http_status_text(st), f_url, hdrs_o, "")
-                        js_promise_settle(vm, pid, false, jv_obj(resp))
+                        sri_v := js_obj_get(vm, pid, &"__sri")
+                        if sri_v.kind == JS_STR && sri_v.s.len > 0 && !hnet.br_verify_sri_integrity(&rbody, &sri_v.s) {
+                            js_promise_settle(vm, pid, true, js_make_error(vm, "TypeError", "Failed to fetch: Subresource Integrity mismatch"))
+                        } else {
+                            hdrs_o := js_make_headers_from_raw(vm, &rhdrs)
+                            resp := js_make_response_obj(vm, rbody, st, js_http_status_text(st), f_url, hdrs_o, "")
+                            js_promise_settle(vm, pid, false, jv_obj(resp))
+                        }
                     }
                     progressed = true
                 } else {
