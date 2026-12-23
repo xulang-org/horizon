@@ -1,0 +1,973 @@
+@"github.com/xulang-org/horizon/js"
+// Horizon v0.12.0 Web Platform APIs:
+// - Post-Quantum WebCrypto: ML-KEM-768/1024 (FIPS 203), ML-DSA-65 (FIPS 204)
+// - NIST SP 800-185: KMAC128/KMAC256, SHAKE128/SHAKE256
+// - Speculation Rules (HTMLScriptElement.supports), Prerendering & DOM isEqualNode/normalize
+// - WebAudio AudioWorklet, ConstantSourceNode, ChannelSplitterNode, ChannelMergerNode
+// - Credential Subclasses (PasswordCredential, FederatedCredential, IdentityCredential),
+//   Presentation API & Contact Picker API
+
+hcore #"github.com/xulang-org/horizon/core"
+hdom #"github.com/xulang-org/horizon/dom"
+#crypto/mldsa
+#crypto/mlkem
+#crypto/rand
+#crypto/sha3
+#strings
+
+// ============================================================
+// Helpers & Predicates
+// ============================================================
+
+fn js_v012_is_v12_key(vm &JsVm, koid int) bool {
+    if koid < 0 || koid >= vm.objs.len { << false }
+    a := js_obj_get(vm, koid, &"__v12_alg").s
+    << a == "ML-KEM-768" || a == "ML-KEM-1024" || a == "ML-DSA-65" || a == "KMAC128" || a == "KMAC256"
+}
+
+fn js_v012_canon_alg(alg_lo &string) string {
+    if *alg_lo == "ml-kem-768" { << "ML-KEM-768" }
+    if *alg_lo == "ml-kem-1024" { << "ML-KEM-1024" }
+    if *alg_lo == "ml-dsa-65" { << "ML-DSA-65" }
+    if *alg_lo == "kmac128" { << "KMAC128" }
+    if *alg_lo == "kmac256" { << "KMAC256" }
+    << ""
+}
+
+fn js_v012_make_mlkem_key(vm $&JsVm, alg string, ktype string, ext bool, usages JsVal, ek_b string, seed_b string) int {
+    aobj := js_new_obj(vm, -1)
+    js_obj_set(vm, aobj, "name", jv_str(alg + ""))
+    ko := js_new_obj(vm, -1)
+    js_obj_set(vm, ko, "__ctor", jv_str("CryptoKey"))
+    js_obj_set(vm, ko, "__v12_alg", jv_str(alg + ""))
+    js_obj_set(vm, ko, "__v12_ek", jv_str(ek_b))
+    js_obj_set(vm, ko, "__v12_seed", jv_str(seed_b))
+    js_obj_set(vm, ko, "type", jv_str(ktype))
+    js_obj_set(vm, ko, "extractable", jv_bool(ext))
+    js_obj_set(vm, ko, "algorithm", jv_obj(aobj))
+    js_obj_set(vm, ko, "usages", usages)
+    << ko
+}
+
+fn js_v012_make_mldsa_key(vm $&JsVm, ktype string, ext bool, usages JsVal, pk_b string, sk_b string, seed_b string) int {
+    aobj := js_new_obj(vm, -1)
+    js_obj_set(vm, aobj, "name", jv_str("ML-DSA-65"))
+    ko := js_new_obj(vm, -1)
+    js_obj_set(vm, ko, "__ctor", jv_str("CryptoKey"))
+    js_obj_set(vm, ko, "__v12_alg", jv_str("ML-DSA-65"))
+    js_obj_set(vm, ko, "__v12_pk", jv_str(pk_b))
+    js_obj_set(vm, ko, "__v12_sk", jv_str(sk_b))
+    js_obj_set(vm, ko, "__v12_seed", jv_str(seed_b))
+    js_obj_set(vm, ko, "type", jv_str(ktype))
+    js_obj_set(vm, ko, "extractable", jv_bool(ext))
+    js_obj_set(vm, ko, "algorithm", jv_obj(aobj))
+    js_obj_set(vm, ko, "usages", usages)
+    << ko
+}
+
+fn js_v012_make_kmac_key(vm $&JsVm, alg string, raw string, ext bool, usages JsVal) int {
+    aobj := js_new_obj(vm, -1)
+    js_obj_set(vm, aobj, "name", jv_str(alg + ""))
+    ko := js_new_obj(vm, -1)
+    js_obj_set(vm, ko, "__ctor", jv_str("CryptoKey"))
+    js_obj_set(vm, ko, "__v12_alg", jv_str(alg + ""))
+    js_obj_set(vm, ko, "__key_raw", jv_str(raw))
+    js_obj_set(vm, ko, "type", jv_str("secret"))
+    js_obj_set(vm, ko, "extractable", jv_bool(ext))
+    js_obj_set(vm, ko, "algorithm", jv_obj(aobj))
+    js_obj_set(vm, ko, "usages", usages)
+    << ko
+}
+
+fn js_v012_make_secret_ck(vm $&JsVm, alg_v &JsVal, raw string, ext bool, usages JsVal) int {
+    $dk_name := "AES-GCM"
+    if alg_v.kind == JS_OBJ {
+        dn := js_get_prop(vm, jv_clone(alg_v), &"name").s
+        if dn.len > 0 { dk_name = dn }
+    } else if alg_v.kind == JS_STR && alg_v.s.len > 0 {
+        dk_name = alg_v.s + ""
+    }
+    aobj := js_new_obj(vm, -1)
+    js_obj_set(vm, aobj, "name", jv_str(dk_name))
+    js_obj_set(vm, aobj, "length", jv_num(f64(raw.len * 8)))
+    ko := js_new_obj(vm, -1)
+    js_obj_set(vm, ko, "__ctor", jv_str("CryptoKey"))
+    js_obj_set(vm, ko, "__key_raw", jv_str(raw))
+    js_obj_set(vm, ko, "type", jv_str("secret"))
+    js_obj_set(vm, ko, "extractable", jv_bool(ext))
+    js_obj_set(vm, ko, "algorithm", jv_obj(aobj))
+    js_obj_set(vm, ko, "usages", usages)
+    << ko
+}
+
+// ============================================================
+// Prerendering & DOM Equality / Normalize
+// ============================================================
+
+pub fn js_v012_set_prerendering(vm $&JsVm, active bool) {
+    was := vm.doc_prerendering
+    vm.doc_prerendering = active
+    if was && !active {
+        $act := vm.timer_now_ms
+        if act <= 0.0 { act = 1.0 }
+        vm.activation_start_ms = act
+        if vm.dom.nodes.len > 0 {
+            _ := js_dispatch_event(vm, 0, "prerenderingchange", "")
+        }
+    }
+}
+
+fn js_v012_dom_is_equal(vm &JsVm, a int, b int) bool {
+    if a < 0 || a >= vm.dom.nodes.len || b < 0 || b >= vm.dom.nodes.len { << false }
+    if a == b { << true }
+    na := &vm.dom.nodes[a]
+    nb := &vm.dom.nodes[b]
+    if na.is_text != nb.is_text { << false }
+    if na.is_text { << na.text == nb.text }
+    if na.tag != nb.tag || na.ns != nb.ns { << false }
+    if na.attr_keys.len != nb.attr_keys.len { << false }
+    for i in 0:na.attr_keys.len {
+        ak := na.attr_keys[i] + ""
+        av := na.attr_vals[i] + ""
+        $found := false
+        for j in 0:nb.attr_keys.len {
+            if nb.attr_keys[j] == ak && nb.attr_vals[j] == av {
+                found = true
+                <-
+            }
+        }
+        if !found { << false }
+    }
+    if na.children.len != nb.children.len { << false }
+    for i in 0:na.children.len {
+        if !js_v012_dom_is_equal(vm, na.children[i], nb.children[i]) { << false }
+    }
+    << true
+}
+
+fn js_v012_dom_normalize(vm $&JsVm, nid int) {
+    if nid < 0 || nid >= vm.dom.nodes.len { << }
+    $orig := []int{}
+    for i in 0:vm.dom.nodes[nid].children.len {
+        orig.push(vm.dom.nodes[nid].children[i])
+    }
+    $prev_txt := -1
+    for i in 0:orig.len {
+        cid := orig[i]
+        if cid < 0 || cid >= vm.dom.nodes.len { -> }
+        if vm.dom.nodes[cid].is_text {
+            if vm.dom.nodes[cid].text.len == 0 {
+                _ := hdom.js_dom_remove_child($&vm.dom, nid, cid)
+            } else if prev_txt >= 0 {
+                more := vm.dom.nodes[cid].text + ""
+                vm.dom.nodes[prev_txt].text = vm.dom.nodes[prev_txt].text + more
+                _ := hdom.js_dom_remove_child($&vm.dom, nid, cid)
+            } else {
+                prev_txt = cid
+            }
+        } else {
+            prev_txt = -1
+            js_v012_dom_normalize(vm, cid)
+        }
+    }
+    vm.dom.dirty = true
+}
+
+// ============================================================
+// AudioWorklet & Contact Picker Helpers
+// ============================================================
+
+fn js_v012_make_audio_worklet(vm $&JsVm, ctx_id int) JsVal {
+    aw := js_new_obj(vm, -1)
+    js_obj_set(vm, aw, "__ctor", jv_str("AudioWorklet"))
+    js_obj_set(vm, aw, "addModule", jv_native("v12n.aw.addModule", ctx_id))
+    << jv_obj(aw)
+}
+
+fn js_v012_hex_nibble(c int) int {
+    if c >= 48 && c <= 57 { << c - 48 }
+    if c >= 65 && c <= 70 { << c - 55 }
+    if c >= 97 && c <= 102 { << c - 87 }
+    << -1
+}
+
+fn js_v012_decode_data_js(url &string) string {
+    comma := hcore.br_index_of(url, ",", 0)
+    if comma < 0 { << "" }
+    raw := (*url)[(comma + 1):url.len]
+    $out := ""
+    $i := 0
+    while i < raw.len {
+        b := raw[i] & 255
+        if b == 37 && i + 2 < raw.len {
+            hi := js_v012_hex_nibble(raw[i + 1] & 255)
+            lo := js_v012_hex_nibble(raw[i + 2] & 255)
+            if hi >= 0 && lo >= 0 {
+                out.push_byte((hi << 4) | lo)
+                i += 3
+                ->
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    << out
+}
+
+pub fn js_v012_set_contacts(vm $&JsVm, names []string, emails []string) {
+    vm.contact_names = names
+    vm.contact_emails = emails
+}
+
+// ============================================================
+// Global Bindings
+// ============================================================
+
+fn js_v012_init_globals(vm $&JsVm, win int, genv int, nav int, subtle int) {
+    // Post-Quantum WebCrypto methods on subtle
+    js_obj_set(vm, subtle, "encapsulateBits", jv_native("crypto.subtle.encapsulateBits", 0))
+    js_obj_set(vm, subtle, "encapsulateKey", jv_native("crypto.subtle.encapsulateKey", 0))
+    js_obj_set(vm, subtle, "decapsulateBits", jv_native("crypto.subtle.decapsulateBits", 0))
+    js_obj_set(vm, subtle, "decapsulateKey", jv_native("crypto.subtle.decapsulateKey", 0))
+
+    // Speculation Rules / Script supports
+    js_bind_global(vm, win, genv, "HTMLScriptElement", jv_native("HTMLScriptElement", 0))
+
+    // WebAudio Worklet & Nodes
+    js_bind_global(vm, win, genv, "AudioWorklet", jv_native("AudioWorklet", 0))
+    js_bind_global(vm, win, genv, "AudioWorkletNode", jv_native("AudioWorkletNode", 0))
+    js_bind_global(vm, win, genv, "AudioWorkletProcessor", jv_native("AudioWorkletProcessor", 0))
+    js_bind_global(vm, win, genv, "ConstantSourceNode", jv_native("ConstantSourceNode", 0))
+    js_bind_global(vm, win, genv, "ChannelSplitterNode", jv_native("ChannelSplitterNode", 0))
+    js_bind_global(vm, win, genv, "ChannelMergerNode", jv_native("ChannelMergerNode", 0))
+
+    // Credential Subclasses
+    js_bind_global(vm, win, genv, "PasswordCredential", jv_native("PasswordCredential", 0))
+    js_bind_global(vm, win, genv, "FederatedCredential", jv_native("FederatedCredential", 0))
+    js_bind_global(vm, win, genv, "IdentityCredential", jv_native("IdentityCredential", 0))
+
+    // Presentation API
+    pres := js_new_obj(vm, -1)
+    js_obj_set(vm, pres, "__ctor", jv_str("Presentation"))
+    js_obj_set(vm, pres, "defaultRequest", jv_null())
+    js_obj_set(vm, pres, "receiver", jv_null())
+    js_obj_set(vm, nav, "presentation", jv_obj(pres))
+    js_bind_global(vm, win, genv, "Presentation", jv_native("Presentation", 0))
+    js_bind_global(vm, win, genv, "PresentationRequest", jv_native("PresentationRequest", 0))
+    js_bind_global(vm, win, genv, "PresentationAvailability", jv_native("PresentationAvailability", 0))
+    js_bind_global(vm, win, genv, "PresentationConnection", jv_native("PresentationConnection", 0))
+
+    // Contact Picker API
+    cm := js_new_obj(vm, -1)
+    js_obj_set(vm, cm, "__ctor", jv_str("ContactsManager"))
+    js_obj_set(vm, cm, "getProperties", jv_native("v12n.contacts.getProperties", 0))
+    js_obj_set(vm, cm, "select", jv_native("v12n.contacts.select", 0))
+    js_obj_set(vm, nav, "contacts", jv_obj(cm))
+    js_bind_global(vm, win, genv, "ContactsManager", jv_native("ContactsManager", 0))
+}
+
+// ============================================================
+// Main Native Dispatcher for v0.12.0
+// ============================================================
+
+fn js_v012_handle_native(
+    vm $&JsVm,
+    nm &string,
+    aux int,
+    this_v &JsVal,
+    args &[]JsVal,
+    handled $&bool
+) JsVal {
+    _ := this_v
+    *handled = true
+
+    // --- NIST SP 800-185 SHAKE128 / SHAKE256 ---
+    if *nm == "crypto.subtle.digest" && args.len >= 2 {
+        alg_lo := js_v110_extract_alg_name(vm, &args[0])
+        if alg_lo != "shake128" && alg_lo != "shake256" {
+            *handled = false
+            << jv_undef()
+        }
+        p := js_make_promise(vm)
+        $bits := hcore.aq_sel_i(alg_lo == "shake128", 256, 512)
+        if args[0].kind == JS_OBJ {
+            lv := js_get_prop(vm, jv_clone(&args[0]), &"length")
+            if lv.kind == JS_NUM && int(lv.n) > 0 { bits = int(lv.n) }
+        }
+        nbytes := hcore.aq_max_i(1, (bits + 7) >> 3)
+        raw_s := js_v060_extract_bytes(vm, &args[1])
+        dig := hcore.aq_sel_s(alg_lo == "shake128", sha3.shake_sum128(&raw_s, nbytes), sha3.shake_sum256(&raw_s, nbytes))
+        js_promise_settle(vm, p, false, js_v060_make_ab(vm, &dig))
+        << jv_obj(p)
+    }
+
+    // --- Post-Quantum generateKey: ML-KEM-768/1024, ML-DSA-65, KMAC128/256 ---
+    if *nm == "crypto.subtle.generateKey" && args.len >= 3 {
+        alg_lo := js_v110_extract_alg_name(vm, &args[0])
+        canon := js_v012_canon_alg(&alg_lo)
+        if canon.len == 0 {
+            *handled = false
+            << jv_undef()
+        }
+        p := js_make_promise(vm)
+        ext := js_to_bool(&args[1])
+        if canon == "KMAC128" || canon == "KMAC256" {
+            key_raw := rand.read(32) >>> (err) {
+                _ := err
+                js_promise_settle(vm, p, true, js_make_error(vm, "OperationError", "CSPRNG failed"))
+                << jv_obj(p)
+            }
+            ko := js_v012_make_kmac_key(vm, canon, key_raw, ext, js_v110_filter_usages_arr(vm, &args[2]))
+            js_promise_settle(vm, p, false, jv_obj(ko))
+            << jv_obj(p)
+        }
+        if canon == "ML-KEM-768" {
+            dk := mlkem.generate_key_768() >>> (err) {
+                _ := err
+                js_promise_settle(vm, p, true, js_make_error(vm, "OperationError", "ML-KEM-768 keygen failed"))
+                << jv_obj(p)
+            }
+            ek_b := dk.encapsulation_key().bytes()
+            sd_b := dk.bytes()
+            pub_o := js_v012_make_mlkem_key(vm, "ML-KEM-768", "public", true, jv_arr(js_new_arr(vm, [jv_str("encapsulatebits"), jv_str("encapsulatekey")])), ek_b + "", "")
+            priv_o := js_v012_make_mlkem_key(vm, "ML-KEM-768", "private", ext, jv_arr(js_new_arr(vm, [jv_str("decapsulatebits"), jv_str("decapsulatekey")])), ek_b, sd_b)
+            pair := js_new_obj(vm, -1)
+            js_obj_set(vm, pair, "publicKey", jv_obj(pub_o))
+            js_obj_set(vm, pair, "privateKey", jv_obj(priv_o))
+            js_promise_settle(vm, p, false, jv_obj(pair))
+            << jv_obj(p)
+        }
+        if canon == "ML-KEM-1024" {
+            dk := mlkem.generate_key_1024() >>> (err) {
+                _ := err
+                js_promise_settle(vm, p, true, js_make_error(vm, "OperationError", "ML-KEM-1024 keygen failed"))
+                << jv_obj(p)
+            }
+            ek_b := dk.encapsulation_key().bytes()
+            sd_b := dk.bytes()
+            pub_o := js_v012_make_mlkem_key(vm, "ML-KEM-1024", "public", true, jv_arr(js_new_arr(vm, [jv_str("encapsulatebits"), jv_str("encapsulatekey")])), ek_b + "", "")
+            priv_o := js_v012_make_mlkem_key(vm, "ML-KEM-1024", "private", ext, jv_arr(js_new_arr(vm, [jv_str("decapsulatebits"), jv_str("decapsulatekey")])), ek_b, sd_b)
+            pair := js_new_obj(vm, -1)
+            js_obj_set(vm, pair, "publicKey", jv_obj(pub_o))
+            js_obj_set(vm, pair, "privateKey", jv_obj(priv_o))
+            js_promise_settle(vm, p, false, jv_obj(pair))
+            << jv_obj(p)
+        }
+        // ML-DSA-65
+        sk := mldsa.generate_key() >>> (err) {
+            _ := err
+            js_promise_settle(vm, p, true, js_make_error(vm, "OperationError", "ML-DSA-65 keygen failed"))
+            << jv_obj(p)
+        }
+        pk_b := sk.public_key().bytes()
+        sk_b := sk.bytes()
+        sd_b := sk.seed_bytes()
+        pub_o := js_v012_make_mldsa_key(vm, "public", true, jv_arr(js_new_arr(vm, [jv_str("verify")])), pk_b + "", "", "")
+        priv_o := js_v012_make_mldsa_key(vm, "private", ext, jv_arr(js_new_arr(vm, [jv_str("sign")])), pk_b, sk_b, sd_b)
+        pair := js_new_obj(vm, -1)
+        js_obj_set(vm, pair, "publicKey", jv_obj(pub_o))
+        js_obj_set(vm, pair, "privateKey", jv_obj(priv_o))
+        js_promise_settle(vm, p, false, jv_obj(pair))
+        << jv_obj(p)
+    }
+
+    // --- ML-KEM encapsulateBits / encapsulateKey ---
+    if (*nm == "crypto.subtle.encapsulateBits" || *nm == "crypto.subtle.encapsulateKey") && args.len >= 2 {
+        p := js_make_promise(vm)
+        if args[1].kind != JS_OBJ {
+            js_promise_settle(vm, p, true, js_make_error(vm, "InvalidAccessError", "ML-KEM public key required"))
+            << jv_obj(p)
+        }
+        alg_c := js_obj_get(vm, args[1].id, &"__v12_alg").s
+        ek_b := js_obj_get(vm, args[1].id, &"__v12_ek").s
+        $ct_b := ""
+        $ss_b := ""
+        if alg_c == "ML-KEM-768" {
+            ek := mlkem.new_encapsulation_key_768(&ek_b) >>> (err) {
+                _ := err
+                js_promise_settle(vm, p, true, js_make_error(vm, "DataError", "Invalid ML-KEM-768 key"))
+                << jv_obj(p)
+            }
+            er := ek.encapsulate() >>> (err) {
+                _ := err
+                js_promise_settle(vm, p, true, js_make_error(vm, "OperationError", "ML-KEM-768 encapsulate failed"))
+                << jv_obj(p)
+            }
+            ct_b = er.ciphertext
+            ss_b = er.shared_key
+        } else if alg_c == "ML-KEM-1024" {
+            ek := mlkem.new_encapsulation_key_1024(&ek_b) >>> (err) {
+                _ := err
+                js_promise_settle(vm, p, true, js_make_error(vm, "DataError", "Invalid ML-KEM-1024 key"))
+                << jv_obj(p)
+            }
+            er := ek.encapsulate() >>> (err) {
+                _ := err
+                js_promise_settle(vm, p, true, js_make_error(vm, "OperationError", "ML-KEM-1024 encapsulate failed"))
+                << jv_obj(p)
+            }
+            ct_b = er.ciphertext
+            ss_b = er.shared_key
+        } else {
+            js_promise_settle(vm, p, true, js_make_error(vm, "NotSupportedError", "Unsupported encapsulate algorithm"))
+            << jv_obj(p)
+        }
+        res := js_new_obj(vm, -1)
+        js_obj_set(vm, res, "ciphertext", js_v060_make_ab(vm, &ct_b))
+        if *nm == "crypto.subtle.encapsulateBits" {
+            js_obj_set(vm, res, "sharedKey", js_v060_make_ab(vm, &ss_b))
+        } else {
+            $ext := false
+            if args.len >= 4 { ext = js_to_bool(&args[3]) }
+            $uv := jv_arr(js_new_arr(vm, []JsVal{}))
+            if args.len >= 5 { uv = js_v110_filter_usages_arr(vm, &args[4]) }
+            $alg_v := jv_undef()
+            if args.len >= 3 { alg_v = jv_clone(&args[2]) }
+            js_obj_set(vm, res, "sharedKey", jv_obj(js_v012_make_secret_ck(vm, &alg_v, ss_b, ext, uv)))
+        }
+        js_promise_settle(vm, p, false, jv_obj(res))
+        << jv_obj(p)
+    }
+
+    // --- ML-KEM decapsulateBits / decapsulateKey ---
+    if (*nm == "crypto.subtle.decapsulateBits" || *nm == "crypto.subtle.decapsulateKey") && args.len >= 3 {
+        p := js_make_promise(vm)
+        if args[1].kind != JS_OBJ {
+            js_promise_settle(vm, p, true, js_make_error(vm, "InvalidAccessError", "ML-KEM private key required"))
+            << jv_obj(p)
+        }
+        alg_c := js_obj_get(vm, args[1].id, &"__v12_alg").s
+        seed_b := js_obj_get(vm, args[1].id, &"__v12_seed").s
+        ct_b := js_v060_extract_bytes(vm, &args[2])
+        $ss_b := ""
+        if alg_c == "ML-KEM-768" {
+            dk := mlkem.new_decapsulation_key_768(&seed_b) >>> (err) {
+                _ := err
+                js_promise_settle(vm, p, true, js_make_error(vm, "DataError", "Invalid ML-KEM-768 private key"))
+                << jv_obj(p)
+            }
+            ss_b = dk.decapsulate(&ct_b) >>> (err) {
+                _ := err
+                js_promise_settle(vm, p, true, js_make_error(vm, "OperationError", "ML-KEM-768 decapsulate failed"))
+                << jv_obj(p)
+            }
+        } else if alg_c == "ML-KEM-1024" {
+            dk := mlkem.new_decapsulation_key_1024(&seed_b) >>> (err) {
+                _ := err
+                js_promise_settle(vm, p, true, js_make_error(vm, "DataError", "Invalid ML-KEM-1024 private key"))
+                << jv_obj(p)
+            }
+            ss_b = dk.decapsulate(&ct_b) >>> (err) {
+                _ := err
+                js_promise_settle(vm, p, true, js_make_error(vm, "OperationError", "ML-KEM-1024 decapsulate failed"))
+                << jv_obj(p)
+            }
+        } else {
+            js_promise_settle(vm, p, true, js_make_error(vm, "NotSupportedError", "Unsupported decapsulate algorithm"))
+            << jv_obj(p)
+        }
+        if *nm == "crypto.subtle.decapsulateBits" {
+            js_promise_settle(vm, p, false, js_v060_make_ab(vm, &ss_b))
+            << jv_obj(p)
+        }
+        $ext := false
+        if args.len >= 5 { ext = js_to_bool(&args[4]) }
+        $uv := jv_arr(js_new_arr(vm, []JsVal{}))
+        if args.len >= 6 { uv = js_v110_filter_usages_arr(vm, &args[5]) }
+        $alg_v := jv_undef()
+        if args.len >= 4 { alg_v = jv_clone(&args[3]) }
+        js_promise_settle(vm, p, false, jv_obj(js_v012_make_secret_ck(vm, &alg_v, ss_b, ext, uv)))
+        << jv_obj(p)
+    }
+
+    // --- sign / verify: ML-DSA-65 & KMAC128/256 ---
+    if (*nm == "crypto.subtle.sign" || *nm == "crypto.subtle.verify") && args.len >= 3 {
+        alg_lo := js_v110_extract_alg_name(vm, &args[0])
+        if alg_lo != "ml-dsa-65" && alg_lo != "kmac128" && alg_lo != "kmac256" {
+            *handled = false
+            << jv_undef()
+        }
+        p := js_make_promise(vm)
+        if alg_lo == "ml-dsa-65" {
+            $ctx_s := ""
+            if args[0].kind == JS_OBJ {
+                cv := js_get_prop(vm, jv_clone(&args[0]), &"context")
+                if cv.kind != JS_UNDEF && cv.kind != JS_NULL { ctx_s = js_v060_extract_bytes(vm, &cv) }
+            }
+            if *nm == "crypto.subtle.sign" {
+                sk_b := js_obj_get(vm, args[1].id, &"__v12_sk").s
+                pk_b := js_obj_get(vm, args[1].id, &"__v12_pk").s
+                msg := js_v060_extract_bytes(vm, &args[2])
+                sk := mldsa.new_private_key(&sk_b, &pk_b) >>> (err) {
+                    _ := err
+                    js_promise_settle(vm, p, true, js_make_error(vm, "InvalidAccessError", "ML-DSA-65 private key required"))
+                    << jv_obj(p)
+                }
+                sig := sk.sign_with_context(&msg, &ctx_s) >>> (err) {
+                    _ := err
+                    js_promise_settle(vm, p, true, js_make_error(vm, "OperationError", "ML-DSA-65 sign failed"))
+                    << jv_obj(p)
+                }
+                js_promise_settle(vm, p, false, js_v060_make_ab(vm, &sig))
+                << jv_obj(p)
+            }
+            if args.len < 4 {
+                js_promise_settle(vm, p, true, js_make_error(vm, "TypeError", "ML-DSA-65 verify requires signature and data"))
+                << jv_obj(p)
+            }
+            pk_b := js_obj_get(vm, args[1].id, &"__v12_pk").s
+            sig := js_v060_extract_bytes(vm, &args[2])
+            msg := js_v060_extract_bytes(vm, &args[3])
+            pk := mldsa.new_public_key(&pk_b) >>> (err) {
+                _ := err
+                js_promise_settle(vm, p, true, js_make_error(vm, "InvalidAccessError", "ML-DSA-65 public key required"))
+                << jv_obj(p)
+            }
+            ok := mldsa.verify_with_context(&pk, &msg, &ctx_s, &sig)
+            js_promise_settle(vm, p, false, jv_bool(ok))
+            << jv_obj(p)
+        }
+        // KMAC128 / KMAC256
+        key_raw := js_obj_get(vm, args[1].id, &"__key_raw").s
+        $bits := hcore.aq_sel_i(alg_lo == "kmac128", 256, 512)
+        $cust := ""
+        if args[0].kind == JS_OBJ {
+            lv := js_get_prop(vm, jv_clone(&args[0]), &"length")
+            if lv.kind == JS_NUM && int(lv.n) > 0 { bits = int(lv.n) }
+            cv := js_get_prop(vm, jv_clone(&args[0]), &"customization")
+            if cv.kind != JS_UNDEF && cv.kind != JS_NULL { cust = js_v060_extract_bytes(vm, &cv) }
+        }
+        nbytes := hcore.aq_max_i(1, (bits + 7) >> 3)
+        if *nm == "crypto.subtle.sign" {
+            msg := js_v060_extract_bytes(vm, &args[2])
+            $tag := ""
+            if alg_lo == "kmac128" {
+                tag = sha3.kmac128(&key_raw, &msg, &cust, nbytes) >>> (err) {
+                    _ := err
+                    js_promise_settle(vm, p, true, js_make_error(vm, "OperationError", "KMAC128 failed"))
+                    << jv_obj(p)
+                }
+            } else {
+                tag = sha3.kmac256(&key_raw, &msg, &cust, nbytes) >>> (err) {
+                    _ := err
+                    js_promise_settle(vm, p, true, js_make_error(vm, "OperationError", "KMAC256 failed"))
+                    << jv_obj(p)
+                }
+            }
+            js_promise_settle(vm, p, false, js_v060_make_ab(vm, &tag))
+            << jv_obj(p)
+        }
+        if args.len < 4 {
+            js_promise_settle(vm, p, true, js_make_error(vm, "TypeError", "KMAC verify requires signature and data"))
+            << jv_obj(p)
+        }
+        sig := js_v060_extract_bytes(vm, &args[2])
+        msg := js_v060_extract_bytes(vm, &args[3])
+        $got := ""
+        if alg_lo == "kmac128" {
+            got = sha3.kmac128(&key_raw, &msg, &cust, sig.len) >>> (err) {
+                _ := err
+                js_promise_settle(vm, p, false, jv_bool(false))
+                << jv_obj(p)
+            }
+        } else {
+            got = sha3.kmac256(&key_raw, &msg, &cust, sig.len) >>> (err) {
+                _ := err
+                js_promise_settle(vm, p, false, jv_bool(false))
+                << jv_obj(p)
+            }
+        }
+        js_promise_settle(vm, p, false, jv_bool(sha3.kmac_equal(&got, &sig)))
+        << jv_obj(p)
+    }
+
+    // --- exportKey / importKey for v0.12.0 algorithms ---
+    if *nm == "crypto.subtle.exportKey" && args.len >= 2 {
+        if args[1].kind != JS_OBJ || !js_v012_is_v12_key(vm, args[1].id) {
+            *handled = false
+            << jv_undef()
+        }
+        koid := args[1].id
+        fmt := hcore.br_to_lower_ascii(&js_to_str(vm, &args[0]))
+        p := js_make_promise(vm)
+        if !js_obj_get(vm, koid, &"extractable").b {
+            js_promise_settle(vm, p, true, js_make_error(vm, "InvalidAccessError", "Key is not extractable"))
+            << jv_obj(p)
+        }
+        alg_c := js_obj_get(vm, koid, &"__v12_alg").s
+        if alg_c == "KMAC128" || alg_c == "KMAC256" {
+            if fmt == "raw" {
+                raw := js_obj_get(vm, koid, &"__key_raw").s
+                js_promise_settle(vm, p, false, js_v060_make_ab(vm, &raw))
+                << jv_obj(p)
+            }
+        } else if alg_c == "ML-KEM-768" || alg_c == "ML-KEM-1024" {
+            if fmt == "raw" || fmt == "raw-public" {
+                ek := js_obj_get(vm, koid, &"__v12_ek").s
+                js_promise_settle(vm, p, false, js_v060_make_ab(vm, &ek))
+                << jv_obj(p)
+            }
+            if fmt == "raw-seed" {
+                sd := js_obj_get(vm, koid, &"__v12_seed").s
+                js_promise_settle(vm, p, false, js_v060_make_ab(vm, &sd))
+                << jv_obj(p)
+            }
+        } else if alg_c == "ML-DSA-65" {
+            if fmt == "raw" || fmt == "raw-public" {
+                pk := js_obj_get(vm, koid, &"__v12_pk").s
+                js_promise_settle(vm, p, false, js_v060_make_ab(vm, &pk))
+                << jv_obj(p)
+            }
+            if fmt == "raw-seed" {
+                sd := js_obj_get(vm, koid, &"__v12_seed").s
+                js_promise_settle(vm, p, false, js_v060_make_ab(vm, &sd))
+                << jv_obj(p)
+            }
+        }
+        js_promise_settle(vm, p, true, js_make_error(vm, "NotSupportedError", "Unsupported exportKey format: " + fmt))
+        << jv_obj(p)
+    }
+
+    if *nm == "crypto.subtle.importKey" && args.len >= 5 {
+        alg_lo := js_v110_extract_alg_name(vm, &args[2])
+        canon := js_v012_canon_alg(&alg_lo)
+        if canon.len == 0 {
+            *handled = false
+            << jv_undef()
+        }
+        p := js_make_promise(vm)
+        fmt := hcore.br_to_lower_ascii(&js_to_str(vm, &args[0]))
+        raw := js_v060_extract_bytes(vm, &args[1])
+        ext := js_to_bool(&args[3])
+        uv := js_v110_filter_usages_arr(vm, &args[4])
+        if canon == "KMAC128" || canon == "KMAC256" {
+            ko := js_v012_make_kmac_key(vm, canon, raw, ext, uv)
+            js_promise_settle(vm, p, false, jv_obj(ko))
+            << jv_obj(p)
+        }
+        if canon == "ML-KEM-768" {
+            if fmt == "raw-seed" {
+                dk := mlkem.new_decapsulation_key_768(&raw) >>> (err) {
+                    _ := err
+                    js_promise_settle(vm, p, true, js_make_error(vm, "DataError", "Invalid ML-KEM-768 seed"))
+                    << jv_obj(p)
+                }
+                ko := js_v012_make_mlkem_key(vm, canon, "private", ext, uv, dk.encapsulation_key().bytes(), dk.bytes())
+                js_promise_settle(vm, p, false, jv_obj(ko))
+                << jv_obj(p)
+            }
+            ek := mlkem.new_encapsulation_key_768(&raw) >>> (err) {
+                _ := err
+                js_promise_settle(vm, p, true, js_make_error(vm, "DataError", "Invalid ML-KEM-768 public key"))
+                << jv_obj(p)
+            }
+            ko := js_v012_make_mlkem_key(vm, canon, "public", ext, uv, ek.bytes(), "")
+            js_promise_settle(vm, p, false, jv_obj(ko))
+            << jv_obj(p)
+        }
+        if canon == "ML-KEM-1024" {
+            if fmt == "raw-seed" {
+                dk := mlkem.new_decapsulation_key_1024(&raw) >>> (err) {
+                    _ := err
+                    js_promise_settle(vm, p, true, js_make_error(vm, "DataError", "Invalid ML-KEM-1024 seed"))
+                    << jv_obj(p)
+                }
+                ko := js_v012_make_mlkem_key(vm, canon, "private", ext, uv, dk.encapsulation_key().bytes(), dk.bytes())
+                js_promise_settle(vm, p, false, jv_obj(ko))
+                << jv_obj(p)
+            }
+            ek := mlkem.new_encapsulation_key_1024(&raw) >>> (err) {
+                _ := err
+                js_promise_settle(vm, p, true, js_make_error(vm, "DataError", "Invalid ML-KEM-1024 public key"))
+                << jv_obj(p)
+            }
+            ko := js_v012_make_mlkem_key(vm, canon, "public", ext, uv, ek.bytes(), "")
+            js_promise_settle(vm, p, false, jv_obj(ko))
+            << jv_obj(p)
+        }
+        // ML-DSA-65
+        if fmt == "raw-seed" {
+            sk := mldsa.new_private_key_from_seed(&raw) >>> (err) {
+                _ := err
+                js_promise_settle(vm, p, true, js_make_error(vm, "DataError", "Invalid ML-DSA-65 seed"))
+                << jv_obj(p)
+            }
+            ko := js_v012_make_mldsa_key(vm, "private", ext, uv, sk.public_key().bytes(), sk.bytes(), sk.seed_bytes())
+            js_promise_settle(vm, p, false, jv_obj(ko))
+            << jv_obj(p)
+        }
+        pk := mldsa.new_public_key(&raw) >>> (err) {
+            _ := err
+            js_promise_settle(vm, p, true, js_make_error(vm, "DataError", "Invalid ML-DSA-65 public key"))
+            << jv_obj(p)
+        }
+        ko := js_v012_make_mldsa_key(vm, "public", ext, uv, pk.bytes(), "", "")
+        js_promise_settle(vm, p, false, jv_obj(ko))
+        << jv_obj(p)
+    }
+
+    // --- HTMLScriptElement.supports ---
+    if *nm == "HTMLScriptElement.supports" {
+        t := hcore.br_to_lower_ascii(&js_arg_str(vm, args, 0, ""))
+        << jv_bool(t == "classic" || t == "module" || t == "importmap" || t == "speculationrules")
+    }
+
+    // --- WebAudio AudioWorklet & Extra Nodes ---
+    if *nm == "v12n.aw.addModule" {
+        u := js_arg_str(vm, args, 0, "")
+        $src := ""
+        ulo := hcore.br_to_lower_ascii(&u)
+        if hcore.aq_starts_with(&ulo, "data:") {
+            src = js_v012_decode_data_js(&u)
+        } else {
+            src = u
+        }
+        if src.len > 0 {
+            prev_rp := js_obj_get(vm, vm.window_obj, &"registerProcessor")
+            js_obj_set(vm, vm.window_obj, "registerProcessor", jv_native("v12n.aw.registerProcessor", 0))
+            if vm.global_env >= 0 && vm.global_env < vm.envs.len {
+                js_env_define(vm, vm.global_env, "registerProcessor", jv_native("v12n.aw.registerProcessor", 0))
+            }
+            _ := js_eval_script(vm, &src)
+            if vm.sig != JS_SIG_NONE {
+                vm.sig = JS_SIG_NONE
+                vm.sig_val = jv_undef()
+            }
+            if prev_rp.kind != JS_UNDEF {
+                js_obj_set(vm, vm.window_obj, "registerProcessor", jv_clone(&prev_rp))
+            }
+        }
+        << js_v060_res_prom(vm, jv_undef())
+    }
+    if *nm == "v12n.aw.registerProcessor" {
+        pname := js_arg_str(vm, args, 0, "")
+        if pname.len > 0 && args.len >= 2 {
+            $updated := false
+            for i in 0:vm.aw_proc_names.len {
+                if vm.aw_proc_names[i] == pname {
+                    vm.aw_proc_ctors[i] = jv_clone(&args[1])
+                    updated = true
+                    <-
+                }
+            }
+            if !updated {
+                vm.aw_proc_names.push(pname)
+                vm.aw_proc_ctors.push(jv_clone(&args[1]))
+            }
+        }
+        << jv_undef()
+    }
+    if *nm == "AudioWorkletNode" {
+        if args.len < 2 {
+            << js_throw_error(vm, "TypeError", "AudioWorkletNode requires context and name")
+        }
+        pname := js_arg_str(vm, args, 1, "")
+        $found := false
+        for i in 0:vm.aw_proc_names.len {
+            if vm.aw_proc_names[i] == pname { found = true
+                <- }
+        }
+        if !found {
+            << js_throw_dom_exc(vm, "InvalidStateError", 11, "AudioWorkletProcessor not registered: " + pname)
+        }
+        nd := js_new_obj(vm, -1)
+        js_et_init(vm, nd)
+        js_obj_set(vm, nd, "__ctor", jv_str("AudioWorkletNode"))
+        js_obj_set(vm, nd, "context", jv_clone(&args[0]))
+        js_obj_set(vm, nd, "numberOfInputs", jv_num(1.0))
+        js_obj_set(vm, nd, "numberOfOutputs", jv_num(1.0))
+        pt := js_new_obj(vm, -1)
+        js_et_init(vm, pt)
+        js_obj_set(vm, pt, "__ctor", jv_str("MessagePort"))
+        js_obj_set(vm, pt, "onmessage", jv_null())
+        js_obj_set(vm, pt, "postMessage", jv_native("v12n.noop", 0))
+        js_obj_set(vm, pt, "start", jv_native("v12n.noop", 0))
+        js_obj_set(vm, pt, "close", jv_native("v12n.noop", 0))
+        js_obj_set(vm, pt, "addEventListener", jv_native("et.add", pt))
+        js_obj_set(vm, nd, "port", jv_obj(pt))
+        pm := js_new_obj(vm, -1)
+        js_obj_set(vm, pm, "__ctor", jv_str("Map"))
+        js_obj_set(vm, pm, "size", jv_num(0.0))
+        js_obj_set(vm, nd, "parameters", jv_obj(pm))
+        js_obj_set(vm, nd, "connect", jv_native("v12o.wa.connect", nd))
+        js_obj_set(vm, nd, "disconnect", jv_native("v12n.noop", 0))
+        js_obj_set(vm, nd, "addEventListener", jv_native("et.add", nd))
+        << jv_obj(nd)
+    }
+    if *nm == "v12n.wa.createConstantSource" {
+        nd := js_new_obj(vm, -1)
+        js_et_init(vm, nd)
+        js_obj_set(vm, nd, "__ctor", jv_str("ConstantSourceNode"))
+        off := js_new_obj(vm, -1)
+        js_obj_set(vm, off, "value", jv_num(1.0))
+        js_obj_set(vm, off, "defaultValue", jv_num(1.0))
+        js_obj_set(vm, off, "setValueAtTime", jv_native("v12o.wa.setVal", off))
+        js_obj_set(vm, nd, "offset", jv_obj(off))
+        js_obj_set(vm, nd, "start", jv_native("v12n.noop", 0))
+        js_obj_set(vm, nd, "stop", jv_native("v12n.noop", 0))
+        js_obj_set(vm, nd, "connect", jv_native("v12o.wa.connect", nd))
+        js_obj_set(vm, nd, "disconnect", jv_native("v12n.noop", 0))
+        << jv_obj(nd)
+    }
+    if *nm == "v12n.wa.createChannelSplitter" {
+        $n := js_arg_int(args, 0, 6)
+        if n < 1 { n = 6 }
+        nd := js_new_obj(vm, -1)
+        js_obj_set(vm, nd, "__ctor", jv_str("ChannelSplitterNode"))
+        js_obj_set(vm, nd, "numberOfInputs", jv_num(1.0))
+        js_obj_set(vm, nd, "numberOfOutputs", jv_num(f64(n)))
+        js_obj_set(vm, nd, "connect", jv_native("v12o.wa.connect", nd))
+        js_obj_set(vm, nd, "disconnect", jv_native("v12n.noop", 0))
+        << jv_obj(nd)
+    }
+    if *nm == "v12n.wa.createChannelMerger" {
+        $n := js_arg_int(args, 0, 6)
+        if n < 1 { n = 6 }
+        nd := js_new_obj(vm, -1)
+        js_obj_set(vm, nd, "__ctor", jv_str("ChannelMergerNode"))
+        js_obj_set(vm, nd, "numberOfInputs", jv_num(f64(n)))
+        js_obj_set(vm, nd, "numberOfOutputs", jv_num(1.0))
+        js_obj_set(vm, nd, "connect", jv_native("v12o.wa.connect", nd))
+        js_obj_set(vm, nd, "disconnect", jv_native("v12n.noop", 0))
+        << jv_obj(nd)
+    }
+    if *nm == "v12o.wa.connect" {
+        if args.len >= 1 { << jv_clone(&args[0]) }
+        << jv_undef()
+    }
+    if *nm == "v12o.wa.setVal" {
+        if aux >= 0 && aux < vm.objs.len && args.len >= 1 {
+            js_obj_set(vm, aux, "value", jv_num(js_to_num(&args[0])))
+            << jv_obj(aux)
+        }
+        << jv_undef()
+    }
+    if *nm == "v12n.noop" { << jv_undef() }
+
+    // --- Credential Subclasses ---
+    if *nm == "PasswordCredential" {
+        if args.len < 1 || args[0].kind != JS_OBJ {
+            << js_throw_error(vm, "TypeError", "PasswordCredential requires an init object")
+        }
+        oid := args[0].id
+        co := js_new_obj(vm, -1)
+        js_obj_set(vm, co, "__ctor", jv_str("PasswordCredential"))
+        js_obj_set(vm, co, "type", jv_str("password"))
+        js_obj_set(vm, co, "id", jv_str(js_obj_get(vm, oid, &"id").s))
+        js_obj_set(vm, co, "password", jv_str(js_obj_get(vm, oid, &"password").s))
+        js_obj_set(vm, co, "name", jv_str(js_obj_get(vm, oid, &"name").s))
+        js_obj_set(vm, co, "iconURL", jv_str(js_obj_get(vm, oid, &"iconURL").s))
+        << jv_obj(co)
+    }
+    if *nm == "FederatedCredential" {
+        if args.len < 1 || args[0].kind != JS_OBJ {
+            << js_throw_error(vm, "TypeError", "FederatedCredential requires an init object")
+        }
+        oid := args[0].id
+        co := js_new_obj(vm, -1)
+        js_obj_set(vm, co, "__ctor", jv_str("FederatedCredential"))
+        js_obj_set(vm, co, "type", jv_str("federated"))
+        js_obj_set(vm, co, "id", jv_str(js_obj_get(vm, oid, &"id").s))
+        js_obj_set(vm, co, "provider", jv_str(js_obj_get(vm, oid, &"provider").s))
+        js_obj_set(vm, co, "protocol", jv_str(js_obj_get(vm, oid, &"protocol").s))
+        js_obj_set(vm, co, "name", jv_str(js_obj_get(vm, oid, &"name").s))
+        js_obj_set(vm, co, "iconURL", jv_str(js_obj_get(vm, oid, &"iconURL").s))
+        << jv_obj(co)
+    }
+
+    // --- Presentation API ---
+    if *nm == "PresentationRequest" {
+        $urls := []JsVal{}
+        if args.len >= 1 {
+            if args[0].kind == JS_STR {
+                urls.push(jv_str(args[0].s + ""))
+            } else if args[0].kind == JS_ARR && args[0].id >= 0 && args[0].id < vm.arrs.len {
+                aid := args[0].id
+                for i in 0:vm.arrs[aid].items.len {
+                    urls.push(jv_str(js_to_str(vm, &vm.arrs[aid].items[i])))
+                }
+            }
+        }
+        if urls.len == 0 {
+            << js_throw_dom_exc(vm, "NotSupportedError", 9, "PresentationRequest requires at least one URL")
+        }
+        pr := js_new_obj(vm, -1)
+        js_et_init(vm, pr)
+        js_obj_set(vm, pr, "__ctor", jv_str("PresentationRequest"))
+        js_obj_set(vm, pr, "__v12_urls", jv_arr(js_new_arr(vm, urls)))
+        js_obj_set(vm, pr, "getAvailability", jv_native("v12o.pr.getAvailability", pr))
+        js_obj_set(vm, pr, "start", jv_native("v12o.pr.start", pr))
+        js_obj_set(vm, pr, "addEventListener", jv_native("et.add", pr))
+        << jv_obj(pr)
+    }
+    if *nm == "v12o.pr.getAvailability" {
+        av := js_new_obj(vm, -1)
+        js_et_init(vm, av)
+        js_obj_set(vm, av, "__ctor", jv_str("PresentationAvailability"))
+        js_obj_set(vm, av, "value", jv_bool(true))
+        js_obj_set(vm, av, "onchange", jv_null())
+        js_obj_set(vm, av, "addEventListener", jv_native("et.add", av))
+        << js_v060_res_prom(vm, jv_obj(av))
+    }
+    if *nm == "v12o.pr.start" {
+        $u := ""
+        if aux >= 0 && aux < vm.objs.len {
+            uv := js_obj_get(vm, aux, &"__v12_urls")
+            if uv.kind == JS_ARR && uv.id >= 0 && uv.id < vm.arrs.len && vm.arrs[uv.id].items.len > 0 {
+                aid := uv.id
+                u = vm.arrs[aid].items[0].s + ""
+            }
+        }
+        pc := js_new_obj(vm, -1)
+        js_et_init(vm, pc)
+        js_obj_set(vm, pc, "__ctor", jv_str("PresentationConnection"))
+        js_obj_set(vm, pc, "id", jv_str("pres-1"))
+        js_obj_set(vm, pc, "url", jv_str(u))
+        js_obj_set(vm, pc, "state", jv_str("connected"))
+        js_obj_set(vm, pc, "send", jv_native("v12n.noop", 0))
+        js_obj_set(vm, pc, "close", jv_native("v12o.pc.close", pc))
+        js_obj_set(vm, pc, "terminate", jv_native("v12o.pc.close", pc))
+        js_obj_set(vm, pc, "addEventListener", jv_native("et.add", pc))
+        << js_v060_res_prom(vm, jv_obj(pc))
+    }
+    if *nm == "v12o.pc.close" {
+        if aux >= 0 && aux < vm.objs.len { js_obj_set(vm, aux, "state", jv_str("closed")) }
+        << jv_undef()
+    }
+
+    // --- Contact Picker API ---
+    if *nm == "v12n.contacts.getProperties" {
+        props := [jv_str("name"), jv_str("email"), jv_str("tel"), jv_str("address"), jv_str("icon")]
+        << js_v060_res_prom(vm, jv_arr(js_new_arr(vm, props)))
+    }
+    if *nm == "v12n.contacts.select" {
+        $out := []JsVal{}
+        if vm.contact_names.len > 0 {
+            for i in 0:vm.contact_names.len {
+                co := js_new_obj(vm, -1)
+                js_obj_set(vm, co, "name", jv_arr(js_new_arr(vm, [jv_str(vm.contact_names[i] + "")])))
+                $em := ""
+                if i < vm.contact_emails.len { em = vm.contact_emails[i] + "" }
+                js_obj_set(vm, co, "email", jv_arr(js_new_arr(vm, [jv_str(em)])))
+                out.push(jv_obj(co))
+            }
+        } else {
+            co := js_new_obj(vm, -1)
+            js_obj_set(vm, co, "name", jv_arr(js_new_arr(vm, [jv_str("Horizon User")])))
+            js_obj_set(vm, co, "email", jv_arr(js_new_arr(vm, [jv_str("user@horizon.local")])))
+            out.push(jv_obj(co))
+        }
+        << js_v060_res_prom(vm, jv_arr(js_new_arr(vm, out)))
+    }
+
+    // --- Illegal Constructors ---
+    if *nm == "HTMLScriptElement" || *nm == "AudioWorklet" || *nm == "AudioWorkletProcessor" ||
+       *nm == "ConstantSourceNode" || *nm == "ChannelSplitterNode" || *nm == "ChannelMergerNode" ||
+       *nm == "IdentityCredential" || *nm == "Presentation" || *nm == "PresentationAvailability" ||
+       *nm == "PresentationConnection" || *nm == "ContactsManager" {
+        << js_throw_error(vm, "TypeError", "Illegal constructor")
+    }
+
+    *handled = false
+    << jv_undef()
+}
