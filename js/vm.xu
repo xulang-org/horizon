@@ -251,7 +251,17 @@ pub fn js_vm_bare() JsVm {
         geo_lon: 0.0,
         geo_acc: 10.0,
         geo_err_code: 0,
-        next_geo_watch_id: 1
+        next_geo_watch_id: 1,
+        visual_vp_oid: -1,
+        sched_tasks: []JsSchedTask{},
+        next_sched_id: 1,
+        idle_cbs: []JsIdleCb{},
+        next_idle_id: 1,
+        revoked_blob_ids: []int{},
+        push_sub_oid: -1,
+        sync_tags: []string{},
+        app_badge_count: 0,
+        app_badge_set: false
     }
 }
 
@@ -528,7 +538,17 @@ pub fn js_vm_new_ex_quota(url string, html &string, page_dark bool, is_private b
         geo_lon: 0.0,
         geo_acc: 10.0,
         geo_err_code: 0,
-        next_geo_watch_id: 1
+        next_geo_watch_id: 1,
+        visual_vp_oid: -1,
+        sched_tasks: []JsSchedTask{},
+        next_sched_id: 1,
+        idle_cbs: []JsIdleCb{},
+        next_idle_id: 1,
+        revoked_blob_ids: []int{},
+        push_sub_oid: -1,
+        sync_tags: []string{},
+        app_badge_count: 0,
+        app_badge_set: false
     }
     vm.perf_entries.push(JsPerfEntry{
         name: url + "", entry_type: "navigation", start_time: 0.0, duration: 0.0, detail: jv_null()
@@ -1355,6 +1375,7 @@ pub fn js_vm_new_ex_quota(url string, html &string, page_dark bool, is_private b
     js_bind_global($&vm, win, genv, "print", jv_native("win.print", 0))
     js_bind_global($&vm, win, genv, "structuredClone", jv_native("structuredClone", 0))
     js_v060_init_globals($&vm, win, genv, nav, geo, subtle)
+    js_v070_init_globals($&vm, win, genv, nav, subtle)
     js_env_define($&vm, genv, "NaN", jv_num(math.nan()))
     js_env_define($&vm, genv, "Infinity", jv_num(math.inf(1)))
     js_env_define($&vm, genv, "undefined", jv_undef())
@@ -1987,7 +2008,17 @@ pub fn js_vm_clone(src &JsVm) JsVm {
         geo_lon: 0.0,
         geo_acc: 10.0,
         geo_err_code: 0,
-        next_geo_watch_id: 1
+        next_geo_watch_id: 1,
+        visual_vp_oid: -1,
+        sched_tasks: []JsSchedTask{},
+        next_sched_id: 1,
+        idle_cbs: []JsIdleCb{},
+        next_idle_id: 1,
+        revoked_blob_ids: []int{},
+        push_sub_oid: -1,
+        sync_tags: []string{},
+        app_badge_count: 0,
+        app_badge_set: false
     }
 }
 
@@ -3188,6 +3219,7 @@ pub fn js_set_viewport_size(vm $&JsVm, vw int, vh int) {
     js_bind_global(vm, vm.window_obj, vm.global_env, "innerHeight", jv_num(h_v))
     js_bind_global(vm, vm.window_obj, vm.global_env, "outerWidth", jv_num(w_v))
     js_bind_global(vm, vm.window_obj, vm.global_env, "outerHeight", jv_num(h_v))
+    js_v070_sync_visual_viewport_size(vm, vw, vh)
 }
 
 pub fn js_set_scroll_pos(vm $&JsVm, sx int, sy int) {
@@ -3200,6 +3232,7 @@ pub fn js_set_scroll_pos(vm $&JsVm, sx int, sy int) {
     js_bind_global(vm, vm.window_obj, vm.global_env, "scrollY", jv_num(f64(ny)))
     js_bind_global(vm, vm.window_obj, vm.global_env, "pageXOffset", jv_num(f64(nx)))
     js_bind_global(vm, vm.window_obj, vm.global_env, "pageYOffset", jv_num(f64(ny)))
+    js_v070_sync_visual_viewport_scroll(vm, nx, ny)
 }
 
 pub fn js_set_dpr(vm $&JsVm, dpr f64) {
@@ -3370,8 +3403,8 @@ fn js_build_cssom_rules(vm $&JsVm, css_txt &string, depth int) []JsVal {
             js_obj_set(vm, ro, "cssRules", jv_clone(&sub_arr))
             js_obj_set(vm, ro, "rules", sub_arr)
             js_obj_set(vm, ro, "conditionText", jv_str(hdr + ""))
-            js_obj_set(vm, ro, "insertRule", jv_native("noop", 0))
-            js_obj_set(vm, ro, "deleteRule", jv_native("noop", 0))
+            js_obj_set(vm, ro, "insertRule", jv_native("v7o.cssg.insertRule", ro))
+            js_obj_set(vm, ro, "deleteRule", jv_native("v7o.cssg.deleteRule", ro))
             if ctor == "CSSMediaRule" {
                 ml := js_new_obj(vm, -1)
                 js_obj_set(vm, ml, "__ctor", jv_str("MediaList"))
@@ -3388,13 +3421,26 @@ fn js_build_cssom_rules(vm $&JsVm, css_txt &string, depth int) []JsVal {
             sub_kf := js_build_cssom_rules(vm, &body, depth + 1)
             for ki in 0:sub_kf.len {
                 if sub_kf[ki].kind == JS_OBJ && sub_kf[ki].id >= 0 && sub_kf[ki].id < vm.objs.len {
-                    js_obj_set(vm, sub_kf[ki].id, "__ctor", jv_str("CSSKeyframeRule"))
+                    kfo := sub_kf[ki].id
+                    js_obj_set(vm, kfo, "__ctor", jv_str("CSSKeyframeRule"))
+                    kt_raw := js_obj_get(vm, kfo, &"selectorText")
+                    if kt_raw.kind == JS_STR && kt_raw.s.len > 0 {
+                        js_obj_set(vm, kfo, "keyText", jv_str(kt_raw.s + ""))
+                    } else {
+                        ct_s := js_obj_get(vm, kfo, &"cssText").s
+                        bi_k := hcore.br_index_of(&ct_s, "{", 0)
+                        if bi_k > 0 {
+                            js_obj_set(vm, kfo, "keyText", jv_str(strings.trim_space(&ct_s[0:bi_k])))
+                        } else {
+                            js_obj_set(vm, kfo, "keyText", jv_str(""))
+                        }
+                    }
                 }
             }
             js_obj_set(vm, ro, "cssRules", jv_arr(js_new_arr(vm, sub_kf)))
-            js_obj_set(vm, ro, "appendRule", jv_native("noop", 0))
-            js_obj_set(vm, ro, "deleteRule", jv_native("noop", 0))
-            js_obj_set(vm, ro, "findRule", jv_native("noop", 0))
+            js_obj_set(vm, ro, "appendRule", jv_native("v7o.csskf.appendRule", ro))
+            js_obj_set(vm, ro, "deleteRule", jv_native("v7o.csskf.deleteRule", ro))
+            js_obj_set(vm, ro, "findRule", jv_native("v7o.csskf.findRule", ro))
         } else if ctor == "CSSImportRule" {
             js_obj_set(vm, ro, "href", jv_str(hdr + ""))
         } else if ctor == "CSSNamespaceRule" {
@@ -3861,8 +3907,21 @@ fn js_get_prop_recv_impl(vm $&JsVm, obj JsVal, key &string, receiver JsVal) JsVa
             if *key == "json" { << jv_native("Response.json", 0) }
             if *key == "error" { << jv_native("Response.error", 0) }
         }
+        if obj.kind == JS_NATIVE && obj.s == "TaskSignal" && *key == "any" {
+            << jv_native("TaskSignal.any", 0)
+        }
+        if obj.kind == JS_NATIVE && obj.s == "DeviceOrientationEvent" && *key == "requestPermission" {
+            << jv_native("DeviceOrientationEvent.requestPermission", 0)
+        }
+        if obj.kind == JS_NATIVE && obj.s == "DeviceMotionEvent" && *key == "requestPermission" {
+            << jv_native("DeviceMotionEvent.requestPermission", 0)
+        }
         if obj.kind == JS_NATIVE && obj.s == "Observer" && obj.aux == 3 && *key == "supportedEntryTypes" {
-            << jv_arr(js_new_arr(vm, [jv_str("navigation"), jv_str("mark"), jv_str("measure")]))
+            << jv_arr(js_new_arr(vm, [
+                jv_str("navigation"), jv_str("mark"), jv_str("measure"),
+                jv_str("paint"), jv_str("longtask"), jv_str("largest-contentful-paint"),
+                jv_str("layout-shift"), jv_str("resource")
+            ]))
         }
         if obj.kind == JS_NATIVE && *key == "prototype" {
             if obj.s == "Error" || obj.s == "TypeError" || obj.s == "ReferenceError" ||
@@ -3905,7 +3964,7 @@ fn js_get_prop_recv_impl(vm $&JsVm, obj JsVal, key &string, receiver JsVal) JsVa
         }
         if obj.kind == JS_NATIVE && obj.s == "URL" {
             if *key == "createObjectURL" { << jv_native("URL.createObjectURL", 0) }
-            if *key == "revokeObjectURL" { << jv_native("noop", 0) }
+            if *key == "revokeObjectURL" { << jv_native("URL.revokeObjectURL", 0) }
             if *key == "parse" { << jv_native("URL.parse", 0) }
             if *key == "canParse" { << jv_native("URL.canParse", 0) }
         }
