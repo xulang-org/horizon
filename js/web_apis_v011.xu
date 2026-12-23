@@ -1,0 +1,1419 @@
+@"github.com/xulang-org/horizon/js"
+// Horizon v0.11.0 Web Platform APIs:
+// - WebCrypto Modern Algorithms: ChaCha20-Poly1305 (RFC 8439), Ed448 (RFC 8032/8037),
+//   SHA3-256/384/512 (FIPS 202), Argon2id/Argon2i (RFC 9106)
+// - File System Access Pickers: showOpenFilePicker, showSaveFilePicker, showDirectoryPicker
+// - CSS Typed OM Level 1: CSSTransformValue, CSSTranslate/Rotate/Scale/Skew/Perspective/MatrixComponent,
+//   CSSMathProduct/Min/Max/Clamp/Negate/Invert
+// - Constructible Core DOM/UI Events & StaticRange
+// - WebTransport & Service Worker Extensions (PeriodicSync, BackgroundFetch, NavigationPreload, ContentIndex)
+
+hcore #"github.com/xulang-org/horizon/core"
+#crypto/argon2
+#crypto/chacha20poly1305
+#crypto/ed448
+#crypto/rand
+#crypto/sha3
+#math
+#strings
+
+// ============================================================
+// Helpers & Predicates
+// ============================================================
+
+fn js_v110_is_v11_key(vm &JsVm, koid int) bool {
+    if koid < 0 || koid >= vm.objs.len { << false }
+    a := js_obj_get(vm, koid, &"__v11_alg").s
+    << a == "ChaCha20-Poly1305" || a == "Ed448" || a == "Argon2id" || a == "Argon2i"
+}
+
+fn js_v110_extract_alg_name(vm $&JsVm, v &JsVal) string {
+    if v.kind == JS_STR { << hcore.br_to_lower_ascii(&v.s) }
+    if v.kind == JS_OBJ && v.id >= 0 && v.id < vm.objs.len {
+        << hcore.br_to_lower_ascii(&js_get_prop(vm, jv_clone(v), &"name").s)
+    }
+    << ""
+}
+
+fn js_v110_filter_usages_arr(vm $&JsVm, v &JsVal) JsVal {
+    $out := []JsVal{}
+    if v.kind == JS_ARR && v.id >= 0 && v.id < vm.arrs.len {
+        aid := v.id
+        for i in 0:vm.arrs[aid].items.len {
+            out.push(jv_str(hcore.br_to_lower_ascii(&vm.arrs[aid].items[i].s)))
+        }
+    }
+    << jv_arr(js_new_arr(vm, out))
+}
+
+fn js_v110_make_chacha_key(vm $&JsVm, raw string, ext bool, usages JsVal) int {
+    aobj := js_new_obj(vm, -1)
+    js_obj_set(vm, aobj, "name", jv_str("ChaCha20-Poly1305"))
+    ko := js_new_obj(vm, -1)
+    js_obj_set(vm, ko, "__ctor", jv_str("CryptoKey"))
+    js_obj_set(vm, ko, "__v11_alg", jv_str("ChaCha20-Poly1305"))
+    js_obj_set(vm, ko, "__key_raw", jv_str(raw))
+    js_obj_set(vm, ko, "type", jv_str("secret"))
+    js_obj_set(vm, ko, "extractable", jv_bool(ext))
+    js_obj_set(vm, ko, "algorithm", jv_obj(aobj))
+    js_obj_set(vm, ko, "usages", usages)
+    << ko
+}
+
+fn js_v110_make_ed448_key(vm $&JsVm, ktype string, ext bool, usages JsVal, pub_k string, priv_k string, seed_k string) int {
+    aobj := js_new_obj(vm, -1)
+    js_obj_set(vm, aobj, "name", jv_str("Ed448"))
+    ko := js_new_obj(vm, -1)
+    js_obj_set(vm, ko, "__ctor", jv_str("CryptoKey"))
+    js_obj_set(vm, ko, "__v11_alg", jv_str("Ed448"))
+    js_obj_set(vm, ko, "__v11_ed448_pub", jv_str(pub_k))
+    js_obj_set(vm, ko, "__v11_ed448_priv", jv_str(priv_k))
+    js_obj_set(vm, ko, "__v11_ed448_seed", jv_str(seed_k))
+    js_obj_set(vm, ko, "type", jv_str(ktype))
+    js_obj_set(vm, ko, "extractable", jv_bool(ext))
+    js_obj_set(vm, ko, "algorithm", jv_obj(aobj))
+    js_obj_set(vm, ko, "usages", usages)
+    << ko
+}
+
+fn js_v110_make_num_str(vm &JsVm, v f64) string {
+    << js_v090_dm_fmt_num(vm, v)
+}
+
+fn js_v110_unit_val_num(vm $&JsVm, v &JsVal) f64 {
+    if v.kind == JS_NUM { << v.n }
+    if v.kind == JS_OBJ && v.id >= 0 && v.id < vm.objs.len {
+        vv := js_obj_get(vm, v.id, &"value")
+        if vv.kind == JS_NUM { << vv.n }
+    }
+    << 0.0
+}
+
+fn js_v110_unit_val_unit(vm $&JsVm, v &JsVal, fallback string) string {
+    if v.kind == JS_OBJ && v.id >= 0 && v.id < vm.objs.len {
+        uv := js_obj_get(vm, v.id, &"unit")
+        if uv.kind == JS_STR && uv.s.len > 0 { << uv.s + "" }
+    }
+    << fallback
+}
+
+fn js_v110_val_to_css(vm $&JsVm, v &JsVal) string {
+    if v.kind == JS_NUM { << js_v110_make_num_str(vm, v.n) }
+    if v.kind == JS_STR { << v.s + "" }
+    if v.kind == JS_OBJ && v.id >= 0 && v.id < vm.objs.len {
+        ct := js_obj_get(vm, v.id, &"__ctor").s
+        if ct == "CSSUnitValue" {
+            u := js_obj_get(vm, v.id, &"unit").s
+            n := js_obj_get(vm, v.id, &"value").n
+            if u == "number" || u.len == 0 { << js_v110_make_num_str(vm, n) }
+            if u == "percent" { << js_v110_make_num_str(vm, n) + "%" }
+            << js_v110_make_num_str(vm, n) + u
+        }
+        ts := js_obj_get(vm, v.id, &"__v11_str")
+        if ts.kind == JS_STR && ts.s.len > 0 { << ts.s + "" }
+        tv := js_obj_get(vm, v.id, &"toString")
+        if tv.kind == JS_FUNC || tv.kind == JS_NATIVE {
+            ea := []JsVal{}
+            rv := js_call_val(vm, jv_clone(&tv), jv_clone(v), &ea)
+            if rv.kind == JS_STR { << rv.s + "" }
+        }
+    }
+    << js_to_str(vm, v)
+}
+
+fn js_v110_angle_deg(vm $&JsVm, v &JsVal) f64 {
+    n := js_v110_unit_val_num(vm, v)
+    u := js_v110_unit_val_unit(vm, v, "deg")
+    if u == "rad" { << n * 180.0 / 3.141592653589793 }
+    if u == "grad" { << n * 0.9 }
+    if u == "turn" { << n * 360.0 }
+    << n
+}
+
+fn js_v110_make_transform_comp(vm $&JsVm, ctor string, m &[16]f64, is2d bool, css_s string) int {
+    co := js_new_obj(vm, -1)
+    js_obj_set(vm, co, "__ctor", jv_str(ctor + ""))
+    js_obj_set(vm, co, "is2D", jv_bool(is2d))
+    js_obj_set(vm, co, "__v11_str", jv_str(css_s + ""))
+    js_v090_dm_write(vm, co, m, is2d)
+    js_obj_set(vm, co, "is2D", jv_bool(is2d))
+    js_obj_set(vm, co, "toMatrix", jv_native("v11o.tc.toMatrix", co))
+    js_obj_set(vm, co, "toString", jv_native("v11o.tc.toString", co))
+    << co
+}
+
+fn js_v110_make_math_obj(vm $&JsVm, ctor string, op string, vals []JsVal, css_s string) JsVal {
+    mo := js_new_obj(vm, -1)
+    js_obj_set(vm, mo, "__ctor", jv_str(ctor + ""))
+    js_obj_set(vm, mo, "operator", jv_str(op + ""))
+    js_obj_set(vm, mo, "values", jv_arr(js_new_arr(vm, vals)))
+    js_obj_set(vm, mo, "__v11_str", jv_str(css_s + ""))
+    js_obj_set(vm, mo, "toString", jv_native("v11o.tc.toString", mo))
+    js_obj_set(vm, mo, "equals", jv_native("v11o.math.equals", mo))
+    js_obj_set(vm, mo, "toSum", jv_native("v11o.math.toSum", mo))
+    << jv_obj(mo)
+}
+
+// ============================================================
+// OPFS Picker Helpers
+// ============================================================
+
+fn js_v110_opfs_ensure_dir(vm $&JsVm, parent_id int, name string) int {
+    js_opfs_ensure_root(vm)
+    cid := js_opfs_find_child(vm, parent_id, &name)
+    if cid >= 0 && vm.opfs_entries[cid].is_dir { << cid }
+    nid := vm.opfs_entries.len
+    vm.opfs_entries.push(JsOpfsEntry{
+        parent: parent_id,
+        is_dir: true,
+        name: name + "",
+        data: "",
+        deleted: false,
+        sync_locked: false
+    })
+    << nid
+}
+
+fn js_v110_opfs_put_file(vm $&JsVm, parent_id int, name string, data string, overwrite bool) int {
+    js_opfs_ensure_root(vm)
+    cid := js_opfs_find_child(vm, parent_id, &name)
+    if cid >= 0 && !vm.opfs_entries[cid].is_dir {
+        if overwrite { vm.opfs_entries[cid].data = data + "" }
+        << cid
+    }
+    nid := vm.opfs_entries.len
+    vm.opfs_entries.push(JsOpfsEntry{
+        parent: parent_id,
+        is_dir: false,
+        name: name + "",
+        data: data + "",
+        deleted: false,
+        sync_locked: false
+    })
+    << nid
+}
+
+pub fn js_v110_set_picker_files(vm $&JsVm, names []string, data []string) {
+    vm.picker_file_names = names
+    vm.picker_file_data = data
+}
+
+// ============================================================
+// Service Worker Extension Managers
+// ============================================================
+
+fn js_v110_make_periodic_sync(vm $&JsVm) int {
+    o := js_new_obj(vm, -1)
+    js_obj_set(vm, o, "__ctor", jv_str("PeriodicSyncManager"))
+    js_obj_set(vm, o, "register", jv_native("v11n.ps.register", 0))
+    js_obj_set(vm, o, "getTags", jv_native("v11n.ps.getTags", 0))
+    js_obj_set(vm, o, "unregister", jv_native("v11n.ps.unregister", 0))
+    << o
+}
+
+fn js_v110_make_bg_fetch_reg(vm $&JsVm, id string) int {
+    o := js_new_obj(vm, -1)
+    js_et_init(vm, o)
+    js_obj_set(vm, o, "__ctor", jv_str("BackgroundFetchRegistration"))
+    js_obj_set(vm, o, "id", jv_str(id + ""))
+    js_obj_set(vm, o, "uploadTotal", jv_num(0.0))
+    js_obj_set(vm, o, "uploaded", jv_num(0.0))
+    js_obj_set(vm, o, "downloadTotal", jv_num(0.0))
+    js_obj_set(vm, o, "downloaded", jv_num(0.0))
+    js_obj_set(vm, o, "result", jv_str("success"))
+    js_obj_set(vm, o, "failureReason", jv_str(""))
+    js_obj_set(vm, o, "recordsAvailable", jv_bool(true))
+    js_obj_set(vm, o, "abort", jv_native("v11n.bf.abort", 0))
+    js_obj_set(vm, o, "match", jv_native("v11n.bf.match", 0))
+    js_obj_set(vm, o, "matchAll", jv_native("v11n.bf.matchAll", 0))
+    js_obj_set(vm, o, "addEventListener", jv_native("et.add", o))
+    js_obj_set(vm, o, "removeEventListener", jv_native("et.remove", o))
+    << o
+}
+
+fn js_v110_make_bg_fetch(vm $&JsVm) int {
+    o := js_new_obj(vm, -1)
+    js_obj_set(vm, o, "__ctor", jv_str("BackgroundFetchManager"))
+    js_obj_set(vm, o, "fetch", jv_native("v11n.bf.fetch", 0))
+    js_obj_set(vm, o, "get", jv_native("v11n.bf.get", 0))
+    js_obj_set(vm, o, "getIds", jv_native("v11n.bf.getIds", 0))
+    << o
+}
+
+fn js_v110_make_nav_preload(vm $&JsVm) int {
+    o := js_new_obj(vm, -1)
+    js_obj_set(vm, o, "__ctor", jv_str("NavigationPreloadManager"))
+    js_obj_set(vm, o, "enable", jv_native("v11n.np.enable", 0))
+    js_obj_set(vm, o, "disable", jv_native("v11n.np.disable", 0))
+    js_obj_set(vm, o, "setHeaderValue", jv_native("v11n.np.setHeader", 0))
+    js_obj_set(vm, o, "getState", jv_native("v11n.np.getState", 0))
+    << o
+}
+
+fn js_v110_make_content_index(vm $&JsVm) int {
+    o := js_new_obj(vm, -1)
+    js_obj_set(vm, o, "__ctor", jv_str("ContentIndex"))
+    js_obj_set(vm, o, "add", jv_native("v11n.ci.add", 0))
+    js_obj_set(vm, o, "getAll", jv_native("v11n.ci.getAll", 0))
+    js_obj_set(vm, o, "delete", jv_native("v11n.ci.delete", 0))
+    << o
+}
+
+// ============================================================
+// Global Bindings
+// ============================================================
+
+fn js_v110_init_globals(vm $&JsVm, win int, genv int, nav int) {
+    _ := nav
+    // File System Access Pickers
+    js_bind_global(vm, win, genv, "showOpenFilePicker", jv_native("showOpenFilePicker", 0))
+    js_bind_global(vm, win, genv, "showSaveFilePicker", jv_native("showSaveFilePicker", 0))
+    js_bind_global(vm, win, genv, "showDirectoryPicker", jv_native("showDirectoryPicker", 0))
+
+    // CSS Typed OM Transforms & Math
+    js_bind_global(vm, win, genv, "CSSTransformComponent", jv_native("CSSTransformComponent", 0))
+    js_bind_global(vm, win, genv, "CSSTransformValue", jv_native("CSSTransformValue", 0))
+    js_bind_global(vm, win, genv, "CSSTranslate", jv_native("CSSTranslate", 0))
+    js_bind_global(vm, win, genv, "CSSRotate", jv_native("CSSRotate", 0))
+    js_bind_global(vm, win, genv, "CSSScale", jv_native("CSSScale", 0))
+    js_bind_global(vm, win, genv, "CSSSkew", jv_native("CSSSkew", 0))
+    js_bind_global(vm, win, genv, "CSSSkewX", jv_native("CSSSkewX", 0))
+    js_bind_global(vm, win, genv, "CSSSkewY", jv_native("CSSSkewY", 0))
+    js_bind_global(vm, win, genv, "CSSPerspective", jv_native("CSSPerspective", 0))
+    js_bind_global(vm, win, genv, "CSSMatrixComponent", jv_native("CSSMatrixComponent", 0))
+    js_bind_global(vm, win, genv, "CSSMathValue", jv_native("CSSMathValue", 0))
+    js_bind_global(vm, win, genv, "CSSMathProduct", jv_native("CSSMathProduct", 0))
+    js_bind_global(vm, win, genv, "CSSMathMin", jv_native("CSSMathMin", 0))
+    js_bind_global(vm, win, genv, "CSSMathMax", jv_native("CSSMathMax", 0))
+    js_bind_global(vm, win, genv, "CSSMathClamp", jv_native("CSSMathClamp", 0))
+    js_bind_global(vm, win, genv, "CSSMathNegate", jv_native("CSSMathNegate", 0))
+    js_bind_global(vm, win, genv, "CSSMathInvert", jv_native("CSSMathInvert", 0))
+
+    // Constructible Core Events & StaticRange
+    js_bind_global(vm, win, genv, "UIEvent", jv_native("UIEvent", 0))
+    js_bind_global(vm, win, genv, "FocusEvent", jv_native("FocusEvent", 0))
+    js_bind_global(vm, win, genv, "InputEvent", jv_native("InputEvent", 0))
+    js_bind_global(vm, win, genv, "WheelEvent", jv_native("WheelEvent", 0))
+    js_bind_global(vm, win, genv, "Touch", jv_native("Touch", 0))
+    js_bind_global(vm, win, genv, "TouchList", jv_native("TouchList", 0))
+    js_bind_global(vm, win, genv, "TouchEvent", jv_native("TouchEvent", 0))
+    js_bind_global(vm, win, genv, "ProgressEvent", jv_native("ProgressEvent", 0))
+    js_bind_global(vm, win, genv, "MessageEvent", jv_native("MessageEvent", 0))
+    js_bind_global(vm, win, genv, "CloseEvent", jv_native("CloseEvent", 0))
+    js_bind_global(vm, win, genv, "AnimationEvent", jv_native("AnimationEvent", 0))
+    js_bind_global(vm, win, genv, "TransitionEvent", jv_native("TransitionEvent", 0))
+    js_bind_global(vm, win, genv, "AnimationPlaybackEvent", jv_native("AnimationPlaybackEvent", 0))
+    js_bind_global(vm, win, genv, "PromiseRejectionEvent", jv_native("PromiseRejectionEvent", 0))
+    js_bind_global(vm, win, genv, "BeforeUnloadEvent", jv_native("BeforeUnloadEvent", 0))
+    js_bind_global(vm, win, genv, "AbstractRange", jv_native("AbstractRange", 0))
+    js_bind_global(vm, win, genv, "StaticRange", jv_native("StaticRange", 0))
+
+    // WebTransport & SW Extension Constructors
+    js_bind_global(vm, win, genv, "WebTransport", jv_native("WebTransport", 0))
+    js_bind_global(vm, win, genv, "PeriodicSyncManager", jv_native("PeriodicSyncManager", 0))
+    js_bind_global(vm, win, genv, "BackgroundFetchManager", jv_native("BackgroundFetchManager", 0))
+    js_bind_global(vm, win, genv, "BackgroundFetchRegistration", jv_native("BackgroundFetchRegistration", 0))
+    js_bind_global(vm, win, genv, "NavigationPreloadManager", jv_native("NavigationPreloadManager", 0))
+    js_bind_global(vm, win, genv, "ContentIndex", jv_native("ContentIndex", 0))
+}
+
+// ============================================================
+// Main Native Dispatcher for v0.11.0
+// ============================================================
+
+fn js_v110_handle_native(
+    vm $&JsVm,
+    nm &string,
+    aux int,
+    this_v &JsVal,
+    args &[]JsVal,
+    handled $&bool
+) JsVal {
+    _ := this_v
+    *handled = true
+
+    // --- WebCrypto SHA-3 (FIPS 202) ---
+    if *nm == "crypto.subtle.digest" && args.len >= 2 {
+        alg_lo := js_v110_extract_alg_name(vm, &args[0])
+        if alg_lo != "sha3-256" && alg_lo != "sha3-384" && alg_lo != "sha3-512" {
+            *handled = false
+            << jv_undef()
+        }
+        p := js_make_promise(vm)
+        raw_s := js_v060_extract_bytes(vm, &args[1])
+        $dig := ""
+        if alg_lo == "sha3-256" { dig = sha3.sum256_bytes(raw_s) }
+        else if alg_lo == "sha3-384" { dig = sha3.sum384_bytes(raw_s) }
+        else { dig = sha3.sum512_bytes(raw_s) }
+        js_promise_settle(vm, p, false, js_v060_make_ab(vm, &dig))
+        << jv_obj(p)
+    }
+
+    // --- WebCrypto generateKey: ChaCha20-Poly1305 & Ed448 ---
+    if *nm == "crypto.subtle.generateKey" && args.len >= 3 {
+        alg_lo := js_v110_extract_alg_name(vm, &args[0])
+        if alg_lo != "chacha20-poly1305" && alg_lo != "ed448" {
+            *handled = false
+            << jv_undef()
+        }
+        p := js_make_promise(vm)
+        ext := js_to_bool(&args[1])
+        usages := js_v110_filter_usages_arr(vm, &args[2])
+        if alg_lo == "chacha20-poly1305" {
+            key_raw := rand.read(32) >>> (err) {
+                _ := err
+                js_promise_settle(vm, p, true, js_make_error(vm, "OperationError", "CSPRNG failed"))
+                << jv_obj(p)
+            }
+            ko := js_v110_make_chacha_key(vm, key_raw, ext, usages)
+            js_promise_settle(vm, p, false, jv_obj(ko))
+            << jv_obj(p)
+        }
+        // Ed448
+        priv := ed448.generate_key() >>> (err) {
+            _ := err
+            js_promise_settle(vm, p, true, js_make_error(vm, "OperationError", "Ed448 key generation failed"))
+            << jv_obj(p)
+        }
+        pub_k := ed448.public(&priv) >>> (err) {
+            _ := err
+            js_promise_settle(vm, p, true, js_make_error(vm, "OperationError", "Ed448 public key failed"))
+            << jv_obj(p)
+        }
+        sd := ed448.seed(&priv) >>> (err) {
+            _ := err
+            js_promise_settle(vm, p, true, js_make_error(vm, "OperationError", "Ed448 seed failed"))
+            << jv_obj(p)
+        }
+        pub_o := js_v110_make_ed448_key(vm, "public", true, jv_arr(js_new_arr(vm, [jv_str("verify")])), pub_k + "", "", "")
+        priv_o := js_v110_make_ed448_key(vm, "private", ext, jv_arr(js_new_arr(vm, [jv_str("sign")])), pub_k, priv, sd)
+        pair := js_new_obj(vm, -1)
+        js_obj_set(vm, pair, "publicKey", jv_obj(pub_o))
+        js_obj_set(vm, pair, "privateKey", jv_obj(priv_o))
+        js_promise_settle(vm, p, false, jv_obj(pair))
+        << jv_obj(p)
+    }
+
+    // --- WebCrypto encrypt/decrypt: ChaCha20-Poly1305 ---
+    if (*nm == "crypto.subtle.encrypt" || *nm == "crypto.subtle.decrypt") && args.len >= 3 {
+        alg_lo := js_v110_extract_alg_name(vm, &args[0])
+        if alg_lo != "chacha20-poly1305" {
+            *handled = false
+            << jv_undef()
+        }
+        p := js_make_promise(vm)
+        if args[1].kind != JS_OBJ || js_obj_get(vm, args[1].id, &"__v11_alg").s != "ChaCha20-Poly1305" {
+            js_promise_settle(vm, p, true, js_make_error(vm, "InvalidAccessError", "ChaCha20-Poly1305 key required"))
+            << jv_obj(p)
+        }
+        key_raw := js_obj_get(vm, args[1].id, &"__key_raw").s
+        iv_v := js_get_prop(vm, jv_clone(&args[0]), &"iv")
+        iv_s := js_v060_extract_bytes(vm, &iv_v)
+        if iv_s.len != 12 {
+            js_promise_settle(vm, p, true, js_make_error(vm, "OperationError", "ChaCha20-Poly1305 requires 12-byte iv"))
+            << jv_obj(p)
+        }
+        $aad_s := ""
+        aad_v := js_get_prop(vm, jv_clone(&args[0]), &"additionalData")
+        if aad_v.kind != JS_UNDEF && aad_v.kind != JS_NULL {
+            aad_s = js_v060_extract_bytes(vm, &aad_v)
+        }
+        data_s := js_v060_extract_bytes(vm, &args[2])
+        aead := chacha20poly1305.new(&key_raw) >>> (err) {
+            _ := err
+            js_promise_settle(vm, p, true, js_make_error(vm, "OperationError", "ChaCha20-Poly1305 init failed"))
+            << jv_obj(p)
+        }
+        if *nm == "crypto.subtle.encrypt" {
+            ct := aead.seal(&iv_s, &data_s, &aad_s) >>> (err) {
+                _ := err
+                js_promise_settle(vm, p, true, js_make_error(vm, "OperationError", "ChaCha20-Poly1305 encrypt failed"))
+                << jv_obj(p)
+            }
+            js_promise_settle(vm, p, false, js_v060_make_ab(vm, &ct))
+            << jv_obj(p)
+        }
+        pt := aead.open(&iv_s, &data_s, &aad_s) >>> (err) {
+            _ := err
+            js_promise_settle(vm, p, true, js_make_error(vm, "OperationError", "ChaCha20-Poly1305 authentication failed"))
+            << jv_obj(p)
+        }
+        js_promise_settle(vm, p, false, js_v060_make_ab(vm, &pt))
+        << jv_obj(p)
+    }
+
+    // --- WebCrypto sign/verify: Ed448 ---
+    if (*nm == "crypto.subtle.sign" || *nm == "crypto.subtle.verify") && args.len >= 3 {
+        alg_lo := js_v110_extract_alg_name(vm, &args[0])
+        if alg_lo != "ed448" {
+            *handled = false
+            << jv_undef()
+        }
+        p := js_make_promise(vm)
+        if args[1].kind != JS_OBJ || js_obj_get(vm, args[1].id, &"__v11_alg").s != "Ed448" {
+            js_promise_settle(vm, p, true, js_make_error(vm, "InvalidAccessError", "Ed448 key required"))
+            << jv_obj(p)
+        }
+        $ctx_s := ""
+        if args[0].kind == JS_OBJ {
+            cv := js_get_prop(vm, jv_clone(&args[0]), &"context")
+            if cv.kind != JS_UNDEF && cv.kind != JS_NULL {
+                ctx_s = js_v060_extract_bytes(vm, &cv)
+            }
+        }
+        if *nm == "crypto.subtle.sign" {
+            priv := js_obj_get(vm, args[1].id, &"__v11_ed448_priv").s
+            msg := js_v060_extract_bytes(vm, &args[2])
+            sig := ed448.sign_with_context(&priv, &msg, &ctx_s) >>> (err) {
+                _ := err
+                js_promise_settle(vm, p, true, js_make_error(vm, "OperationError", "Ed448 sign failed"))
+                << jv_obj(p)
+            }
+            js_promise_settle(vm, p, false, js_v060_make_ab(vm, &sig))
+            << jv_obj(p)
+        }
+        if args.len < 4 {
+            js_promise_settle(vm, p, true, js_make_error(vm, "TypeError", "Ed448 verify requires signature and data"))
+            << jv_obj(p)
+        }
+        pub_k := js_obj_get(vm, args[1].id, &"__v11_ed448_pub").s
+        sig := js_v060_extract_bytes(vm, &args[2])
+        msg := js_v060_extract_bytes(vm, &args[3])
+        ok := ed448.verify_with_context(&pub_k, &msg, &sig, &ctx_s)
+        js_promise_settle(vm, p, false, jv_bool(ok))
+        << jv_obj(p)
+    }
+
+    // --- WebCrypto deriveBits/deriveKey: Argon2id / Argon2i ---
+    if (*nm == "crypto.subtle.deriveBits" || *nm == "crypto.subtle.deriveKey") && args.len >= 3 {
+        alg_lo := js_v110_extract_alg_name(vm, &args[0])
+        if alg_lo != "argon2id" && alg_lo != "argon2i" {
+            *handled = false
+            << jv_undef()
+        }
+        p := js_make_promise(vm)
+        if args[1].kind != JS_OBJ {
+            js_promise_settle(vm, p, true, js_make_error(vm, "InvalidAccessError", "Argon2 base key required"))
+            << jv_obj(p)
+        }
+        pw := js_obj_get(vm, args[1].id, &"__key_raw").s
+        $salt := ""
+        nv := js_get_prop(vm, jv_clone(&args[0]), &"nonce")
+        if nv.kind != JS_UNDEF && nv.kind != JS_NULL {
+            salt = js_v060_extract_bytes(vm, &nv)
+        } else {
+            sv := js_get_prop(vm, jv_clone(&args[0]), &"salt")
+            if sv.kind != JS_UNDEF && sv.kind != JS_NULL { salt = js_v060_extract_bytes(vm, &sv) }
+        }
+        $passes := int(js_get_prop(vm, jv_clone(&args[0]), &"passes").n)
+        if passes < 1 { passes = 1 }
+        $mem := int(js_get_prop(vm, jv_clone(&args[0]), &"memory").n)
+        if mem < 8 { mem = 64 }
+        $par := int(js_get_prop(vm, jv_clone(&args[0]), &"parallelism").n)
+        if par < 1 { par = 1 }
+        is_key := *nm == "crypto.subtle.deriveKey"
+        $req_bits := 256
+        if !is_key {
+            req_bits = int(js_to_num(&args[2]))
+        } else if args[2].kind == JS_OBJ {
+            lv := js_get_prop(vm, jv_clone(&args[2]), &"length")
+            if lv.kind == JS_NUM && int(lv.n) > 0 { req_bits = int(lv.n) }
+        }
+        nbytes := hcore.aq_max_i(16, (req_bits + 7) >> 3)
+        $dk := ""
+        if alg_lo == "argon2id" {
+            dk = argon2.id_key(&pw, &salt, passes, mem, par, nbytes) >>> (err) {
+                _ := err
+                js_promise_settle(vm, p, true, js_make_error(vm, "OperationError", "Argon2id derive failed"))
+                << jv_obj(p)
+            }
+        } else {
+            dk = argon2.key(&pw, &salt, passes, mem, par, nbytes) >>> (err) {
+                _ := err
+                js_promise_settle(vm, p, true, js_make_error(vm, "OperationError", "Argon2i derive failed"))
+                << jv_obj(p)
+            }
+        }
+        if !is_key {
+            js_promise_settle(vm, p, false, js_v060_make_ab(vm, &dk))
+            << jv_obj(p)
+        }
+        $dk_name := "AES-GCM"
+        if args[2].kind == JS_OBJ {
+            dn := js_get_prop(vm, jv_clone(&args[2]), &"name").s
+            if dn.len > 0 { dk_name = dn }
+        }
+        aobj := js_new_obj(vm, -1)
+        js_obj_set(vm, aobj, "name", jv_str(dk_name))
+        js_obj_set(vm, aobj, "length", jv_num(f64(dk.len * 8)))
+        ko := js_new_obj(vm, -1)
+        js_obj_set(vm, ko, "__ctor", jv_str("CryptoKey"))
+        js_obj_set(vm, ko, "__key_raw", jv_str(dk))
+        js_obj_set(vm, ko, "type", jv_str("secret"))
+        $ext := false
+        if args.len >= 4 { ext = js_to_bool(&args[3]) }
+        js_obj_set(vm, ko, "extractable", jv_bool(ext))
+        js_obj_set(vm, ko, "algorithm", jv_obj(aobj))
+        $uv := jv_arr(js_new_arr(vm, []JsVal{}))
+        if args.len >= 5 { uv = js_v110_filter_usages_arr(vm, &args[4]) }
+        js_obj_set(vm, ko, "usages", uv)
+        js_promise_settle(vm, p, false, jv_obj(ko))
+        << jv_obj(p)
+    }
+
+    // --- WebCrypto exportKey: ChaCha20-Poly1305 & Ed448 ---
+    if *nm == "crypto.subtle.exportKey" && args.len >= 2 {
+        if args[1].kind != JS_OBJ || !js_v110_is_v11_key(vm, args[1].id) {
+            *handled = false
+            << jv_undef()
+        }
+        koid := args[1].id
+        fmt := hcore.br_to_lower_ascii(&js_to_str(vm, &args[0]))
+        p := js_make_promise(vm)
+        if !js_obj_get(vm, koid, &"extractable").b {
+            js_promise_settle(vm, p, true, js_make_error(vm, "InvalidAccessError", "Key is not extractable"))
+            << jv_obj(p)
+        }
+        alg_c := js_obj_get(vm, koid, &"__v11_alg").s
+        if alg_c == "ChaCha20-Poly1305" {
+            raw := js_obj_get(vm, koid, &"__key_raw").s
+            if fmt == "raw" {
+                js_promise_settle(vm, p, false, js_v060_make_ab(vm, &raw))
+                << jv_obj(p)
+            }
+            if fmt == "jwk" {
+                jo := js_new_obj(vm, -1)
+                js_obj_set(vm, jo, "kty", jv_str("oct"))
+                js_obj_set(vm, jo, "alg", jv_str("C20P"))
+                js_obj_set(vm, jo, "k", jv_str(js_v060_b64url_enc(&raw)))
+                js_obj_set(vm, jo, "ext", jv_bool(true))
+                js_obj_set(vm, jo, "key_ops", jv_clone(&js_obj_get(vm, koid, &"usages")))
+                js_promise_settle(vm, p, false, jv_obj(jo))
+                << jv_obj(p)
+            }
+        } else if alg_c == "Ed448" {
+            pub_k := js_obj_get(vm, koid, &"__v11_ed448_pub").s
+            sd := js_obj_get(vm, koid, &"__v11_ed448_seed").s
+            if fmt == "raw" {
+                js_promise_settle(vm, p, false, js_v060_make_ab(vm, &pub_k))
+                << jv_obj(p)
+            }
+            if fmt == "jwk" {
+                jo := js_new_obj(vm, -1)
+                js_obj_set(vm, jo, "kty", jv_str("OKP"))
+                js_obj_set(vm, jo, "crv", jv_str("Ed448"))
+                js_obj_set(vm, jo, "x", jv_str(js_v060_b64url_enc(&pub_k)))
+                if sd.len > 0 { js_obj_set(vm, jo, "d", jv_str(js_v060_b64url_enc(&sd))) }
+                js_obj_set(vm, jo, "ext", jv_bool(true))
+                js_obj_set(vm, jo, "key_ops", jv_clone(&js_obj_get(vm, koid, &"usages")))
+                js_promise_settle(vm, p, false, jv_obj(jo))
+                << jv_obj(p)
+            }
+        }
+        js_promise_settle(vm, p, true, js_make_error(vm, "NotSupportedError", "Unsupported exportKey format: " + fmt))
+        << jv_obj(p)
+    }
+
+    // --- WebCrypto importKey: ChaCha20-Poly1305, Ed448, Argon2id/Argon2i ---
+    if *nm == "crypto.subtle.importKey" && args.len >= 5 {
+        fmt := hcore.br_to_lower_ascii(&js_to_str(vm, &args[0]))
+        alg_lo := js_v110_extract_alg_name(vm, &args[2])
+        $is_jwk_v11 := false
+        if fmt == "jwk" && args[1].kind == JS_OBJ {
+            kty := js_obj_get(vm, args[1].id, &"kty").s
+            crv := js_obj_get(vm, args[1].id, &"crv").s
+            jalg := js_obj_get(vm, args[1].id, &"alg").s
+            if (kty == "OKP" && crv == "Ed448") || (kty == "oct" && jalg == "C20P") {
+                is_jwk_v11 = true
+            }
+        }
+        if alg_lo != "chacha20-poly1305" && alg_lo != "ed448" && alg_lo != "argon2id" && alg_lo != "argon2i" && !is_jwk_v11 {
+            *handled = false
+            << jv_undef()
+        }
+        p := js_make_promise(vm)
+        ext := js_to_bool(&args[3])
+        usages := js_v110_filter_usages_arr(vm, &args[4])
+        if alg_lo == "argon2id" || alg_lo == "argon2i" {
+            raw := js_v060_extract_bytes(vm, &args[1])
+            canon := hcore.aq_sel_s(alg_lo == "argon2id", "Argon2id", "Argon2i")
+            aobj := js_new_obj(vm, -1)
+            js_obj_set(vm, aobj, "name", jv_str(canon + ""))
+            ko := js_new_obj(vm, -1)
+            js_obj_set(vm, ko, "__ctor", jv_str("CryptoKey"))
+            js_obj_set(vm, ko, "__v11_alg", jv_str(canon))
+            js_obj_set(vm, ko, "__key_raw", jv_str(raw))
+            js_obj_set(vm, ko, "type", jv_str("secret"))
+            js_obj_set(vm, ko, "extractable", jv_bool(false))
+            js_obj_set(vm, ko, "algorithm", jv_obj(aobj))
+            js_obj_set(vm, ko, "usages", usages)
+            js_promise_settle(vm, p, false, jv_obj(ko))
+            << jv_obj(p)
+        }
+        if alg_lo == "chacha20-poly1305" || (fmt == "jwk" && args[1].kind == JS_OBJ && js_obj_get(vm, args[1].id, &"kty").s == "oct") {
+            $raw := ""
+            if fmt == "raw" { raw = js_v060_extract_bytes(vm, &args[1]) }
+            else if fmt == "jwk" && args[1].kind == JS_OBJ {
+                ks := js_obj_get(vm, args[1].id, &"k").s
+                raw = js_v060_b64url_dec(&ks)
+            }
+            if raw.len != 32 {
+                js_promise_settle(vm, p, true, js_make_error(vm, "DataError", "ChaCha20-Poly1305 key must be 32 bytes"))
+                << jv_obj(p)
+            }
+            ko := js_v110_make_chacha_key(vm, raw, ext, usages)
+            js_promise_settle(vm, p, false, jv_obj(ko))
+            << jv_obj(p)
+        }
+        // Ed448
+        if fmt == "raw" {
+            raw := js_v060_extract_bytes(vm, &args[1])
+            if raw.len != 57 {
+                js_promise_settle(vm, p, true, js_make_error(vm, "DataError", "Ed448 raw public key must be 57 bytes"))
+                << jv_obj(p)
+            }
+            ko := js_v110_make_ed448_key(vm, "public", ext, usages, raw, "", "")
+            js_promise_settle(vm, p, false, jv_obj(ko))
+            << jv_obj(p)
+        }
+        if fmt == "jwk" && args[1].kind == JS_OBJ {
+            xs := js_obj_get(vm, args[1].id, &"x").s
+            ds := js_obj_get(vm, args[1].id, &"d").s
+            pub_raw := js_v060_b64url_dec(&xs)
+            if ds.len > 0 {
+                sd_raw := js_v060_b64url_dec(&ds)
+                priv := ed448.new_key_from_seed(sd_raw + "") >>> (err) {
+                    _ := err
+                    js_promise_settle(vm, p, true, js_make_error(vm, "DataError", "Invalid Ed448 JWK seed"))
+                    << jv_obj(p)
+                }
+                pk := ed448.public(&priv) >>> (err) {
+                    _ := err
+                    js_promise_settle(vm, p, true, js_make_error(vm, "DataError", "Invalid Ed448 JWK key"))
+                    << jv_obj(p)
+                }
+                ko := js_v110_make_ed448_key(vm, "private", ext, usages, pk, priv, sd_raw)
+                js_promise_settle(vm, p, false, jv_obj(ko))
+                << jv_obj(p)
+            }
+            if pub_raw.len != 57 {
+                js_promise_settle(vm, p, true, js_make_error(vm, "DataError", "Invalid Ed448 JWK public key"))
+                << jv_obj(p)
+            }
+            ko := js_v110_make_ed448_key(vm, "public", ext, usages, pub_raw, "", "")
+            js_promise_settle(vm, p, false, jv_obj(ko))
+            << jv_obj(p)
+        }
+        js_promise_settle(vm, p, true, js_make_error(vm, "NotSupportedError", "Unsupported importKey format: " + fmt))
+        << jv_obj(p)
+    }
+
+    // --- File System Access Pickers ---
+    if *nm == "showOpenFilePicker" {
+        dir_id := js_v110_opfs_ensure_dir(vm, 0, "__fsa_picker")
+        $handles := []JsVal{}
+        if vm.picker_file_names.len > 0 {
+            for i in 0:vm.picker_file_names.len {
+                $dat := ""
+                if i < vm.picker_file_data.len { dat = vm.picker_file_data[i] + "" }
+                fid := js_v110_opfs_put_file(vm, dir_id, vm.picker_file_names[i] + "", dat, true)
+                handles.push(js_opfs_make_handle(vm, fid))
+            }
+        } else {
+            fid := js_v110_opfs_put_file(vm, dir_id, "selected.txt", "horizon-fsa-open", false)
+            handles.push(js_opfs_make_handle(vm, fid))
+        }
+        << js_v060_res_prom(vm, jv_arr(js_new_arr(vm, handles)))
+    }
+    if *nm == "showSaveFilePicker" {
+        $sname := "untitled.txt"
+        if args.len >= 1 && args[0].kind == JS_OBJ {
+            sv := js_obj_get(vm, args[0].id, &"suggestedName")
+            if sv.kind == JS_STR && sv.s.len > 0 { sname = sv.s + "" }
+        }
+        dir_id := js_v110_opfs_ensure_dir(vm, 0, "__fsa_picker")
+        fid := js_v110_opfs_put_file(vm, dir_id, sname, "", false)
+        << js_v060_res_prom(vm, js_opfs_make_handle(vm, fid))
+    }
+    if *nm == "showDirectoryPicker" {
+        dir_id := js_v110_opfs_ensure_dir(vm, 0, "__fsa_dir")
+        << js_v060_res_prom(vm, js_opfs_make_handle(vm, dir_id))
+    }
+
+    // --- CSS Typed OM Transform Components ---
+    if *nm == "v11o.tc.toMatrix" {
+        if aux >= 0 && aux < vm.objs.len {
+            m := js_v090_dm_read(vm, aux)
+            is2d := js_obj_get(vm, aux, &"is2D").b
+            << js_v090_make_matrix(vm, "DOMMatrix", &m, is2d)
+        }
+        im := js_v090_dm_ident()
+        << js_v090_make_matrix(vm, "DOMMatrix", &im, true)
+    }
+    if *nm == "v11o.tc.toString" {
+        if aux >= 0 && aux < vm.objs.len {
+            << jv_str(js_obj_get(vm, aux, &"__v11_str").s)
+        }
+        << jv_str("")
+    }
+    if *nm == "CSSTranslate" {
+        $tx := 0.0
+        $ty := 0.0
+        $tz := 0.0
+        $xs := "0px"
+        $ys := "0px"
+        $zs := "0px"
+        $is2d := true
+        if args.len >= 1 {
+            tx = js_v110_unit_val_num(vm, &args[0])
+            xs = js_v110_val_to_css(vm, &args[0])
+        }
+        if args.len >= 2 {
+            ty = js_v110_unit_val_num(vm, &args[1])
+            ys = js_v110_val_to_css(vm, &args[1])
+        }
+        if args.len >= 3 {
+            tz = js_v110_unit_val_num(vm, &args[2])
+            zs = js_v110_val_to_css(vm, &args[2])
+            is2d = false
+        }
+        $m := js_v090_dm_ident()
+        m[12] = tx
+        m[13] = ty
+        m[14] = tz
+        css_s := hcore.aq_sel_s(is2d, "translate(" + xs + ", " + ys + ")", "translate3d(" + xs + ", " + ys + ", " + zs + ")")
+        co := js_v110_make_transform_comp(vm, "CSSTranslate", &m, is2d, css_s)
+        if args.len >= 1 { js_obj_set(vm, co, "x", jv_clone(&args[0])) }
+        if args.len >= 2 { js_obj_set(vm, co, "y", jv_clone(&args[1])) }
+        if args.len >= 3 { js_obj_set(vm, co, "z", jv_clone(&args[2])) }
+        << jv_obj(co)
+    }
+    if *nm == "CSSRotate" {
+        if args.len >= 4 {
+            ax := js_v110_unit_val_num(vm, &args[0])
+            ay := js_v110_unit_val_num(vm, &args[1])
+            az := js_v110_unit_val_num(vm, &args[2])
+            deg := js_v110_angle_deg(vm, &args[3])
+            m := js_v090_dm_rot_axis(ax, ay, az, deg)
+            css_s := "rotate3d(" + js_v110_make_num_str(vm, ax) + ", " + js_v110_make_num_str(vm, ay) + ", " + js_v110_make_num_str(vm, az) + ", " + js_v110_val_to_css(vm, &args[3]) + ")"
+            co := js_v110_make_transform_comp(vm, "CSSRotate", &m, false, css_s)
+            js_obj_set(vm, co, "x", jv_clone(&args[0]))
+            js_obj_set(vm, co, "y", jv_clone(&args[1]))
+            js_obj_set(vm, co, "z", jv_clone(&args[2]))
+            js_obj_set(vm, co, "angle", jv_clone(&args[3]))
+            << jv_obj(co)
+        }
+        $deg := 0.0
+        $ang_s := "0deg"
+        if args.len >= 1 {
+            deg = js_v110_angle_deg(vm, &args[0])
+            ang_s = js_v110_val_to_css(vm, &args[0])
+        }
+        m := js_v090_dm_rot_z(deg)
+        co := js_v110_make_transform_comp(vm, "CSSRotate", &m, true, "rotate(" + ang_s + ")")
+        if args.len >= 1 { js_obj_set(vm, co, "angle", jv_clone(&args[0])) }
+        << jv_obj(co)
+    }
+    if *nm == "CSSScale" {
+        $sx := 1.0
+        $sy := 1.0
+        $sz := 1.0
+        $is2d := true
+        if args.len >= 1 { sx = js_v110_unit_val_num(vm, &args[0]) }
+        if args.len >= 2 { sy = js_v110_unit_val_num(vm, &args[1]) }
+        else { sy = sx }
+        if args.len >= 3 {
+            sz = js_v110_unit_val_num(vm, &args[2])
+            is2d = false
+        }
+        $m := js_v090_dm_ident()
+        m[0] = sx
+        m[5] = sy
+        m[10] = sz
+        css_s := hcore.aq_sel_s(is2d,
+            "scale(" + js_v110_make_num_str(vm, sx) + ", " + js_v110_make_num_str(vm, sy) + ")",
+            "scale3d(" + js_v110_make_num_str(vm, sx) + ", " + js_v110_make_num_str(vm, sy) + ", " + js_v110_make_num_str(vm, sz) + ")")
+        co := js_v110_make_transform_comp(vm, "CSSScale", &m, is2d, css_s)
+        js_obj_set(vm, co, "x", jv_num(sx))
+        js_obj_set(vm, co, "y", jv_num(sy))
+        js_obj_set(vm, co, "z", jv_num(sz))
+        << jv_obj(co)
+    }
+    if *nm == "CSSSkew" || *nm == "CSSSkewX" || *nm == "CSSSkewY" {
+        $ax := 0.0
+        $ay := 0.0
+        $css_s := ""
+        if *nm == "CSSSkew" {
+            if args.len >= 1 { ax = js_v110_angle_deg(vm, &args[0]) }
+            if args.len >= 2 { ay = js_v110_angle_deg(vm, &args[1]) }
+            $axs := "0deg"
+            $ays := "0deg"
+            if args.len >= 1 { axs = js_v110_val_to_css(vm, &args[0]) }
+            if args.len >= 2 { ays = js_v110_val_to_css(vm, &args[1]) }
+            css_s = "skew(" + axs + ", " + ays + ")"
+        } else if *nm == "CSSSkewX" {
+            if args.len >= 1 { ax = js_v110_angle_deg(vm, &args[0]) }
+            $axs := "0deg"
+            if args.len >= 1 { axs = js_v110_val_to_css(vm, &args[0]) }
+            css_s = "skewX(" + axs + ")"
+        } else {
+            if args.len >= 1 { ay = js_v110_angle_deg(vm, &args[0]) }
+            $ays := "0deg"
+            if args.len >= 1 { ays = js_v110_val_to_css(vm, &args[0]) }
+            css_s = "skewY(" + ays + ")"
+        }
+        $m := js_v090_dm_ident()
+        m[4] = math.tan(ax * 3.141592653589793 / 180.0)
+        m[1] = math.tan(ay * 3.141592653589793 / 180.0)
+        co := js_v110_make_transform_comp(vm, *nm + "", &m, true, css_s)
+        if args.len >= 1 && (*nm == "CSSSkew" || *nm == "CSSSkewX") { js_obj_set(vm, co, "ax", jv_clone(&args[0])) }
+        if args.len >= 2 && *nm == "CSSSkew" { js_obj_set(vm, co, "ay", jv_clone(&args[1])) }
+        if args.len >= 1 && *nm == "CSSSkewY" { js_obj_set(vm, co, "ay", jv_clone(&args[0])) }
+        << jv_obj(co)
+    }
+    if *nm == "CSSPerspective" {
+        $d := 0.0
+        $ds := "0px"
+        if args.len >= 1 {
+            d = js_v110_unit_val_num(vm, &args[0])
+            ds = js_v110_val_to_css(vm, &args[0])
+        }
+        $m := js_v090_dm_ident()
+        if d != 0.0 { m[11] = -1.0 / d }
+        co := js_v110_make_transform_comp(vm, "CSSPerspective", &m, false, "perspective(" + ds + ")")
+        if args.len >= 1 { js_obj_set(vm, co, "length", jv_clone(&args[0])) }
+        << jv_obj(co)
+    }
+    if *nm == "CSSMatrixComponent" {
+        $is2d := true
+        $m := js_v090_dm_ident()
+        if args.len >= 1 && args[0].kind == JS_OBJ {
+            m = js_v090_dm_read(vm, args[0].id)
+            is2d = js_obj_get(vm, args[0].id, &"is2D").b
+        }
+        css_s := hcore.aq_sel_s(is2d,
+            "matrix(" + js_v110_make_num_str(vm, m[0]) + ", " + js_v110_make_num_str(vm, m[1]) + ", " +
+                js_v110_make_num_str(vm, m[4]) + ", " + js_v110_make_num_str(vm, m[5]) + ", " +
+                js_v110_make_num_str(vm, m[12]) + ", " + js_v110_make_num_str(vm, m[13]) + ")",
+            "matrix3d(...)")
+        co := js_v110_make_transform_comp(vm, "CSSMatrixComponent", &m, is2d, css_s)
+        js_obj_set(vm, co, "matrix", js_v090_make_matrix(vm, "DOMMatrix", &m, is2d))
+        << jv_obj(co)
+    }
+    if *nm == "CSSTransformValue" {
+        if args.len < 1 || args[0].kind != JS_ARR {
+            << js_throw_error(vm, "TypeError", "CSSTransformValue requires a non-empty array")
+        }
+        aid := args[0].id
+        cnt := vm.arrs[aid].items.len
+        if cnt == 0 {
+            << js_throw_error(vm, "TypeError", "CSSTransformValue cannot be empty")
+        }
+        tv := js_new_obj(vm, -1)
+        js_obj_set(vm, tv, "__ctor", jv_str("CSSTransformValue"))
+        $all2d := true
+        $acc := js_v090_dm_ident()
+        $parts := []string{}
+        for i in 0:cnt {
+            it := jv_clone(&vm.arrs[aid].items[i])
+            js_obj_set(vm, tv, str(i), jv_clone(&it))
+            if it.kind == JS_OBJ && it.id >= 0 && it.id < vm.objs.len {
+                if !js_obj_get(vm, it.id, &"is2D").b { all2d = false }
+                cm := js_v090_dm_read(vm, it.id)
+                acc = js_v090_dm_mul(&acc, &cm)
+                parts.push(js_obj_get(vm, it.id, &"__v11_str").s)
+            }
+        }
+        js_obj_set(vm, tv, "length", jv_num(f64(cnt)))
+        js_obj_set(vm, tv, "is2D", jv_bool(all2d))
+        js_v090_dm_write(vm, tv, &acc, all2d)
+        js_obj_set(vm, tv, "is2D", jv_bool(all2d))
+        js_obj_set(vm, tv, "__v11_str", jv_str(strings.join(parts, " ")))
+        js_obj_set(vm, tv, "toMatrix", jv_native("v11o.tc.toMatrix", tv))
+        js_obj_set(vm, tv, "toString", jv_native("v11o.tc.toString", tv))
+        << jv_obj(tv)
+    }
+
+    // --- CSS Typed OM Math Values ---
+    if *nm == "v11o.math.equals" {
+        if aux >= 0 && aux < vm.objs.len && args.len >= 1 && args[0].kind == JS_OBJ {
+            s1 := js_obj_get(vm, aux, &"__v11_str").s
+            s2 := js_obj_get(vm, args[0].id, &"__v11_str").s
+            << jv_bool(s1 == s2)
+        }
+        << jv_bool(false)
+    }
+    if *nm == "v11o.math.toSum" {
+        $vals := []JsVal{}
+        if aux >= 0 && aux < vm.objs.len { vals.push(jv_obj(aux)) }
+        << js_v110_make_math_obj(vm, "CSSMathSum", "sum", vals, js_obj_get(vm, aux, &"__v11_str").s)
+    }
+    if *nm == "CSSMathProduct" || *nm == "CSSMathMin" || *nm == "CSSMathMax" {
+        $vals := []JsVal{}
+        $parts := []string{}
+        for i in 0:args.len {
+            vals.push(jv_clone(&args[i]))
+            parts.push(js_v110_val_to_css(vm, &args[i]))
+        }
+        if *nm == "CSSMathProduct" {
+            << js_v110_make_math_obj(vm, "CSSMathProduct", "product", vals, "calc(" + strings.join(parts, " * ") + ")")
+        }
+        if *nm == "CSSMathMin" {
+            << js_v110_make_math_obj(vm, "CSSMathMin", "min", vals, "min(" + strings.join(parts, ", ") + ")")
+        }
+        << js_v110_make_math_obj(vm, "CSSMathMax", "max", vals, "max(" + strings.join(parts, ", ") + ")")
+    }
+    if *nm == "CSSMathClamp" {
+        $vals := []JsVal{}
+        $parts := []string{}
+        for i in 0:args.len {
+            vals.push(jv_clone(&args[i]))
+            parts.push(js_v110_val_to_css(vm, &args[i]))
+        }
+        res := js_v110_make_math_obj(vm, "CSSMathClamp", "clamp", vals, "clamp(" + strings.join(parts, ", ") + ")")
+        if args.len >= 1 { js_obj_set(vm, res.id, "lower", jv_clone(&args[0])) }
+        if args.len >= 2 { js_obj_set(vm, res.id, "value", jv_clone(&args[1])) }
+        if args.len >= 3 { js_obj_set(vm, res.id, "upper", jv_clone(&args[2])) }
+        << res
+    }
+    if *nm == "CSSMathNegate" || *nm == "CSSMathInvert" {
+        $vals := []JsVal{}
+        $s := "0"
+        if args.len >= 1 {
+            vals.push(jv_clone(&args[0]))
+            s = js_v110_val_to_css(vm, &args[0])
+        }
+        $op := "negate"
+        $css_s := "calc(-" + s + ")"
+        if *nm == "CSSMathInvert" {
+            op = "invert"
+            css_s = "calc(1 / " + s + ")"
+        }
+        res := js_v110_make_math_obj(vm, *nm + "", op, vals, css_s)
+        if args.len >= 1 { js_obj_set(vm, res.id, "value", jv_clone(&args[0])) }
+        << res
+    }
+
+    // --- Constructible Core DOM / UI Events ---
+    if *nm == "UIEvent" || *nm == "FocusEvent" || *nm == "InputEvent" || *nm == "WheelEvent" ||
+       *nm == "TouchEvent" || *nm == "ProgressEvent" || *nm == "MessageEvent" || *nm == "CloseEvent" ||
+       *nm == "AnimationEvent" || *nm == "TransitionEvent" || *nm == "AnimationPlaybackEvent" ||
+       *nm == "PromiseRejectionEvent" || *nm == "BeforeUnloadEvent" {
+        etype := js_arg_str(vm, args, 0, "")
+        $bub := false
+        $canc := false
+        $init_oid := -1
+        if args.len >= 2 && args[1].kind == JS_OBJ {
+            init_oid = args[1].id
+            bub = js_obj_get(vm, init_oid, &"bubbles").b
+            canc = js_obj_get(vm, init_oid, &"cancelable").b
+        }
+        ev := js_make_ev_obj(vm, etype, bub, canc)
+        js_obj_set(vm, ev, "__ctor", jv_str(*nm + ""))
+        if *nm == "UIEvent" || *nm == "FocusEvent" || *nm == "InputEvent" || *nm == "WheelEvent" || *nm == "TouchEvent" {
+            $det := 0.0
+            $vw := jv_null()
+            if init_oid >= 0 {
+                dv := js_obj_get(vm, init_oid, &"detail")
+                if dv.kind == JS_NUM { det = dv.n }
+                vv := js_obj_get(vm, init_oid, &"view")
+                if vv.kind != JS_UNDEF { vw = jv_clone(&vv) }
+            }
+            js_obj_set(vm, ev, "detail", jv_num(det))
+            js_obj_set(vm, ev, "view", vw)
+        }
+        if *nm == "FocusEvent" {
+            $rt := jv_null()
+            if init_oid >= 0 {
+                rv := js_obj_get(vm, init_oid, &"relatedTarget")
+                if rv.kind != JS_UNDEF { rt = jv_clone(&rv) }
+            }
+            js_obj_set(vm, ev, "relatedTarget", rt)
+        }
+        if *nm == "InputEvent" {
+            $dat := jv_null()
+            $it := ""
+            $comp := false
+            if init_oid >= 0 {
+                dv := js_obj_get(vm, init_oid, &"data")
+                if dv.kind != JS_UNDEF { dat = jv_clone(&dv) }
+                iv := js_obj_get(vm, init_oid, &"inputType")
+                if iv.kind == JS_STR { it = iv.s + "" }
+                comp = js_obj_get(vm, init_oid, &"isComposing").b
+            }
+            js_obj_set(vm, ev, "data", dat)
+            js_obj_set(vm, ev, "inputType", jv_str(it))
+            js_obj_set(vm, ev, "isComposing", jv_bool(comp))
+        }
+        if *nm == "WheelEvent" {
+            $dx := 0.0
+            $dy := 0.0
+            $dz := 0.0
+            $dm := 0.0
+            if init_oid >= 0 {
+                dx = js_obj_get(vm, init_oid, &"deltaX").n
+                dy = js_obj_get(vm, init_oid, &"deltaY").n
+                dz = js_obj_get(vm, init_oid, &"deltaZ").n
+                dm = js_obj_get(vm, init_oid, &"deltaMode").n
+            }
+            js_obj_set(vm, ev, "deltaX", jv_num(dx))
+            js_obj_set(vm, ev, "deltaY", jv_num(dy))
+            js_obj_set(vm, ev, "deltaZ", jv_num(dz))
+            js_obj_set(vm, ev, "deltaMode", jv_num(dm))
+        }
+        if *nm == "TouchEvent" {
+            $ts := jv_arr(js_new_arr(vm, []JsVal{}))
+            $tts := jv_arr(js_new_arr(vm, []JsVal{}))
+            $cts := jv_arr(js_new_arr(vm, []JsVal{}))
+            if init_oid >= 0 {
+                v1 := js_obj_get(vm, init_oid, &"touches")
+                if v1.kind == JS_ARR { ts = jv_clone(&v1) }
+                v2 := js_obj_get(vm, init_oid, &"targetTouches")
+                if v2.kind == JS_ARR { tts = jv_clone(&v2) }
+                v3 := js_obj_get(vm, init_oid, &"changedTouches")
+                if v3.kind == JS_ARR { cts = jv_clone(&v3) }
+            }
+            js_obj_set(vm, ev, "touches", ts)
+            js_obj_set(vm, ev, "targetTouches", tts)
+            js_obj_set(vm, ev, "changedTouches", cts)
+        }
+        if *nm == "ProgressEvent" {
+            $lc := false
+            $ld := 0.0
+            $tot := 0.0
+            if init_oid >= 0 {
+                lc = js_obj_get(vm, init_oid, &"lengthComputable").b
+                ld = js_obj_get(vm, init_oid, &"loaded").n
+                tot = js_obj_get(vm, init_oid, &"total").n
+            }
+            js_obj_set(vm, ev, "lengthComputable", jv_bool(lc))
+            js_obj_set(vm, ev, "loaded", jv_num(ld))
+            js_obj_set(vm, ev, "total", jv_num(tot))
+        }
+        if *nm == "MessageEvent" {
+            $dat := jv_null()
+            $ori := ""
+            $lid := ""
+            $src := jv_null()
+            $pts := jv_arr(js_new_arr(vm, []JsVal{}))
+            if init_oid >= 0 {
+                dv := js_obj_get(vm, init_oid, &"data")
+                if dv.kind != JS_UNDEF { dat = jv_clone(&dv) }
+                ori = js_obj_get(vm, init_oid, &"origin").s
+                lid = js_obj_get(vm, init_oid, &"lastEventId").s
+                sv := js_obj_get(vm, init_oid, &"source")
+                if sv.kind != JS_UNDEF { src = jv_clone(&sv) }
+                pv := js_obj_get(vm, init_oid, &"ports")
+                if pv.kind == JS_ARR { pts = jv_clone(&pv) }
+            }
+            js_obj_set(vm, ev, "data", dat)
+            js_obj_set(vm, ev, "origin", jv_str(ori))
+            js_obj_set(vm, ev, "lastEventId", jv_str(lid))
+            js_obj_set(vm, ev, "source", src)
+            js_obj_set(vm, ev, "ports", pts)
+        }
+        if *nm == "CloseEvent" {
+            $wc := false
+            $code := 0.0
+            $rsn := ""
+            if init_oid >= 0 {
+                wc = js_obj_get(vm, init_oid, &"wasClean").b
+                code = js_obj_get(vm, init_oid, &"code").n
+                rsn = js_obj_get(vm, init_oid, &"reason").s
+            }
+            js_obj_set(vm, ev, "wasClean", jv_bool(wc))
+            js_obj_set(vm, ev, "code", jv_num(code))
+            js_obj_set(vm, ev, "reason", jv_str(rsn))
+        }
+        if *nm == "AnimationEvent" {
+            $an := ""
+            $et := 0.0
+            $pe := ""
+            if init_oid >= 0 {
+                an = js_obj_get(vm, init_oid, &"animationName").s
+                et = js_obj_get(vm, init_oid, &"elapsedTime").n
+                pe = js_obj_get(vm, init_oid, &"pseudoElement").s
+            }
+            js_obj_set(vm, ev, "animationName", jv_str(an))
+            js_obj_set(vm, ev, "elapsedTime", jv_num(et))
+            js_obj_set(vm, ev, "pseudoElement", jv_str(pe))
+        }
+        if *nm == "TransitionEvent" {
+            $pn := ""
+            $et := 0.0
+            $pe := ""
+            if init_oid >= 0 {
+                pn = js_obj_get(vm, init_oid, &"propertyName").s
+                et = js_obj_get(vm, init_oid, &"elapsedTime").n
+                pe = js_obj_get(vm, init_oid, &"pseudoElement").s
+            }
+            js_obj_set(vm, ev, "propertyName", jv_str(pn))
+            js_obj_set(vm, ev, "elapsedTime", jv_num(et))
+            js_obj_set(vm, ev, "pseudoElement", jv_str(pe))
+        }
+        if *nm == "AnimationPlaybackEvent" {
+            $ct := jv_null()
+            $tt := jv_null()
+            if init_oid >= 0 {
+                cv := js_obj_get(vm, init_oid, &"currentTime")
+                if cv.kind != JS_UNDEF { ct = jv_clone(&cv) }
+                tv := js_obj_get(vm, init_oid, &"timelineTime")
+                if tv.kind != JS_UNDEF { tt = jv_clone(&tv) }
+            }
+            js_obj_set(vm, ev, "currentTime", ct)
+            js_obj_set(vm, ev, "timelineTime", tt)
+        }
+        if *nm == "PromiseRejectionEvent" {
+            $pr := jv_null()
+            $rsn := jv_undef()
+            if init_oid >= 0 {
+                pv := js_obj_get(vm, init_oid, &"promise")
+                if pv.kind != JS_UNDEF { pr = jv_clone(&pv) }
+                rsn = js_obj_get(vm, init_oid, &"reason")
+            }
+            js_obj_set(vm, ev, "promise", pr)
+            js_obj_set(vm, ev, "reason", rsn)
+        }
+        if *nm == "BeforeUnloadEvent" {
+            js_obj_set(vm, ev, "returnValue", jv_str(""))
+        }
+        << jv_obj(ev)
+    }
+
+    if *nm == "Touch" {
+        to := js_new_obj(vm, -1)
+        js_obj_set(vm, to, "__ctor", jv_str("Touch"))
+        if args.len >= 1 && args[0].kind == JS_OBJ {
+            oid := args[0].id
+            js_obj_set(vm, to, "identifier", jv_num(js_obj_get(vm, oid, &"identifier").n))
+            js_obj_set(vm, to, "target", js_obj_get(vm, oid, &"target"))
+            js_obj_set(vm, to, "clientX", jv_num(js_obj_get(vm, oid, &"clientX").n))
+            js_obj_set(vm, to, "clientY", jv_num(js_obj_get(vm, oid, &"clientY").n))
+            js_obj_set(vm, to, "pageX", jv_num(js_obj_get(vm, oid, &"pageX").n))
+            js_obj_set(vm, to, "pageY", jv_num(js_obj_get(vm, oid, &"pageY").n))
+            js_obj_set(vm, to, "screenX", jv_num(js_obj_get(vm, oid, &"screenX").n))
+            js_obj_set(vm, to, "screenY", jv_num(js_obj_get(vm, oid, &"screenY").n))
+        }
+        << jv_obj(to)
+    }
+
+    // --- StaticRange ---
+    if *nm == "StaticRange" {
+        if args.len < 1 || args[0].kind != JS_OBJ {
+            << js_throw_error(vm, "TypeError", "StaticRange requires an init dictionary")
+        }
+        oid := args[0].id
+        sc := js_obj_get(vm, oid, &"startContainer")
+        ec := js_obj_get(vm, oid, &"endContainer")
+        so := js_obj_get(vm, oid, &"startOffset").n
+        eo := js_obj_get(vm, oid, &"endOffset").n
+        sr := js_new_obj(vm, -1)
+        js_obj_set(vm, sr, "__ctor", jv_str("StaticRange"))
+        js_obj_set(vm, sr, "startContainer", jv_clone(&sc))
+        js_obj_set(vm, sr, "startOffset", jv_num(so))
+        js_obj_set(vm, sr, "endContainer", jv_clone(&ec))
+        js_obj_set(vm, sr, "endOffset", jv_num(eo))
+        same_c := (sc.kind == ec.kind && sc.id == ec.id)
+        js_obj_set(vm, sr, "collapsed", jv_bool(same_c && so == eo))
+        << jv_obj(sr)
+    }
+
+    // --- WebTransport ---
+    if *nm == "WebTransport" {
+        u := js_arg_str(vm, args, 0, "")
+        ulo := hcore.br_to_lower_ascii(&u)
+        if !hcore.aq_starts_with(&ulo, "https://") {
+            << js_throw_dom_exc(vm, "SyntaxError", 12, "WebTransport URL must use https://")
+        }
+        wt := js_new_obj(vm, -1)
+        js_obj_set(vm, wt, "__ctor", jv_str("WebTransport"))
+        js_obj_set(vm, wt, "url", jv_str(u))
+        js_obj_set(vm, wt, "ready", js_v060_res_prom(vm, jv_undef()))
+        closed_p := js_make_promise(vm)
+        js_promise_mark_handled(vm, closed_p)
+        js_obj_set(vm, wt, "__v11_closed_p", jv_obj(closed_p))
+        js_obj_set(vm, wt, "closed", jv_obj(closed_p))
+        rs_dg := st_rs_alloc(vm)
+        wr_dg := js_new_obj(vm, -1)
+        js_obj_set(vm, wr_dg, "__ctor", jv_str("WritableStream"))
+        js_obj_set(vm, wr_dg, "locked", jv_bool(false))
+        js_obj_set(vm, wr_dg, "close", jv_native("v11o.wt.close", wt))
+        js_obj_set(vm, wr_dg, "abort", jv_native("v11o.wt.close", wt))
+        dg := js_new_obj(vm, -1)
+        js_obj_set(vm, dg, "readable", jv_obj(rs_dg))
+        js_obj_set(vm, dg, "writable", jv_obj(wr_dg))
+        js_obj_set(vm, wt, "datagrams", jv_obj(dg))
+        js_obj_set(vm, wt, "incomingBidirectionalStreams", jv_obj(st_rs_alloc(vm)))
+        js_obj_set(vm, wt, "incomingUnidirectionalStreams", jv_obj(st_rs_alloc(vm)))
+        js_obj_set(vm, wt, "createBidirectionalStream", jv_native("v11o.wt.createBidi", wt))
+        js_obj_set(vm, wt, "createUnidirectionalStream", jv_native("v11o.wt.createUni", wt))
+        js_obj_set(vm, wt, "close", jv_native("v11o.wt.close", wt))
+        << jv_obj(wt)
+    }
+    if *nm == "v11o.wt.createBidi" {
+        rs := st_rs_alloc(vm)
+        wr := js_new_obj(vm, -1)
+        js_obj_set(vm, wr, "__ctor", jv_str("WritableStream"))
+        js_obj_set(vm, wr, "locked", jv_bool(false))
+        js_obj_set(vm, wr, "close", jv_native("v11o.wt.close", aux))
+        bo := js_new_obj(vm, -1)
+        js_obj_set(vm, bo, "readable", jv_obj(rs))
+        js_obj_set(vm, bo, "writable", jv_obj(wr))
+        << js_v060_res_prom(vm, jv_obj(bo))
+    }
+    if *nm == "v11o.wt.createUni" {
+        wr := js_new_obj(vm, -1)
+        js_obj_set(vm, wr, "__ctor", jv_str("WritableStream"))
+        js_obj_set(vm, wr, "locked", jv_bool(false))
+        js_obj_set(vm, wr, "close", jv_native("v11o.wt.close", aux))
+        << js_v060_res_prom(vm, jv_obj(wr))
+    }
+    if *nm == "v11o.wt.close" {
+        $code := 0.0
+        $reason := ""
+        if args.len >= 1 && args[0].kind == JS_OBJ {
+            code = js_obj_get(vm, args[0].id, &"closeCode").n
+            reason = js_obj_get(vm, args[0].id, &"reason").s
+        }
+        if aux >= 0 && aux < vm.objs.len {
+            cpv := js_obj_get(vm, aux, &"__v11_closed_p")
+            if cpv.kind == JS_OBJ && cpv.id >= 0 && cpv.id < vm.objs.len {
+                if int(js_obj_get(vm, cpv.id, &"__state").n) == 0 {
+                    ci := js_new_obj(vm, -1)
+                    js_obj_set(vm, ci, "closeCode", jv_num(code))
+                    js_obj_set(vm, ci, "reason", jv_str(reason))
+                    js_promise_settle(vm, cpv.id, false, jv_obj(ci))
+                }
+            }
+        }
+        << jv_undef()
+    }
+
+    // --- Service Worker Extensions ---
+    if *nm == "v11n.ps.register" {
+        tag := js_arg_str(vm, args, 0, "")
+        if tag.len == 0 { << js_v060_rej_type(vm, "PeriodicSync tag required") }
+        $found := false
+        for i in 0:vm.sw_periodic_tags.len {
+            if vm.sw_periodic_tags[i] == tag { found = true
+                <- }
+        }
+        if !found { vm.sw_periodic_tags.push(tag) }
+        << js_v060_res_prom(vm, jv_undef())
+    }
+    if *nm == "v11n.ps.getTags" {
+        $out := []JsVal{}
+        for i in 0:vm.sw_periodic_tags.len { out.push(jv_str(vm.sw_periodic_tags[i] + "")) }
+        << js_v060_res_prom(vm, jv_arr(js_new_arr(vm, out)))
+    }
+    if *nm == "v11n.ps.unregister" {
+        tag := js_arg_str(vm, args, 0, "")
+        $keep := []string{}
+        for i in 0:vm.sw_periodic_tags.len {
+            if vm.sw_periodic_tags[i] != tag { keep.push(vm.sw_periodic_tags[i] + "") }
+        }
+        vm.sw_periodic_tags = keep
+        << js_v060_res_prom(vm, jv_undef())
+    }
+    if *nm == "v11n.bf.fetch" {
+        bid := js_arg_str(vm, args, 0, "")
+        if bid.len == 0 { << js_v060_rej_type(vm, "BackgroundFetch id required") }
+        $found := false
+        for i in 0:vm.sw_bg_fetch_ids.len {
+            if vm.sw_bg_fetch_ids[i] == bid { found = true
+                <- }
+        }
+        if !found { vm.sw_bg_fetch_ids.push(bid + "") }
+        << js_v060_res_prom(vm, jv_obj(js_v110_make_bg_fetch_reg(vm, bid)))
+    }
+    if *nm == "v11n.bf.get" {
+        bid := js_arg_str(vm, args, 0, "")
+        for i in 0:vm.sw_bg_fetch_ids.len {
+            if vm.sw_bg_fetch_ids[i] == bid {
+                << js_v060_res_prom(vm, jv_obj(js_v110_make_bg_fetch_reg(vm, bid)))
+            }
+        }
+        << js_v060_res_prom(vm, jv_undef())
+    }
+    if *nm == "v11n.bf.getIds" {
+        $out := []JsVal{}
+        for i in 0:vm.sw_bg_fetch_ids.len { out.push(jv_str(vm.sw_bg_fetch_ids[i] + "")) }
+        << js_v060_res_prom(vm, jv_arr(js_new_arr(vm, out)))
+    }
+    if *nm == "v11n.bf.abort" { << js_v060_res_prom(vm, jv_bool(true)) }
+    if *nm == "v11n.bf.match" { << js_v060_res_prom(vm, jv_undef()) }
+    if *nm == "v11n.bf.matchAll" { << js_v060_res_prom(vm, jv_arr(js_new_arr(vm, []JsVal{}))) }
+    if *nm == "v11n.np.enable" {
+        vm.sw_nav_preload_on = true
+        << js_v060_res_prom(vm, jv_undef())
+    }
+    if *nm == "v11n.np.disable" {
+        vm.sw_nav_preload_on = false
+        << js_v060_res_prom(vm, jv_undef())
+    }
+    if *nm == "v11n.np.setHeader" {
+        vm.sw_nav_preload_hdr = js_arg_str(vm, args, 0, "true")
+        << js_v060_res_prom(vm, jv_undef())
+    }
+    if *nm == "v11n.np.getState" {
+        so := js_new_obj(vm, -1)
+        js_obj_set(vm, so, "enabled", jv_bool(vm.sw_nav_preload_on))
+        js_obj_set(vm, so, "headerValue", jv_str(vm.sw_nav_preload_hdr + ""))
+        << js_v060_res_prom(vm, jv_obj(so))
+    }
+    if *nm == "v11n.ci.add" {
+        if args.len >= 1 && args[0].kind == JS_OBJ {
+            cid := js_obj_get(vm, args[0].id, &"id").s
+            ct := js_obj_get(vm, args[0].id, &"title").s
+            if cid.len > 0 {
+                $updated := false
+                for i in 0:vm.sw_content_ids.len {
+                    if vm.sw_content_ids[i] == cid {
+                        vm.sw_content_titles[i] = ct
+                        updated = true
+                        <-
+                    }
+                }
+                if !updated {
+                    vm.sw_content_ids.push(cid)
+                    vm.sw_content_titles.push(ct)
+                }
+            }
+        }
+        << js_v060_res_prom(vm, jv_undef())
+    }
+    if *nm == "v11n.ci.getAll" {
+        $out := []JsVal{}
+        for i in 0:vm.sw_content_ids.len {
+            it := js_new_obj(vm, -1)
+            js_obj_set(vm, it, "id", jv_str(vm.sw_content_ids[i] + ""))
+            js_obj_set(vm, it, "title", jv_str(vm.sw_content_titles[i] + ""))
+            out.push(jv_obj(it))
+        }
+        << js_v060_res_prom(vm, jv_arr(js_new_arr(vm, out)))
+    }
+    if *nm == "v11n.ci.delete" {
+        cid := js_arg_str(vm, args, 0, "")
+        $kids := []string{}
+        $ktit := []string{}
+        for i in 0:vm.sw_content_ids.len {
+            if vm.sw_content_ids[i] != cid {
+                kids.push(vm.sw_content_ids[i] + "")
+                ktit.push(vm.sw_content_titles[i] + "")
+            }
+        }
+        vm.sw_content_ids = kids
+        vm.sw_content_titles = ktit
+        << js_v060_res_prom(vm, jv_undef())
+    }
+
+    // --- Illegal Constructors ---
+    if *nm == "CSSTransformComponent" || *nm == "CSSMathValue" || *nm == "TouchList" ||
+       *nm == "AbstractRange" || *nm == "PeriodicSyncManager" || *nm == "BackgroundFetchManager" ||
+       *nm == "BackgroundFetchRegistration" || *nm == "NavigationPreloadManager" || *nm == "ContentIndex" {
+        << js_throw_error(vm, "TypeError", "Illegal constructor")
+    }
+
+    *handled = false
+    << jv_undef()
+}
