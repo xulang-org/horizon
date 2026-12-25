@@ -23,7 +23,7 @@ pub fn js_vm_bare() JsVm {
         console_logs: []string{}, ls_keys: []string{}, ls_vals: []string{},
         ss_keys: []string{}, ss_vals: []string{}, hist_len: 0, hist_obj: -1,
         hist_urls: []string{}, hist_states: []JsVal{}, hist_idx: 0,
-        dom_ready_fns: []int{}, load_fns: []int{}, scripts_ran: 0,
+        dom_ready_fns: []int{}, load_fns: []int{}, gc_pin_objs: []int{}, func_alloc_seq: 0, frame_alloc_seq: 0, scripts_ran: 0,
         sig: JS_SIG_NONE, sig_val: jv_undef(), steps: 0, depth: 0, eval_depth: 0, last_err: "",
         step_budget_grace: 0,
         pending_nav: "", pending_clip: "", pending_alert: "", pending_open_url: "", pending_print: false, clip_text: "", dialog_logs: []string{}, ev_prevented: false, ev_stopped: false, loc_obj: -1,
@@ -324,7 +324,7 @@ pub fn js_vm_new(url string, html &string, page_dark bool) JsVm {
 }
 
 pub fn js_vm_new_ex(url string, html &string, page_dark bool, is_private bool) JsVm {
-    << js_vm_new_ex_quota(url, html, page_dark, is_private, 32768, 256)
+    << js_vm_new_ex_quota(url, html, page_dark, is_private, hcore.aq_sel_i(xu_target_os() == 6, 32768, 393216), 256)
 }
 
 pub fn js_vm_new_ex_quota(url string, html &string, page_dark bool, is_private bool, max_dom_nodes int, max_tree_depth int) JsVm {
@@ -332,12 +332,12 @@ pub fn js_vm_new_ex_quota(url string, html &string, page_dark bool, is_private b
         asts: []JsAst{}, objs: []JsObj{}, arrs: []JsArr{}, funcs: []JsFunc{}, envs: []JsEnv{},
         env_free: []int{}, env_free_len: 0,
         global_env: 0, window_obj: -1, doc_obj: -1,
-        dom: hdom.js_dom_parse_html_quota(html, max_dom_nodes, max_tree_depth, 256, 16777216),
+        dom: hdom.js_dom_parse_html_quota(html, max_dom_nodes, max_tree_depth, 256, hcore.aq_sel_i(xu_target_os() == 6, 16777216, 33554432)),
         url: url + "", page_dark: page_dark,
         console_logs: []string{}, ls_keys: []string{}, ls_vals: []string{},
         ss_keys: []string{}, ss_vals: []string{}, hist_len: 1, hist_obj: -1,
         hist_urls: [url + ""], hist_states: [jv_null()], hist_idx: 0,
-        dom_ready_fns: []int{}, load_fns: []int{}, scripts_ran: 0,
+        dom_ready_fns: []int{}, load_fns: []int{}, gc_pin_objs: []int{}, func_alloc_seq: 0, frame_alloc_seq: 0, scripts_ran: 0,
         sig: JS_SIG_NONE, sig_val: jv_undef(), steps: 0, depth: 0, eval_depth: 0, last_err: "",
         step_budget_grace: 0,
         pending_nav: "", pending_clip: "", pending_alert: "", pending_open_url: "", pending_print: false, clip_text: "", dialog_logs: []string{}, ev_prevented: false, ev_stopped: false, loc_obj: -1,
@@ -692,6 +692,7 @@ pub fn js_vm_new_ex_quota(url string, html &string, page_dark bool, is_private b
     vm.objs[obj_proto].is_proto = true
     vm.obj_proto_obj = obj_proto
     js_obj_set($&vm, obj_proto, "toString", jv_native("Object.proto.toString", 0))
+    js_obj_set($&vm, obj_proto, "toLocaleString", jv_native("Object.proto.toLocaleString", 0))
     js_obj_set($&vm, obj_proto, "valueOf", jv_native("Object.proto.valueOf", 0))
     js_obj_set($&vm, obj_proto, "hasOwnProperty", jv_native("Object.proto.hasOwn", 0))
     js_obj_set($&vm, obj_proto, "isPrototypeOf", jv_native("Object.proto.isPrototypeOf", 0))
@@ -1844,7 +1845,7 @@ pub fn js_vm_clone(src &JsVm) JsVm {
         console_logs: clogs, ls_keys: lsk, ls_vals: lsv,
         ss_keys: ssk, ss_vals: ssv, hist_len: src.hist_len, hist_obj: src.hist_obj,
         hist_urls: hu_c, hist_states: hs_c, hist_idx: src.hist_idx,
-        dom_ready_fns: drf, load_fns: lf, scripts_ran: src.scripts_ran,
+        dom_ready_fns: drf, load_fns: lf, gc_pin_objs: []int{}, func_alloc_seq: src.func_alloc_seq, frame_alloc_seq: src.frame_alloc_seq, scripts_ran: src.scripts_ran,
         sig: src.sig, sig_val: jv_clone(&src.sig_val), steps: src.steps, depth: src.depth, eval_depth: src.eval_depth,
         step_budget_grace: src.step_budget_grace,
         last_err: src.last_err + "", pending_nav: src.pending_nav + "", pending_clip: src.pending_clip + "",
@@ -2166,7 +2167,7 @@ fn js_is_arr_builtin_method(k &string) bool {
        *k == "keys" || *k == "values" || *k == "entries" || *k == "forEach" || *k == "map" || *k == "filter" ||
        *k == "reduce" || *k == "reduceRight" || *k == "some" || *k == "every" || *k == "find" || *k == "findIndex" ||
        *k == "findLast" || *k == "findLastIndex" || *k == "toReversed" || *k == "with" || *k == "sort" ||
-       *k == "toSorted" || *k == "toString"
+       *k == "toSorted" || *k == "toString" || *k == "toLocaleString"
 }
 
 fn js_is_str_builtin_method(k &string) bool {
@@ -2957,8 +2958,137 @@ fn js_cs_raw_own_prop_inner(vm $&JsVm, nid int, prop_kebab &string, out_found $&
     << best_v
 }
 
+fn js_cs_extract_font_shorthand(font_sh &string, prop_kebab &string) string {
+    if font_sh.len == 0 || *font_sh == "inherit" || *font_sh == "initial" || *font_sh == "unset" {
+        << ""
+    }
+    ftoks := hcore.br_css_split_top_level_ws(font_sh)
+    $size_found := false
+    $size_ti := -1
+    $f_style := "normal"
+    $f_weight := "400"
+    $f_size_px := 0.0
+    $f_lh := ""
+    for ti in 0:ftoks.len {
+        ft_raw := strings.trim_space(&ftoks[ti])
+        ftt := hcore.br_to_lower_ascii(&ft_raw)
+        if ftt.len == 0 { -> }
+        if !size_found {
+            if ftt == "italic" || ftt == "oblique" {
+                f_style = ftt + ""
+                ->
+            }
+            if ftt == "bold" {
+                f_weight = "700"
+                ->
+            }
+            if ftt == "bolder" {
+                f_weight = "700"
+                ->
+            }
+            if ftt == "normal" {
+                ->
+            }
+            if ftt == "lighter" {
+                f_weight = "300"
+                ->
+            }
+            if ftt == "100" || ftt == "200" || ftt == "300" || ftt == "400" || ftt == "500" || ftt == "600" || ftt == "700" || ftt == "800" || ftt == "900" {
+                f_weight = ftt + ""
+                ->
+            }
+            if ftt == "small-caps" || ftt == "ultra-condensed" || ftt == "extra-condensed" || ftt == "condensed" || ftt == "semi-condensed" || ftt == "semi-expanded" || ftt == "expanded" || ftt == "extra-expanded" || ftt == "ultra-expanded" {
+                ->
+            }
+            $sl := -1
+            $pd_f := 0
+            for si_f in 0:ft_raw.len {
+                ch_f := ft_raw[si_f] & 255
+                if ch_f == 40 { pd_f += 1 }
+                else if ch_f == 41 && pd_f > 0 { pd_f -= 1 }
+                else if ch_f == 47 && pd_f == 0 {
+                    sl = si_f
+                    <-
+                }
+            }
+            $sz_raw := ft_raw + ""
+            $lh_raw := ""
+            if sl > 0 {
+                sz_raw = strings.trim_space(&ft_raw[0:sl])
+                lh_raw = strings.trim_space(&ft_raw[sl + 1 : ft_raw.len])
+            }
+            sz_lo := hcore.br_to_lower_ascii(&sz_raw)
+            $px_v := 0.0
+            if hcore.aq_ends_with(&sz_lo, "px") {
+                px_v = hcore.br_css_parse_f64(&sz_lo[0 : sz_lo.len - 2])
+            } else if hcore.aq_ends_with(&sz_lo, "rem") {
+                px_v = hcore.br_css_parse_f64(&sz_lo[0 : sz_lo.len - 3]) * 16.0
+            } else if hcore.aq_ends_with(&sz_lo, "em") {
+                px_v = hcore.br_css_parse_f64(&sz_lo[0 : sz_lo.len - 2]) * 16.0
+            } else if hcore.aq_ends_with(&sz_lo, "pt") {
+                px_v = hcore.br_css_parse_f64(&sz_lo[0 : sz_lo.len - 2]) * 1.3333
+            } else if sz_lo.len > 0 {
+                $ch0 := sz_lo[0] & 255
+                if (ch0 >= 48 && ch0 <= 57) || ch0 == 46 {
+                    px_v = hcore.br_css_parse_f64(&sz_lo)
+                }
+            }
+            if px_v > 0.0 && px_v <= 1000.0 {
+                size_found = true
+                size_ti = ti
+                f_size_px = px_v
+                f_lh = lh_raw + ""
+            }
+        }
+    }
+    if !size_found { << "" }
+    if *prop_kebab == "font-size" {
+        if f_size_px == f64(int(f_size_px)) { << str(int(f_size_px)) + "px" }
+        << str(int(f_size_px + 0.5)) + "px"
+    }
+    if *prop_kebab == "font-weight" { << f_weight }
+    if *prop_kebab == "font-style" { << f_style }
+    if *prop_kebab == "line-height" {
+        if f_lh.len == 0 || f_lh == "normal" { << "normal" }
+        lh_lo := hcore.br_to_lower_ascii(&f_lh)
+        if hcore.aq_ends_with(&lh_lo, "px") || hcore.aq_ends_with(&lh_lo, "rem") || hcore.aq_ends_with(&lh_lo, "em") {
+            << f_lh
+        }
+        lh_m := hcore.br_css_parse_f64(&lh_lo)
+        if lh_m > 0.0 {
+            lh_px := f_size_px * lh_m
+            << str(int(lh_px + 0.5)) + "px"
+        }
+        << f_lh
+    }
+    if *prop_kebab == "font-family" && size_ti + 1 < ftoks.len {
+        $fam := ""
+        for ti in (size_ti + 1):ftoks.len {
+            if fam.len > 0 { fam.push_byte(32) }
+            fam.push_str(ftoks[ti])
+        }
+        << fam
+    }
+    << ""
+}
+
 fn js_cs_raw_own_prop(vm $&JsVm, nid int, prop_kebab &string, out_found $&bool) string {
     res := js_cs_raw_own_prop_inner(vm, nid, prop_kebab, out_found)
+    if !*out_found && (*prop_kebab == "font-size" || *prop_kebab == "line-height" || *prop_kebab == "font-family" || *prop_kebab == "font-weight" || *prop_kebab == "font-style") {
+        $f_found := false
+        font_sh := js_cs_raw_own_prop_inner(vm, nid, &"font", $&f_found)
+        if f_found && font_sh.len > 0 {
+            $exp := js_cs_extract_font_shorthand(&font_sh, prop_kebab)
+            if exp.len == 0 && hcore.br_index_of(&font_sh, "var(", 0) >= 0 {
+                res_sh := js_cs_resolve_vars(vm, nid, &font_sh, 0)
+                exp = js_cs_extract_font_shorthand(&res_sh, prop_kebab)
+            }
+            if exp.len > 0 {
+                *out_found = true
+                << exp
+            }
+        }
+    }
     if *out_found && hcore.aq_starts_with(prop_kebab, "--") {
         $inh := true
         $syn := "*"
@@ -3313,6 +3443,8 @@ pub fn js_set_viewport_size(vm $&JsVm, vw int, vh int) {
     if vm.window_obj < 0 || vm.window_obj >= vm.objs.len || vm.global_env < 0 || vm.global_env >= vm.envs.len { << }
     w_v := f64(hcore.aq_max_i(320, vw))
     h_v := f64(hcore.aq_max_i(80, vh))
+    vm.vp_w = int(w_v)
+    vm.vp_h = int(h_v)
     js_bind_global(vm, vm.window_obj, vm.global_env, "innerWidth", jv_num(w_v))
     js_bind_global(vm, vm.window_obj, vm.global_env, "innerHeight", jv_num(h_v))
     js_bind_global(vm, vm.window_obj, vm.global_env, "outerWidth", jv_num(w_v))
@@ -3879,7 +4011,7 @@ fn js_get_prop_recv_impl(vm $&JsVm, obj JsVal, key &string, receiver JsVal) JsVa
 
     if obj.kind == JS_NUM {
         if *key == "constructor" { << jv_native("Number", 0) }
-        if *key == "toString" || *key == "toFixed" || *key == "toExponential" || *key == "toPrecision" || *key == "valueOf" {
+        if *key == "toString" || *key == "toLocaleString" || *key == "toFixed" || *key == "toExponential" || *key == "toPrecision" || *key == "valueOf" {
             << JsVal{kind: JS_NATIVE, b: false, n: obj.n, s: "num." + *key, extra: "", id: 0, aux: 0}
         }
         << jv_undef()
@@ -3902,6 +4034,9 @@ fn js_get_prop_recv_impl(vm $&JsVm, obj JsVal, key &string, receiver JsVal) JsVa
     if obj.kind == JS_BIGINT {
         if *key == "toString" {
             << JsVal{kind: JS_NATIVE, b: false, n: 0.0, s: "bi.toString", extra: obj.s + "", id: 0, aux: 0}
+        }
+        if *key == "toLocaleString" {
+            << JsVal{kind: JS_NATIVE, b: false, n: 0.0, s: "bi.toLocaleString", extra: obj.s + "", id: 0, aux: 0}
         }
         if *key == "valueOf" {
             << JsVal{kind: JS_NATIVE, b: false, n: 0.0, s: "bi.valueOf", extra: obj.s + "", id: 0, aux: 0}
@@ -4523,7 +4658,71 @@ fn js_get_prop_recv_impl(vm $&JsVm, obj JsVal, key &string, receiver JsVal) JsVa
         }
         if *key == "id" { << jv_str(hdom.js_dom_get_attr(&vm.dom, nid, "id")) }
         if *key == "className" { << jv_str(hdom.js_dom_get_attr(&vm.dom, nid, "class")) }
-        if *key == "href" { << jv_str(hdom.js_dom_get_attr(&vm.dom, nid, "href")) }
+        if *key == "href" {
+            raw_href := hdom.js_dom_get_attr(&vm.dom, nid, "href")
+            tg_h := vm.dom.nodes[nid].tag
+            if raw_href.len > 0 && (tg_h == "a" || tg_h == "area" || tg_h == "link" || tg_h == "base") {
+                eff_b := hdom.js_dom_extract_base_href(&vm.dom, &vm.url)
+                << jv_str(hcore.br_resolve_url(&eff_b, &raw_href))
+            }
+            << jv_str(raw_href)
+        }
+        if (*key == "hash" || *key == "search" || *key == "pathname" || *key == "origin" || *key == "protocol" || *key == "host" || *key == "hostname" || *key == "port") &&
+           (vm.dom.nodes[nid].tag == "a" || vm.dom.nodes[nid].tag == "area") {
+            raw_href := hdom.js_dom_get_attr(&vm.dom, nid, "href")
+            if raw_href.len == 0 { << jv_str("") }
+            eff_b := hdom.js_dom_extract_base_href(&vm.dom, &vm.url)
+            resolved := hcore.br_resolve_url(&eff_b, &raw_href)
+            $frag_u := ""
+            no_frag := hcore.br_split_frag(&resolved, $&frag_u)
+            if *key == "hash" {
+                if frag_u.len > 0 { << jv_str("#" + frag_u) }
+                << jv_str("")
+            }
+            $srch_u := ""
+            qm_u := hcore.br_index_of(&no_frag, "?", 0)
+            if qm_u >= 0 {
+                srch_u = no_frag[qm_u : no_frag.len]
+            }
+            if *key == "search" {
+                if srch_u.len > 1 { << jv_str(srch_u) }
+                << jv_str("")
+            }
+            if *key == "origin" {
+                << jv_str(hcore.br_url_origin(&resolved))
+            }
+            $is_tls_u := false
+            $host_u := ""
+            $port_u := 80
+            $path_q_u := "/"
+            res_lo := hcore.br_to_lower_ascii(&resolved)
+            if hcore.aq_starts_with(&res_lo, "file://") {
+                if *key == "protocol" { << jv_str("file:") }
+                if *key == "host" || *key == "hostname" || *key == "port" { << jv_str("") }
+                if *key == "pathname" {
+                    $fp_u := no_frag[7 : no_frag.len]
+                    if qm_u >= 7 { fp_u = no_frag[7 : qm_u] }
+                    << jv_str(fp_u)
+                }
+            } else if hcore.br_parse_net_url(&resolved, $&is_tls_u, $&host_u, $&port_u, $&path_q_u) {
+                if *key == "protocol" { << jv_str(hcore.aq_sel_s(is_tls_u, "https:", "http:")) }
+                if *key == "hostname" { << jv_str(host_u) }
+                if *key == "port" {
+                    is_def := (is_tls_u && port_u == 443) || (!is_tls_u && port_u == 80)
+                    << jv_str(hcore.aq_sel_s(is_def, "", str(port_u)))
+                }
+                if *key == "host" {
+                    is_def := (is_tls_u && port_u == 443) || (!is_tls_u && port_u == 80)
+                    << jv_str(hcore.aq_sel_s(is_def, host_u, host_u + ":" + str(port_u)))
+                }
+                if *key == "pathname" {
+                    pq_qm := hcore.br_index_of(&path_q_u, "?", 0)
+                    if pq_qm >= 0 { << jv_str(path_q_u[0 : pq_qm]) }
+                    << jv_str(path_q_u)
+                }
+            }
+            << jv_str("")
+        }
         if *key == "src" {
             raw_src := hdom.js_dom_get_attr(&vm.dom, nid, "src")
             if raw_src.len > 0 && vm.dom.nodes[nid].tag == "script" {
@@ -4793,6 +4992,19 @@ fn js_get_prop_recv_impl(vm $&JsVm, obj JsVal, key &string, receiver JsVal) JsVa
             }
         }
         if *key == "width" || *key == "height" {
+            if vm.dom.nodes[nid].tag == "canvas" {
+                for ci in 0:vm.canvases.len {
+                    if vm.canvases[ci].dom_nid == nid {
+                        << jv_num(f64(hcore.aq_sel_i(*key == "width", vm.canvases[ci].w, vm.canvases[ci].h)))
+                    }
+                }
+                av_c := hdom.js_dom_get_attr(&vm.dom, nid, *key + "")
+                if av_c.len > 0 {
+                    cv_n := hcore.aq_clamp_i(hcore.aq_parse_int(&av_c), 1, hcore.aq_sel_i(*key == "width", js_canvas_max_w(), js_canvas_max_h()))
+                    << jv_num(f64(cv_n))
+                }
+                << jv_num(hcore.aq_sel_f(*key == "width", 300.0, 150.0))
+            }
             av := hdom.js_dom_get_attr(&vm.dom, nid, *key + "")
             if av.len > 0 { << jv_num(f64(hcore.aq_parse_int(&av))) }
             if vm.dom.nodes[nid].tag == "img" {
@@ -5381,6 +5593,9 @@ fn js_get_prop_recv_impl(vm $&JsVm, obj JsVal, key &string, receiver JsVal) JsVa
             << jv_num(0.0)
         }
         if *key == "offsetHeight" || *key == "clientHeight" {
+            if *key == "clientHeight" && nid == vm.dom.html_id {
+                << jv_num(f64(hcore.aq_max_i(1, vm.vp_h)))
+            }
             $base_h := js_dom_estimate_dim(vm, nid, false, 0)
             if base_h <= 0.0 {
                 if vm.dom.nodes[nid].tag == "details" && hdom.js_dom_has_attr(&vm.dom, nid, "open") { base_h = 44.0 }
@@ -5397,6 +5612,9 @@ fn js_get_prop_recv_impl(vm $&JsVm, obj JsVal, key &string, receiver JsVal) JsVa
             << jv_num(base_h)
         }
         if *key == "offsetWidth" || *key == "clientWidth" {
+            if *key == "clientWidth" && nid == vm.dom.html_id {
+                << jv_num(f64(hcore.aq_max_i(1, vm.vp_w)))
+            }
             $base_w := js_dom_estimate_dim(vm, nid, true, 0)
             if base_w <= 0.0 {
                 if vm.dom.nodes[nid].tag == "canvas" { base_w = 640.0 }
@@ -5695,9 +5913,11 @@ fn js_set_prop_recv(vm $&JsVm, obj JsVal, key string, val JsVal, receiver JsVal)
         }
         if (rkey == "width" || rkey == "height") && obj.id >= 0 && obj.id < vm.objs.len && js_obj_get(vm, obj.id, &"__ctor").s == "OffscreenCanvas" {
             cid := int(js_obj_get(vm, obj.id, &"__cid").n)
-            $nw := hcore.aq_clamp_i(int(js_obj_get(vm, obj.id, &"width").n), 1, 1280)
-            $nh := hcore.aq_clamp_i(int(js_obj_get(vm, obj.id, &"height").n), 1, 720)
-            nv := hcore.aq_clamp_i(int(js_to_num(&val)), 1, hcore.aq_sel_i(rkey == "width", 1280, 720))
+            max_cw := js_canvas_max_w()
+            max_ch := js_canvas_max_h()
+            $nw := hcore.aq_clamp_i(int(js_obj_get(vm, obj.id, &"width").n), 1, max_cw)
+            $nh := hcore.aq_clamp_i(int(js_obj_get(vm, obj.id, &"height").n), 1, max_ch)
+            nv := hcore.aq_clamp_i(int(js_to_num(&val)), 1, hcore.aq_sel_i(rkey == "width", max_cw, max_ch))
             if rkey == "width" { nw = nv } else { nh = nv }
             js_canvas_resize_cid(vm, cid, nw, nh)
             js_obj_set(vm, obj.id, "width", jv_num(f64(nw)))
@@ -5766,6 +5986,11 @@ fn js_set_prop_recv(vm $&JsVm, obj JsVal, key string, val JsVal, receiver JsVal)
             new_loc_href := js_obj_get(vm, vm.loc_obj, &"href").s + ""
             new_loc_hash := js_obj_get(vm, vm.loc_obj, &"hash").s + ""
             vm.url = new_loc_href + ""
+            if new_loc_hash.len > 1 && (new_loc_hash[0] & 255) == 35 {
+                vm.dom.url_hash = new_loc_hash[1 : new_loc_hash.len]
+            } else {
+                vm.dom.url_hash = ""
+            }
             if new_loc_hash != old_loc_hash {
                 he := js_new_obj(vm, -1)
                 js_obj_set(vm, he, "__ctor", jv_str("Event"))
@@ -6220,16 +6445,21 @@ fn js_set_prop_recv(vm $&JsVm, obj JsVal, key string, val JsVal, receiver JsVal)
                 if key == "width" { nw = int(js_to_num(&val)) }
                 else { nh = int(js_to_num(&val)) }
                 js_canvas_resize(vm, nid, nw, nh)
-        for wi in 0:vm.webgl_ctxs.len {
-            if vm.webgl_ctxs[wi].canvas_nid == nid {
-                vm.webgl_ctxs[wi].vp_w = nw
-                vm.webgl_ctxs[wi].vp_h = nh
-                vm.webgl_ctxs[wi].sc_w = nw
-                vm.webgl_ctxs[wi].sc_h = nh
-                js_obj_set(vm, vm.webgl_ctxs[wi].ctx_oid, "drawingBufferWidth", jv_num(f64(nw)))
-                js_obj_set(vm, vm.webgl_ctxs[wi].ctx_oid, "drawingBufferHeight", jv_num(f64(nh)))
-            }
-        }
+                cid_c := js_canvas_ensure(vm, nid)
+                eff_cw := vm.canvases[cid_c].w
+                eff_ch := vm.canvases[cid_c].h
+                hdom.js_dom_set_attr($&vm.dom, nid, "width", str(eff_cw))
+                hdom.js_dom_set_attr($&vm.dom, nid, "height", str(eff_ch))
+                for wi in 0:vm.webgl_ctxs.len {
+                    if vm.webgl_ctxs[wi].canvas_nid == nid {
+                        vm.webgl_ctxs[wi].vp_w = eff_cw
+                        vm.webgl_ctxs[wi].vp_h = eff_ch
+                        vm.webgl_ctxs[wi].sc_w = eff_cw
+                        vm.webgl_ctxs[wi].sc_h = eff_ch
+                        js_obj_set(vm, vm.webgl_ctxs[wi].ctx_oid, "drawingBufferWidth", jv_num(f64(eff_cw)))
+                        js_obj_set(vm, vm.webgl_ctxs[wi].ctx_oid, "drawingBufferHeight", jv_num(f64(eff_ch)))
+                    }
+                }
             }
         } else if key == "slot" {
             slot_s := js_to_str(vm, &val)

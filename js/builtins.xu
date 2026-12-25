@@ -569,7 +569,8 @@ fn js_et_dispatch_phase(vm $&JsVm, oid int, ev_val JsVal, phase_mode int) bool {
             vm.ev_cur_passive = prev_pas
             if vm.sig != JS_SIG_NONE {
                 if vm.last_err.len == 0 && vm.sig == JS_SIG_THROW {
-                    vm.last_err = js_to_str(vm, &vm.sig_val)
+                    fe_b := js_format_err_val(vm, &vm.sig_val)
+vm.last_err = hcore.aq_sel_s(fe_b.len > 0, fe_b, js_to_str(vm, &vm.sig_val))
                 }
                 vm.sig = JS_SIG_NONE
                 vm.sig_val = jv_undef()
@@ -1230,7 +1231,8 @@ pub fn js_drain_microtasks(vm $&JsVm) {
             }
             cum_steps += vm.steps
             if vm.sig == JS_SIG_THROW && vm.last_err.len == 0 {
-                vm.last_err = js_to_str(vm, &vm.sig_val)
+                fe_b := js_format_err_val(vm, &vm.sig_val)
+vm.last_err = hcore.aq_sel_s(fe_b.len > 0, fe_b, js_to_str(vm, &vm.sig_val))
             }
             vm.sig = prev_sig
             vm.sig_val = prev_sval
@@ -2258,7 +2260,8 @@ fn js_wasm_wrap_instance_ex(
         }
     }
 
-    inst := hwasm.wasm_instantiate_with_imports($&vm.wasm_mods[mid], 200000, &binds, false)
+    wasm_budget := hcore.aq_sel_i(xu_target_os() == 6, 400000000, 0)
+    inst := hwasm.wasm_instantiate_with_imports($&vm.wasm_mods[mid], wasm_budget, &binds, false)
     if !inst.ok {
         *err_kind_out = "RuntimeError"
         if hcore.br_index_of(&inst.err, "exceeds", 0) >= 0 || hcore.br_index_of(&inst.err, "out of bounds", 0) >= 0 {
@@ -3773,7 +3776,7 @@ fn js_arr_is_non_mutating(meth &string) bool {
        *meth == "includes" || *meth == "lastIndexOf" || *meth == "find" || *meth == "findIndex" ||
        *meth == "findLast" || *meth == "findLastIndex" || *meth == "reduce" || *meth == "reduceRight" ||
        *meth == "concat" || *meth == "entries" || *meth == "keys" || *meth == "values" ||
-       *meth == "at" || *meth == "toString" || *meth == "flat" || *meth == "flatMap" ||
+       *meth == "at" || *meth == "toString" || *meth == "toLocaleString" || *meth == "flat" || *meth == "flatMap" ||
        *meth == "toSorted" || *meth == "toReversed" || *meth == "toSpliced" || *meth == "with"
 }
 
@@ -4199,7 +4202,33 @@ fn js_call_native_core(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal, hand
         $line := ""
         for i in 0:args.len {
             if i > 0 { line = line + " " }
-            line = line + js_to_str(vm, &args[i])
+            $part := ""
+            if args[i].kind == JS_OBJ && args[i].id >= 0 && args[i].id < vm.objs.len {
+                $is_err_like := false
+                $cur_oid := args[i].id
+                $hop := 0
+                while cur_oid >= 0 && cur_oid < vm.objs.len && hop < 6 {
+                    sv_st := js_obj_get(vm, cur_oid, &"stack")
+                    if sv_st.kind == JS_STR {
+                        is_err_like = true
+                        <-
+                    }
+                    sv_nm := js_obj_get(vm, cur_oid, &"name")
+                    if sv_nm.kind == JS_STR && (hcore.aq_ends_with(&sv_nm.s, "Error") || hcore.aq_ends_with(&sv_nm.s, "Exception")) {
+                        is_err_like = true
+                        <-
+                    }
+                    cur_oid = vm.objs[cur_oid].proto
+                    hop += 1
+                }
+                if is_err_like {
+                    part = js_format_err_val(vm, &args[i])
+                }
+            }
+            if part.len == 0 {
+                part = js_to_str(vm, &args[i])
+            }
+            line = line + part
         }
         pfx := hcore.aq_sel_s(aux == 2, "[ERR] ", hcore.aq_sel_s(aux == 1, "[WARN] ", ""))
         if vm.console_logs.len < 128 {
@@ -4226,6 +4255,38 @@ fn js_call_native_core(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal, hand
     }
     if *nm == "num.valueOf" {
         << jv_num(fn_v.n)
+    }
+    if *nm == "num.toLocaleString" {
+        if math.is_nan(fn_v.n) || math.is_inf(fn_v.n) {
+            << jv_str(js_format_num(fn_v.n))
+        }
+        nf_fn := jv_native("Intl.NumberFormat", 0)
+        nf_v := js_call_native(vm, &nf_fn, jv_undef(), args)
+        if vm.sig != JS_SIG_NONE { << jv_undef() }
+        if nf_v.kind == JS_OBJ && nf_v.id >= 0 && nf_v.id < vm.objs.len {
+            fmt_fn := js_obj_get(vm, nf_v.id, &"format")
+            if js_is_callable_vm(vm, &fmt_fn) {
+                << js_call_val(vm, fmt_fn, nf_v, &[jv_num(fn_v.n)])
+            }
+        }
+        << jv_str(js_format_num(fn_v.n))
+    }
+    if *nm == "bi.toLocaleString" {
+        bs := fn_v.extra + ""
+        $neg := false
+        $digits := bs + ""
+        if digits.len > 0 && (digits[0] & 255) == 45 {
+            neg = true
+            digits = digits[1 : digits.len]
+        }
+        $out := ""
+        if neg { out.push_byte(45) }
+        dn := digits.len
+        for i in 0:dn {
+            if i > 0 && (dn - i) % 3 == 0 { out.push_byte(44) }
+            out.push_byte(digits[i] & 255)
+        }
+        << jv_str(out)
     }
     if *nm == "num.toString" {
         $rad := 10
@@ -5894,6 +5955,14 @@ fn js_call_native_core(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal, hand
         }
         << jv_bool(false)
     }
+    if *nm == "Object.proto.toLocaleString" {
+        ts := js_get_prop(vm, jv_clone(&this_v), &"toString")
+        if vm.sig != JS_SIG_NONE { << jv_undef() }
+        if js_is_callable_vm(vm, &ts) {
+            << js_call_val(vm, ts, jv_clone(&this_v), &[]JsVal{})
+        }
+        << jv_str(js_to_str(vm, &this_v))
+    }
     if *nm == "Object.proto.toString" {
         if this_v.kind == JS_NULL { << jv_str("[object Null]") }
         if this_v.kind == JS_UNDEF { << jv_str("[object Undefined]") }
@@ -7217,6 +7286,29 @@ fn js_call_native_arr(vm $&JsVm, fn_v &JsVal, this_v &JsVal, args &[]JsVal) JsVa
             }
         }
         << jv_arr(sort_aid)
+    }
+    if meth == "toLocaleString" {
+        n := vm.arrs[aid].items.len
+        $out := ""
+        for i in 0:n {
+            if i > 0 { out.push_str(",") }
+            k := vm.arrs[aid].items[i].kind
+            if k == JS_STR {
+                out.push_str(vm.arrs[aid].items[i].s + "")
+            } else if k != JS_NULL && k != JS_UNDEF {
+                it := jv_clone(&vm.arrs[aid].items[i])
+                lm := js_get_prop(vm, jv_clone(&it), &"toLocaleString")
+                if vm.sig != JS_SIG_NONE { << jv_undef() }
+                if js_is_callable_vm(vm, &lm) {
+                    lv := js_call_val(vm, jv_clone(&lm), jv_clone(&it), args)
+                    if vm.sig != JS_SIG_NONE { << jv_undef() }
+                    out.push_str(js_to_str(vm, &lv))
+                } else {
+                    out.push_str(js_to_str(vm, &it))
+                }
+            }
+        }
+        << jv_str(out)
     }
     if meth == "toString" {
         n := vm.arrs[aid].items.len

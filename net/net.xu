@@ -1484,6 +1484,38 @@ pub fn br_js_http_request_ex_opt(
     )
 }
 
+fn br_try_read_file_with_static_root(fp &string, page_url &string, out_found $&bool) string {
+    *out_found = false
+    if !hcore.br_is_safe_file_url_path(fp) { << "" }
+    direct := hplat.try_read(*fp + "", "__MISSING__")
+    if direct != "__MISSING__" {
+        *out_found = true
+        << direct
+    }
+    if !hcore.aq_starts_with(page_url, "file://") || fp.len <= 1 || ((*fp)[0] & 255) != 47 {
+        << ""
+    }
+    $pf := ""
+    base_clean := hcore.br_split_frag(page_url, $&pf)
+    $dir := base_clean[7 : base_clean.len]
+    qm := hcore.br_index_of(&dir, "?", 0)
+    if qm >= 0 { dir = dir[0:qm] }
+    rel := (*fp)[1 : fp.len]
+    for _ in 0:6 {
+        lsl := hcore.aq_last_index_of_ch(&dir, 47)
+        if lsl <= 0 { <- }
+        dir = dir[0:lsl]
+        cand := dir + "/" + rel
+        if !hcore.br_is_safe_file_url_path(&cand) { -> }
+        got := hplat.try_read(cand + "", "__MISSING__")
+        if got != "__MISSING__" {
+            *out_found = true
+            << got
+        }
+    }
+    << ""
+}
+
 pub fn br_js_http_request_ex_sandbox(
     method string,
     url &string,
@@ -1520,8 +1552,9 @@ pub fn br_js_http_request_ex_sandbox(
             *out_status = 403
             << ""
         }
-        body := hplat.try_read(fp + "", "__MISSING__")
-        if body == "__MISSING__" {
+        $f_ok := false
+        body := br_try_read_file_with_static_root(&fp, page_url, $&f_ok)
+        if !f_ok {
             *out_status = 404
             << ""
         }
@@ -2264,6 +2297,8 @@ fn br_tcp_request_with_pool_orig(
     conn_hdr_line := hcore.aq_sel_s(use_ka, "Connection: keep-alive\r\n\r\n", "Connection: close\r\n\r\n")
     has_custom_ua := hcore.br_index_of_ci(&san_extra, "user-agent:", 0) >= 0
     ua_hdr_line := hcore.aq_sel_s(has_custom_ua, "", "User-Agent: " + br_ua_active_string() + "\r\n")
+    has_custom_ae := hcore.br_index_of_ci(&san_extra, "accept-encoding:", 0) >= 0
+    ae_hdr_line := hcore.aq_sel_s(has_custom_ae, "", "Accept-Encoding: gzip, deflate\r\n")
     req := method + " " + req_target + " HTTP/1.1\r\n" +
         "Host: " + host_hdr + "\r\n" +
         ua_hdr_line +
@@ -2275,7 +2310,7 @@ fn br_tcp_request_with_pool_orig(
         san_extra +
         post_hdrs +
         "Accept: text/html,application/xhtml+xml,image/png,image/jpeg,image/svg+xml,image/*,*/*\r\n" +
-        "Accept-Encoding: gzip, deflate, br, zstd\r\n" +
+        ae_hdr_line +
         conn_hdr_line + hcore.aq_sel_s(has_body_out, *post_body + "", "")
 
     low_pq := hcore.br_to_lower_ascii(path_q)
@@ -2289,7 +2324,10 @@ fn br_tcp_request_with_pool_orig(
         hcore.br_index_of(&low_pq, ".ts", 0) >= 0 || hcore.br_index_of(&low_pq, "/videoplayback", 0) >= 0 ||
         hcore.br_index_of(&low_pq, "mime=video", 0) >= 0 || hcore.br_index_of(&low_pq, "mime=audio", 0) >= 0 ||
         hcore.br_index_of(&low_pq, "/transcode?", 0) >= 0
-    max_resp := hcore.aq_sel_i(is_media_req, 16777216, hcore.aq_sel_i(is_js_req, 8388608, hcore.aq_sel_i(is_img_req, 1048576, 2097152)))
+    max_html_b := hcore.aq_sel_i(xu_target_os() == 6, 16777216, 33554432)
+    max_resp := hcore.aq_sel_i(xu_target_os() == 6,
+        hcore.aq_sel_i(is_media_req, 16777216, hcore.aq_sel_i(is_js_req, 8388608, hcore.aq_sel_i(is_img_req, 1048576, 2097152))),
+        hcore.aq_sel_i(is_img_req, 16777216, max_html_b))
 
     $raw := ""
     $h2_done := false
@@ -2898,7 +2936,7 @@ pub fn br_ka_pipeline_prefetch(base_url &string, urls &[]string, img_cache $&[]h
             accept_lang +
             ck_line +
             "Accept: text/css,application/javascript,image/svg+xml,image/*,*/*\r\n" +
-            "Accept-Encoding: gzip, deflate, br, zstd\r\n" +
+            "Accept-Encoding: gzip, deflate\r\n" +
             "Connection: keep-alive\r\n\r\n"
         $dup_r := false
         for di in 0:cand_urls.len {
@@ -2941,13 +2979,14 @@ pub fn br_ka_pipeline_prefetch(base_url &string, urls &[]string, img_cache $&[]h
                     $resp_end := 0
                     $conn_close := false
                     $got_eof := false
+                    pipe_lim := hcore.aq_sel_i(xu_target_os() == 6, 2097152, 16777216)
                     for rg in 0:16384 {
                         resp_end = br_http_pipeline_split_next(&raw, $&conn_close)
-                        if resp_end != 0 || raw.len >= 2097152 { <- }
+                        if resp_end != 0 || raw.len >= pipe_lim { <- }
                         chunk := br_ka_conn_read(p, $&got_eof)
                         if chunk.len <= 0 { <- }
                         raw.push_str(chunk)
-                        if raw.len >= 2097152 { <- }
+                        if raw.len >= pipe_lim { <- }
                     }
                     if resp_end <= 0 || resp_end > raw.len {
                         pipe_ok = false
@@ -3403,8 +3442,9 @@ fn br_fetch_binary_asset_diag_for(page_url &string, url &string, out_status $&in
             *out_err = "blocked_file_path"
             << ""
         }
-        raw := hplat.try_read(fp + "", "")
-        if raw.len > 0 { *out_status = 200 } else { *out_err = "file_not_found" }
+        $f_ok := false
+        raw := br_try_read_file_with_static_root(&fp, page_url, $&f_ok)
+        if f_ok && raw.len > 0 { *out_status = 200 } else { *out_err = "file_not_found" }
         << raw
     }
     page_host := hcore.br_host_from_url(page_url)
@@ -3518,7 +3558,7 @@ fn br_batch_fetch_worker(base_url string, block_private bool, urls []string, roo
         $st := 0
         $err_s := ""
         body := br_fetch_binary_asset_with_pool(wva, &base_url, block_private, &urls[i], $&st, $&err_s)
-        max_batch_body := hcore.aq_sel_i(xu_target_os() == 6, 2097152, 8388608)
+        max_batch_body := hcore.aq_sel_i(xu_target_os() == 6, 2097152, 16777216)
         if st >= 200 && st < 400 && body.len > 0 && body.len <= max_batch_body {
             ch <- BrBatchFetchItem{url: urls[i] + "", body: body}
         } else {
@@ -4022,6 +4062,36 @@ pub fn br_fetch_binary_asset(url &string) string {
     $st := 0
     $err_s := ""
     << br_fetch_binary_asset_diag(url, $&st, $&err_s)
+}
+
+pub fn br_load_raw_asset_cached(
+    cache $&[]himg.AqImgCacheEntry,
+    base_url &string,
+    src_attr &string
+) string {
+    if src_attr.len == 0 { << "" }
+    $clean := *src_attr + ""
+    hash_i := hcore.br_index_of(&clean, "#", 0)
+    if hash_i >= 0 {
+        clean = clean[0:hash_i]
+    }
+    if clean.len == 0 { << "" }
+    src_l := hcore.br_to_lower_ascii(&clean)
+    res_url := hcore.aq_sel_s(hcore.aq_starts_with(&src_l, "data:") || hcore.aq_starts_with(&src_l, "paint://"), clean + "", hcore.br_resolve_url(base_url, &clean))
+    raw_key := "raw:" + res_url
+    raw_hit := himg.br_cache_find(cache, &raw_key)
+    if raw_hit >= 0 {
+        << cache[raw_hit].raw_body + ""
+    }
+    if hcore.aq_starts_with(&res_url, "paint://") {
+        << ""
+    }
+    $ast_st := 0
+    $ast_err := ""
+    $raw := br_fetch_binary_asset_for(base_url, &res_url, $&ast_st, $&ast_err)
+    if ast_st >= 400 { raw = "" }
+    himg.br_cache_store_raw(cache, raw_key, raw + "")
+    << raw
 }
 
 pub fn br_load_img_cached(

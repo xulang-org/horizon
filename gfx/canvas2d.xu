@@ -824,6 +824,316 @@ pub fn aq_fill_rrect_grad_ex_clipped(base *raw u32, x_l f64, y_l f64, w_l f64, h
     }
 }
 
+fn aq_lerp_rgba_premul_q8(ca int, aa int, cb int, ab int, q int, out_rgb $&int, out_a $&int) {
+    iq := 256 - q
+    sa := (aa * iq + ab * q + 128) >> 8
+    if sa <= 0 {
+        *out_rgb = 0
+        *out_a = 0
+        <<
+    }
+    if aa == ab {
+        *out_rgb = hcore.aq_lerp_rgb_q8(ca, cb, q)
+        *out_a = sa
+        <<
+    }
+    ra := ((ca >> 16) & 255) * aa
+    ga := ((ca >> 8) & 255) * aa
+    ba := (ca & 255) * aa
+    rb := ((cb >> 16) & 255) * ab
+    gb := ((cb >> 8) & 255) * ab
+    bb := (cb & 255) * ab
+    pr := (ra * iq + rb * q + 128) >> 8
+    pg := (ga * iq + gb * q + 128) >> 8
+    pb := (ba * iq + bb * q + 128) >> 8
+    half := sa / 2
+    r := hcore.aq_clamp_i((pr + half) / sa, 0, 255)
+    g := hcore.aq_clamp_i((pg + half) / sa, 0, 255)
+    b := hcore.aq_clamp_i((pb + half) / sa, 0, 255)
+    *out_rgb = (r << 16) | (g << 8) | b
+    *out_a = sa
+}
+
+fn aq_eval_grad_rgba_stops(t f64, c1 int, a1 int, c2 int, a2 int, c3 int, a3 int, has_c3 bool, mid_t f64, out_rgb $&int, out_a $&int) {
+    $tc := t
+    if tc < 0.0 { tc = 0.0 }
+    else if tc > 1.0 { tc = 1.0 }
+    if has_c3 {
+        if tc < mid_t {
+            span := hcore.aq_sel_f(mid_t > 0.001, mid_t, 0.001)
+            q := hcore.aq_clamp_i(int((tc / span) * 256.0 + 0.5), 0, 256)
+            aq_lerp_rgba_premul_q8(c1, a1, c2, a2, q, out_rgb, out_a)
+        } else {
+            rem := 1.0 - mid_t
+            span := hcore.aq_sel_f(rem > 0.001, rem, 0.001)
+            q := hcore.aq_clamp_i(int(((tc - mid_t) / span) * 256.0 + 0.5), 0, 256)
+            aq_lerp_rgba_premul_q8(c2, a2, c3, a3, q, out_rgb, out_a)
+        }
+    } else {
+        q := hcore.aq_clamp_i(int(tc * 256.0 + 0.5), 0, 256)
+        aq_lerp_rgba_premul_q8(c1, a1, c2, a2, q, out_rgb, out_a)
+    }
+}
+
+pub fn aq_fill_rrect_grad_rgba_clipped(base *raw u32, x_l f64, y_l f64, w_l f64, h_l f64, r_l f64, c1 int, c2 int, c3 int, has_c3 bool, angle_deg int, grad_alphas int, alpha int, cl_x0_l int, cl_y0_l int, cl_x1_l int, cl_y1_l int) {
+    if grad_alphas == 0 {
+        aq_fill_rrect_grad_ex_clipped(base, x_l, y_l, w_l, h_l, r_l, c1, c2, c3, has_c3, angle_deg, alpha, cl_x0_l, cl_y0_l, cl_x1_l, cl_y1_l)
+        <<
+    }
+    if w_l <= 0.0 || h_l <= 0.0 || alpha <= 0 || cl_x0_l >= cl_x1_l || cl_y0_l >= cl_y1_l { << }
+    a1 := grad_alphas & 255
+    a2 := (grad_alphas >> 8) & 255
+    a3 := (grad_alphas >> 16) & 255
+    mid_t := f64(hcore.aq_clamp_i((grad_alphas >> 24) & 127, 5, 95)) * 0.01
+    ang := ((angle_deg % 360) + 360) % 360
+    dpr := hplat.aq_fb_dpr()
+    s := f64(dpr)
+    x := x_l * s
+    y := y_l * s
+    w := w_l * s
+    h := h_l * s
+    r := r_l * s
+    fb_w := hplat.aq_fb_phys_w()
+    fb_h := hplat.aq_fb_phys_h()
+    cx0 := hcore.aq_clamp_i(cl_x0_l * dpr, 0, fb_w)
+    cy0 := hcore.aq_clamp_i(cl_y0_l * dpr, 0, fb_h)
+    cx1 := hcore.aq_clamp_i(cl_x1_l * dpr, 0, fb_w)
+    cy1 := hcore.aq_clamp_i(cl_y1_l * dpr, 0, fb_h)
+    if cx0 >= cx1 || cy0 >= cy1 { << }
+    cr := math.min(r, math.min(w * 0.5, h * 0.5))
+    x0 := hcore.aq_clamp_i(int(math.floor(x - 1.0)), cx0, cx1)
+    y0 := hcore.aq_clamp_i(int(math.floor(y - 1.0)), cy0, cy1)
+    x1 := hcore.aq_clamp_i(int(math.ceil(x + w + 1.0)), cx0, cx1)
+    y1 := hcore.aq_clamp_i(int(math.ceil(y + h + 1.0)), cx0, cx1)
+    if x0 >= x1 || y0 >= y1 { << }
+
+    cx := x + w * 0.5
+    cy := y + h * 0.5
+    rad := f64(ang) * 0.017453292519943295
+    vx := math.sin(rad)
+    vy := -math.cos(rad)
+    $half_ext := math.abs(vx) * (w * 0.5) + math.abs(vy) * (h * 0.5)
+    if half_ext < 1.0 { half_ext = 1.0 }
+    inv_span := 0.5 / half_ext
+
+    cx_q4 := int(cx * 16.0 + 0.5)
+    cy_q4 := int(cy * 16.0 + 0.5)
+    cr_q4 := int(cr * 16.0 + 0.5)
+    hx_q4 := hcore.aq_max_i(0, int(w * 8.0 + 0.5) - cr_q4)
+    hy_q4 := hcore.aq_max_i(0, int(h * 8.0 + 0.5) - cr_q4)
+    r_in := hcore.aq_max_i(0, cr_q4 - 8)
+    r_out := cr_q4 + 8
+    r_in2 := r_in * r_in
+    r_out2 := r_out * r_out
+    $band := r_out2 - r_in2
+    if band < 1 { band = 1 }
+
+    if ang == 0 || ang == 180 {
+        bx_in0 := hcore.aq_clamp_i(int(math.ceil(x + 0.5)), x0, x1)
+        bx_in1 := hcore.aq_clamp_i(int(math.floor(x + w - 0.5)), x0, x1)
+        $py := y0
+        while py < y1 {
+            fy := f64(py) + 0.5
+            t := (fy - cy) * vy * inv_span + 0.5
+            $rgb := c1
+            $sa := 255
+            aq_eval_grad_rgba_stops(t, c1, a1, c2, a2, c3, a3, has_c3, mid_t, $&rgb, $&sa)
+            row_a := (alpha * sa + 127) / 255
+            if row_a > 0 {
+                ay_q4 := hcore.aq_abs_i((py * 16 + 8) - cy_q4) - hy_q4
+                row := py * fb_w
+                if ay_q4 <= -8 && bx_in1 > bx_in0 {
+                    $px := x0
+                    while px < bx_in0 {
+                        ax_q4 := hcore.aq_abs_i((px * 16 + 8) - cx_q4) - hx_q4
+                        d_q4 := hcore.aq_max_i(ax_q4, ay_q4) - cr_q4
+                        if d_q4 <= -8 { aq_blend_at(base, row + px, rgb, row_a) }
+                        else if d_q4 < 8 { aq_blend_at(base, row + px, rgb, (row_a * (8 - d_q4) + 8) >> 4) }
+                        px += 1
+                    }
+                    aq_blend_span(base, row, bx_in0, bx_in1, rgb, row_a)
+                    px = bx_in1
+                    while px < x1 {
+                        ax_q4 := hcore.aq_abs_i((px * 16 + 8) - cx_q4) - hx_q4
+                        d_q4 := hcore.aq_max_i(ax_q4, ay_q4) - cr_q4
+                        if d_q4 <= -8 { aq_blend_at(base, row + px, rgb, row_a) }
+                        else if d_q4 < 8 { aq_blend_at(base, row + px, rgb, (row_a * (8 - d_q4) + 8) >> 4) }
+                        px += 1
+                    }
+                } else {
+                    $px := x0
+                    while px < x1 {
+                        ax_q4 := hcore.aq_abs_i((px * 16 + 8) - cx_q4) - hx_q4
+                        if ax_q4 <= 0 || ay_q4 <= 0 {
+                            d_q4 := hcore.aq_max_i(ax_q4, ay_q4) - cr_q4
+                            if d_q4 <= -8 { aq_blend_at(base, row + px, rgb, row_a) }
+                            else if d_q4 < 8 { aq_blend_at(base, row + px, rgb, (row_a * (8 - d_q4) + 8) >> 4) }
+                        } else {
+                            d2 := ax_q4 * ax_q4 + ay_q4 * ay_q4
+                            if d2 <= r_in2 { aq_blend_at(base, row + px, rgb, row_a) }
+                            else if d2 < r_out2 { aq_blend_at(base, row + px, rgb, ((r_out2 - d2) * row_a + (band >> 1)) / band) }
+                        }
+                        px += 1
+                    }
+                }
+            }
+            py += 1
+        }
+        <<
+    }
+
+    dt_dx := vx * inv_span
+    base_u := base as usize
+    $py := y0
+    while py < y1 {
+        fy := f64(py) + 0.5
+        ay_q4 := hcore.aq_abs_i((py * 16 + 8) - cy_q4) - hy_q4
+        row := py * fb_w
+        dy_term := (fy - cy) * vy * inv_span + 0.5
+        $t_cur := (f64(x0) + 0.5 - cx) * dt_dx + dy_term
+        $px := x0
+        while px < x1 {
+            ax_q4 := hcore.aq_abs_i((px * 16 + 8) - cx_q4) - hx_q4
+            $cov := 0
+            if ax_q4 <= 0 || ay_q4 <= 0 {
+                d_q4 := hcore.aq_max_i(ax_q4, ay_q4) - cr_q4
+                if d_q4 <= -8 { cov = alpha }
+                else if d_q4 < 8 { cov = (alpha * (8 - d_q4) + 8) >> 4 }
+            } else {
+                d2 := ax_q4 * ax_q4 + ay_q4 * ay_q4
+                if d2 <= r_in2 { cov = alpha }
+                else if d2 < r_out2 { cov = ((r_out2 - d2) * alpha + (band >> 1)) / band }
+            }
+            if cov > 0 {
+                $rgb := c1
+                $sa := 255
+                aq_eval_grad_rgba_stops(t_cur, c1, a1, c2, a2, c3, a3, has_c3, mid_t, $&rgb, $&sa)
+                eff_cov := (cov * sa + 127) / 255
+                if eff_cov > 0 {
+                    unsafe {
+                        p := (base_u + usize((row + px) * 4)) as *raw u32
+                        if eff_cov >= 255 {
+                            *p = u32(0xFF000000) | u32(rgb & 0x00FFFFFF)
+                        } else {
+                            dst := *p
+                            cv := u32(eff_cov)
+                            ia := u32(255 - eff_cov)
+                            s_rb := u32(rgb & 0x00FF00FF)
+                            sg_u := u32((rgb >> 8) & 255)
+                            rb := ((s_rb * cv + (dst & u32(0x00FF00FF)) * ia + u32(0x007F007F)) >> u32(8)) & u32(0x00FF00FF)
+                            g := (sg_u * cv + ((dst >> u32(8)) & u32(255)) * ia + u32(127)) & u32(0x0000FF00)
+                            *p = u32(0xFF000000) | rb | g
+                        }
+                    }
+                }
+            }
+            t_cur += dt_dx
+            px += 1
+        }
+        py += 1
+    }
+}
+
+pub fn aq_fill_rrect_radial_grad_rgba_clipped(base *raw u32, x_l f64, y_l f64, w_l f64, h_l f64, r_l f64, c1 int, c2 int, c3 int, has_c3 bool, grad_alphas int, alpha int, cl_x0_l int, cl_y0_l int, cl_x1_l int, cl_y1_l int) {
+    if w_l <= 0.0 || h_l <= 0.0 || alpha <= 0 || cl_x0_l >= cl_x1_l || cl_y0_l >= cl_y1_l { << }
+    $a1 := 255
+    $a2 := 255
+    $a3 := 255
+    $mid_t := 0.5
+    if grad_alphas != 0 {
+        a1 = grad_alphas & 255
+        a2 = (grad_alphas >> 8) & 255
+        a3 = (grad_alphas >> 16) & 255
+        mid_t = f64(hcore.aq_clamp_i((grad_alphas >> 24) & 127, 5, 95)) * 0.01
+    }
+    dpr := hplat.aq_fb_dpr()
+    s := f64(dpr)
+    x := x_l * s
+    y := y_l * s
+    w := w_l * s
+    h := h_l * s
+    r := r_l * s
+    fb_w := hplat.aq_fb_phys_w()
+    fb_h := hplat.aq_fb_phys_h()
+    cx0 := hcore.aq_clamp_i(cl_x0_l * dpr, 0, fb_w)
+    cy0 := hcore.aq_clamp_i(cl_y0_l * dpr, 0, fb_h)
+    cx1 := hcore.aq_clamp_i(cl_x1_l * dpr, 0, fb_w)
+    cy1 := hcore.aq_clamp_i(cl_y1_l * dpr, 0, fb_h)
+    if cx0 >= cx1 || cy0 >= cy1 { << }
+    cr := math.min(r, math.min(w * 0.5, h * 0.5))
+    x0 := hcore.aq_clamp_i(int(math.floor(x - 1.0)), cx0, cx1)
+    y0 := hcore.aq_clamp_i(int(math.floor(y - 1.0)), cy0, cy1)
+    x1 := hcore.aq_clamp_i(int(math.ceil(x + w + 1.0)), cx0, cx1)
+    y1 := hcore.aq_clamp_i(int(math.ceil(y + h + 1.0)), cx0, cx1)
+    if x0 >= x1 || y0 >= y1 { << }
+
+    cx := x + w * 0.5
+    cy := y + h * 0.5
+    inv_rx := 2.0 / math.max(1.0, w)
+    inv_ry := 2.0 / math.max(1.0, h)
+    cx_q4 := int(cx * 16.0 + 0.5)
+    cy_q4 := int(cy * 16.0 + 0.5)
+    cr_q4 := int(cr * 16.0 + 0.5)
+    hx_q4 := hcore.aq_max_i(0, int(w * 8.0 + 0.5) - cr_q4)
+    hy_q4 := hcore.aq_max_i(0, int(h * 8.0 + 0.5) - cr_q4)
+    r_in := hcore.aq_max_i(0, cr_q4 - 8)
+    r_out := cr_q4 + 8
+    r_in2 := r_in * r_in
+    r_out2 := r_out * r_out
+    $band := r_out2 - r_in2
+    if band < 1 { band = 1 }
+
+    base_u := base as usize
+    $py := y0
+    while py < y1 {
+        dy_n := (f64(py) + 0.5 - cy) * inv_ry
+        dy_n2 := dy_n * dy_n
+        ay_q4 := hcore.aq_abs_i((py * 16 + 8) - cy_q4) - hy_q4
+        row := py * fb_w
+        $px := x0
+        while px < x1 {
+            ax_q4 := hcore.aq_abs_i((px * 16 + 8) - cx_q4) - hx_q4
+            $cov := 0
+            if ax_q4 <= 0 || ay_q4 <= 0 {
+                d_q4 := hcore.aq_max_i(ax_q4, ay_q4) - cr_q4
+                if d_q4 <= -8 { cov = alpha }
+                else if d_q4 < 8 { cov = (alpha * (8 - d_q4) + 8) >> 4 }
+            } else {
+                d2 := ax_q4 * ax_q4 + ay_q4 * ay_q4
+                if d2 <= r_in2 { cov = alpha }
+                else if d2 < r_out2 { cov = ((r_out2 - d2) * alpha + (band >> 1)) / band }
+            }
+            if cov > 0 {
+                dx_n := (f64(px) + 0.5 - cx) * inv_rx
+                t := math.sqrt(dx_n * dx_n + dy_n2)
+                $rgb := c1
+                $sa := 255
+                aq_eval_grad_rgba_stops(t, c1, a1, c2, a2, c3, a3, has_c3, mid_t, $&rgb, $&sa)
+                eff_cov := (cov * sa + 127) / 255
+                if eff_cov > 0 {
+                    unsafe {
+                        p := (base_u + usize((row + px) * 4)) as *raw u32
+                        if eff_cov >= 255 {
+                            *p = u32(0xFF000000) | u32(rgb & 0x00FFFFFF)
+                        } else {
+                            dst := *p
+                            cv := u32(eff_cov)
+                            ia := u32(255 - eff_cov)
+                            s_rb := u32(rgb & 0x00FF00FF)
+                            sg_u := u32((rgb >> 8) & 255)
+                            rb := ((s_rb * cv + (dst & u32(0x00FF00FF)) * ia + u32(0x007F007F)) >> u32(8)) & u32(0x00FF00FF)
+                            g := (sg_u * cv + ((dst >> u32(8)) & u32(255)) * ia + u32(127)) & u32(0x0000FF00)
+                            *p = u32(0xFF000000) | rb | g
+                        }
+                    }
+                }
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
 fn aq_fill_rrect_grad_ex(base *raw u32, x f64, y f64, w f64, h f64, r f64, c1 int, c2 int, c3 int, has_c3 bool, angle_deg int, alpha int) {
     aq_fill_rrect_grad_ex_clipped(base, x, y, w, h, r, c1, c2, c3, has_c3, angle_deg, alpha, 0, 0, hplat.aq_fb_w(), hplat.aq_fb_h())
 }
@@ -2008,6 +2318,181 @@ fn aq_has_real_glyph(primary &font.FontStack, fallback &font.FontStack, cp int) 
     << false
 }
 
+pub fn aq_is_ui_symbol_fallback(cp int) bool {
+    << cp == 0x2318 || cp == 0x25BE || cp == 0x25BC || cp == 0x25B4 || cp == 0x25B2 ||
+       cp == 0x25B8 || cp == 0x25B6 || cp == 0x25C2 || cp == 0x25C0 ||
+       cp == 0x2713 || cp == 0x2714 || cp == 0x2715 || cp == 0x00D7 ||
+       cp == 0x2190 || cp == 0x2191 || cp == 0x2192 || cp == 0x2193 ||
+       cp == 0x2197 || cp == 0x2198 || cp == 0x22EF || cp == 0x2026 ||
+       cp == 0x2022 || cp == 0x26A1 || cp == 0x2600 || cp == 0x263E ||
+       cp == 0x2605 || cp == 0x2606
+}
+
+fn aq_draw_ui_symbol_clipped(
+    base *raw u32,
+    x f64, y f64, size f64,
+    rgb int, alpha int, cp int,
+    lx0 int, ly0 int, lx1 int, ly1 int
+) f64 {
+    if alpha <= 0 || size <= 2.0 { << x + size * 0.6 }
+    lw := math.max(1.2, size * 0.085)
+    cy := y + size * 0.54
+    if cp == 0x2318 {
+        // Command key clover ⌘
+        adv := size * 0.92
+        cx := x + adv * 0.5
+        s := size * 0.16
+        r := size * 0.115
+        aq_stroke_rrect_clipped(base, cx - s, cy - s, s * 2.0, s * 2.0, 0.5, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+        aq_stroke_rrect_clipped(base, cx - s - r * 1.9, cy - s - r * 1.9, r * 2.0, r * 2.0, r, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+        aq_stroke_rrect_clipped(base, cx + s - r * 0.1, cy - s - r * 1.9, r * 2.0, r * 2.0, r, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+        aq_stroke_rrect_clipped(base, cx - s - r * 1.9, cy + s - r * 0.1, r * 2.0, r * 2.0, r, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+        aq_stroke_rrect_clipped(base, cx + s - r * 0.1, cy + s - r * 0.1, r * 2.0, r * 2.0, r, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+        << x + adv
+    }
+    if cp == 0x25BE || cp == 0x25BC {
+        adv := size * 0.56
+        cx := x + adv * 0.5
+        w := size * 0.22
+        h := size * 0.14
+        aq_draw_seg_clipped(base, cx - w, cy - h, cx + w, cy - h, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+        aq_draw_seg_clipped(base, cx - w, cy - h, cx, cy + h, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+        aq_draw_seg_clipped(base, cx + w, cy - h, cx, cy + h, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+        aq_fill_rrect_clipped(base, cx - w * 0.45, cy - h * 0.8, w * 0.9, h * 0.9, 1.0, rgb, alpha, lx0, ly0, lx1, ly1)
+        << x + adv
+    }
+    if cp == 0x25B4 || cp == 0x25B2 {
+        adv := size * 0.56
+        cx := x + adv * 0.5
+        w := size * 0.22
+        h := size * 0.14
+        aq_draw_seg_clipped(base, cx - w, cy + h, cx + w, cy + h, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+        aq_draw_seg_clipped(base, cx - w, cy + h, cx, cy - h, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+        aq_draw_seg_clipped(base, cx + w, cy + h, cx, cy - h, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+        << x + adv
+    }
+    if cp == 0x25B8 || cp == 0x25B6 {
+        adv := size * 0.56
+        cx := x + adv * 0.5
+        w := size * 0.15
+        h := size * 0.21
+        aq_draw_seg_clipped(base, cx - w, cy - h, cx - w, cy + h, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+        aq_draw_seg_clipped(base, cx - w, cy - h, cx + w, cy, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+        aq_draw_seg_clipped(base, cx - w, cy + h, cx + w, cy, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+        << x + adv
+    }
+    if cp == 0x25C2 || cp == 0x25C0 {
+        adv := size * 0.56
+        cx := x + adv * 0.5
+        w := size * 0.15
+        h := size * 0.21
+        aq_draw_seg_clipped(base, cx + w, cy - h, cx + w, cy + h, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+        aq_draw_seg_clipped(base, cx + w, cy - h, cx - w, cy, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+        aq_draw_seg_clipped(base, cx + w, cy + h, cx - w, cy, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+        << x + adv
+    }
+    if cp == 0x2713 || cp == 0x2714 {
+        adv := size * 0.72
+        cx := x + adv * 0.5
+        aq_draw_seg_clipped(base, cx - size * 0.24, cy + size * 0.02, cx - size * 0.06, cy + size * 0.22, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+        aq_draw_seg_clipped(base, cx - size * 0.06, cy + size * 0.22, cx + size * 0.26, cy - size * 0.20, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+        << x + adv
+    }
+    if cp == 0x2715 || cp == 0x00D7 {
+        adv := size * 0.65
+        cx := x + adv * 0.5
+        d := size * 0.20
+        aq_draw_seg_clipped(base, cx - d, cy - d, cx + d, cy + d, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+        aq_draw_seg_clipped(base, cx - d, cy + d, cx + d, cy - d, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+        << x + adv
+    }
+    if cp == 0x2192 || cp == 0x2190 || cp == 0x2191 || cp == 0x2193 || cp == 0x2197 || cp == 0x2198 {
+        adv := size * 0.85
+        cx := x + adv * 0.5
+        d := size * 0.26
+        h := size * 0.16
+        if cp == 0x2192 {
+            aq_draw_seg_clipped(base, cx - d, cy, cx + d, cy, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+            aq_draw_seg_clipped(base, cx + d - h, cy - h, cx + d, cy, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+            aq_draw_seg_clipped(base, cx + d - h, cy + h, cx + d, cy, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+        } else if cp == 0x2190 {
+            aq_draw_seg_clipped(base, cx - d, cy, cx + d, cy, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+            aq_draw_seg_clipped(base, cx - d + h, cy - h, cx - d, cy, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+            aq_draw_seg_clipped(base, cx - d + h, cy + h, cx - d, cy, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+        } else if cp == 0x2191 {
+            aq_draw_seg_clipped(base, cx, cy - d, cx, cy + d, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+            aq_draw_seg_clipped(base, cx - h, cy - d + h, cx, cy - d, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+            aq_draw_seg_clipped(base, cx + h, cy - d + h, cx, cy - d, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+        } else if cp == 0x2193 {
+            aq_draw_seg_clipped(base, cx, cy - d, cx, cy + d, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+            aq_draw_seg_clipped(base, cx - h, cy + d - h, cx, cy + d, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+            aq_draw_seg_clipped(base, cx + h, cy + d - h, cx, cy + d, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+        } else if cp == 0x2197 {
+            aq_draw_seg_clipped(base, cx - d * 0.8, cy + d * 0.8, cx + d * 0.8, cy - d * 0.8, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+            aq_draw_seg_clipped(base, cx, cy - d * 0.8, cx + d * 0.8, cy - d * 0.8, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+            aq_draw_seg_clipped(base, cx + d * 0.8, cy, cx + d * 0.8, cy - d * 0.8, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+        } else {
+            aq_draw_seg_clipped(base, cx - d * 0.8, cy - d * 0.8, cx + d * 0.8, cy + d * 0.8, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+            aq_draw_seg_clipped(base, cx, cy + d * 0.8, cx + d * 0.8, cy + d * 0.8, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+            aq_draw_seg_clipped(base, cx + d * 0.8, cy, cx + d * 0.8, cy + d * 0.8, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+        }
+        << x + adv
+    }
+    if cp == 0x22EF || cp == 0x2026 {
+        adv := size * 0.72
+        dr := math.max(1.0, size * 0.065)
+        dy_e := hcore.aq_sel_f(cp == 0x2026, y + size * 0.76, cy)
+        sp := adv * 0.28
+        cx := x + adv * 0.5
+        aq_fill_rrect_clipped(base, cx - sp - dr, dy_e - dr, dr * 2.0, dr * 2.0, dr, rgb, alpha, lx0, ly0, lx1, ly1)
+        aq_fill_rrect_clipped(base, cx - dr, dy_e - dr, dr * 2.0, dr * 2.0, dr, rgb, alpha, lx0, ly0, lx1, ly1)
+        aq_fill_rrect_clipped(base, cx + sp - dr, dy_e - dr, dr * 2.0, dr * 2.0, dr, rgb, alpha, lx0, ly0, lx1, ly1)
+        << x + adv
+    }
+    if cp == 0x2022 {
+        adv := size * 0.42
+        dr := math.max(1.4, size * 0.11)
+        aq_fill_rrect_clipped(base, x + adv * 0.5 - dr, cy - dr, dr * 2.0, dr * 2.0, dr, rgb, alpha, lx0, ly0, lx1, ly1)
+        << x + adv
+    }
+    if cp == 0x26A1 {
+        adv := size * 0.72
+        cx := x + adv * 0.5
+        aq_draw_seg_clipped(base, cx + size * 0.08, cy - size * 0.30, cx - size * 0.16, cy + size * 0.02, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+        aq_draw_seg_clipped(base, cx - size * 0.16, cy + size * 0.02, cx + size * 0.14, cy + size * 0.02, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+        aq_draw_seg_clipped(base, cx + size * 0.14, cy + size * 0.02, cx - size * 0.08, cy + size * 0.30, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+        << x + adv
+    }
+    if cp == 0x2600 {
+        adv := size * 0.85
+        cx := x + adv * 0.5
+        r := size * 0.16
+        aq_stroke_rrect_clipped(base, cx - r, cy - r, r * 2.0, r * 2.0, r, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+        for ri in 0:8 {
+            ang := f64(ri) * 0.7853981633974483
+            aq_draw_seg_clipped(base, cx + math.cos(ang) * r * 1.45, cy + math.sin(ang) * r * 1.45, cx + math.cos(ang) * r * 2.05, cy + math.sin(ang) * r * 2.05, lw * 0.85, rgb, alpha, lx0, ly0, lx1, ly1)
+        }
+        << x + adv
+    }
+    if cp == 0x263E {
+        adv := size * 0.80
+        cx := x + adv * 0.5
+        r := size * 0.24
+        aq_stroke_rrect_clipped(base, cx - r, cy - r, r * 2.0, r * 2.0, r, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+        << x + adv
+    }
+    if cp == 0x2605 || cp == 0x2606 {
+        adv := size * 0.82
+        cx := x + adv * 0.5
+        d := size * 0.24
+        aq_draw_seg_clipped(base, cx, cy - d, cx, cy + d, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+        aq_draw_seg_clipped(base, cx - d * 0.87, cy - d * 0.5, cx + d * 0.87, cy + d * 0.5, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+        aq_draw_seg_clipped(base, cx - d * 0.87, cy + d * 0.5, cx + d * 0.87, cy - d * 0.5, lw, rgb, alpha, lx0, ly0, lx1, ly1)
+        << x + adv
+    }
+    << x + size * 0.6
+}
+
 fn aq_draw_pua_icon_clipped(
     base *raw u32,
     x f64, y f64, size f64,
@@ -2176,6 +2661,12 @@ pub fn aq_text_width_fb(primary &font.FontStack, fallback &font.FontStack, atl $
             w = aq_tab_advance(fallback, atl, size, w)
         } else if cp >= 0xE000 && cp <= 0xF8FF && !aq_has_real_glyph(primary, fallback, cp) {
             w += size
+        } else if aq_is_ui_symbol_fallback(cp) && !aq_has_real_glyph(primary, fallback, cp) {
+            if cp == 0x2318 { w += size * 0.92 }
+            else if cp >= 0x25B2 && cp <= 0x25C4 { w += size * 0.56 }
+            else if cp == 0x2022 { w += size * 0.42 }
+            else if cp >= 0x2190 && cp <= 0x2199 { w += size * 0.85 }
+            else { w += size * 0.72 }
         } else if cp >= 32 {
             entry := aq_get_cp_l1(primary, fallback, atl, l1_base, atl_u, prim_sig, fb_sig, px_q, cp, size, $&l1_hit) >>> (err) {
                 _ := err
@@ -2338,6 +2829,12 @@ pub fn aq_draw_text_span_clipped_fb_ex(base *raw u32, primary &font.FontStack, f
             if cp >= 0xE000 && cp <= 0xF8FF && !aq_has_real_glyph(primary, fallback, cp) {
                 aq_draw_pua_icon_clipped(base, pen_x / dpr_f, y, size, rgb, alpha, cp, cx0, cy0, cx1, cy1)
                 pen_x += size_p
+                pos += step
+                ->
+            }
+            if aq_is_ui_symbol_fallback(cp) && !aq_has_real_glyph(primary, fallback, cp) {
+                nx := aq_draw_ui_symbol_clipped(base, pen_x / dpr_f, y, size, rgb, alpha, cp, cx0, cy0, cx1, cy1)
+                pen_x = nx * dpr_f
                 pos += step
                 ->
             }

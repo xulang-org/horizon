@@ -24,7 +24,7 @@ const KEY_FONT_CAL = "horizon.font_cal.v1"
 pub const AQ_GLYPH_L1_SLOTS = 4096
 pub const AQ_GLYPH_L1_SLOT_BYTES = 80
 pub const AQ_TEXT_GAMMA_LUT_BYTES = 5120
-pub const AQ_FONT_CAL_BYTES = 1056
+pub const AQ_FONT_CAL_BYTES = 32768
 
 const HD_LIVE_CB = 0
 const HD_LIVE_UD = 8
@@ -46,13 +46,14 @@ pub struct HostDesktopWindow {
     pub last_btns int
     pub pending_text []string
     pub last_title string
+    pub gpu HostGpuPresenter
 }
 
 extern "C" fn hd_live_resize_invoke(fn_ptr c_ptr, ud u64) = dynamic
 
 pub fn aq_set_fb_size(w int, h int) {
-    cw := hcore.aq_clamp_i(w, 320, 8192)
-    ch := hcore.aq_clamp_i(h, 200, 8192)
+    cw := hcore.aq_clamp_i(w, 64, 8192)
+    ch := hcore.aq_clamp_i(h, 64, 8192)
     unsafe {
         p := ffi.process_slot_get(&KEY_FB_SIZE)
         $dpr := 1
@@ -335,7 +336,7 @@ pub fn br_audio_ctl(cmd int, arg int) int {
 }
 
 pub fn host_desktop_window_empty() HostDesktopWindow {
-    << HostDesktopWindow{active: false, wins: []window.Window{}, rgba: []u8{}, rgba_valid: false, last_btns: 0, pending_text: []string{}, last_title: ""}
+    << HostDesktopWindow{active: false, wins: []window.Window{}, rgba: []u8{}, rgba_valid: false, last_btns: 0, pending_text: []string{}, last_title: "", gpu: host_gpu_presenter_empty()}
 }
 
 fn hd_win_start_text(w &window.Window) {
@@ -424,6 +425,7 @@ pub fn host_desktop_open(h $&HostDesktopWindow, title &string, w int, h_px int) 
     h.active = true
     sc0 := host_desktop_pixel_scale(h)
     h.rgba.resize_zero(w * h_px * sc0 * sc0 * 4)
+    _ := host_gpu_init($&h.gpu, &h.wins[0])
     << true
 }
 
@@ -623,10 +625,19 @@ pub fn host_desktop_set_ime_area(h &HostDesktopWindow, x int, y int, w int, hh i
     }
 }
 
+pub fn host_desktop_clear_ime_area(h &HostDesktopWindow) {
+    if !h.active || h.wins.len == 0 { << }
+    _ := h.wins[0].clear_text_input_area() >>> (err) {
+        _ := err
+        <<
+    }
+}
+
 pub fn host_desktop_close(h $&HostDesktopWindow) {
     host_desktop_clear_live_resize_cb(h)
     host_desktop_reset_cursor_cache(h)
     h.active = false
+    host_gpu_close($&h.gpu)
     if h.wins.len > 0 {
         w := $&h.wins[0]
         hd_win_stop_text(w)
@@ -667,7 +678,9 @@ pub fn host_desktop_present_rows(h $&HostDesktopWindow, raster $&SwRaster, src_y
         sy0 = hcore.aq_clamp_i(src_y0 * dpr, 0, sh)
         sy1 = hcore.aq_clamp_i(src_y1 * dpr, 0, sh)
         if sy0 >= sy1 {
-            hd_win_present(&h.wins[0], &h.rgba, pw, ph)
+            if !host_gpu_present_rgba($&h.gpu, &h.rgba, pw, ph) {
+                hd_win_present(&h.wins[0], &h.rgba, pw, ph)
+            }
             <<
         }
     }
@@ -809,7 +822,9 @@ pub fn host_desktop_present_rows(h $&HostDesktopWindow, raster $&SwRaster, src_y
         }
     }
     h.rgba_valid = next_rgba_valid
-    hd_win_present(&h.wins[0], &h.rgba, pw, ph)
+    if !host_gpu_present_rgba($&h.gpu, &h.rgba, pw, ph) {
+        hd_win_present(&h.wins[0], &h.rgba, pw, ph)
+    }
 }
 
 pub fn host_desktop_present(h $&HostDesktopWindow, raster $&SwRaster) {

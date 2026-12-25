@@ -428,7 +428,7 @@ fn main() int {
                 println("  --host-bridge           Enable window.horizon.postMessage bridge in viewport/RPC")
                 << 0
             } else if arg == "--version" {
-                println("Horizon 0.12.0")
+                println("Horizon 0.20.0")
                 << 0
             } else if arg == "--caps" {
                 pc := hplat.platform_caps()
@@ -438,6 +438,7 @@ fn main() int {
                     " video_caps=" + str(hmedia.br_media_video_caps()) +
                     " h264=" + hcore.aq_sel_s(hmedia.br_media_has_h264(), "1", "0") +
                     " audio_bridge=" + hcore.aq_sel_s(hmedia.br_media_has_audio_bridge(), "1", "0") +
+                    " gpu=" + hplat.platform_gpu_status() +
                     " mod=" + hplat.platform_mod_label())
                 << 0
             } else if arg == "--smoke" {
@@ -452,6 +453,25 @@ fn main() int {
             } else if arg == "--dark" {
                 boot_dark = true
                 has_theme_cli = true
+            } else if arg == "--theme" && ai + 1 < argv.len {
+                ai += 1
+                th_m := hcore.br_to_lower_ascii(&strings.trim_space(&argv[ai]))
+                if th_m == "light" {
+                    boot_dark = false
+                    has_theme_cli = true
+                } else if th_m == "dark" {
+                    boot_dark = true
+                    has_theme_cli = true
+                }
+            } else if hcore.aq_starts_with(&arg, "--theme=") {
+                th_m := hcore.br_to_lower_ascii(&strings.trim_space(&arg[8:arg.len]))
+                if th_m == "light" {
+                    boot_dark = false
+                    has_theme_cli = true
+                } else if th_m == "dark" {
+                    boot_dark = true
+                    has_theme_cli = true
+                }
             } else if arg == "--no-audio" {
                 no_audio = true
             } else if arg == "--dump-diag" {
@@ -606,8 +626,16 @@ fn main() int {
         try_load_ttf($&fstack, br_find_asset_path("font.ttf"), 1)
         try_load_ttf($&mfstack, br_find_asset_path("mono.ttf"), 1)
         if !is_smoke {
-            try_load_ttf_pair($&fstack, $&mfstack, br_find_asset_path("cjk.ttf"), 3)
             try_load_ttf_pair($&fstack, $&mfstack, br_find_asset_path("icons.ttf"), 4)
+            scr_fbs := hplat.platform_system_script_fonts()
+            for si in 0:scr_fbs.len {
+                try_load_ttf_pair($&fstack, $&mfstack, scr_fbs[si] + "", 5 + si)
+            }
+            try_load_ttf_pair($&fstack, $&mfstack, br_find_asset_path("cjk.ttf"), 3)
+            sys_fbs := hplat.platform_system_fallback_fonts()
+            for si in 0:sys_fbs.len {
+                try_load_ttf_pair($&fstack, $&mfstack, sys_fbs[si] + "", 10 + si)
+            }
         }
     }
     fstack.ensure_builtin_fallback(2) >>> (err) { << 3 }
@@ -641,7 +669,7 @@ fn main() int {
             }
         }
         if cli_url.len > 0 {
-            start_url = cli_url + ""
+            start_url = hcore.br_normalize_file_url(&cli_url)
         } else {
             start_url = strings.trim_space(&hplat.try_read(hnet.br_tmp_path("browser_url.txt"), "horizon://home"))
             if start_url.len == 0 { start_url = "horizon://home" }
@@ -704,17 +732,48 @@ fn main() int {
             }
         }
         _ := wv.navigate(start_url + "")
+        wv.layout()
         if wait_selector.len > 0 {
             _ := wv.wait_for_selector(&wait_selector, shot_ticks, 30)
         } else {
             for _ in 0:shot_ticks {
+                if hjs.js_has_pending_async_net(&wv.js_vm) {
+                    time.sleep(8 * time.millisecond())
+                }
                 _ := wv.tick(30)
+            }
+            $extra_net := 0
+            while extra_net < 40 && hjs.js_has_pending_async_net(&wv.js_vm) {
+                time.sleep(8 * time.millisecond())
+                _ := wv.tick(16)
+                extra_net += 1
             }
         }
         if eval_js_expr.len > 0 {
+            wv.layout()
             println(wv.eval_js(&eval_js_expr))
+            $post_ev_net := 0
+            while post_ev_net < 40 && hjs.js_has_pending_async_net(&wv.js_vm) {
+                time.sleep(8 * time.millisecond())
+                _ := wv.tick(16)
+                post_ev_net += 1
+            }
+            if wv.js_vm.pending_nav.len > 0 {
+                pn_ev := wv.js_vm.pending_nav + ""
+                wv.js_vm.pending_nav = ""
+                res_ev := hcore.br_resolve_url(&wv.url, &pn_ev)
+                if res_ev.len > 0 { _ := wv.navigate(res_ev) }
+            }
+            if wv.js_vm.has_pending_scroll {
+                wv.layout()
+                _ := wv.tick(1)
+            }
         }
         wv.layout()
+        if eval_js_expr.len > 0 && wv.motions.len > 0 {
+            wv.anim_ms += 350
+            wv.layout()
+        }
         if dump_diag {
             ds := wv.diagnostics()
             println("[DIAG] url=" + ds.url + " status=" + str(ds.status_code) + " ip=" + ds.remote_ip + " title=" + ds.title)
@@ -920,13 +979,119 @@ fn main() int {
                 if d.br.tabs[ti0].health.status == hengine.ENG_HEALTH_TRIPPED {
                     <-
                 }
+                if hjs.js_has_pending_async_net(&d.br.tabs[ti0].js_vm) {
+                    time.sleep(8 * time.millisecond())
+                }
+                _ := hjs.js_async_net_tick($&d.br.tabs[ti0].js_vm)
+                _ := hjs.js_es_tick($&d.br.tabs[ti0].js_vm)
+                hjs.js_drain_microtasks($&d.br.tabs[ti0].js_vm)
                 _ := hjs.js_drain_timers_budget($&d.br.tabs[ti0].js_vm, 16.0, 12)
                 _ := hjs.js_rtc_tick($&d.br.tabs[ti0].js_vm, 30)
                 _ := hjs.js_ws_tick($&d.br.tabs[ti0].js_vm)
-                hjs.js_tick_raf($&d.br.tabs[ti0].js_vm, 30)
+                _ := hjs.js_observers_tick($&d.br.tabs[ti0].js_vm)
+                hjs.js_tick_raf($&d.br.tabs[ti0].js_vm, 1)
                 _ := d.br_tab_record_js_health(ti0)
                 br_ref_s := $&d.br
                 _ := br_ref_s.tick_tab_media(ti0, 30)
+                for ifi in 0:d.br.tabs[ti0].iframes.len {
+                    _ := d.br.tabs[ti0].iframes[ifi].tick(16)
+                }
+            }
+            $extra_s_net := 0
+            while extra_s_net < 40 {
+                $any_anet := hjs.js_has_pending_async_net(&d.br.tabs[ti0].js_vm)
+                if !any_anet {
+                    for ifi in 0:d.br.tabs[ti0].iframes.len {
+                        if hjs.js_has_pending_async_net(&d.br.tabs[ti0].iframes[ifi].js_vm) {
+                            any_anet = true
+                            <-
+                        }
+                    }
+                }
+                if !any_anet { <- }
+                if d.br.tabs[ti0].health.status == hengine.ENG_HEALTH_TRIPPED {
+                    <-
+                }
+                time.sleep(8 * time.millisecond())
+                _ := hjs.js_async_net_tick($&d.br.tabs[ti0].js_vm)
+                _ := hjs.js_es_tick($&d.br.tabs[ti0].js_vm)
+                hjs.js_drain_microtasks($&d.br.tabs[ti0].js_vm)
+                _ := hjs.js_observers_tick($&d.br.tabs[ti0].js_vm)
+                hjs.js_tick_raf($&d.br.tabs[ti0].js_vm, 1)
+                for ifi in 0:d.br.tabs[ti0].iframes.len {
+                    _ := d.br.tabs[ti0].iframes[ifi].tick(16)
+                }
+                _ := d.br_tab_record_js_health(ti0)
+                extra_s_net += 1
+            }
+            if eval_js_expr.len > 0 {
+                br_ref_pre := $&d.br
+                br_ref_pre.sync_tab_canvases(ti0)
+                if d.br.tabs[ti0].js_vm.dom.dirty {
+                    if d.br.tabs[ti0].dom_html.len > 0 {
+                        d.br.tabs[ti0].dom_html = hdom.js_dom_serialize(&d.br.tabs[ti0].js_vm.dom)
+                    }
+                    d.br.tabs[ti0].js_vm.dom.dirty = false
+                    d.br.tabs[ti0].layout_w = -1
+                }
+                d.browser_ensure_layout()
+                ev_src_s := eval_js_expr + ""
+                ev_res := hjs.js_eval_script($&d.br.tabs[ti0].js_vm, &ev_src_s)
+                println(hjs.js_to_str(&d.br.tabs[ti0].js_vm, &ev_res))
+                hjs.js_drain_microtasks($&d.br.tabs[ti0].js_vm)
+                _ := hjs.js_drain_timers_budget($&d.br.tabs[ti0].js_vm, 16.0, 12)
+                _ := hjs.js_observers_tick($&d.br.tabs[ti0].js_vm)
+                hjs.js_tick_raf($&d.br.tabs[ti0].js_vm, 1)
+                for ifi in 0:d.br.tabs[ti0].iframes.len {
+                    _ := d.br.tabs[ti0].iframes[ifi].tick(16)
+                }
+                $post_s_net := 0
+                while post_s_net < 40 {
+                    $any_pnet := hjs.js_has_pending_async_net(&d.br.tabs[ti0].js_vm)
+                    if !any_pnet {
+                        for ifi in 0:d.br.tabs[ti0].iframes.len {
+                            if hjs.js_has_pending_async_net(&d.br.tabs[ti0].iframes[ifi].js_vm) {
+                                any_pnet = true
+                                <-
+                            }
+                        }
+                    }
+                    if !any_pnet { <- }
+                    if d.br.tabs[ti0].health.status == hengine.ENG_HEALTH_TRIPPED {
+                        <-
+                    }
+                    time.sleep(8 * time.millisecond())
+                    _ := hjs.js_async_net_tick($&d.br.tabs[ti0].js_vm)
+                    _ := hjs.js_es_tick($&d.br.tabs[ti0].js_vm)
+                    hjs.js_drain_microtasks($&d.br.tabs[ti0].js_vm)
+                    _ := hjs.js_observers_tick($&d.br.tabs[ti0].js_vm)
+                    hjs.js_tick_raf($&d.br.tabs[ti0].js_vm, 1)
+                    for ifi in 0:d.br.tabs[ti0].iframes.len {
+                        _ := d.br.tabs[ti0].iframes[ifi].tick(16)
+                    }
+                    _ := d.br_tab_record_js_health(ti0)
+                    post_s_net += 1
+                }
+                if d.br.tabs[ti0].js_vm.url.len > 0 && d.br.tabs[ti0].js_vm.url != d.br.tabs[ti0].url {
+                    d.br.tabs[ti0].url = d.br.tabs[ti0].js_vm.url + ""
+                }
+                if d.br.tabs[ti0].js_vm.has_pending_scroll {
+                    psy_ev := d.br.tabs[ti0].js_vm.pending_scroll_y
+                    psx_ev := d.br.tabs[ti0].js_vm.pending_scroll_x
+                    d.br.tabs[ti0].js_vm.has_pending_scroll = false
+                    d.br.tabs[ti0].scroll_y = hcore.aq_max_i(0, psy_ev)
+                    sy_ev := d.br.tabs[ti0].scroll_y
+                    hjs.js_set_scroll_pos($&d.br.tabs[ti0].js_vm, psx_ev, sy_ev)
+                }
+                if d.br.tabs[ti0].js_vm.pending_nav.len > 0 {
+                    pn_s := d.br.tabs[ti0].js_vm.pending_nav + ""
+                    d.br.tabs[ti0].js_vm.pending_nav = ""
+                    cur_su := d.br.tabs[ti0].url + ""
+                    res_su := hcore.br_resolve_url(&cur_su, &pn_s)
+                    if res_su.len > 0 && hcore.br_is_allowed_target_url(&cur_su, &res_su) {
+                        d.browser_open_url(res_su, false)
+                    }
+                }
             }
             br_ref_s2 := $&d.br
             br_ref_s2.sync_tab_canvases(ti0)
@@ -939,6 +1104,55 @@ fn main() int {
             d.br.tabs[ti0].layout_w = -1
         }
         d.browser_ensure_layout()
+        if eval_js_expr.len > 0 && d.br.tabs.len > 0 {
+            ti_if_s := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
+            if d.br.tabs[ti_if_s].iframes.len > 0 {
+                if_ticks := hcore.aq_clamp_i(shot_ticks, 2, 120)
+                for _ in 0:if_ticks {
+                    for ifi in 0:d.br.tabs[ti_if_s].iframes.len {
+                        _ := d.br.tabs[ti_if_s].iframes[ifi].tick(33)
+                    }
+                    if if_ticks >= 30 {
+                        time.sleep(20 * time.millisecond())
+                    }
+                }
+                $extra_if_net := 0
+                while extra_if_net < 40 {
+                    $any_ifn := false
+                    for ifi in 0:d.br.tabs[ti_if_s].iframes.len {
+                        if hjs.js_has_pending_async_net(&d.br.tabs[ti_if_s].iframes[ifi].js_vm) {
+                            any_ifn = true
+                            <-
+                        }
+                    }
+                    if !any_ifn { <- }
+                    time.sleep(8 * time.millisecond())
+                    for ifi in 0:d.br.tabs[ti_if_s].iframes.len {
+                        _ := d.br.tabs[ti_if_s].iframes[ifi].tick(16)
+                    }
+                    extra_if_net += 1
+                }
+                for ifi in 0:d.br.tabs[ti_if_s].iframes.len {
+                    d.br.tabs[ti_if_s].iframes[ifi].sync_canvases()
+                }
+            }
+        }
+        if eval_js_expr.len > 0 && d.br.tabs.len > 0 {
+            ti_m := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
+            if d.br.tabs[ti_m].motions.len > 0 {
+                $mfs0 := []hstyle.BrAnimFrameState{}
+                $sns0 := []hstyle.BrNodeStyleSnap{}
+                $evs0 := []hstyle.BrMotionEvent{}
+                t_ms0 := d.br.anim_tick
+                _ := hstyle.br_motion_eval_all(&d.br.tabs[ti_m].motions, &d.br.tabs[ti_m].keyframes, $&sns0, $&mfs0, t_ms0, $&evs0)
+                t_ms1 := t_ms0 + 350
+                $evs1 := []hstyle.BrMotionEvent{}
+                _ := hstyle.br_motion_eval_all(&d.br.tabs[ti_m].motions, &d.br.tabs[ti_m].keyframes, $&sns0, $&mfs0, t_ms1, $&evs1)
+                d.br.anim_tick = t_ms1
+                d.br.tabs[ti_m].motion_frames = mfs0
+                d.br.tabs[ti_m].node_snaps = sns0
+            }
+        }
         if dump_diag && d.br.tabs.len > 0 {
             ti_d := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
             td := &d.br.tabs[ti_d]
@@ -1423,18 +1637,22 @@ fn main() int {
                     }
                     hplat.host_desktop_set_title($&dwin, &wt)
                 }
+                $ix_ime := 0
+                $iy_ime := 0
+                $iw_ime := 0
+                $ih_ime := 0
+                $ic_ime := 0
+                ime_kind := d.browser_active_ime_rect($&ix_ime, $&iy_ime, $&iw_ime, $&ih_ime, $&ic_ime)
                 $ime_sig := 0
-                if d.br.url_focused {
-                    ime_sig = 1000000 + w_bar.w * 1024 + d.br.url_cur
-                } else if d.br.dom_input_nid >= 0 {
-                    ime_sig = 2000000 + d.br.dom_input_nid
+                if ime_kind > 0 {
+                    ime_sig = ime_kind * 100000000 + ix_ime * 4096 + iy_ime + ic_ime * 131
                 }
                 if ime_sig != last_ime_sig {
                     last_ime_sig = ime_sig
-                    if d.br.url_focused {
-                        hplat.host_desktop_set_ime_area(&dwin, w_bar.x + 150, w_bar.y + 42, hcore.aq_max_i(120, w_bar.w - 300), 26, d.br.url_cur)
-                    } else if d.br.dom_input_nid >= 0 {
-                        hplat.host_desktop_set_ime_area(&dwin, w_bar.x + 40, w_bar.y + 120, 320, 32, 0)
+                    if ime_kind > 0 {
+                        hplat.host_desktop_set_ime_area(&dwin, ix_ime, iy_ime, iw_ime, ih_ime, ic_ime)
+                    } else {
+                        hplat.host_desktop_clear_ime_area(&dwin)
                     }
                 }
             }
@@ -1463,7 +1681,24 @@ fn main() int {
         has_ws := d.br.has_active_ws()
         has_async_net := d.br.has_active_async_net()
         has_gifs := d.br.has_anim_gifs()
-        if d.br.has_vis_anim || has_raf || has_timers || has_media || has_webrtc || has_ws || has_async_net || has_gifs {
+        $has_iframe_anim := false
+        if d.br.tabs.len > 0 {
+            ti_if_a := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
+            for ifi_a in 0:d.br.tabs[ti_if_a].iframes.len {
+                ivm := &d.br.tabs[ti_if_a].iframes[ifi_a].js_vm
+                if ivm.raf_fns.len > 0 || hjs.js_has_pending_async_net(ivm) {
+                    has_iframe_anim = true
+                    <-
+                }
+                for tti in 0:ivm.timer_fns.len {
+                    if !ivm.timer_canceled[tti] && ivm.timer_delays[tti] <= ivm.timer_now_ms + 2500.0 {
+                        has_iframe_anim = true
+                        <-
+                    }
+                }
+            }
+        }
+        if d.br.has_vis_anim || has_raf || has_timers || has_media || has_webrtc || has_ws || has_async_net || has_gifs || has_iframe_anim {
             now_pre := int(time.now() / 1000000)
             $run_tick := false
             if ev_batch.len > 0 {
@@ -1501,8 +1736,26 @@ fn main() int {
                         gif_dirty = true
                     }
                 }
-                if (has_raf || has_timers || has_media || has_webrtc || has_ws || has_async_net) && d.br.tabs.len > 0 {
+                if (has_raf || has_timers || has_media || has_webrtc || has_ws || has_async_net || has_iframe_anim) && d.br.tabs.len > 0 {
                     ti_r := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
+                    if has_iframe_anim {
+                        for ifi_t in 0:d.br.tabs[ti_r].iframes.len {
+                            if d.br.tabs[ti_r].iframes[ifi_t].tick(dt_w) {
+                                canvas_dirty = true
+                                canvases_bound = false
+                            }
+                            if d.br.tabs[ti_r].iframes[ifi_t].js_vm.pending_open_url.len > 0 {
+                                ou_if := d.br.tabs[ti_r].iframes[ifi_t].js_vm.pending_open_url + ""
+                                cu_if := d.br.tabs[ti_r].iframes[ifi_t].url + ""
+                                d.br.tabs[ti_r].iframes[ifi_t].js_vm.pending_open_url = ""
+                                res_ou := hcore.br_resolve_url(&cu_if, &ou_if)
+                                if res_ou.len > 0 && hcore.br_is_allowed_target_url(&cu_if, &res_ou) {
+                                    d.browser_open_url(res_ou, true)
+                                    dom_dirty = true
+                                }
+                            }
+                        }
+                    }
                     if true {
                         br_r := $&d.br
                         tab_tripped := br_r.tabs[ti_r].health.status == hengine.ENG_HEALTH_TRIPPED

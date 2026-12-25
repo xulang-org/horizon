@@ -860,7 +860,7 @@ pub fn br_empty_rule(sel string) AqCssRule {
         bg: 0, has_bg: false, bg_cleared: false, bg_clip_padding: false, bg_clip_text: false, bg_alpha: 255,
         bg_img_url: "", bg_img_size: 0, bg_repeat: 0, bg_no_repeat: false, bg_fixed: false, has_bg_pos: false, bg_pos_x: 0, bg_pos_y: 0, bg_pos_x_pct: 0, bg_pos_y_pct: 0, has_bg_pos_x_pct: false, has_bg_pos_y_pct: false, bg_current_color: false, object_fit: 0, obj_pos_x: 50, obj_pos_y: 50, has_obj_pos: false, border_transparent: false, color_scheme: 0, svg_fill: 0, has_svg_fill: false, svg_stroke: 0, has_svg_stroke: false,
         bg_grad2: 0, has_grad2: false,
-        bg_grad3: 0, has_grad3: false, grad_kind: 0, grad_angle: 180,
+        bg_grad3: 0, has_grad3: false, grad_kind: 0, grad_angle: 180, grad_alphas: 0,
         border: 0, has_border: false, border_cleared: false, border_current_color: false, border_color_only: false,
         border_t: 0, has_border_t: false, border_t_cleared: false,
         border_l: 0, has_border_l: false, border_l_cleared: false,
@@ -881,7 +881,7 @@ pub fn br_empty_rule(sel string) AqCssRule {
         max_w: 0, max_w_pct: 0.0, max_w_expr: "", has_max_w: false,
         height_px: 0, height_pct: 0.0, height_expr: "", has_height: false, height_cleared: false, min_h: 0, min_h_pct: 0.0, min_h_expr: "", max_h: 0, max_h_pct: 0.0, max_h_expr: "", has_max_h: false,
         box_border_box: false, has_box_sizing: false, line_h_pct: 0, line_h_px: 0,
-        display_none: false, display_mode: 0, has_display: false, flex_dir: 0, flex_grow: 0.0, flex_shrink: -1.0, flex_wrap: false,
+        display_none: false, display_mode: 0, has_display: false, has_explicit_hidden_display: false, flex_dir: 0, flex_grow: 0.0, flex_shrink: -1.0, flex_wrap: false,
         flex_order: 0, has_flex_order: false, flex_basis_px: 0, flex_basis_pct: 0.0, has_flex_basis: false,
         align_items: 0, align_self: 0, justify_items: 0, justify_self: 0,
         border_collapse: false, has_border_collapse: false, border_spacing: 0, has_border_spacing: false, table_layout_fixed: false, has_table_layout: false,
@@ -932,7 +932,8 @@ pub fn br_empty_rule(sel string) AqCssRule {
         rot_x_deg: 0.0, rot_y_deg: 0.0, tx_dz: 0.0, scale_z: 1.0, has_3d_tx: false,
         preserve_3d: false, has_transform_style: false, backface_hidden: false, has_backface: false,
         dir_mode: 0, has_dir: false,
-        content_vis: 0, intrinsic_w: 0, intrinsic_h: 0, text_wrap_balance: false
+        content_vis: 0, intrinsic_w: 0, intrinsic_h: 0, text_wrap_balance: false,
+        has_appearance: false, appearance_none: false
     }
 }
 
@@ -1187,11 +1188,50 @@ fn br_css_extract_color_token(v &string, out_rgb $&int) bool {
     << hcore.br_css_extract_color_token_bg(v, 0x09090B, out_rgb)
 }
 
-pub fn br_css_extract_gradient_ex(v &string, bg_rgb int, out_c1 $&int, out_c2 $&int, out_c3 $&int, out_has3 $&bool, out_kind $&int, out_angle $&int) bool {
+fn br_css_strip_grad_stop_pos(tok &string, out_pct $&int) string {
+    *out_pct = -1
+    t := strings.trim_space(tok)
+    if t.len == 0 { << "" }
+    $dp := 0
+    $parts := []string{}
+    $s0 := 0
+    for i in 0:t.len {
+        ch := t[i] & 255
+        if ch == 40 { dp += 1 }
+        else if ch == 41 && dp > 0 { dp -= 1 }
+        else if dp == 0 && (ch == 32 || ch == 9 || ch == 10 || ch == 13) {
+            if i > s0 {
+                parts.push(t[s0:i])
+            }
+            s0 = i + 1
+        }
+    }
+    if s0 < t.len { parts.push(t[s0:t.len]) }
+    if parts.len == 0 { << t }
+    $color_part := parts[0]
+    if parts.len >= 2 {
+        p1 := strings.trim_space(&parts[1])
+        if hcore.aq_ends_with(&p1, "%") && p1.len > 1 {
+            pv := hcore.br_css_parse_f64(&p1[0 : p1.len - 1])
+            *out_pct = hcore.aq_clamp_i(int(pv + 0.5), 0, 100)
+        }
+    }
+    << color_part
+}
+
+fn br_css_rgb_dist(a int, b int) int {
+    dr := hcore.aq_abs_i(((a >> 16) & 255) - ((b >> 16) & 255))
+    dg := hcore.aq_abs_i(((a >> 8) & 255) - ((b >> 8) & 255))
+    db := hcore.aq_abs_i((a & 255) - (b & 255))
+    << dr + dg + db
+}
+
+pub fn br_css_extract_gradient_rgba(v &string, bg_rgb int, out_c1 $&int, out_c2 $&int, out_c3 $&int, out_has3 $&bool, out_kind $&int, out_angle $&int, out_alphas $&int) bool {
     *out_has3 = false
     *out_c3 = 0
     *out_kind = 0
     *out_angle = 180
+    *out_alphas = 0
     low_v := hcore.br_to_lower_ascii(v)
     if hcore.br_index_of(&low_v, "gradient(", 0) < 0 { << false }
     if hcore.br_index_of(&low_v, "radial-gradient(", 0) >= 0 {
@@ -1215,34 +1255,27 @@ pub fn br_css_extract_gradient_ex(v &string, bg_rgb int, out_c1 $&int, out_c2 $&
     if dp_g != 0 || rp <= lp + 1 { << false }
     inner := (*v)[lp + 1 : rp]
     gparts := hcore.br_css_split_top_level_commas(&inner)
-    $colors := []int{}
-    $min_a := 255
+    $stops_rgb := []int{}
+    $stops_a := []int{}
+    $stops_pct := []int{}
     $max_a := 0
     for gi in 0:gparts.len {
         gt := strings.trim_space(&gparts[gi])
         gt_low := hcore.br_to_lower_ascii(&gt)
-        $sa := 255
-        $ridx := hcore.br_index_of(&gt_low, "rgba(", 0)
-        if ridx < 0 { ridx = hcore.br_index_of(&gt_low, "hsla(", 0) }
-        if ridx >= 0 {
-            rp_a := hcore.br_index_of(&gt_low, ")", ridx)
-            if rp_a > ridx {
-                rtok := gt[ridx : rp_a + 1]
-                $rc := 0
-                $ra := 255
-                if hcore.br_parse_css_rgba_raw(&rtok, $&rc, $&ra) {
-                    sa = ra
-                }
-            }
-        }
-        $c := 0
-        if gt_low == "transparent" || hcore.aq_starts_with(&gt_low, "transparent ") || (ridx >= 0 && sa == 0) {
-            colors.push(bg_rgb)
-            min_a = 0
-        } else if hcore.br_css_extract_color_token_bg(&gt, bg_rgb, $&c) {
-            colors.push(c)
-            min_a = hcore.aq_min_i(min_a, sa)
-            max_a = hcore.aq_max_i(max_a, sa)
+        $spct := -1
+        ctok := br_css_strip_grad_stop_pos(&gt, $&spct)
+        ctok_low := hcore.br_to_lower_ascii(&ctok)
+        $rc := 0
+        $ra := 255
+        if ctok_low == "transparent" {
+            stops_rgb.push(0)
+            stops_a.push(0)
+            stops_pct.push(spct)
+        } else if hcore.br_parse_css_rgba_raw(&ctok, $&rc, $&ra) {
+            stops_rgb.push(rc)
+            stops_a.push(hcore.aq_clamp_i(ra, 0, 255))
+            stops_pct.push(spct)
+            max_a = hcore.aq_max_i(max_a, ra)
         } else if gi == 0 && *out_kind == 1 {
             if hcore.br_index_of(&gt_low, "to bottom right", 0) >= 0 || hcore.br_index_of(&gt_low, "to right bottom", 0) >= 0 {
                 *out_angle = 135
@@ -1260,19 +1293,78 @@ pub fn br_css_extract_gradient_ex(v &string, bg_rgb int, out_c1 $&int, out_c2 $&
                 ang := hcore.br_css_parse_f64(&gt_low[0 : gt_low.len - 3])
                 *out_angle = ((int(ang) % 360) + 360) % 360
             }
+        } else if hcore.br_css_extract_color_token_bg(&gt, bg_rgb, $&rc) {
+            stops_rgb.push(rc)
+            stops_a.push(255)
+            stops_pct.push(spct)
+            max_a = 255
         }
     }
-    if colors.len < 2 { << false }
-    if max_a <= 96 { << false }
-    *out_c1 = colors[0]
-    if colors.len == 2 {
-        *out_c2 = colors[1]
+    n := stops_rgb.len
+    if n < 2 || max_a <= 0 { << false }
+    // Fill missing stop positions
+    if stops_pct[0] < 0 { stops_pct[0] = 0 }
+    if stops_pct[n - 1] < 0 { stops_pct[n - 1] = 100 }
+    for si in 1:(n - 1) {
+        if stops_pct[si] < 0 {
+            stops_pct[si] = (si * 100) / (n - 1)
+        }
+    }
+    // CSS Images 3 premultiplied behavior: copy nearest non-zero-alpha RGB into alpha==0 stops
+    for si in 0:n {
+        if stops_a[si] <= 0 {
+            $best_j := -1
+            $best_d := n + 1
+            for sj in 0:n {
+                if stops_a[sj] > 0 {
+                    d := hcore.aq_abs_i(sj - si)
+                    if d < best_d {
+                        best_d = d
+                        best_j = sj
+                    }
+                }
+            }
+            if best_j >= 0 { stops_rgb[si] = stops_rgb[best_j] }
+        }
+    }
+    *out_c1 = stops_rgb[0]
+    a1 := stops_a[0]
+    $a2 := stops_a[1]
+    $a3 := a2
+    $mid_pct := 50
+    if n == 2 {
+        *out_c2 = stops_rgb[1]
+        *out_has3 = false
     } else {
-        *out_c2 = colors[1]
-        *out_c3 = colors[colors.len - 1]
         *out_has3 = true
+        c3 := stops_rgb[n - 1]
+        a3 = stops_a[n - 1]
+        *out_c3 = c3
+        $best_i := 1
+        $best_score := -1
+        for si in 1:(n - 1) {
+            t_q8 := hcore.aq_clamp_i((stops_pct[si] * 256) / 100, 0, 256)
+            la := (a1 * (256 - t_q8) + a3 * t_q8 + 128) >> 8
+            lc := hcore.aq_lerp_rgb_q8(*out_c1, c3, t_q8)
+            score := hcore.aq_abs_i(stops_a[si] - la) * 3 + br_css_rgb_dist(stops_rgb[si], lc)
+            if score > best_score {
+                best_score = score
+                best_i = si
+            }
+        }
+        *out_c2 = stops_rgb[best_i]
+        a2 = stops_a[best_i]
+        mid_pct = hcore.aq_clamp_i(stops_pct[best_i], 5, 95)
+    }
+    if a1 < 255 || a2 < 255 || (*out_has3 && a3 < 255) || (*out_has3 && mid_pct != 50) {
+        *out_alphas = (a1 & 255) | ((a2 & 255) << 8) | ((a3 & 255) << 16) | (mid_pct << 24)
     }
     << true
+}
+
+pub fn br_css_extract_gradient_ex(v &string, bg_rgb int, out_c1 $&int, out_c2 $&int, out_c3 $&int, out_has3 $&bool, out_kind $&int, out_angle $&int) bool {
+    $ga := 0
+    << br_css_extract_gradient_rgba(v, bg_rgb, out_c1, out_c2, out_c3, out_has3, out_kind, out_angle, $&ga)
 }
 
 pub fn br_css_extract_gradient_stops_bg(v &string, bg_rgb int, out_c1 $&int, out_c2 $&int) bool {
@@ -2387,6 +2479,7 @@ fn br_apply_prop_clear_author(rule $&AqCssRule, k &string) {
         rule.has_grad2 = false
         rule.has_grad3 = false
         rule.grad_kind = 0
+        rule.grad_alphas = 0
         if *k == "background" {
             rule.bg_img_url = ""
             rule.has_rad_glow = false
@@ -2397,6 +2490,7 @@ fn br_apply_prop_clear_author(rule $&AqCssRule, k &string) {
         rule.has_grad2 = false
         rule.has_grad3 = false
         rule.grad_kind = 0
+        rule.grad_alphas = 0
     } else if *k == "border" {
         rule.has_border = false
         rule.border_cleared = false
@@ -2565,6 +2659,9 @@ fn br_apply_prop_clear_author(rule $&AqCssRule, k &string) {
     } else if *k == "box-sizing" {
         rule.has_box_sizing = false
         rule.box_border_box = false
+    } else if *k == "appearance" || *k == "-webkit-appearance" {
+        rule.has_appearance = false
+        rule.appearance_none = false
     } else if *k == "overflow" {
         rule.overflow_hidden = false
         rule.overflow_x_hidden = false
@@ -2846,6 +2943,7 @@ fn br_rule_reset_author(r $&AqCssRule) {
     r.has_grad3 = false
     r.grad_kind = 0
     r.grad_angle = 180
+    r.grad_alphas = 0
     r.border = 0
     r.has_border = false
     r.border_cleared = false
@@ -3474,6 +3572,15 @@ pub fn br_apply_css_decls_mode_idx_scheme_cq(rule $&AqCssRule, decls &string, va
                 if br_css_has_upper_ascii(&v) { vl_chk = hcore.br_to_lower_ascii(&v) } else { vl_chk = v + "" }
             }
             cur_em := hcore.aq_sel_f(rule.font_sz > 0.0, rule.font_sz, 16.0)
+            is_sel_light := hcore.br_index_of(&rule.sel, "data-theme=\"light\"", 0) >= 0 || hcore.br_index_of(&rule.sel, "data-theme='light'", 0) >= 0
+            $eff_bdr_bg := hcore.aq_sel_i(is_sel_light, 0xFFFFFF, bg_rgb)
+            if rule.has_bg {
+                if rule.bg_alpha >= 250 {
+                    eff_bdr_bg = rule.bg
+                } else {
+                    eff_bdr_bg = hcore.br_blend_rgb_alpha(rule.bg, eff_bdr_bg, f64(rule.bg_alpha) / 255.0)
+                }
+            }
             if k == "all" {
                 if vl_chk == "initial" || vl_chk == "inherit" || vl_chk == "unset" || vl_chk == "revert" || vl_chk == "revert-layer" {
                     br_apply_all_kw(rule, &vl_chk, is_dark)
@@ -3518,6 +3625,10 @@ pub fn br_apply_css_decls_mode_idx_scheme_cq(rule $&AqCssRule, decls &string, va
                     br_rule_remove_prop_token($&rule.inherit_props, &"border-right")
                     br_rule_remove_prop_token($&rule.inherit_props, &"border-bottom")
                     br_rule_remove_prop_token($&rule.inherit_props, &"border-left")
+                } else if k == "font-size" || k == "font-family" || k == "font-weight" || k == "font-style" || k == "line-height" {
+                    br_rule_remove_prop_token($&rule.inherit_props, &"font")
+                } else if k == "overflow-x" || k == "overflow-y" {
+                    br_rule_remove_prop_token($&rule.inherit_props, &"overflow")
                 }
             }
             if k == "color" {
@@ -3627,6 +3738,7 @@ pub fn br_apply_css_decls_mode_idx_scheme_cq(rule $&AqCssRule, decls &string, va
                         rule.has_grad2 = false
                         rule.has_grad3 = false
                         rule.grad_kind = 0
+                        rule.grad_alphas = 0
                         rule.has_rad_glow = false
                         rule.has_dot_grid = false
                         rule.bg_img_url = ""
@@ -3689,8 +3801,10 @@ pub fn br_apply_css_decls_mode_idx_scheme_cq(rule $&AqCssRule, decls &string, va
                         $gh3 := false
                         $gk := 0
                         $gang := 180
-                        if br_css_extract_gradient_ex(&v, bg_rgb, $&g1, $&g2, $&g3, $&gh3, $&gk, $&gang) {
+                        $gas := 0
+                        if br_css_extract_gradient_rgba(&v, bg_rgb, $&g1, $&g2, $&g3, $&gh3, $&gk, $&gang, $&gas) {
                             rule.bg = g1
+                            rule.bg_alpha = 255
                             rule.has_bg = true
                             rule.bg_cleared = false
                             rule.bg_grad2 = g2
@@ -3699,10 +3813,12 @@ pub fn br_apply_css_decls_mode_idx_scheme_cq(rule $&AqCssRule, decls &string, va
                             rule.has_grad3 = gh3
                             rule.grad_kind = gk
                             rule.grad_angle = gang
+                            rule.grad_alphas = gas
                         } else {
                             rule.has_grad2 = false
                             rule.has_grad3 = false
                             rule.grad_kind = 0
+                            rule.grad_alphas = 0
                         }
                     }
                 } else if vl_chk == "transparent" || vl_chk == "none" {
@@ -3712,6 +3828,7 @@ pub fn br_apply_css_decls_mode_idx_scheme_cq(rule $&AqCssRule, decls &string, va
                     rule.has_grad2 = false
                     rule.has_grad3 = false
                     rule.grad_kind = 0
+                    rule.grad_alphas = 0
                     if k == "background" {
                         rule.bg_img_url = ""
                         rule.has_rad_glow = false
@@ -3725,6 +3842,7 @@ pub fn br_apply_css_decls_mode_idx_scheme_cq(rule $&AqCssRule, decls &string, va
                     rule.has_grad2 = false
                     rule.has_grad3 = false
                     rule.grad_kind = 0
+                    rule.grad_alphas = 0
                 } else if k == "background" && hcore.br_index_of(&vl_chk, "paint(", 0) >= 0 {
                     p_url := br_css_extract_paint_fn(&v)
                     if p_url.len > 0 {
@@ -3764,22 +3882,25 @@ pub fn br_apply_css_decls_mode_idx_scheme_cq(rule $&AqCssRule, decls &string, va
                             $gh3p := false
                             $gkp := 0
                             $gangp := 180
-                            if br_css_extract_gradient_ex(&bl_raw, bg_rgb, $&g1p, $&g2p, $&g3p, $&gh3p, $&gkp, $&gangp) {
+                            $gasp := 0
+                            if br_css_extract_gradient_rgba(&bl_raw, bg_rgb, $&g1p, $&g2p, $&g3p, $&gh3p, $&gkp, $&gangp, $&gasp) {
                                 rule.bg = g1p
                                 rule.bg_alpha = 255
                                 rule.has_bg = true
                                 rule.bg_cleared = false
-                                if g1p != g2p {
+                                if g1p != g2p || gasp != 0 {
                                     rule.bg_grad2 = g2p
                                     rule.has_grad2 = true
                                     rule.bg_grad3 = g3p
                                     rule.has_grad3 = gh3p
                                     rule.grad_kind = gkp
                                     rule.grad_angle = gangp
+                                    rule.grad_alphas = gasp
                                 } else {
                                     rule.has_grad2 = false
                                     rule.has_grad3 = false
                                     rule.grad_kind = 0
+                                    rule.grad_alphas = 0
                                 }
                             } else {
                                 $cp := 0
@@ -3791,6 +3912,7 @@ pub fn br_apply_css_decls_mode_idx_scheme_cq(rule $&AqCssRule, decls &string, va
                                     rule.has_grad2 = false
                                     rule.has_grad3 = false
                                     rule.grad_kind = 0
+                                    rule.grad_alphas = 0
                                 }
                             }
                         } else if hcore.br_index_of(&bl_l, "border-box", 0) >= 0 {
@@ -3825,8 +3947,10 @@ pub fn br_apply_css_decls_mode_idx_scheme_cq(rule $&AqCssRule, decls &string, va
                     $gh3 := false
                     $gk := 0
                     $gang := 180
-                    if br_css_extract_gradient_ex(&v, bg_rgb, $&g1, $&g2, $&g3, $&gh3, $&gk, $&gang) {
+                    $gas := 0
+                    if br_css_extract_gradient_rgba(&v, bg_rgb, $&g1, $&g2, $&g3, $&gh3, $&gk, $&gang, $&gas) {
                         rule.bg = g1
+                        rule.bg_alpha = 255
                         rule.has_bg = true
                         rule.bg_cleared = false
                         rule.bg_grad2 = g2
@@ -3835,6 +3959,7 @@ pub fn br_apply_css_decls_mode_idx_scheme_cq(rule $&AqCssRule, decls &string, va
                         rule.has_grad3 = gh3
                         rule.grad_kind = gk
                         rule.grad_angle = gang
+                        rule.grad_alphas = gas
                     } else if hcore.br_index_of(&vl_chk, "gradient(", 0) >= 0 {
                         if k == "background" {
                             rule.has_bg = false
@@ -3844,6 +3969,7 @@ pub fn br_apply_css_decls_mode_idx_scheme_cq(rule $&AqCssRule, decls &string, va
                         rule.has_grad2 = false
                         rule.has_grad3 = false
                         rule.grad_kind = 0
+                        rule.grad_alphas = 0
                     } else {
                         $raw_c := 0
                         $raw_a := 255
@@ -3861,6 +3987,7 @@ pub fn br_apply_css_decls_mode_idx_scheme_cq(rule $&AqCssRule, decls &string, va
                             rule.has_grad2 = false
                             rule.has_grad3 = false
                             rule.grad_kind = 0
+                            rule.grad_alphas = 0
                         } else {
                             $dual_bad := false
                             if k == "background" || k == "background-color" {
@@ -3881,6 +4008,7 @@ pub fn br_apply_css_decls_mode_idx_scheme_cq(rule $&AqCssRule, decls &string, va
                                 rule.has_grad2 = false
                                 rule.has_grad3 = false
                                 rule.grad_kind = 0
+                                rule.grad_alphas = 0
                             }
                         }
                     }
@@ -3930,7 +4058,7 @@ pub fn br_apply_css_decls_mode_idx_scheme_cq(rule $&AqCssRule, decls &string, va
                             rule.border_current_color = true
                         } else {
                             $c_ns := 0
-                            if hcore.br_css_extract_color_token_bg(&v, bg_rgb, $&c_ns) {
+                            if hcore.br_css_extract_color_token_bg(&v, eff_bdr_bg, $&c_ns) {
                                 rule.border = c_ns
                                 rule.border_current_color = false
                             }
@@ -3943,7 +4071,7 @@ pub fn br_apply_css_decls_mode_idx_scheme_cq(rule $&AqCssRule, decls &string, va
                         rule.border_color_only = false
                     } else {
                         $c := 0
-                        if hcore.br_css_extract_color_token_bg(&v, bg_rgb, $&c) {
+                        if hcore.br_css_extract_color_token_bg(&v, eff_bdr_bg, $&c) {
                             rule.border = c
                             rule.has_border = true
                             rule.border_cleared = false
@@ -3988,7 +4116,7 @@ pub fn br_apply_css_decls_mode_idx_scheme_cq(rule $&AqCssRule, decls &string, va
                         rule.border_current_color = true
                     } else {
                         $c := 0
-                        if hcore.br_css_extract_color_token_bg(&v, bg_rgb, $&c) {
+                        if hcore.br_css_extract_color_token_bg(&v, eff_bdr_bg, $&c) {
                             rule.border = c
                             if !rule.has_border { rule.border_color_only = true }
                             rule.border_cleared = false
@@ -4052,7 +4180,7 @@ pub fn br_apply_css_decls_mode_idx_scheme_cq(rule $&AqCssRule, decls &string, va
                         if btw > 0 { rule.border_b_w = btw }
                     }
                     $c := 0
-                    if hcore.br_css_extract_color_token_bg(&v, bg_rgb, $&c) {
+                    if hcore.br_css_extract_color_token_bg(&v, eff_bdr_bg, $&c) {
                         rule.border_b = c
                         rule.has_border_b = true
                         rule.border_b_cleared = false
@@ -4080,7 +4208,7 @@ pub fn br_apply_css_decls_mode_idx_scheme_cq(rule $&AqCssRule, decls &string, va
                         if btw > 0 { rule.border_r_w = btw }
                     }
                     $c := 0
-                    if hcore.br_css_extract_color_token_bg(&v, bg_rgb, $&c) {
+                    if hcore.br_css_extract_color_token_bg(&v, eff_bdr_bg, $&c) {
                         rule.border_r = c
                         rule.has_border_r = true
                         rule.border_r_cleared = false
@@ -4153,7 +4281,7 @@ pub fn br_apply_css_decls_mode_idx_scheme_cq(rule $&AqCssRule, decls &string, va
                         if btw > 0 { rule.border_t_w = btw }
                     }
                     $c := 0
-                    if hcore.br_css_extract_color_token_bg(&v, bg_rgb, $&c) {
+                    if hcore.br_css_extract_color_token_bg(&v, eff_bdr_bg, $&c) {
                         rule.border_t = c
                         rule.has_border_t = true
                         rule.border_t_cleared = false
@@ -4181,7 +4309,7 @@ pub fn br_apply_css_decls_mode_idx_scheme_cq(rule $&AqCssRule, decls &string, va
                         if btw > 0 { rule.border_l_w = btw }
                     }
                     $c := 0
-                    if hcore.br_css_extract_color_token_bg(&v, bg_rgb, $&c) {
+                    if hcore.br_css_extract_color_token_bg(&v, eff_bdr_bg, $&c) {
                         rule.border_l = c
                         rule.has_border_l = true
                         rule.border_l_cleared = false
@@ -4230,7 +4358,7 @@ pub fn br_apply_css_decls_mode_idx_scheme_cq(rule $&AqCssRule, decls &string, va
                         }
                     }
                     $c := 0
-                    if hcore.br_css_extract_color_token_bg(&v, bg_rgb, $&c) {
+                    if hcore.br_css_extract_color_token_bg(&v, eff_bdr_bg, $&c) {
                         rule.border_l = c
                         rule.has_border_l = true
                         rule.border_l_cleared = false
@@ -4274,7 +4402,7 @@ pub fn br_apply_css_decls_mode_idx_scheme_cq(rule $&AqCssRule, decls &string, va
                         }
                     }
                     $c := 0
-                    if hcore.br_css_extract_color_token_bg(&v, bg_rgb, $&c) {
+                    if hcore.br_css_extract_color_token_bg(&v, eff_bdr_bg, $&c) {
                         rule.border_t = c
                         rule.has_border_t = true
                         rule.border_t_cleared = false
@@ -4420,44 +4548,134 @@ pub fn br_apply_css_decls_mode_idx_scheme_cq(rule $&AqCssRule, decls &string, va
                     rule.has_radius = true
                 }
             } else if k == "font" {
-                ftoks := strings.split(&vl_chk, " ")
-                if hcore.br_index_of(&vl_chk, "mono", 0) >= 0 || hcore.br_index_of(&vl_chk, "courier", 0) >= 0 || hcore.br_index_of(&vl_chk, "consolas", 0) >= 0 || hcore.br_index_of(&vl_chk, "menlo", 0) >= 0 || hcore.br_index_of(&vl_chk, "fira code", 0) >= 0 {
-                    rule.is_mono = true
-                }
-                for ft in ftoks {
-                    ftt := strings.trim_space(&ft)
-                    if ftt == "italic" || ftt == "oblique" {
-                        rule.is_italic = true
-                        rule.has_italic = true
-                    } else if ftt == "bold" || ftt == "bolder" || ftt == "600" || ftt == "700" || ftt == "800" || ftt == "900" {
-                        rule.bold = true
-                        rule.has_bold = true
-                    } else if ftt == "normal" || ftt == "400" || ftt == "300" || ftt == "500" {
-                        rule.bold = false
-                        rule.has_bold = true
-                    } else if ftt.len > 0 {
-                        sl := hcore.br_index_of(&ftt, "/", 0)
-                        $sz_t := ftt + ""
-                        if sl > 0 {
-                            sz_t = ftt[0:sl]
-                            lh_s := ftt[sl + 1 : ftt.len]
-                            lh_v := hcore.br_css_parse_f64(&lh_s)
-                            if lh_v > 0.0 {
-                                if hcore.br_index_of(&lh_s, "%", 0) >= 0 {
-                                    rule.line_h_pct = hcore.aq_clamp_i(int(lh_v + 0.5), 100, 240)
-                                } else if hcore.br_index_of(&lh_s, "px", 0) >= 0 {
-                                    if lh_v >= 10.0 && lh_v <= 64.0 {
-                                        rule.line_h_pct = hcore.aq_clamp_i(int(lh_v * 100.0 / 14.0 + 0.5), 100, 240)
+                if vl_chk == "inherit" {
+                    br_rule_add_prop_token($&rule.inherit_props, &"font")
+                } else {
+                    ftoks := hcore.br_css_split_top_level_ws(&v)
+                    $size_found := false
+                    $size_ti := -1
+                    for ti in 0:ftoks.len {
+                        ft_raw := strings.trim_space(&ftoks[ti])
+                        ftt := hcore.br_to_lower_ascii(&ft_raw)
+                        if ftt.len == 0 { -> }
+                        if !size_found {
+                            if ftt == "italic" || ftt == "oblique" {
+                                rule.is_italic = true
+                                rule.has_italic = true
+                                ->
+                            }
+                            if ftt == "bold" || ftt == "bolder" || ftt == "600" || ftt == "700" || ftt == "800" || ftt == "900" {
+                                rule.bold = true
+                                rule.has_bold = true
+                                ->
+                            }
+                            if ftt == "normal" || ftt == "lighter" || ftt == "100" || ftt == "200" || ftt == "300" || ftt == "400" || ftt == "500" {
+                                rule.bold = false
+                                rule.has_bold = true
+                                ->
+                            }
+                            if ftt == "small-caps" || ftt == "ultra-condensed" || ftt == "extra-condensed" || ftt == "condensed" || ftt == "semi-condensed" || ftt == "semi-expanded" || ftt == "expanded" || ftt == "extra-expanded" || ftt == "ultra-expanded" {
+                                ->
+                            }
+                            $sl := -1
+                            $pd_f := 0
+                            for si_f in 0:ft_raw.len {
+                                ch_f := ft_raw[si_f] & 255
+                                if ch_f == 40 { pd_f += 1 }
+                                else if ch_f == 41 && pd_f > 0 { pd_f -= 1 }
+                                else if ch_f == 47 && pd_f == 0 {
+                                    sl = si_f
+                                    <-
+                                }
+                            }
+                            $sz_raw := ft_raw + ""
+                            $lh_raw := ""
+                            if sl > 0 {
+                                sz_raw = strings.trim_space(&ft_raw[0:sl])
+                                lh_raw = strings.trim_space(&ft_raw[sl + 1 : ft_raw.len])
+                            }
+                            sz_lo := hcore.br_to_lower_ascii(&sz_raw)
+                            $sz_ok := false
+                            if hcore.aq_ends_with(&sz_lo, "em") && !hcore.aq_ends_with(&sz_lo, "rem") && hcore.br_index_of(&sz_lo, "(", 0) < 0 && sz_lo.len > 2 {
+                                mult := hcore.br_css_parse_f64(&sz_lo[0 : sz_lo.len - 2])
+                                if mult > 0.0 && mult <= 100.0 {
+                                    rule.font_sz_rel = mult
+                                    rule.font_sz = 14.0 * mult
+                                    sz_ok = true
+                                }
+                            } else if hcore.aq_ends_with(&sz_lo, "%") && hcore.br_index_of(&sz_lo, "(", 0) < 0 && sz_lo.len > 1 {
+                                pct_f := hcore.br_css_parse_f64(&sz_lo[0 : sz_lo.len - 1])
+                                if pct_f > 0.0 && pct_f <= 10000.0 {
+                                    mult := pct_f / 100.0
+                                    rule.font_sz_rel = mult
+                                    rule.font_sz = 14.0 * mult
+                                    sz_ok = true
+                                }
+                            } else {
+                                $fs_ok := false
+                                px_f := br_parse_css_len_rec_ok_rem_f64(&sz_raw, 14.0, rem_px, vw, vh, 0, $&fs_ok)
+                                if fs_ok && px_f >= 0.0 && px_f <= 1000.0 {
+                                    rule.font_sz = px_f
+                                    rule.font_sz_rel = 0.0
+                                    sz_ok = true
+                                }
+                            }
+                            if sz_ok {
+                                size_found = true
+                                size_ti = ti
+                                if lh_raw.len > 0 {
+                                    lh_lo := hcore.br_to_lower_ascii(&lh_raw)
+                                    if hcore.br_index_of(&lh_lo, "%", 0) >= 0 && hcore.br_index_of(&lh_lo, "(", 0) < 0 {
+                                        lh_v := hcore.br_css_parse_f64(&lh_lo)
+                                        if lh_v > 0.0 {
+                                            rule.line_h_pct = hcore.aq_clamp_i(int(lh_v + 0.5), 80, 320)
+                                            rule.line_h_px = 0
+                                        }
+                                    } else {
+                                        $lh_ok := false
+                                        lh_px_f := br_parse_css_len_rec_ok_rem_f64(&lh_raw, hcore.aq_sel_f(rule.font_sz > 0.0, rule.font_sz, 14.0), rem_px, vw, vh, 0, $&lh_ok)
+                                        if lh_ok && lh_px_f >= 8.0 && lh_px_f <= 240.0 {
+                                            rule.line_h_px = int(lh_px_f + 0.5)
+                                            rule.line_h_pct = 0
+                                        } else {
+                                            lh_v := hcore.br_css_parse_f64(&lh_lo)
+                                            if lh_v > 0.0 {
+                                                rule.line_h_pct = hcore.aq_clamp_i(int(lh_v * 100.0 + 0.5), 80, 320)
+                                                rule.line_h_px = 0
+                                            }
+                                        }
                                     }
-                                } else {
-                                    rule.line_h_pct = hcore.aq_clamp_i(int(lh_v * 100.0 + 0.5), 100, 240)
                                 }
                             }
                         }
-                        if hcore.aq_ends_with(&sz_t, "px") || hcore.aq_ends_with(&sz_t, "rem") || hcore.aq_ends_with(&sz_t, "em") || hcore.aq_ends_with(&sz_t, "pt") || hcore.aq_ends_with(&sz_t, "vw") || hcore.aq_ends_with(&sz_t, "vh") {
-                            px := br_parse_css_len_ex(&sz_t, 14.0, -1, vw, vh)
-                            if px >= 0 && px <= 160 { rule.font_sz = f64(px) }
+                    }
+                    if size_found && size_ti + 1 < ftoks.len {
+                        $fam_raw := ""
+                        for ti in (size_ti + 1):ftoks.len {
+                            if fam_raw.len > 0 { fam_raw.push_byte(32) }
+                            fam_raw.push_str(ftoks[ti])
                         }
+                        fam_lo := hcore.br_to_lower_ascii(&fam_raw)
+                        rule.is_mono = hcore.br_index_of(&fam_lo, "mono", 0) >= 0 || hcore.br_index_of(&fam_lo, "courier", 0) >= 0 || hcore.br_index_of(&fam_lo, "consolas", 0) >= 0 || hcore.br_index_of(&fam_lo, "menlo", 0) >= 0 || hcore.br_index_of(&fam_lo, "fira code", 0) >= 0
+                        fams := hcore.br_css_split_top_level_commas(&fam_raw)
+                        $norm_list := ""
+                        $first_fam := ""
+                        for fi in 0:fams.len {
+                            fnm := hcore.br_to_lower_ascii(&hcore.br_wf_strip_quotes_ws(&fams[fi]))
+                            if fnm.len > 0 {
+                                if first_fam.len == 0 { first_fam = fnm + "" }
+                                is_gen := fnm == "sans-serif" || fnm == "serif" || fnm == "monospace" ||
+                                    fnm == "system-ui" || fnm == "ui-sans-serif" || fnm == "ui-serif" ||
+                                    fnm == "ui-monospace" || fnm == "cursive" || fnm == "fantasy" ||
+                                    fnm == "emoji" || fnm == "-apple-system" || fnm == "blinkmacsystemfont"
+                                if !is_gen {
+                                    if norm_list.len > 0 { norm_list.push_byte(44) }
+                                    norm_list.push_str(fnm)
+                                }
+                            }
+                        }
+                        if norm_list.len > 0 { rule.font_fam = norm_list }
+                        else if first_fam.len > 0 { rule.font_fam = first_fam }
                     }
                 }
             } else if k == "font-size" {
@@ -4932,6 +5150,9 @@ pub fn br_apply_css_decls_mode_idx_scheme_cq(rule $&AqCssRule, decls &string, va
             } else if k == "box-sizing" {
                 rule.has_box_sizing = true
                 rule.box_border_box = vl_chk == "border-box"
+            } else if k == "appearance" || k == "-webkit-appearance" {
+                rule.has_appearance = true
+                rule.appearance_none = vl_chk == "none"
             } else if k == "white-space" {
                 rule.has_white_space = true
                 if vl_chk == "nowrap" {
@@ -6131,6 +6352,9 @@ pub fn br_apply_css_decls_mode_idx_scheme_cq(rule $&AqCssRule, decls &string, va
                 else if vl_chk.len > 0 { rule.list_none = false }
             } else if k == "display" {
                 rule.has_display = true
+                if hcore.br_index_of_ci(&rule.sel, "[hidden", 0) >= 0 && vl_chk != "none" {
+                    rule.has_explicit_hidden_display = true
+                }
                 if vl_chk == "none" { rule.display_none = true }
                 else {
                     rule.display_none = false
@@ -6592,6 +6816,7 @@ fn br_merge_rule(dst $&AqCssRule, src &AqCssRule) {
         dst.has_grad2 = false
         dst.has_grad3 = false
         dst.grad_kind = 0
+        dst.grad_alphas = 0
         dst.has_rad_glow = false
         dst.has_dot_grid = false
     } else if src.bg_current_color {
@@ -6602,6 +6827,7 @@ fn br_merge_rule(dst $&AqCssRule, src &AqCssRule) {
         dst.has_grad2 = false
         dst.has_grad3 = false
         dst.grad_kind = 0
+        dst.grad_alphas = 0
     } else if src.has_bg {
         dst.bg = src.bg
         dst.bg_alpha = src.bg_alpha
@@ -6615,6 +6841,7 @@ fn br_merge_rule(dst $&AqCssRule, src &AqCssRule) {
         dst.has_grad3 = src.has_grad3
         dst.grad_kind = src.grad_kind
         dst.grad_angle = src.grad_angle
+        dst.grad_alphas = src.grad_alphas
     }
     if src.bg_clip_text {
         dst.bg_clip_text = true
@@ -6994,6 +7221,7 @@ fn br_merge_rule(dst $&AqCssRule, src &AqCssRule) {
         dst.display_none = src.display_none
         dst.display_mode = src.display_mode
         dst.has_display = true
+        if src.has_explicit_hidden_display { dst.has_explicit_hidden_display = true }
     } else {
         if src.display_none { dst.display_none = true }
         if src.display_mode > 0 {
@@ -7302,6 +7530,10 @@ fn br_merge_rule(dst $&AqCssRule, src &AqCssRule) {
         dst.content_text = src.content_text + ""
         dst.has_content = true
     }
+    if src.has_appearance {
+        dst.has_appearance = true
+        dst.appearance_none = src.appearance_none
+    }
     if src.has_shadow_set {
         dst.has_shadow = src.has_shadow
         dst.has_shadow_set = true
@@ -7554,6 +7786,41 @@ fn br_merge_rule(dst $&AqCssRule, src &AqCssRule) {
     }
     if src.deferred_imp_decls.len > 0 {
         dst.deferred_imp_decls = dst.deferred_imp_decls + src.deferred_imp_decls
+    }
+    if dst.inherit_props.len > 0 {
+        if src.font_sz > 0.0 || src.font_sz_rel > 0.0 || src.font_fam.len > 0 || src.has_bold || src.has_italic || src.line_h_pct > 0 || src.line_h_px > 0 {
+            br_rule_remove_prop_token($&dst.inherit_props, &"font")
+        }
+        if src.has_pad || src.has_pad_t { br_rule_remove_prop_token($&dst.inherit_props, &"padding-top") }
+        if src.has_pad || src.has_pad_r { br_rule_remove_prop_token($&dst.inherit_props, &"padding-right") }
+        if src.has_pad || src.has_pad_b { br_rule_remove_prop_token($&dst.inherit_props, &"padding-bottom") }
+        if src.has_pad || src.has_pad_l { br_rule_remove_prop_token($&dst.inherit_props, &"padding-left") }
+        if src.has_mt { br_rule_remove_prop_token($&dst.inherit_props, &"margin-top") }
+        if src.has_mr { br_rule_remove_prop_token($&dst.inherit_props, &"margin-right") }
+        if src.has_mb { br_rule_remove_prop_token($&dst.inherit_props, &"margin-bottom") }
+        if src.has_ml { br_rule_remove_prop_token($&dst.inherit_props, &"margin-left") }
+        if src.has_width { br_rule_remove_prop_token($&dst.inherit_props, &"width") }
+        if src.has_height { br_rule_remove_prop_token($&dst.inherit_props, &"height") }
+        if src.has_min_w { br_rule_remove_prop_token($&dst.inherit_props, &"min-width") }
+        if src.has_max_w { br_rule_remove_prop_token($&dst.inherit_props, &"max-width") }
+        if src.has_min_h { br_rule_remove_prop_token($&dst.inherit_props, &"min-height") }
+        if src.has_max_h { br_rule_remove_prop_token($&dst.inherit_props, &"max-height") }
+        if src.has_display { br_rule_remove_prop_token($&dst.inherit_props, &"display") }
+        if src.has_opacity { br_rule_remove_prop_token($&dst.inherit_props, &"opacity") }
+        if src.has_box_sizing { br_rule_remove_prop_token($&dst.inherit_props, &"box-sizing") }
+        if src.has_bg || src.bg_cleared { br_rule_remove_prop_token($&dst.inherit_props, &"background-color") }
+        if src.has_border || src.border_cleared {
+            br_rule_remove_prop_token($&dst.inherit_props, &"border-top")
+            br_rule_remove_prop_token($&dst.inherit_props, &"border-right")
+            br_rule_remove_prop_token($&dst.inherit_props, &"border-bottom")
+            br_rule_remove_prop_token($&dst.inherit_props, &"border-left")
+        }
+        if src.has_border_t || src.border_t_cleared { br_rule_remove_prop_token($&dst.inherit_props, &"border-top") }
+        if src.has_border_r || src.border_r_cleared { br_rule_remove_prop_token($&dst.inherit_props, &"border-right") }
+        if src.has_border_b || src.border_b_cleared { br_rule_remove_prop_token($&dst.inherit_props, &"border-bottom") }
+        if src.has_border_l || src.border_l_cleared { br_rule_remove_prop_token($&dst.inherit_props, &"border-left") }
+        if src.overflow_x_set || src.overflow_y_set { br_rule_remove_prop_token($&dst.inherit_props, &"overflow") }
+        if src.pos_kind != 0 { br_rule_remove_prop_token($&dst.inherit_props, &"position") }
     }
     if src.inherit_props.len > 0 {
         ip_toks := strings.split(&src.inherit_props, ";")
@@ -10172,7 +10439,7 @@ fn br_clone_rule(src &AqCssRule) AqCssRule {
         bg: src.bg, has_bg: src.has_bg, bg_cleared: src.bg_cleared, bg_clip_padding: src.bg_clip_padding, bg_clip_text: src.bg_clip_text, bg_alpha: src.bg_alpha,
         bg_img_url: br_clone_opt_str(&src.bg_img_url), bg_img_size: src.bg_img_size, bg_repeat: src.bg_repeat, bg_no_repeat: src.bg_no_repeat, bg_fixed: src.bg_fixed, has_bg_pos: src.has_bg_pos, bg_pos_x: src.bg_pos_x, bg_pos_y: src.bg_pos_y, bg_pos_x_pct: src.bg_pos_x_pct, bg_pos_y_pct: src.bg_pos_y_pct, has_bg_pos_x_pct: src.has_bg_pos_x_pct, has_bg_pos_y_pct: src.has_bg_pos_y_pct, bg_current_color: src.bg_current_color, object_fit: src.object_fit, obj_pos_x: src.obj_pos_x, obj_pos_y: src.obj_pos_y, has_obj_pos: src.has_obj_pos, border_transparent: src.border_transparent, color_scheme: src.color_scheme, svg_fill: src.svg_fill, has_svg_fill: src.has_svg_fill, svg_stroke: src.svg_stroke, has_svg_stroke: src.has_svg_stroke,
         bg_grad2: src.bg_grad2, has_grad2: src.has_grad2,
-        bg_grad3: src.bg_grad3, has_grad3: src.has_grad3, grad_kind: src.grad_kind, grad_angle: src.grad_angle,
+        bg_grad3: src.bg_grad3, has_grad3: src.has_grad3, grad_kind: src.grad_kind, grad_angle: src.grad_angle, grad_alphas: src.grad_alphas,
         border: src.border, has_border: src.has_border, border_cleared: src.border_cleared, border_current_color: src.border_current_color, border_color_only: src.border_color_only,
         border_t: src.border_t, has_border_t: src.has_border_t, border_t_cleared: src.border_t_cleared,
         border_l: src.border_l, has_border_l: src.has_border_l, border_l_cleared: src.border_l_cleared,
@@ -10262,7 +10529,9 @@ fn br_clone_rule(src &AqCssRule) AqCssRule {
         backface_hidden: src.backface_hidden, has_backface: src.has_backface,
         dir_mode: src.dir_mode, has_dir: src.has_dir,
         content_vis: src.content_vis, intrinsic_w: src.intrinsic_w,
-        intrinsic_h: src.intrinsic_h, text_wrap_balance: src.text_wrap_balance
+        intrinsic_h: src.intrinsic_h, text_wrap_balance: src.text_wrap_balance,
+        has_appearance: src.has_appearance, appearance_none: src.appearance_none,
+        has_explicit_hidden_display: src.has_explicit_hidden_display
     }
 }
 
@@ -10287,7 +10556,7 @@ pub fn br_clone_spans(src &[]AqDomColorSpan) []AqDomColorSpan {
         sp := &src[i]
         out.push(AqDomColorSpan{
             x0: sp.x0, x1: sp.x1, fg: sp.fg, has_fg: sp.has_fg,
-            bg: sp.bg, has_bg: sp.has_bg, border: sp.border, has_border: sp.has_border,
+            bg: sp.bg, has_bg: sp.has_bg, bg_alpha: sp.bg_alpha, border: sp.border, has_border: sp.has_border,
             pad_x: sp.pad_x, radius: sp.radius, bold: sp.bold, is_italic: sp.is_italic, is_mono: sp.is_mono,
             text_deco: sp.text_deco, font_sz: sp.font_sz, font_fam: sp.font_fam + ""
         })
@@ -11029,7 +11298,7 @@ fn br_push_wrapped_block_at(
         lines.push(AqDomLine{
             kind: hcore.BR_LINE_HR, x: bx, y: *cur_y, w: bw, h: 12, x_pad: 0, r_pad: 0,
             font_sz: 12.0, bold: false, is_italic: false, align: 0, text_deco: 0, letter_sp: 0, fg: 0, has_fg: false,
-            box_bg: 0, has_bg: false, box_border: 0, has_border: false,
+            box_bg: 0, has_bg: false, box_bg_alpha: 255, box_border: 0, has_border: false,
             box_border_l: 0, has_border_l: false, box_pos: 0, radius: 0,
             has_clip: false, clip_x0: 0, clip_y0: 0, clip_x1: 0, clip_y1: 0, clip_radius: 0,
             paint_layer: 0, paint_sub: 0, paint_seq: 0, sticky_mode: 0, sticky_top: 0, sticky_orig_y: 0, sticky_max_y: 0,
@@ -11157,7 +11426,7 @@ fn br_push_wrapped_block_at(
             if ov1 > ov0 {
                 line_spans.push(AqDomColorSpan{
                     x0: ov0 - s0, x1: ov1 - s0, fg: sp.fg, has_fg: sp.has_fg,
-                    bg: sp.bg, has_bg: sp.has_bg, border: sp.border, has_border: sp.has_border,
+                    bg: sp.bg, has_bg: sp.has_bg, bg_alpha: sp.bg_alpha, border: sp.border, has_border: sp.has_border,
                     pad_x: sp.pad_x, radius: sp.radius, bold: sp.bold, is_italic: sp.is_italic, is_mono: sp.is_mono,
                     text_deco: sp.text_deco, font_sz: sp.font_sz, font_fam: sp.font_fam + ""
                 })
@@ -11192,6 +11461,7 @@ fn br_push_wrapped_block_at(
             has_fg: rule.has_fg,
             box_bg: rule.bg,
             has_bg: rule.has_bg,
+            box_bg_alpha: rule.bg_alpha,
             box_border: rule.border,
             has_border: rule.has_border,
             box_border_l: rule.border_l,

@@ -3223,6 +3223,63 @@ pub fn br_is_allowed_target_url_sandbox(from_url &string, target_url &string, bl
     << true
 }
 
+fn br_normalize_posix_path(raw_path &string) string {
+    if raw_path.len == 0 { << "/" }
+    $segs := []string{}
+    $start := 0
+    n := raw_path.len
+    while start <= n {
+        $end := start
+        while end < n && ((*raw_path)[end] & 255) != 47 {
+            end += 1
+        }
+        seg := (*raw_path)[start:end]
+        if seg == ".." {
+            if segs.len > 0 { segs = segs[0 : segs.len - 1] }
+        } else if seg.len > 0 && seg != "." {
+            segs.push(seg + "")
+        }
+        start = end + 1
+    }
+    $out := "/"
+    for i in 0:segs.len {
+        if i > 0 { out.push_byte(47) }
+        out.push_str(segs[i])
+    }
+    if n > 0 && ((*raw_path)[n - 1] & 255) == 47 && out.len > 1 {
+        out.push_byte(47)
+    }
+    << out
+}
+
+pub fn br_normalize_file_url(u &string) string {
+    $frag := ""
+    base := br_split_frag(u, $&frag)
+    bl := br_to_lower_ascii(&base)
+    if !aq_starts_with(&bl, "file:///") { << *u + "" }
+    $fp := base[7:base.len]
+    $has_q := false
+    $query := ""
+    qm := br_index_of(&fp, "?", 0)
+    if qm >= 0 {
+        has_q = true
+        query = fp[qm + 1 : fp.len]
+        fp = fp[0:qm]
+    }
+    fpl := br_to_lower_ascii(&fp)
+    if br_index_of(&fpl, "%00", 0) >= 0 || br_index_of(&fpl, "%2e", 0) >= 0 {
+        << *u + ""
+    }
+    for i in 0:fp.len {
+        if (fp[i] & 255) == 0 { << *u + "" }
+    }
+    norm := br_normalize_posix_path(&fp)
+    $res := "file://" + norm
+    if has_q { res = res + "?" + query }
+    if frag.len > 0 { res = res + "#" + frag }
+    << res
+}
+
 pub fn br_resolve_url(base_url &string, raw_href &string) string {
     h := strings.trim_space(raw_href)
     if h.len == 0 { << *base_url + "" }
@@ -3256,9 +3313,11 @@ pub fn br_resolve_url(base_url &string, raw_href &string) string {
     if aq_starts_with(&h_low, "file://") {
         base_low := br_to_lower_ascii(&base_clean)
         if !br_is_privileged_url(&base_clean) && !aq_starts_with(&base_low, "file://") { << "" }
-        fp := h[7:h.len]
+        $fp := h[7:h.len]
+        qm_hf := br_index_of(&fp, "?", 0)
+        if qm_hf >= 0 { fp = fp[0:qm_hf] }
         if !br_is_safe_file_url_path(&fp) { << "" }
-        << h
+        << br_normalize_file_url(&h)
     }
     if aq_starts_with(&base_clean, hs + "") || aq_starts_with(&base_clean, hss + "") || aq_starts_with(&base_clean, "app://") {
         scheme_end := br_index_of(&base_clean, "://", 0)
@@ -3302,16 +3361,55 @@ pub fn br_resolve_url(base_url &string, raw_href &string) string {
         << "file://" + h
     }
     if aq_starts_with(&base_clean, "file://") {
-        if (h[0] & 255) == 47 { << "file://" + h }
-        $rel_f := h + ""
-        while aq_starts_with(&rel_f, "./") {
-            rel_f = rel_f[2:rel_f.len]
+        $base_no_q := base_clean + ""
+        q_b := br_index_of(&base_clean, "?", 7)
+        if q_b >= 7 { base_no_q = base_clean[0:q_b] }
+        if (h[0] & 255) == 63 { << base_no_q + h }
+        if (h[0] & 255) == 47 {
+            $hp := h + ""
+            $has_hq := false
+            $hq := ""
+            q_h := br_index_of(&hp, "?", 0)
+            if q_h >= 0 {
+                has_hq = true
+                hq = hp[q_h + 1 : hp.len]
+                hp = hp[0:q_h]
+            }
+            hp_l := br_to_lower_ascii(&hp)
+            if br_index_of(&hp_l, "%00", 0) >= 0 || br_index_of(&hp_l, "%2e", 0) >= 0 { << "" }
+            norm_hp := br_normalize_posix_path(&hp)
+            if !br_is_safe_file_url_path(&norm_hp) { << "" }
+            $out_abs := "file://" + norm_hp
+            if has_hq { out_abs = out_abs + "?" + hq }
+            << out_abs
         }
-        lsl := aq_max_i(aq_last_index_of_ch(&base_clean, 47), aq_last_index_of_ch(&base_clean, 92))
+        $rel_path := h + ""
+        $has_rq := false
+        $rel_q := ""
+        q_r := br_index_of(&rel_path, "?", 0)
+        if q_r >= 0 {
+            has_rq = true
+            rel_q = rel_path[q_r + 1 : rel_path.len]
+            rel_path = rel_path[0:q_r]
+        }
+        lsl := aq_max_i(aq_last_index_of_ch(&base_no_q, 47), aq_last_index_of_ch(&base_no_q, 92))
+        $dir_f := "/tmp/"
         if lsl >= 7 {
-            << base_clean[0 : lsl + 1] + rel_f
+            dir_f = base_no_q[7 : lsl + 1]
         }
-        << "file:///tmp/" + rel_f
+        $norm_in := dir_f + rel_path
+        norm_in_l := br_to_lower_ascii(&norm_in)
+        if br_index_of(&norm_in_l, "%00", 0) >= 0 || br_index_of(&norm_in_l, "%2e", 0) >= 0 {
+            << ""
+        }
+        for ci in 0:norm_in.len {
+            if (norm_in[ci] & 255) == 0 { << "" }
+        }
+        final_fp := br_normalize_posix_path(&norm_in)
+        if !br_is_safe_file_url_path(&final_fp) { << "" }
+        $out_rel := "file://" + final_fp
+        if has_rq { out_rel = out_rel + "?" + rel_q }
+        << out_rel
     }
     << "horizon://" + h
 }

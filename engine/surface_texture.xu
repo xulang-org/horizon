@@ -1,0 +1,577 @@
+@"github.com/xulang-org/horizon/engine"
+
+hcore #"github.com/xulang-org/horizon/core"
+hplat #"github.com/xulang-org/horizon/platform"
+hdom #"github.com/xulang-org/horizon/dom"
+hjs #"github.com/xulang-org/horizon/js"
+#strings
+
+// Decoupled embedded WebView surface texture contract (inspired by godot-servo v1.3.1).
+// Exports rendered frames as RGBA8 pixels with dirty-rect tracking (and zero-copy
+// framebuffer detection when available), viewport-space IME caret rects, two-way
+// JS + zero-JS custom URL-scheme signals, and host-drawn dialog/<select> state.
+
+pub const HZ_SURFACE_DIALOG_NONE = 0
+pub const HZ_SURFACE_DIALOG_ALERT = 1
+pub const HZ_SURFACE_DIALOG_CONFIRM = 2
+pub const HZ_SURFACE_DIALOG_PROMPT = 3
+pub const HZ_SURFACE_DIALOG_SELECT = 4
+
+pub struct HorizonImeCaretRect {
+    pub active bool
+    pub dom_nid int
+    pub x int
+    pub y int
+    pub width int
+    pub height int
+}
+
+pub struct HorizonSignal {
+    pub channel string
+    pub payload string
+    pub origin string
+    pub is_url_scheme bool
+}
+
+pub struct HorizonDialogState {
+    pub active bool
+    pub kind int
+    pub dom_nid int
+    pub message string
+    pub default_value string
+    pub options []string
+    pub selected_index int
+}
+
+pub struct HorizonSurfaceTexture {
+    pub width int
+    pub height int
+    pub dpr int
+    pub backend_name string
+    pub raster hplat.SwRaster
+    pub rgba8 []u8
+    pub dirty_x0 int
+    pub dirty_y0 int
+    pub dirty_x1 int
+    pub dirty_y1 int
+    pub frame_gen int
+    pub custom_schemes []string
+    pub signals []HorizonSignal
+    pub pending_dialog HorizonDialogState
+    pub last_dialog_cursor int
+}
+
+fn hz_empty_dialog() HorizonDialogState {
+    << HorizonDialogState{
+        active: false,
+        kind: HZ_SURFACE_DIALOG_NONE,
+        dom_nid: -1,
+        message: "",
+        default_value: "",
+        options: []string{},
+        selected_index: -1
+    }
+}
+
+pub fn horizon_surface_new(w int, h int, dpr int) HorizonSurfaceTexture {
+    cw := hcore.aq_max_i(64, w)
+    ch := hcore.aq_max_i(64, h)
+    cdpr := hcore.aq_clamp_i(dpr, 1, 2)
+    raster := hplat.sw_raster_new(cw, ch)
+    $bname := "cpu-rgba8"
+    if raster.fb_va != u64(0) {
+        bname = "zerocopy-fb"
+    }
+    $rgba := []u8{}
+    rgba.resize_zero(cw * ch * 4)
+    $schemes := []string{}
+    schemes.push("nexus://")
+    << HorizonSurfaceTexture{
+        width: cw,
+        height: ch,
+        dpr: cdpr,
+        backend_name: bname,
+        raster: raster,
+        rgba8: rgba,
+        dirty_x0: 0,
+        dirty_y0: 0,
+        dirty_x1: cw,
+        dirty_y1: ch,
+        frame_gen: 0,
+        custom_schemes: schemes,
+        signals: []HorizonSignal{},
+        pending_dialog: hz_empty_dialog(),
+        last_dialog_cursor: 0
+    }
+}
+
+pub fn (s &HorizonSurfaceTexture) get_backend_name() string {
+    << s.backend_name + ""
+}
+
+pub fn (s $&HorizonSurfaceTexture) register_custom_scheme(prefix string) {
+    if prefix.len == 0 { << }
+    low := hcore.br_to_lower_ascii(&prefix)
+    for i in 0:s.custom_schemes.len {
+        if s.custom_schemes[i] == low { << }
+    }
+    s.custom_schemes.push(low)
+}
+
+fn hz_matches_custom_scheme(s &HorizonSurfaceTexture, url &string) bool {
+    if url.len == 0 { << false }
+    low := hcore.br_to_lower_ascii(url)
+    for i in 0:s.custom_schemes.len {
+        if hcore.aq_starts_with(&low, s.custom_schemes[i]) {
+            << true
+        }
+    }
+    << false
+}
+
+pub fn (s $&HorizonSurfaceTexture) bind_webview(v $&WebView) {
+    v.resize(s.width, s.height, s.dpr)
+    s.last_dialog_cursor = v.js_vm.dialog_logs.len
+    if v.cfg.enable_js && v.cfg.enable_host_bridge {
+        shim := "if (!window.nexus) { window.nexus = { emit: function(ch, data) { var p = (typeof data === 'string') ? data : JSON.stringify(data === undefined ? null : data); __horizon_host_post('nexus:' + String(ch), p); } }; } if (window.horizon && !window.horizon.emit) { window.horizon.emit = window.nexus.emit; }"
+        _ := hjs.js_eval_script($&v.js_vm, &shim)
+    }
+}
+
+pub fn (s $&HorizonSurfaceTexture) resize(v $&WebView, w int, h int, dpr int) {
+    cw := hcore.aq_max_i(64, w)
+    ch := hcore.aq_max_i(64, h)
+    cdpr := hcore.aq_clamp_i(dpr, 1, 2)
+    if cw == s.width && ch == s.height && cdpr == s.dpr { << }
+    s.width = cw
+    s.height = ch
+    s.dpr = cdpr
+    s.raster = hplat.sw_raster_new(cw, ch)
+    if s.raster.fb_va != u64(0) {
+        s.backend_name = "zerocopy-fb"
+    } else {
+        s.backend_name = "cpu-rgba8"
+    }
+    $rgba := []u8{}
+    rgba.resize_zero(cw * ch * 4)
+    s.rgba8 = rgba
+    s.dirty_x0 = 0
+    s.dirty_y0 = 0
+    s.dirty_x1 = cw
+    s.dirty_y1 = ch
+    v.resize(cw, ch, cdpr)
+}
+
+fn hz_sync_raster_to_rgba8(s $&HorizonSurfaceTexture) {
+    x0 := hcore.aq_clamp_i(s.raster.dirty_x0, 0, s.width)
+    y0 := hcore.aq_clamp_i(s.raster.dirty_y0, 0, s.height)
+    x1 := hcore.aq_clamp_i(s.raster.dirty_x1, 0, s.width)
+    y1 := hcore.aq_clamp_i(s.raster.dirty_y1, 0, s.height)
+    $sx0 := x0
+    $sy0 := y0
+    $sx1 := x1
+    $sy1 := y1
+    if sx1 <= sx0 || sy1 <= sy0 {
+        sx0 = 0
+        sy0 = 0
+        sx1 = s.width
+        sy1 = s.height
+    }
+    base := s.raster.pix_ptr()
+    stride := s.width
+    unsafe {
+        for y in sy0:sy1 {
+            row_off := y * stride
+            for x in sx0:sx1 {
+                p := *(((base as usize) + usize((row_off + x) * 4)) as *raw u32)
+                val := int(p)
+                off := (row_off + x) * 4
+                s.rgba8[off] = u8((val >> 16) & 255)
+                s.rgba8[off + 1] = u8((val >> 8) & 255)
+                s.rgba8[off + 2] = u8(val & 255)
+                $a := (val >> 24) & 255
+                if a == 0 { a = 255 }
+                s.rgba8[off + 3] = u8(a)
+            }
+        }
+    }
+    s.dirty_x0 = sx0
+    s.dirty_y0 = sy0
+    s.dirty_x1 = sx1
+    s.dirty_y1 = sy1
+}
+
+fn hz_capture_dialogs(s $&HorizonSurfaceTexture, v &WebView) {
+    while s.last_dialog_cursor < v.js_vm.dialog_logs.len {
+        entry := v.js_vm.dialog_logs[s.last_dialog_cursor]
+        s.last_dialog_cursor += 1
+        if hcore.aq_starts_with(&entry, "[alert] ") {
+            msg := entry[8:entry.len]
+            s.pending_dialog = HorizonDialogState{
+                active: true,
+                kind: HZ_SURFACE_DIALOG_ALERT,
+                dom_nid: -1,
+                message: msg,
+                default_value: "",
+                options: []string{},
+                selected_index: -1
+            }
+        } else if hcore.aq_starts_with(&entry, "[confirm] ") {
+            msg := entry[10:entry.len]
+            s.pending_dialog = HorizonDialogState{
+                active: true,
+                kind: HZ_SURFACE_DIALOG_CONFIRM,
+                dom_nid: -1,
+                message: msg,
+                default_value: "",
+                options: []string{},
+                selected_index: -1
+            }
+        } else if hcore.aq_starts_with(&entry, "[prompt] ") {
+            msg := entry[9:entry.len]
+            s.pending_dialog = HorizonDialogState{
+                active: true,
+                kind: HZ_SURFACE_DIALOG_PROMPT,
+                dom_nid: -1,
+                message: msg,
+                default_value: "",
+                options: []string{},
+                selected_index: -1
+            }
+        }
+    }
+}
+
+fn hz_drain_webview_signals(s $&HorizonSurfaceTexture, v $&WebView) {
+    msgs := v.drain_host_messages()
+    for i in 0:msgs.len {
+        if s.signals.len < 256 {
+            $ch := msgs[i].channel + ""
+            if hcore.aq_starts_with(&ch, "nexus:") {
+                ch = ch[6:ch.len]
+            }
+            s.signals.push(HorizonSignal{
+                channel: ch,
+                payload: msgs[i].payload + "",
+                origin: msgs[i].origin + "",
+                is_url_scheme: false
+            })
+        }
+    }
+}
+
+pub fn (s $&HorizonSurfaceTexture) render_frame(v $&WebView, fonts $&EngineFonts, dt_ms int) bool {
+    changed := v.tick(dt_ms)
+    v.layout()
+    v.render_to_raster($&s.raster, &fonts.fstack, $&fonts.fatlas, &fonts.mfstack, $&fonts.matlas)
+    hz_sync_raster_to_rgba8(s)
+    hz_drain_webview_signals(s, v)
+    hz_capture_dialogs(s, v)
+    s.frame_gen += 1
+    << changed || s.frame_gen == 1
+}
+
+pub fn (v &WebView) ime_caret_rect() HorizonImeCaretRect {
+    nid := v.focused_nid
+    if nid < 0 || nid >= v.js_vm.dom.nodes.len {
+        << HorizonImeCaretRect{active: false, dom_nid: -1, x: 0, y: 0, width: 0, height: 0}
+    }
+    tag_l := hcore.br_to_lower_ascii(&v.js_vm.dom.nodes[nid].tag)
+    is_input := tag_l == "input" || tag_l == "textarea" || hdom.js_dom_is_editable(&v.js_vm.dom, nid)
+    if !is_input {
+        << HorizonImeCaretRect{active: false, dom_nid: nid, x: 0, y: 0, width: 0, height: 0}
+    }
+    // Locate the laid-out box or line corresponding to the focused node.
+    $bx_x := -1
+    $bx_y := 0
+    $bx_w := 0
+    $bx_h := 20
+    for i in 0:v.boxes.len {
+        if v.boxes[i].dom_nid == nid {
+            bx_x = v.boxes[i].x
+            bx_y = v.boxes[i].y - v.scroll_y
+            bx_w = v.boxes[i].w
+            bx_h = hcore.aq_max_i(16, v.boxes[i].h)
+            <-
+        }
+    }
+    if bx_x < 0 {
+        for li in 0:v.lines.len {
+            if v.lines[li].dom_nid == nid {
+                bx_x = v.lines[li].x
+                bx_y = v.lines[li].y - v.scroll_y
+                bx_w = hcore.aq_max_i(16, v.lines[li].w)
+                bx_h = hcore.aq_max_i(16, v.lines[li].h)
+                <-
+            }
+        }
+    }
+    if bx_x < 0 {
+        // Fallback inside viewport so host IME window remains anchored cleanly.
+        bx_x = 12
+        bx_y = 12
+        bx_w = 120
+        bx_h = 24
+    }
+    val := hdom.js_dom_get_ctrl_value(&v.js_vm.dom, nid)
+    $caret_off := val.len * 7
+    if bx_w > 16 && caret_off > bx_w - 8 {
+        caret_off = bx_w - 8
+    }
+    cx := hcore.aq_clamp_i(bx_x + 4 + caret_off, 0, v.cfg.viewport_w - 2)
+    cy := hcore.aq_clamp_i(bx_y + 2, 0, v.cfg.viewport_h - 4)
+    ch := hcore.aq_clamp_i(bx_h - 4, 12, hcore.aq_max_i(12, v.cfg.viewport_h - cy))
+    << HorizonImeCaretRect{active: true, dom_nid: nid, x: cx, y: cy, width: 2, height: ch}
+}
+
+pub fn (s &HorizonSurfaceTexture) ime_caret_rect(v &WebView) HorizonImeCaretRect {
+    << v.ime_caret_rect()
+}
+
+fn hz_open_select_dialog(s $&HorizonSurfaceTexture, v &WebView, sel_nid int) {
+    $opts := []string{}
+    $sel_idx := 0
+    doc := &v.js_vm.dom
+    for ci in 0:doc.nodes[sel_nid].children.len {
+        chid := doc.nodes[sel_nid].children[ci]
+        if chid < 0 || chid >= doc.nodes.len { -> }
+        ctag := hcore.br_to_lower_ascii(&doc.nodes[chid].tag)
+        if ctag == "option" {
+            if hdom.js_dom_has_attr(doc, chid, "selected") {
+                sel_idx = opts.len
+            }
+            $lbl := hdom.js_dom_get_text(doc, chid)
+            if lbl.len == 0 {
+                lbl = hdom.js_dom_get_attr(doc, chid, "value")
+            }
+            opts.push(lbl)
+        } else if ctag == "optgroup" {
+            for gi in 0:doc.nodes[chid].children.len {
+                gid := doc.nodes[chid].children[gi]
+                if gid >= 0 && gid < doc.nodes.len && hcore.br_to_lower_ascii(&doc.nodes[gid].tag) == "option" {
+                    if hdom.js_dom_has_attr(doc, gid, "selected") {
+                        sel_idx = opts.len
+                    }
+                    $lbl := hdom.js_dom_get_text(doc, gid)
+                    if lbl.len == 0 {
+                        lbl = hdom.js_dom_get_attr(doc, gid, "value")
+                    }
+                    opts.push(lbl)
+                }
+            }
+        }
+    }
+    if opts.len == 0 { << }
+    s.pending_dialog = HorizonDialogState{
+        active: true,
+        kind: HZ_SURFACE_DIALOG_SELECT,
+        dom_nid: sel_nid,
+        message: "",
+        default_value: "",
+        options: opts,
+        selected_index: sel_idx
+    }
+}
+
+pub fn (s $&HorizonSurfaceTexture) trigger_select_nid(v $&WebView, sel_nid int) bool {
+    if sel_nid < 0 || sel_nid >= v.js_vm.dom.nodes.len { << false }
+    if hcore.br_to_lower_ascii(&v.js_vm.dom.nodes[sel_nid].tag) != "select" { << false }
+    hz_open_select_dialog(s, v, sel_nid)
+    << s.pending_dialog.active
+}
+
+pub fn (s $&HorizonSurfaceTexture) forward_mouse(v $&WebView, kind int, x int, y int, btn int, mods int) bool {
+    v.layout()
+    if kind == ENG_MOUSE_DOWN && btn == 0 {
+        href := v.hit_test_href(x, y)
+        if href.len > 0 {
+            resolved := hcore.br_resolve_url(&v.url, &href)
+            $cand := href
+            if resolved.len > 0 { cand = resolved }
+            if hz_matches_custom_scheme(s, &href) || hz_matches_custom_scheme(s, &cand) {
+                $sig_url := href
+                if hz_matches_custom_scheme(s, &cand) { sig_url = cand }
+                if s.signals.len < 256 {
+                    s.signals.push(HorizonSignal{
+                        channel: "url_scheme",
+                        payload: sig_url,
+                        origin: v.url + "",
+                        is_url_scheme: true
+                    })
+                }
+                << true
+            }
+        }
+        nid := v.hit_test_nid(x, y)
+        if nid >= 0 && nid < v.js_vm.dom.nodes.len {
+            if hcore.br_to_lower_ascii(&v.js_vm.dom.nodes[nid].tag) == "select" {
+                hz_open_select_dialog(s, v, nid)
+                << true
+            }
+        }
+    }
+    res := v.send_mouse(kind, x, y, btn, mods)
+    hz_drain_webview_signals(s, v)
+    hz_capture_dialogs(s, v)
+    << res
+}
+
+pub fn (s $&HorizonSurfaceTexture) forward_link_click(v $&WebView, selector string) bool {
+    v.layout()
+    nid := v.query_selector_nid(&selector)
+    if nid < 0 || nid >= v.js_vm.dom.nodes.len { << false }
+    tag_l := hcore.br_to_lower_ascii(&v.js_vm.dom.nodes[nid].tag)
+    if tag_l == "select" {
+        hz_open_select_dialog(s, v, nid)
+        << s.pending_dialog.active
+    }
+    href := hdom.js_dom_get_attr(&v.js_vm.dom, nid, "href")
+    if href.len > 0 && hz_matches_custom_scheme(s, &href) {
+        if s.signals.len < 256 {
+            s.signals.push(HorizonSignal{
+                channel: "url_scheme",
+                payload: href,
+                origin: v.url + "",
+                is_url_scheme: true
+            })
+        }
+        << true
+    }
+    res := v.click_selector(&selector)
+    hz_drain_webview_signals(s, v)
+    hz_capture_dialogs(s, v)
+    << res
+}
+
+pub fn (s $&HorizonSurfaceTexture) forward_touch(v $&WebView, kind int, touch_id int, x int, y int) bool {
+    $mk := ENG_MOUSE_MOVE
+    if kind == ENG_TOUCH_START { mk = ENG_MOUSE_DOWN }
+    else if kind == ENG_TOUCH_END || kind == ENG_TOUCH_CANCEL { mk = ENG_MOUSE_UP }
+    v.touch_st.touch_id = touch_id
+    v.touch_st.last_x = x
+    v.touch_st.last_y = y
+    << s.forward_mouse(v, mk, x, y, 0, 0)
+}
+
+pub fn (s $&HorizonSurfaceTexture) forward_wheel(v $&WebView, x int, y int, dx int, dy int) bool {
+    res := v.send_wheel(x, y, dx, dy)
+    hz_drain_webview_signals(s, v)
+    << res
+}
+
+pub fn (s $&HorizonSurfaceTexture) forward_key(v $&WebView, key string, mods int) bool {
+    res := v.send_key(key, mods)
+    hz_drain_webview_signals(s, v)
+    hz_capture_dialogs(s, v)
+    << res
+}
+
+pub fn (s $&HorizonSurfaceTexture) forward_ime_update(v $&WebView, text string) bool {
+    res := v.ime_update(text)
+    hz_drain_webview_signals(s, v)
+    << res
+}
+
+pub fn (s $&HorizonSurfaceTexture) forward_ime_commit(v $&WebView, text string) bool {
+    res := v.ime_commit(text)
+    hz_drain_webview_signals(s, v)
+    << res
+}
+
+pub fn (s $&HorizonSurfaceTexture) forward_ime_cancel(v $&WebView) bool {
+    res := v.ime_cancel()
+    hz_drain_webview_signals(s, v)
+    << res
+}
+
+pub fn (s $&HorizonSurfaceTexture) drain_signals() []HorizonSignal {
+    $out := []HorizonSignal{}
+    for i in 0:s.signals.len {
+        sig := &s.signals[i]
+        out.push(HorizonSignal{
+            channel: sig.channel + "",
+            payload: sig.payload + "",
+            origin: sig.origin + "",
+            is_url_scheme: sig.is_url_scheme
+        })
+    }
+    s.signals = []HorizonSignal{}
+    << out
+}
+
+pub fn (s &HorizonSurfaceTexture) active_dialog() HorizonDialogState {
+    $opts := []string{}
+    for i in 0:s.pending_dialog.options.len {
+        opts.push(s.pending_dialog.options[i] + "")
+    }
+    << HorizonDialogState{
+        active: s.pending_dialog.active,
+        kind: s.pending_dialog.kind,
+        dom_nid: s.pending_dialog.dom_nid,
+        message: s.pending_dialog.message + "",
+        default_value: s.pending_dialog.default_value + "",
+        options: opts,
+        selected_index: s.pending_dialog.selected_index
+    }
+}
+
+pub fn (s $&HorizonSurfaceTexture) resolve_dialog(v $&WebView, accepted bool, value string, selected_index int) bool {
+    if !s.pending_dialog.active { << false }
+    kind := s.pending_dialog.kind
+    nid := s.pending_dialog.dom_nid
+    s.pending_dialog = hz_empty_dialog()
+    if kind == HZ_SURFACE_DIALOG_CONFIRM {
+        $bstr := "false"
+        if accepted { bstr = "true" }
+        _ := v.eval_js_val(&("window.__horizonConfirmResult = " + bstr + ";"))
+        << true
+    }
+    if kind == HZ_SURFACE_DIALOG_PROMPT {
+        if accepted {
+            _ := v.eval_js_val(&("window.__horizonPromptResult = \"" + eng_js_quote(&value) + "\";"))
+        } else {
+            _ := v.eval_js_val(&"window.__horizonPromptResult = null;")
+        }
+        << true
+    }
+    if kind == HZ_SURFACE_DIALOG_SELECT && accepted && nid >= 0 && nid < v.js_vm.dom.nodes.len {
+        $cur := 0
+        $chosen_val := ""
+        $found := false
+        for ci in 0:v.js_vm.dom.nodes[nid].children.len {
+            chid := v.js_vm.dom.nodes[nid].children[ci]
+            if chid < 0 || chid >= v.js_vm.dom.nodes.len { -> }
+            if hcore.br_to_lower_ascii(&v.js_vm.dom.nodes[chid].tag) == "option" {
+                if cur == selected_index {
+                    hdom.js_dom_set_attr($&v.js_vm.dom, chid, "selected", "")
+                    chosen_val = hdom.js_dom_get_attr(&v.js_vm.dom, chid, "value")
+                    if chosen_val.len == 0 {
+                        chosen_val = hdom.js_dom_get_text(&v.js_vm.dom, chid)
+                    }
+                    found = true
+                } else {
+                    hdom.js_dom_remove_attr($&v.js_vm.dom, chid, "selected")
+                }
+                cur += 1
+            }
+        }
+        if found {
+            hdom.js_dom_set_ctrl_value($&v.js_vm.dom, nid, chosen_val)
+            if v.cfg.enable_js && v.health_st.status != ENG_HEALTH_TRIPPED {
+                _ := hjs.js_dispatch_event($&v.js_vm, nid, "input", "")
+                _ := hjs.js_dispatch_event($&v.js_vm, nid, "change", "")
+                hjs.js_drain_microtasks($&v.js_vm)
+            }
+            v.layout_dirty = true
+            hz_drain_webview_signals(s, v)
+            << true
+        }
+        << false
+    }
+    << true
+}
+
+pub fn (s $&HorizonSurfaceTexture) emit_to_js(v $&WebView, event_name string, payload_json string) {
+    v.emit_host_event(event_name, payload_json)
+    hz_drain_webview_signals(s, v)
+}

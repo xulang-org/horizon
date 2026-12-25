@@ -791,6 +791,192 @@ pub fn aq_blit_rgba_sprite_scaled_clipped_r_ex(
     aq_blit_rgba_sprite_scaled_clipped_rc(base, spr, sw, sh, dx_l, dy_l, dw_l, dh_l, cx0_l, cy0_l, cx1_l, cy1_l, rad_l, 255, is_opaque, 0)
 }
 
+fn br_img_blit_box_downscale(
+    base_u usize,
+    fb_w int,
+    src_base_u usize,
+    sw int,
+    sh int,
+    dx int,
+    dy int,
+    dw_den i64,
+    dh_den i64,
+    oy_s int,
+    oy_e int,
+    ox_s int,
+    ox_e int,
+    dw int,
+    dh int,
+    r int,
+    r2 int,
+    alpha_mul int,
+    is_opaque bool,
+    clip_r int,
+    lx0 int,
+    ly0 int,
+    lx1 int,
+    ly1 int
+) {
+    $oy := oy_s
+    while oy < oy_e {
+        $row_xs := ox_s
+        $row_xe := ox_e
+        if r > 0 {
+            $dy_c := 0
+            if oy < r { dy_c = r - oy }
+            else if oy >= dh - r { dy_c = oy - (dh - r - 1) }
+            if dy_c > 0 {
+                dy2 := dy_c * dy_c
+                $inset := r
+                while inset > 0 && (inset * inset + dy2) > r2 { inset -= 1 }
+                l_cut := r - inset
+                r_cut := dw - (r - inset)
+                if l_cut > row_xs { row_xs = l_cut }
+                if r_cut < row_xe { row_xe = r_cut }
+            }
+        }
+        if row_xs < row_xe {
+            py_abs := dy + oy
+            need_rc := clip_r > 0 && (py_abs < ly0 + clip_r || py_abs >= ly1 - clip_r)
+            vy0_q8 := int((i64(oy) * i64(sh) * 256) / dh_den)
+            $vy1_q8 := int((i64(oy + 1) * i64(sh) * 256) / dh_den)
+            if vy1_q8 <= vy0_q8 { vy1_q8 = vy0_q8 + 1 }
+            sy0 := br_img_clamp_i(vy0_q8 >> 8, 0, sh - 1)
+            sy1 := br_img_clamp_i((vy1_q8 - 1) >> 8, sy0, sh - 1)
+            $sy_step := 1
+            if sy1 - sy0 + 1 > 6 { sy_step = (sy1 - sy0 + 6) / 6 }
+            $dp := base_u + usize((py_abs * fb_w + dx + row_xs) * 4)
+            $ox := row_xs
+            unsafe {
+                while ox < row_xe {
+                    $rcov := 255
+                    if need_rc {
+                        rcov = aq_clip_rrect_cov(dx + ox, py_abs, lx0, ly0, lx1, ly1, clip_r)
+                    }
+                    if rcov > 0 {
+                        ux0_q8 := int((i64(ox) * i64(sw) * 256) / dw_den)
+                        $ux1_q8 := int((i64(ox + 1) * i64(sw) * 256) / dw_den)
+                        if ux1_q8 <= ux0_q8 { ux1_q8 = ux0_q8 + 1 }
+                        sx0 := br_img_clamp_i(ux0_q8 >> 8, 0, sw - 1)
+                        sx1 := br_img_clamp_i((ux1_q8 - 1) >> 8, sx0, sw - 1)
+                        $sx_step := 1
+                        if sx1 - sx0 + 1 > 6 { sx_step = (sx1 - sx0 + 6) / 6 }
+                        $eff_am := alpha_mul
+                        if rcov < 255 { eff_am = (eff_am * rcov + 127) >> 8 }
+                        if is_opaque {
+                            $sum_r := i64(0)
+                            $sum_g := i64(0)
+                            $sum_b := i64(0)
+                            $sum_w := i64(0)
+                            $sy := sy0
+                            while sy <= sy1 {
+                                $wy := 256
+                                if sy == sy0 && sy == sy1 { wy = vy1_q8 - vy0_q8 }
+                                else if sy == sy0 { wy = ((sy0 + 1) << 8) - vy0_q8 }
+                                else if sy == sy1 { wy = vy1_q8 - (sy1 << 8) }
+                                if wy <= 0 { wy = 1 }
+                                src_row := src_base_u + usize(sy * sw * 4)
+                                $sx := sx0
+                                while sx <= sx1 {
+                                    $wx := 256
+                                    if sx == sx0 && sx == sx1 { wx = ux1_q8 - ux0_q8 }
+                                    else if sx == sx0 { wx = ((sx0 + 1) << 8) - ux0_q8 }
+                                    else if sx == sx1 { wx = ux1_q8 - (sx1 << 8) }
+                                    if wx <= 0 { wx = 1 }
+                                    wxy := i64((wx * wy + 128) >> 8)
+                                    c := *((src_row + usize(sx * 4)) as *raw u32)
+                                    sum_r += i64((c >> u32(16)) & u32(255)) * wxy
+                                    sum_g += i64((c >> u32(8)) & u32(255)) * wxy
+                                    sum_b += i64(c & u32(255)) * wxy
+                                    sum_w += wxy
+                                    sx += sx_step
+                                }
+                                sy += sy_step
+                            }
+                            if sum_w > i64(0) {
+                                hw := sum_w >> 1
+                                rr := u32(br_img_clamp_i(int((sum_r + hw) / sum_w), 0, 255))
+                                gg := u32(br_img_clamp_i(int((sum_g + hw) / sum_w), 0, 255))
+                                bb := u32(br_img_clamp_i(int((sum_b + hw) / sum_w), 0, 255))
+                                p := dp as *raw u32
+                                if eff_am >= 255 {
+                                    *p = u32(0xFF000000) | (rr << u32(16)) | (gg << u32(8)) | bb
+                                } else {
+                                    dst := *p
+                                    am_u := u32(eff_am)
+                                    ia_u := u32(255 - eff_am)
+                                    out_r := (rr * am_u + ((dst >> u32(16)) & u32(255)) * ia_u + u32(127)) >> u32(8)
+                                    out_g := (gg * am_u + ((dst >> u32(8)) & u32(255)) * ia_u + u32(127)) >> u32(8)
+                                    out_b := (bb * am_u + (dst & u32(255)) * ia_u + u32(127)) >> u32(8)
+                                    *p = u32(0xFF000000) | (out_r << u32(16)) | (out_g << u32(8)) | out_b
+                                }
+                            }
+                        } else {
+                            $sum_pr := i64(0)
+                            $sum_pg := i64(0)
+                            $sum_pb := i64(0)
+                            $sum_a := i64(0)
+                            $sum_w := i64(0)
+                            $sy := sy0
+                            while sy <= sy1 {
+                                $wy := 256
+                                if sy == sy0 && sy == sy1 { wy = vy1_q8 - vy0_q8 }
+                                else if sy == sy0 { wy = ((sy0 + 1) << 8) - vy0_q8 }
+                                else if sy == sy1 { wy = vy1_q8 - (sy1 << 8) }
+                                if wy <= 0 { wy = 1 }
+                                src_row := src_base_u + usize(sy * sw * 4)
+                                $sx := sx0
+                                while sx <= sx1 {
+                                    $wx := 256
+                                    if sx == sx0 && sx == sx1 { wx = ux1_q8 - ux0_q8 }
+                                    else if sx == sx0 { wx = ((sx0 + 1) << 8) - ux0_q8 }
+                                    else if sx == sx1 { wx = ux1_q8 - (sx1 << 8) }
+                                    if wx <= 0 { wx = 1 }
+                                    wxy := i64((wx * wy + 128) >> 8)
+                                    c := *((src_row + usize(sx * 4)) as *raw u32)
+                                    ca := i64((c >> u32(24)) & u32(255))
+                                    if ca > i64(0) {
+                                        aw := ca * wxy
+                                        sum_pr += i64((c >> u32(16)) & u32(255)) * aw
+                                        sum_pg += i64((c >> u32(8)) & u32(255)) * aw
+                                        sum_pb += i64(c & u32(255)) * aw
+                                        sum_a += aw
+                                    }
+                                    sum_w += wxy
+                                    sx += sx_step
+                                }
+                                sy += sy_step
+                            }
+                            if sum_w > i64(0) && sum_a > i64(0) {
+                                hw := sum_w >> 1
+                                avg_a := br_img_clamp_i(int((sum_a + hw) / sum_w), 0, 255)
+                                ea := (avg_a * eff_am + 127) / 255
+                                if ea > 0 {
+                                    den := sum_w * i64(255)
+                                    hden := den >> 1
+                                    pr := br_img_clamp_i(int((((sum_pr + hden) / den) * i64(eff_am) + i64(127)) / i64(255)), 0, 255)
+                                    pg := br_img_clamp_i(int((((sum_pg + hden) / den) * i64(eff_am) + i64(127)) / i64(255)), 0, 255)
+                                    pb := br_img_clamp_i(int((((sum_pb + hden) / den) * i64(eff_am) + i64(127)) / i64(255)), 0, 255)
+                                    p := dp as *raw u32
+                                    dst := *p
+                                    ia := 255 - ea
+                                    out_r := br_img_clamp_i(pr + ((int((dst >> u32(16)) & u32(255)) * ia + 127) >> 8), 0, 255)
+                                    out_g := br_img_clamp_i(pg + ((int((dst >> u32(8)) & u32(255)) * ia + 127) >> 8), 0, 255)
+                                    out_b := br_img_clamp_i(pb + ((int(dst & u32(255)) * ia + 127) >> 8), 0, 255)
+                                    *p = u32(0xFF000000) | (u32(out_r) << u32(16)) | (u32(out_g) << u32(8)) | u32(out_b)
+                                }
+                            }
+                        }
+                    }
+                    ox += 1
+                    dp += usize(4)
+                }
+            }
+        }
+        oy += 1
+    }
+}
+
 pub fn aq_blit_rgba_sprite_scaled_clipped_rc(
     base *raw u32,
     spr &[]u32,
@@ -851,6 +1037,11 @@ pub fn aq_blit_rgba_sprite_scaled_clipped_rc(
     base_u := base as usize
     $src_base_u := usize(0)
     unsafe { src_base_u = usize(*(spr as *raw u64)) }
+
+    if sw > dw + (dw >> 3) || sh > dh + (dh >> 3) {
+        br_img_blit_box_downscale(base_u, fb_w, src_base_u, sw, sh, dx, dy, dw_den, dh_den, oy_s, oy_e, ox_s, ox_e, dw, dh, r, r2, alpha_mul, is_opaque, clip_r, lx0, ly0, lx1, ly1)
+        <<
+    }
 
     $oy := oy_s
     while oy < oy_e {
@@ -951,15 +1142,7 @@ pub fn aq_blit_rgba_sprite_scaled_clipped_rc(
                                 top_g := (((c00 & u32(0x0000FF00)) * ifx + (c10 & u32(0x0000FF00)) * fx + u32(0x00008000)) >> u32(8)) & u32(0x0000FF00)
                                 bot_g := (((c01 & u32(0x0000FF00)) * ifx + (c11 & u32(0x0000FF00)) * fx + u32(0x00008000)) >> u32(8)) & u32(0x0000FF00)
                                 og_u = (((top_g * ify + bot_g * fy + u32(0x00008000)) >> u32(8)) & u32(0x0000FF00)) >> u32(8)
-                            } else {
-                                top_ag := ((((c00 >> u32(8)) & u32(0x00FF00FF)) * ifx + ((c10 >> u32(8)) & u32(0x00FF00FF)) * fx + u32(0x00800080)) >> u32(8)) & u32(0x00FF00FF)
-                                bot_ag := ((((c01 >> u32(8)) & u32(0x00FF00FF)) * ifx + ((c11 >> u32(8)) & u32(0x00FF00FF)) * fx + u32(0x00800080)) >> u32(8)) & u32(0x00FF00FF)
-                                out_ag := ((top_ag * ify + bot_ag * fy + u32(0x00800080)) >> u32(8)) & u32(0x00FF00FF)
-                                sa = int((out_ag >> u32(16)) & u32(255))
-                                og_u = out_ag & u32(255)
-                            }
-                            if sa > 0 {
-                                $ea := sa
+                                $ea := 255
                                 if alpha_mul < 255 { ea = (ea * alpha_mul + 127) >> 8 }
                                 if rcov < 255 { ea = (ea * rcov + 127) >> 8 }
                                 if ea > 0 {
@@ -976,6 +1159,43 @@ pub fn aq_blit_rgba_sprite_scaled_clipped_rc(
                                         rb := ((out_rb * sa_u + (dst & u32(0x00FF00FF)) * ia + u32(0x007F007F)) >> u32(8)) & u32(0x00FF00FF)
                                         g := (og_u * sa_u + ((dst >> u32(8)) & u32(255)) * ia + u32(127)) & u32(0x0000FF00)
                                         *p = u32(0xFF000000) | rb | g
+                                    }
+                                }
+                            } else {
+                                a00 := i64((c00 >> u32(24)) & u32(255))
+                                a10 := i64((c10 >> u32(24)) & u32(255))
+                                a01 := i64((c01 >> u32(24)) & u32(255))
+                                a11 := i64((c11 >> u32(24)) & u32(255))
+                                w00 := i64(ifx * ify)
+                                w10 := i64(fx * ify)
+                                w01 := i64(ifx * fy)
+                                w11 := i64(fx * fy)
+                                wa00 := w00 * a00
+                                wa10 := w10 * a10
+                                wa01 := w01 * a01
+                                wa11 := w11 * a11
+                                sum_aw := wa00 + wa10 + wa01 + wa11
+                                if sum_aw > i64(0) {
+                                    sa = br_img_clamp_i(int((sum_aw + i64(32768)) >> 16), 0, 255)
+                                    $eff_am := alpha_mul
+                                    if rcov < 255 { eff_am = (eff_am * rcov + 127) >> 8 }
+                                    ea := (sa * eff_am + 127) / 255
+                                    if ea > 0 {
+                                        sum_pr := i64((c00 >> u32(16)) & u32(255)) * wa00 + i64((c10 >> u32(16)) & u32(255)) * wa10 + i64((c01 >> u32(16)) & u32(255)) * wa01 + i64((c11 >> u32(16)) & u32(255)) * wa11
+                                        sum_pg := i64((c00 >> u32(8)) & u32(255)) * wa00 + i64((c10 >> u32(8)) & u32(255)) * wa10 + i64((c01 >> u32(8)) & u32(255)) * wa01 + i64((c11 >> u32(8)) & u32(255)) * wa11
+                                        sum_pb := i64(c00 & u32(255)) * wa00 + i64(c10 & u32(255)) * wa10 + i64(c01 & u32(255)) * wa01 + i64(c11 & u32(255)) * wa11
+                                        den := i64(65536 * 255)
+                                        hden := den >> 1
+                                        pr := br_img_clamp_i(int((((sum_pr + hden) / den) * i64(eff_am) + i64(127)) / i64(255)), 0, 255)
+                                        pg := br_img_clamp_i(int((((sum_pg + hden) / den) * i64(eff_am) + i64(127)) / i64(255)), 0, 255)
+                                        pb := br_img_clamp_i(int((((sum_pb + hden) / den) * i64(eff_am) + i64(127)) / i64(255)), 0, 255)
+                                        p := dp as *raw u32
+                                        dst := *p
+                                        ia := 255 - ea
+                                        out_r := br_img_clamp_i(pr + ((int((dst >> u32(16)) & u32(255)) * ia + 127) >> 8), 0, 255)
+                                        out_g := br_img_clamp_i(pg + ((int((dst >> u32(8)) & u32(255)) * ia + 127) >> 8), 0, 255)
+                                        out_b := br_img_clamp_i(pb + ((int(dst & u32(255)) * ia + 127) >> 8), 0, 255)
+                                        *p = u32(0xFF000000) | (u32(out_r) << u32(16)) | (u32(out_g) << u32(8)) | u32(out_b)
                                     }
                                 }
                             }
@@ -1281,6 +1501,10 @@ fn aq_blit_rgba_sprite_scaled_clipped_r_alpha_ex(
     if dw_den <= i64(0) { dw_den = i64(1) }
     if dh_den <= i64(0) { dh_den = i64(1) }
     u_step := (i64(sw) << 16) / dw_den
+    if sw > dw + (dw >> 3) || sh > dh + (dh >> 3) {
+        br_img_blit_box_downscale(base_u, fb_w, src_base_u, sw, sh, dx, dy, dw_den, dh_den, oy_s, oy_e, ox_s, ox_e, dw, dh, r, r2, alpha_mul, is_opaque, 0, lx0, ly0, lx1, ly1)
+        <<
+    }
     am := u32(alpha_mul)
     ia_m := u32(255 - alpha_mul)
 
@@ -2113,10 +2337,22 @@ pub fn br_decode_raster_scaled(raw &string, target_w int, target_h int, out_w $&
         rgba := bmp.decode(raw) >>> (err) { << []u32{} }
         << br_resample_rgba_buf(&rgba, target_w, target_h, out_w, out_h)
     } else if fmt == image.FORMAT_WEBP {
-        cfg := webp.decode_config(raw) >>> (err) { << []u32{} }
+        $has_vp8l := false
+        $rgba := image.RGBA{pix: []int{}, stride: 0, rect: image.Rectangle{min: image.Point{x: 0, y: 0}, max: image.Point{x: 0, y: 0}}}
+        cfg := webp.decode_config(raw) >>> (err) {
+            _ := err
+            << []u32{}
+        }
         if !br_img_cfg_safe(cfg.width, cfg.height) { << []u32{} }
-        rgba := webp.decode(raw) >>> (err) { << []u32{} }
-        << br_resample_rgba_buf(&rgba, target_w, target_h, out_w, out_h)
+        rgba_l := webp.decode(raw) >>> (err) {
+            _ := err
+            rgba_v := br_decode_webp_lossy(raw)
+            if rgba_v.pix.len == 0 { << []u32{} }
+            << br_resample_rgba_buf(&rgba_v, target_w, target_h, out_w, out_h)
+        }
+        _ := has_vp8l
+        _ := rgba
+        << br_resample_rgba_buf(&rgba_l, target_w, target_h, out_w, out_h)
     }
     << []u32{}
 }
@@ -3245,6 +3481,21 @@ fn br_svg_expand_uses(svg_xml &string) string {
                     inner := (*svg_xml)[gt + 1 : end_inner]
                     if tag == "g" {
                         body_s = lt_ch + tt + gt_ch + inner + lt_ch + "/g" + gt_ch
+                    } else if tag == "symbol" {
+                        $pattrs := ""
+                        pnames := ["fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "stroke-dasharray", "stroke-dashoffset", "stroke-miterlimit", "stroke-opacity", "fill-opacity", "fill-rule", "opacity", "color", "style"]
+                        for pni in 0:pnames.len {
+                            pn := pnames[pni]
+                            pv := hcore.br_extract_attr(&tt, pn + "")
+                            if pv.len > 0 {
+                                pattrs = pattrs + " " + pn + "=\"" + pv + "\""
+                            }
+                        }
+                        if pattrs.len > 0 {
+                            body_s = lt_ch + "g" + pattrs + gt_ch + inner + lt_ch + "/g" + gt_ch
+                        } else {
+                            body_s = inner
+                        }
                     } else {
                         body_s = inner
                     }
@@ -3710,7 +3961,7 @@ fn br_svg_measure_run_ttf(fs &font.FontStack, atl $&font.GlyphAtlas, run &BrSvgT
 fn br_svg_blit_run_ttf(
     fs &font.FontStack, atl $&font.GlyphAtlas, run &BrSvgTextRun,
     pen_x $&f64, base_y_i int, scale2x f64, sw2 int, sh2 int,
-    ss_rgb $&[]int, ss_a $&[]int
+    ss_rgb $&[]int, ss_a $&[]int, grads &[]BrSvgGrad, vx f64, vy f64
 ) {
     px_sz := run.font_sz * scale2x
     if px_sz <= 0.5 { << }
@@ -3720,6 +3971,12 @@ fn br_svg_blit_run_ttf(
         up = 2
         rast_sz = px_sz * 0.5
     }
+    use_grad := run.fill_grad >= 0 && run.fill_grad < grads.len
+    run_w_px := hcore.aq_sel_f(use_grad, math.max(1.0, br_svg_measure_run_ttf(fs, atl, run, scale2x)), 1.0)
+    gb_x0 := vx + *pen_x / scale2x
+    gb_y0 := vy + (f64(base_y_i) - px_sz * 0.85) / scale2x
+    gb_w := math.max(1.0, run_w_px / scale2x)
+    gb_h := math.max(1.0, run.font_sz * 1.1)
     b_passes := hcore.aq_sel_i(run.font_bold, br_img_clamp_i(int(px_sz * 0.025 + 0.5), 1, 5), 0)
     $p := 0
     while p < run.text.len {
@@ -3746,7 +4003,19 @@ fn br_svg_blit_run_ttf(
                         for dx in 0:(up + b_passes) {
                             px := gx0 + gx * up + dx
                             if px >= 0 && px < sw2 {
-                                br_svg_blend_ss(ss_rgb, ss_a, row_o + px, run.fill_rgb, ea)
+                                $col_px := run.fill_rgb
+                                $ea_px := ea
+                                if use_grad {
+                                    $ga := 255
+                                    ux_p := vx + (f64(px) + 0.5) / scale2x
+                                    uy_p := vy + (f64(py) + 0.5) / scale2x
+                                    g_idx := run.fill_grad
+                                    col_px = br_svg_eval_grad(&grads[g_idx], ux_p, uy_p, gb_x0, gb_y0, gb_w, gb_h, $&ga)
+                                    if ga < 255 { ea_px = (ea_px * ga + 127) / 255 }
+                                }
+                                if ea_px > 0 {
+                                    br_svg_blend_ss(ss_rgb, ss_a, row_o + px, col_px, ea_px)
+                                }
                             }
                         }
                     }
@@ -3761,7 +4030,8 @@ fn br_svg_draw_text_runs_ttf(
     runs &[]BrSvgTextRun, sx_origin f64, base_y_i int, anc &string,
     scale2x f64, sw2 int, sh2 int, ss_rgb $&[]int, ss_a $&[]int,
     fs_prim &font.FontStack, atl_prim $&font.GlyphAtlas,
-    fs_mono &font.FontStack, atl_mono $&font.GlyphAtlas
+    fs_mono &font.FontStack, atl_mono $&font.GlyphAtlas,
+    grads &[]BrSvgGrad, vx f64, vy f64
 ) {
     $total_w := 0.0
     for ri in 0:runs.len {
@@ -3778,9 +4048,9 @@ fn br_svg_draw_text_runs_ttf(
     for ri in 0:runs.len {
         run := &runs[ri]
         if run.font_mono {
-            br_svg_blit_run_ttf(fs_mono, atl_mono, run, $&pen_x, base_y_i, scale2x, sw2, sh2, ss_rgb, ss_a)
+            br_svg_blit_run_ttf(fs_mono, atl_mono, run, $&pen_x, base_y_i, scale2x, sw2, sh2, ss_rgb, ss_a, grads, vx, vy)
         } else {
-            br_svg_blit_run_ttf(fs_prim, atl_prim, run, $&pen_x, base_y_i, scale2x, sw2, sh2, ss_rgb, ss_a)
+            br_svg_blit_run_ttf(fs_prim, atl_prim, run, $&pen_x, base_y_i, scale2x, sw2, sh2, ss_rgb, ss_a, grads, vx, vy)
         }
     }
 }
@@ -3788,7 +4058,7 @@ fn br_svg_draw_text_runs_ttf(
 fn br_svg_draw_text_runs(
     runs &[]BrSvgTextRun, tx f64, ty f64, anc &string,
     vx f64, vy f64, scale2x f64, sw2 int, sh2 int,
-    ss_rgb $&[]int, ss_a $&[]int
+    ss_rgb $&[]int, ss_a $&[]int, grads &[]BrSvgGrad
 ) {
     if runs.len == 0 { << }
     sx_origin := (tx - vx) * scale2x
@@ -3816,7 +4086,7 @@ fn br_svg_draw_text_runs(
             atl_prim := (au as *raw font.GlyphAtlas) as $&font.GlyphAtlas
             fs_mono := (mfu as *raw font.FontStack) as &font.FontStack
             atl_mono := (mau as *raw font.GlyphAtlas) as $&font.GlyphAtlas
-            br_svg_draw_text_runs_ttf(runs, sx_origin, base_y_i, anc, scale2x, sw2, sh2, ss_rgb, ss_a, fs_prim, atl_prim, fs_mono, atl_mono)
+            br_svg_draw_text_runs_ttf(runs, sx_origin, base_y_i, anc, scale2x, sw2, sh2, ss_rgb, ss_a, fs_prim, atl_prim, fs_mono, atl_mono, grads, vx, vy)
         }
         <<
     }
@@ -3868,7 +4138,20 @@ fn br_svg_draw_text_runs(
     }
 }
 
-fn br_svg_parse_css_rules(css_raw &string, rules $&[]BrSvgCssRule) {
+fn br_svg_media_matches(sel_low &string, is_dark bool) bool {
+    if hcore.br_index_of(sel_low, "prefers-color-scheme", 0) >= 0 {
+        if hcore.br_index_of(sel_low, "dark", 0) >= 0 { << is_dark }
+        if hcore.br_index_of(sel_low, "light", 0) >= 0 { << !is_dark }
+    }
+    if hcore.br_index_of(sel_low, "print", 0) >= 0 &&
+       hcore.br_index_of(sel_low, "screen", 0) < 0 &&
+       hcore.br_index_of(sel_low, "all", 0) < 0 {
+        << false
+    }
+    << true
+}
+
+fn br_svg_parse_css_rules(css_raw &string, is_dark bool, rules $&[]BrSvgCssRule) {
     $clean := ""
     $p := 0
     while p < css_raw.len {
@@ -3887,11 +4170,28 @@ fn br_svg_parse_css_rules(css_raw &string, rules $&[]BrSvgCssRule) {
         lb := hcore.br_index_of(&clean, "{", pos)
         if lb < 0 { <- }
         sel_raw0 := strings.trim_space(&clean[pos:lb])
-        rb := hcore.br_index_of(&clean, "}", lb + 1)
-        if rb < 0 { <- }
+        $dp := 1
+        $rb := lb + 1
+        while rb < clean.len && dp > 0 {
+            ch_b := clean[rb] & 255
+            if ch_b == 123 { dp += 1 }
+            else if ch_b == 125 {
+                dp -= 1
+                if dp == 0 { <- }
+            }
+            rb += 1
+        }
+        if dp != 0 || rb >= clean.len { <- }
         decls_raw := strings.trim_space(&clean[lb + 1 : rb])
         pos = rb + 1
-        if sel_raw0.len == 0 || (sel_raw0[0] & 255) == 64 || decls_raw.len == 0 { -> }
+        if sel_raw0.len == 0 || decls_raw.len == 0 { -> }
+        if (sel_raw0[0] & 255) == 64 {
+            at_low := hcore.br_to_lower_ascii(&sel_raw0)
+            if hcore.aq_starts_with(&at_low, "@media") && br_svg_media_matches(&at_low, is_dark) {
+                br_svg_parse_css_rules(&decls_raw, is_dark, rules)
+            }
+            ->
+        }
         // Flatten CDATA markers if any
         $sel_raw := sel_raw0
         if hcore.aq_starts_with(&sel_raw, "<![CDATA[") { sel_raw = sel_raw[9:sel_raw.len] }
@@ -4053,7 +4353,7 @@ fn br_svg_parse_preserve_aspect_ratio(
     *out_nonuni_tf = ""
 }
 
-fn br_svg_collect_grads_and_masks(svg_xml &string, start_pos int, grads $&[]BrSvgGrad, masks $&[]BrSvgMask, patterns $&[]BrSvgPattern, rules $&[]BrSvgCssRule, clips $&[]BrSvgClip) {
+fn br_svg_collect_grads_and_masks(svg_xml &string, start_pos int, is_dark bool, grads $&[]BrSvgGrad, masks $&[]BrSvgMask, patterns $&[]BrSvgPattern, rules $&[]BrSvgCssRule, clips $&[]BrSvgClip) {
     lt_ch := hcore.aq_ascii_char(60)
     gt_ch := hcore.aq_ascii_char(62)
     $in_grad := false
@@ -4106,7 +4406,7 @@ fn br_svg_collect_grads_and_masks(svg_xml &string, start_pos int, grads $&[]BrSv
             $s_after_gt := pos
             if br_svg_find_matching_close(svg_xml, &"style", pos, $&s_end_lt, $&s_after_gt) {
                 css_body := (*svg_xml)[pos:s_end_lt]
-                br_svg_parse_css_rules(&css_body, rules)
+                br_svg_parse_css_rules(&css_body, is_dark, rules)
                 pos = s_after_gt
             }
             ->
@@ -4136,7 +4436,7 @@ fn br_svg_collect_grads_and_masks(svg_xml &string, start_pos int, grads $&[]BrSv
                     masks.push(BrSvgMask{id: mid + "", is_alpha: mt == "alpha", body: m_body + ""})
                 }
                 if hcore.br_index_of_ci(&m_body, "gradient", 0) >= 0 || hcore.br_index_of_ci(&m_body, "pattern", 0) >= 0 {
-                    br_svg_collect_grads_and_masks(&m_body, 0, grads, masks, patterns, rules, clips)
+                    br_svg_collect_grads_and_masks(&m_body, 0, is_dark, grads, masks, patterns, rules, clips)
                 }
                 pos = m_after_gt
             }
@@ -4543,7 +4843,7 @@ fn br_svg_render_body(
                 op_v := br_img_parse_f64(&br_svg_attr_or_style(&tt, "opacity"), 1.0) * g_stack[g_top].opacity
                 anc := hcore.br_to_lower_ascii(&hcore.br_extract_attr(&tt, "text-anchor"))
                 runs := br_svg_parse_text_runs(&raw_txt, cur_color, grads, patterns, fill_rgb, fill_grad, fsz, fmono, fbold, fls, op_v)
-                br_svg_draw_text_runs(&runs, tx, ty, &anc, vx, vy, scale2x, sw2, sh2, ss_rgb, ss_a)
+                br_svg_draw_text_runs(&runs, tx, ty, &anc, vx, vy, scale2x, sw2, sh2, ss_rgb, ss_a, grads)
             }
             ->
         }
@@ -4886,8 +5186,10 @@ pub fn br_rasterize_svg(
     if svg_gt < 0 { << []u32{} }
     svg_tag := (*svg_xml)[svg_open + 4 : svg_gt]
 
-    w_attr := br_img_parse_len_px(&hcore.br_extract_attr(&svg_tag, "width"), 0.0)
-    h_attr := br_img_parse_len_px(&hcore.br_extract_attr(&svg_tag, "height"), 0.0)
+    raw_wa := strings.trim_space(&hcore.br_extract_attr(&svg_tag, "width"))
+    raw_ha := strings.trim_space(&hcore.br_extract_attr(&svg_tag, "height"))
+    w_attr := hcore.aq_sel_f(hcore.aq_ends_with(&raw_wa, "%"), 0.0, br_img_parse_len_px(&raw_wa, 0.0))
+    h_attr := hcore.aq_sel_f(hcore.aq_ends_with(&raw_ha, "%"), 0.0, br_img_parse_len_px(&raw_ha, 0.0))
     $vx := 0.0
     $vy := 0.0
     $vw := hcore.aq_sel_f(w_attr > 0.0, w_attr, 24.0)
@@ -4937,7 +5239,9 @@ pub fn br_rasterize_svg(
     $patterns := []BrSvgPattern{}
     $rules := []BrSvgCssRule{}
     $clips := []BrSvgClip{}
-    br_svg_collect_grads_and_masks(svg_xml, svg_gt + 1, $&grads, $&masks, $&patterns, $&rules, $&clips)
+    cr_luma := (((cur_color >> 16) & 255) * 77 + ((cur_color >> 8) & 255) * 150 + (cur_color & 255) * 29) >> 8
+    svg_is_dark := cr_luma >= 140
+    br_svg_collect_grads_and_masks(svg_xml, svg_gt + 1, svg_is_dark, $&grads, $&masks, $&patterns, $&rules, $&clips)
 
     svg_tag_styled := br_svg_apply_css_rules(&"svg", &svg_tag, &rules)
     $root_has_fill := true

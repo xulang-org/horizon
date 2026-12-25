@@ -31,10 +31,10 @@ Horizon 采用独立、严格无环的纯 Xu 代码库架构（`github.com/xulan
 
 ## 2. 多平台抽象层（`platform/`）
 
-- **能力探测（`platform/caps.xu`）**：`platform_caps()` 暴露操作系统标识（`PLAT_MACOS`、`PLAT_LINUX`、`PLAT_WINDOWS`、`PLAT_XUOS`）、窗口控制按钮方位、HiDPI 支持、Wasm AArch64 基线 JIT 可用性、键盘修饰键标签（`platform_mod_label()` -> `Cmd` 或 `Ctrl`）、栈预热（`platform_warm_desktop_stack()`），以及资源发现（`platform_find_asset()`，依次查找 `HORIZON_ASSETS`、可执行文件相对路径 `assets/` 与系统 TTF 字体回退）。
+- **能力探测（`platform/caps.xu`）**：`platform_caps()` 暴露操作系统标识（`PLAT_MACOS`、`PLAT_LINUX`、`PLAT_WINDOWS`、`PLAT_XUOS`）、窗口控制按钮方位、HiDPI 支持、Wasm AArch64 基线 JIT 可用性、键盘修饰键标签（`platform_mod_label()` -> `Cmd` 或 `Ctrl`）、栈预热（`platform_warm_desktop_stack()`），以及资源发现（`platform_find_asset()`，依次查找 `HORIZON_ASSETS`、可执行文件相对路径 `assets/`、`platform_system_script_fonts()` 多语系字体与 `platform_system_fallback_fonts()` 符号/全局回退 TTF）。
 - **原生路径（`platform/paths.xu`）**：`platform_resolve_data_dir`、`platform_resolve_cache_dir` 与 `platform_resolve_downloads_dir` 将持久化状态（书签、历史、偏好设置、会话、下载、`horizon_ls.txt`、`cookies.tsv`）映射至原生系统目录（macOS 上为 `~/Library/...`，Linux 上为 XDG 目录，Windows 上为 `%LOCALAPPDATA%` / `%APPDATA%` / `%USERPROFILE%\Downloads`，XUOS 上为 `/tmp`），并支持通过 `--profile-dir` / `HORIZON_PROFILE_DIR` 在运行时覆盖。所有浏览器和引擎的持久化写入均使用 `atomic_write_file`。
 - **桌面与系统后端**：
-  - `platform/desktop.xu`：`#window` + `#audio/stream` 纯 Xu 桌面原生集成（macOS AppKit/Metal、Linux X11/Vulkan、Windows Win32/D3D12），零外部 SDL3 依赖。
+  - `platform/desktop.xu` 与 `platform/gpu_desktop.xu`：`#window` + `#audio/stream` 纯 Xu 桌面原生集成（macOS AppKit/Metal、Linux X11/Vulkan、Windows Win32/D3D12），内置 Metal 交换链呈现器与软件回退，零外部 SDL3 依赖。
   - `platform/cancel.xu`：防崩溃 `atomic_write_file`（在宿主系统上先写 `.tmp` 再原子重命名）与取消信号轮询。
 
 ## 3. 网络、安全与弹性机制（`net/`、`core/`、`js/`、`wasm/`）
@@ -49,6 +49,7 @@ Horizon 采用独立、严格无环的纯 Xu 代码库架构（`github.com/xulan
   - `net/resilience.xu`：解析 `HTTPS_PROXY`、`HTTP_PROXY`、`ALL_PROXY` 及 `NO_PROXY` 通配符/后缀规则，执行 HTTP 转发请求或 TLS `CONNECT` 隧道，并提供带指数退避（`150ms`..`1200ms`）的有界幂等（`GET`/`HEAD`/`OPTIONS`）重试。
   - `net/cache.xu`：有界 RFC-7234 LRU HTTP 缓存，支持 `Cache-Control`（`no-store`、`no-cache`、`must-revalidate`、`max-age`）、`ETag`（`If-None-Match`）、`Last-Modified`（`If-Modified-Since`）、HTTP `304` 重验证、`PATCH`/HTTP/2 分帧以及隐私会话豁免。
   - `net/woff2.xu`：纯 Xu WOFF2→TTF 字体表与 Brotli 解码器，为 `@font-face` 与 SVG Web 字体绑定提供底层支持。
+  - `net/parallel.xu` 与 `net/parallel_xuos.xu`：基于分片工作协程的并发子资源预取。
 
 ## 4. 可扩展性、多端输入与高可用（`engine/`）
 
@@ -68,6 +69,7 @@ Horizon 采用独立、严格无环的纯 Xu 代码库架构（`github.com/xulan
   - `storage.xu` 通过防崩溃原子 TSV 文件（`atomic_write_file`）持久化 Cookie 与 `localStorage`，并提供 MIME 类型映射（`eng_mime_for_path`）。
   - `webview.xu` 提供 `query_selector_*`、`query_selector_all_json`、`wait_for_selector`、`wait_for_js`、`click_selector`、`fill_selector`、`set_form_factor`、`reload`、`register_route_file`、`console_logs_json`、`cookies_json`、`local_storage_json`/`set_local_storage`/`clear_local_storage`、`set_cookie`、`screenshot_png_base64` 与 `export_har_json`。
   - `engine/rpc.xu` 提供 `EngineRpcSession`，用于多上下文（`<= 16`）、多页面（`<= 32`）的 NDJSON stdio RPC 自动化控制（`horizon --serve-stdio`，参见 [RPC_PROTOCOL.zh-CN.md](RPC_PROTOCOL.zh-CN.md)），内置 **Chrome DevTools Protocol（CDP）** 与 **W3C WebDriver BiDi** JSON-RPC 适配层，具备延迟字体加载机制及 Python/Node.js SDK 客户端（`examples/rpc_client.py`、`examples/rpc_client.mjs`）。
+  - `engine/surface_texture.xu` 为宿主嵌入提供外部 GPU 表面纹理桥。
 
 ## 5. 浏览器外壳 UI 架构与高可用对齐（`browser/`）
 
@@ -80,11 +82,11 @@ Horizon 采用独立、严格无环的纯 Xu 代码库架构（`github.com/xulan
 - `AqBrowserState` 共享有界 LRU `BrHttpCache`、`EngineNetPolicyRule` 规则（统一覆盖顶层导航、外部脚本与 `<link rel="stylesheet">` CSS 子资源）、`EngineUserScript`（`DOC_START`/`DOC_END`）、`EngineUserStyle`、`EngineRouteRule` 以及 `EngineExtensionInfo` 扩展包（`--block-url`、`--user-script`、`--user-style`、`--load-extension`、`--offline`、`--user-agent`）。
 - 持久化 Cookie（`cookies.tsv`）与扩展（`extensions.tsv`）按 `--profile-dir` 通过 `horizon://settings?cookies=save|load`、`horizon://extensions?save=1|load=1` 以及启动/退出钩子进行原子加载与保存。
 - 每个 `AqBrowserTab` 跨延迟脚本、定时器与 RAF 帧维护独立的 `EngineHealthState` 熔断器，对异常熔断的标签页执行短路隔离，且不影响同级标签页。
-- `horizon://net` 实时呈现 `HTTP Cache`、`Policy Rules`、`Offline Mode` 开关（`?offline=0|1`）及 `Tab Health` 表格，支持一键 `horizon://net?recover=<idx>` 恢复；`horizon://extensions` 展示已加载扩展包（启用/禁用/重载/移除/保存/加载）、虚拟路由、生效策略规则、用户脚本及用户样式，并提供直观控制入口。
+- `horizon://net` 实时呈现 `HTTP Cache`、`Policy Rules`、`Offline Mode` 开关（`?offline=0|1`）及 `Tab Health` 表格，支持一键 `horizon://net?recover=<idx>` 恢复；`horizon://extensions` 展示已加载扩展包（启用/禁用/重载/移除/保存/加载）、虚拟路由、生效策略规则、用户脚本及用户样式，并提供直观控制入口；DevTools 2.0 新增实时视口盒模型高亮叠加层、DOM 树缩进与 `[hidden]` 徽章、以及可点击网络请求详情（`browser/pages.xu`、`browser/ui.xu`）。
 
 ## 6. Web 平台与引擎统一（`engine/doc_init.xu`、`style/`、`js/`、`img/`、`media/`）
 
 - **统一文档引导（`engine/doc_init.xu`）**：`WebView`（`engine/webview.xu`）与桌面/OS 浏览器外壳（`browser/ui.xu`）共用同一套 HTML5/SVG/MathML 解析、表单校验状态、样式表级联（`@layer`/`@import`）、WOFF2 Web 字体注册、延迟/模块脚本执行以及 `<audio>`/`<video>` 初始化通路。
-- **CSS3 层叠、布局与合成（`style/`、`gfx/`、`img/`）**：多级 `@layer` 与 `@import` 循环检测、`:has()`/`:is()`/`:where()`/`:dir(rtl)`/动态悬停重样式、复杂 `@media` 范围查询、`@supports selector(...)`、BFC/IFC/Flexbox/Grid（`auto-fit`/`minmax`）/Table 布局、MathML Core 二维公式排版（`style/mathml.xu`）、层叠上下文交错绘制、`object-fit`/`background-repeat`、带透视缩放与背面剔除的 CSS 2D/3D 变换、外部 `<iframe src>` 子文档视觉合成、Unicode UAX #9 双向文本（RTL）重排与 Flex 反向排列、零重排内部滚动、动画 GIF/ICO/SVG CSS 裁剪以及支持 `Path2D` 矢量路径的完整 RGBA Canvas 2D（`js/canvas.xu`）。
+- **CSS3 层叠、布局与合成（`style/`、`gfx/`、`img/`）**：多级 `@layer` 与 `@import` 循环检测、`:has()`/`:is()`/`:where()`/`:dir(rtl)`/动态悬停重样式、复杂 `@media` 范围查询、`@supports selector(...)`、BFC/IFC/Flexbox/Grid（`auto-fit`/`minmax`）/Table 布局（含半透明 `bg_alpha`、富文本行内单元格与 CJK 换行）、MathML Core 二维公式排版（`style/mathml.xu`）、层叠上下文交错绘制、`object-fit`/`background-repeat`、带透视缩放与背面剔除的 CSS 2D/3D 变换、外部 `<iframe src>` 子文档视觉合成、Unicode UAX #9 双向文本（RTL）重排与 Flex 反向排列、零重排内部滚动、动画 GIF/ICO/WebP（无损 `VP8L` + `img/vp8.xu` 纯 Xu RFC 6386 有损 `VP8 ` 与 RFC 9649 `VP8X`/`ALPH`）/SVG CSS 裁剪以及支持 `Path2D` 矢量路径的完整 RGBA Canvas 2D（`js/canvas.xu`）。
 - **ES2025 运行时、异步网络、存储与 Worker（`js/`）**：ES2025 + ES 模块（实时绑定、重导出、`import.meta`、动态 `import()`、顶层 `await`、`<script type="importmap">`）、子资源完整性校验 SRI（`net/csp.xu`）、IME 组合输入生命周期（`CompositionEvent`）、支持可取消 `beforeinput` 的富文本 `contenteditable` 编辑、拖放（`DataTransfer`/`DragEvent`/`FileList`）、异步 `ClipboardItem`、WAI-ARIA 1.2 / ACCNAME 1.2 无障碍语义树与 AOM 反射（`dom/dom.xu`、`js/dnd_a11y.xu`）、WAAPI（`KeyframeEffect`/`Animation`/`DocumentTimeline`）、现代 `Intl`（`Segmenter`/`PluralRules`/`ListFormat`/`DisplayNames`）、`CookieStore`、Brotli/Zstd `CompressionStream`（`js/streams.xu`）、带弱引用 ephemeron 的标记-清除 GC（`js/gc.xu`）、非阻塞异步 `fetch` + `AbortController`/XHR2/`EventSource`（`js/async_net.xu`）、真实 `MutationObserver`/`IntersectionObserver`/`ResizeObserver`、`CacheStorage`/`Cache`、按源持久化 `IndexedDB` + `PerformanceObserver`（`js/storage_api.xu`）以及隔离 JS `Worker`、同源 `SharedWorker` 与 `BroadcastChannel`（`js/worker.xu`）。
 - **媒体（`media/`）**：HLS/WebVTT 字幕轨、`canPlayType`、`TimeRanges`、按源隔离以及 `#media/xumbridge` 编解码器遥测。

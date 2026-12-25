@@ -857,7 +857,7 @@ fn br_parse_xjs_target_parts(rest &string, out_nid $&int, out_x $&int, out_y $&i
 }
 
 fn br_format_hit_href(href &string, bx_x int, bx_y int, bx_w int, bx_h int, doc_x int, edy int) string {
-    if hcore.aq_starts_with(href, "xjs-canvas:") || hcore.aq_starts_with(href, "xjs-media:") {
+    if hcore.aq_starts_with(href, "xjs-canvas:") || hcore.aq_starts_with(href, "xjs-media:") || hcore.aq_starts_with(href, "xjs-iframe:") {
         << *href + "|" + str(doc_x - bx_x) + "|" + str(edy - bx_y) + "|" + str(bx_w) + "|" + str(bx_h)
     }
     << *href + ""
@@ -955,6 +955,7 @@ pub fn (d $&AqDesktop) browser_focus_next_input(delta int) bool {
     d.br.dom_input_nid = target
     d.br.dom_input_cur = -1
     d.br.tabs[ti].focus_nid = target
+    d.br.tabs[ti].js_vm.dom.focus_visible = true
     if true {
         tab_w := $&d.br.tabs[ti]
         if old_foc >= 0 && old_foc != target {
@@ -1168,6 +1169,46 @@ pub fn (d $&AqDesktop) br_sync_tab_after_js(ti int) bool {
     << dirty
 }
 
+fn br_find_iframe_by_nid(tab &AqBrowserTab, if_nid int) int {
+    for i in 0:tab.iframe_nids.len {
+        if tab.iframe_nids[i] == if_nid && i < tab.iframes.len { << i }
+    }
+    << -1
+}
+
+fn br_iframe_screen_rect(tab &AqBrowserTab, wx int, vp_top int, ifi int, out_x $&int, out_y $&int, out_w $&int, out_h $&int) bool {
+    if ifi < 0 || ifi >= tab.iframes.len { << false }
+    *out_x = wx + 8 + tab.iframe_x[ifi]
+    sc := hcore.aq_sel_i(tab.iframe_fixed[ifi], 0, tab.scroll_y)
+    *out_y = vp_top + tab.iframe_y[ifi] - sc
+    *out_w = tab.iframe_w[ifi]
+    *out_h = tab.iframe_h[ifi]
+    << *out_w > 0 && *out_h > 0
+}
+
+fn br_drain_iframe_open_url(d $&AqDesktop, ti int, ifi int) {
+    if ti < 0 || ti >= d.br.tabs.len || ifi < 0 || ifi >= d.br.tabs[ti].iframes.len { << }
+    $open_u := ""
+    $cur_u := ""
+    if d.br.tabs[ti].iframes[ifi].js_vm.pending_open_url.len > 0 {
+        open_u = d.br.tabs[ti].iframes[ifi].js_vm.pending_open_url + ""
+        cur_u = d.br.tabs[ti].iframes[ifi].url + ""
+        d.br.tabs[ti].iframes[ifi].js_vm.pending_open_url = ""
+    }
+    if open_u.len > 0 {
+        open_low := hcore.br_to_lower_ascii(&open_u)
+        $res_u := ""
+        if open_low == "about:blank" || hcore.aq_starts_with(&open_low, "data:") {
+            res_u = open_u + ""
+        } else {
+            res_u = hcore.br_resolve_url(&cur_u, &open_u)
+        }
+        if res_u.len > 0 && hcore.br_is_allowed_target_url(&cur_u, &res_u) {
+            d.browser_open_url(res_u, true)
+        }
+    }
+}
+
 pub fn (d $&AqDesktop) browser_on_mouse_up_ex(mx int, my int, rel_btn int, mods int) bool {
     d.br.sb_drag = false
     d.br.tab_drag_idx = -1
@@ -1181,12 +1222,31 @@ pub fn (d $&AqDesktop) browser_on_mouse_up_ex(mx int, my int, rel_btn int, mods 
         d.br.overlay_pointer_down = false
         d.br.drag_sel = false
         d.br.dom_canvas_drag = false
+        d.br.dom_iframe_idx = -1
         << false
     }
     if d.br.cmd_palette_open || d.br.chrome_menu_open || d.br.ctx_menu_open || d.br.site_info_open || d.br.select_open || d.br.alert_open {
         << false
     }
     $changed := false
+    if d.br.dom_iframe_idx >= 0 && d.br.tabs.len > 0 {
+        ti_if := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
+        ifi := d.br.dom_iframe_idx
+        d.br.dom_iframe_idx = -1
+        if ifi < d.br.tabs[ti_if].iframes.len {
+            $ix := 0
+            $iy := 0
+            $iw := 0
+            $ih := 0
+            if br_iframe_screen_rect(&d.br.tabs[ti_if], d.wins[5].x, d.br_vp_top(), ifi, $&ix, $&iy, $&iw, $&ih) {
+                btn_if := hcore.aq_sel_i(rel_btn != 0, rel_btn, 1)
+                _ := d.br.tabs[ti_if].iframes[ifi].send_mouse(hengine.ENG_MOUSE_UP, mx - ix, my - iy, btn_if, mods)
+                br_drain_iframe_open_url(d, ti_if, ifi)
+                d.invalidate_win_content(5)
+                changed = true
+            }
+        }
+    }
     if d.br.dom_canvas_drag && d.br.dom_canvas_nid >= 0 && d.br.tabs.len > 0 {
         ti_cv := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
         nid_cv := d.br.dom_canvas_nid
@@ -1205,7 +1265,7 @@ pub fn (d $&AqDesktop) browser_on_mouse_up_ex(mx int, my int, rel_btn int, mods 
         if true {
             tab_ref := $&d.br.tabs[ti_cv]
             tab_ref.js_vm.dom.dirty = false
-            hjs.js_set_dom_rect($&tab_ref.js_vm, nid_cv, 0, 0, cw_cv, ch_cv)
+            hjs.js_set_dom_rect($&tab_ref.js_vm, nid_cv, d.br.dom_canvas_x, d.br.dom_canvas_y, cw_cv, ch_cv)
             _ := hjs.js_dispatch_pointer_event_ex($&tab_ref.js_vm, nid_cv, "pointerup", f64(lx_cv), f64(ly_cv), dom_btn, 0, mods, 1)
             if (rel_btn & 1) != 0 && lx_cv >= 0 && lx_cv <= cw_cv && ly_cv >= 0 && ly_cv <= ch_cv {
                 _ := hjs.js_dispatch_pointer_event_ex($&tab_ref.js_vm, nid_cv, "click", f64(lx_cv), f64(ly_cv), 0, 0, mods, 1)
@@ -1296,6 +1356,34 @@ pub fn (d &AqDesktop) br_hit_doc_pos(mx int, my int, out_row $&int, out_col $&in
     doc_y := (my - vp_top) + t.scroll_y
     doc_x := mx - (lay.wx + 8)
     has_dlg := d.br_top_open_dialog_nid(ti) >= 0
+
+    if t.iframes.len > 0 {
+        $ifi_hit := t.iframes.len - 1
+        while ifi_hit >= 0 {
+            $ix_h := 0
+            $iy_h := 0
+            $iw_h := 0
+            $ih_h := 0
+            if br_iframe_screen_rect(t, lay.wx, vp_top, ifi_hit, $&ix_h, $&iy_h, $&iw_h, $&ih_h) {
+                $ok_clip_h := true
+                if t.iframe_has_clip[ifi_hit] {
+                    sc_hc := hcore.aq_sel_i(t.iframe_fixed[ifi_hit], 0, t.scroll_y)
+                    cx0_h := lay.wx + 8 + t.iframe_cx0[ifi_hit]
+                    cy0_h := vp_top + t.iframe_cy0[ifi_hit] - sc_hc
+                    cx1_h := lay.wx + 8 + t.iframe_cx1[ifi_hit]
+                    cy1_h := vp_top + t.iframe_cy1[ifi_hit] - sc_hc
+                    if mx < cx0_h || mx >= cx1_h || my < cy0_h || my >= cy1_h { ok_clip_h = false }
+                }
+                if ok_clip_h && mx >= ix_h && mx < ix_h + iw_h && my >= iy_h && my < iy_h + ih_h {
+                    *out_row = -1
+                    *out_col = 0
+                    *out_href = "xjs-iframe:" + str(t.iframe_nids[ifi_hit]) + "|" + str(mx - ix_h) + "|" + str(my - iy_h) + "|" + str(iw_h) + "|" + str(ih_h)
+                    << true
+                }
+            }
+            ifi_hit -= 1
+        }
+    }
 
     res := hengine.eng_hit_test_display_list(&t.boxes, &t.bars, &t.imgs, &t.lines, &t.motion_frames, t.scroll_y, doc_x, doc_y, has_dlg)
     if res.hit {
@@ -2598,6 +2686,102 @@ fn br_doc_cursor_at(d &AqDesktop, mx int, my int) int {
     << hcore.AQ_CUR_DEFAULT
 }
 
+fn br_dom_node_depth(dom &hdom.JsDomDoc, nid int) int {
+    $d := 0
+    $cur := nid
+    if cur >= 0 && cur < dom.nodes.len {
+        cur = dom.nodes[cur].parent
+    }
+    for _ in 0:8 {
+        if cur <= 0 || cur >= dom.nodes.len { <- }
+        d += 1
+        cur = dom.nodes[cur].parent
+    }
+    << hcore.aq_clamp_i(d, 0, 6)
+}
+
+pub fn (d &AqDesktop) browser_active_ime_rect(out_x $&int, out_y $&int, out_w $&int, out_h $&int, out_cur $&int) int {
+    *out_x = 0
+    *out_y = 0
+    *out_w = 0
+    *out_h = 0
+    *out_cur = 0
+    if d.wins.len <= 5 { << 0 }
+    w := d.wins[5]
+    lay := d.br_chrome_layout()
+    if d.br.cmd_palette_open {
+        items_cp := d.br_palette_items(&d.br.cmd_palette_q)
+        $px := 0
+        $py := 0
+        $pw := 0
+        $ph := 0
+        br_palette_rect(&lay, items_cp.len, $&px, $&py, $&pw, $&ph)
+        *out_x = px + 34
+        *out_y = py + 10
+        *out_w = hcore.aq_max_i(120, pw - 68)
+        *out_h = 28
+        *out_cur = d.br.cmd_palette_q.len
+        << 1
+    }
+    if d.br.find_open {
+        $fx := 0
+        $fy := 0
+        $fw := 0
+        $fh := 0
+        d.br_find_bar_rect_ex($&fx, $&fy, $&fw, $&fh)
+        *out_x = fx + 10
+        *out_y = fy + 4
+        *out_w = hcore.aq_max_i(80, fw - 156)
+        *out_h = hcore.aq_max_i(20, fh - 8)
+        *out_cur = d.br.find_q.len
+        << 2
+    }
+    if d.br.devtools_open && d.br.devtools_focused {
+        $dt_x := 0
+        $dt_y := 0
+        $dt_w := 0
+        $dt_h := 0
+        d.br_devtools_rect_ex($&dt_x, $&dt_y, $&dt_w, $&dt_h)
+        *out_x = dt_x + 24
+        *out_y = dt_y + dt_h - 26
+        *out_w = hcore.aq_max_i(120, dt_w - 84)
+        *out_h = 22
+        *out_cur = d.br.devtools_input.len
+        << 3
+    }
+    if d.br.url_focused {
+        *out_x = lay.ub_x + 28
+        *out_y = lay.ub_y
+        *out_w = hcore.aq_max_i(120, lay.ub_w - 56)
+        *out_h = lay.ub_h
+        *out_cur = hcore.aq_max_i(0, d.br.url_cur)
+        << 4
+    }
+    if d.br.dom_input_nid >= 0 && d.br.tabs.len > 0 {
+        ti := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
+        $ix := 0
+        $iy := 0
+        $iw := 0
+        $ih := 0
+        if hjs.js_dom_rect_find(&d.br.tabs[ti].js_vm, d.br.dom_input_nid, $&ix, $&iy, $&iw, $&ih) {
+            sx := w.x + 8 + ix
+            sy := hcore.aq_clamp_i(lay.vp_top + iy - d.br.tabs[ti].scroll_y, lay.vp_top, hcore.aq_max_i(lay.vp_top, lay.vp_bot - 24))
+            *out_x = sx
+            *out_y = sy
+            *out_w = hcore.aq_clamp_i(iw, 48, hcore.aq_max_i(64, w.w - 24))
+            *out_h = hcore.aq_clamp_i(ih, 18, 36)
+        } else {
+            *out_x = w.x + 40
+            *out_y = lay.vp_top + 40
+            *out_w = 280
+            *out_h = 28
+        }
+        *out_cur = hcore.aq_max_i(0, d.br.dom_input_cur)
+        << 5
+    }
+    << 0
+}
+
 pub fn (d &AqDesktop) browser_cursor_at(mx int, my int) int {
     w := d.wins[5]
     if d.br.sb_drag { << hcore.AQ_CUR_DEFAULT }
@@ -2716,6 +2900,9 @@ pub fn (d &AqDesktop) browser_cursor_at(mx int, my int) int {
             if d.br.devtools_tab == 1 && my >= dy + 44 && my < dy + dh - 30 {
                 split_x_c := dx + (dw * 56) / 100
                 if mx < split_x_c { << hcore.AQ_CUR_POINTER }
+            }
+            if d.br.devtools_tab == 3 && d.br.net_log.len > 0 && my >= dy + 44 && my < dy + 46 + 6 * 17 {
+                << hcore.AQ_CUR_POINTER
             }
             if d.br.devtools_tab == 0 && my >= dy + dh - 28 { << hcore.AQ_CUR_TEXT }
             << hcore.AQ_CUR_DEFAULT
@@ -2997,6 +3184,28 @@ pub fn (d $&AqDesktop) browser_on_wheel_at(mx int, my int, dz int, mods int) boo
         $wr := 0
         $wc := 0
         $whref := ""
+        if d.br_hit_doc_pos(mx, my, $&wr, $&wc, $&whref) && hcore.aq_starts_with(&whref, "xjs-iframe:") {
+            $nid_if_w := -1
+            $lx_if_w := 0
+            $ly_if_w := 0
+            $cw_if_w := 300
+            $ch_if_w := 150
+            br_parse_xjs_target_parts(&whref[11:whref.len], $&nid_if_w, $&lx_if_w, $&ly_if_w, $&cw_if_w, $&ch_if_w, 300, 150)
+            ifi_w := br_find_iframe_by_nid(&d.br.tabs[ti], nid_if_w)
+            if ifi_w >= 0 {
+                $ix_w := 0
+                $iy_w := 0
+                $iw_w := 0
+                $ih_w := 0
+                if br_iframe_screen_rect(&d.br.tabs[ti], w.x, vp_top, ifi_w, $&ix_w, $&iy_w, $&iw_w, $&ih_w) {
+                    _ := d.br.tabs[ti].iframes[ifi_w].send_wheel(mx - ix_w, my - iy_w, 0, -dz * 40)
+                    wy0 := hcore.aq_clamp_i(iy_w - 2, vp_top, vp_bot)
+                    wy1 := hcore.aq_clamp_i(iy_w + ih_w + 2, vp_top, vp_bot)
+                    if wy1 > wy0 { d.invalidate_win_band(5, wy0, wy1) }
+                    << true
+                }
+            }
+        }
         if d.br_hit_doc_pos(mx, my, $&wr, $&wc, $&whref) && hcore.aq_starts_with(&whref, "xjs-canvas:") {
             $nid_cv := -1
             $lx_cv := 0
@@ -3151,6 +3360,7 @@ pub fn (d $&AqDesktop) browser_run_deferred_js() bool {
     ti := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
     if d.br.tabs[ti].health.status == hengine.ENG_HEALTH_TRIPPED { << false }
     if !d.br.tabs[ti].js_vm.has_deferred_js { << false }
+    if d.br.tabs[ti].layout_w <= 0 { d.browser_ensure_layout() }
     tab_u := d.br.tabs[ti].url + ""
     is_priv_def := d.br.tabs[ti].is_private
     $cks_d := []hcore.AqHttpCookie{}
@@ -3766,6 +3976,7 @@ pub fn (d $&AqDesktop) browser_on_mouse_down_btn(mx int, my int, raw_dbl bool, p
                         d.show_hud("Cleared site cookies & localStorage")
                     } else if d.br.devtools_tab == 3 {
                         d.br.net_log = []hcore.AqNetLogEntry{}
+                        d.br.devtools_net_sel = -1
                         d.show_hud("Cleared network log")
                     } else {
                         d.br.tabs[ti_dt].js_vm.console_logs = []string{}
@@ -3834,6 +4045,19 @@ pub fn (d $&AqDesktop) browser_on_mouse_down_btn(mx int, my int, raw_dbl bool, p
                                 }
                                 seen_c += 1
                             }
+                        }
+                    }
+                }
+            } else if d.br.devtools_tab == 3 && my >= dt_y + 44 && my < dt_y + dt_h - 30 {
+                nl_n_c := d.br.net_log.len
+                if nl_n_c > 0 {
+                    nl_sc_c := hcore.aq_clamp_i(d.br.devtools_scroll, 0, hcore.aq_max_i(0, nl_n_c - 6))
+                    row_nc := (my - (dt_y + 46)) / 17
+                    if row_nc >= 0 && row_nc < 6 {
+                        target_ni := nl_n_c - 1 - nl_sc_c - row_nc
+                        if target_ni >= 0 && target_ni < nl_n_c {
+                            d.br.devtools_net_sel = target_ni
+                            d.invalidate_win_content(5)
                         }
                     }
                 }
@@ -3949,7 +4173,7 @@ pub fn (d $&AqDesktop) browser_on_mouse_down_btn(mx int, my int, raw_dbl bool, p
                 $rh_c := 0
                 $rh_href := ""
                 _ := d.br_hit_doc_pos(mx, my, $&rh_r, $&rh_c, $&rh_href)
-                if !hcore.aq_starts_with(&rh_href, "xjs-canvas:") {
+                if !hcore.aq_starts_with(&rh_href, "xjs-canvas:") && !hcore.aq_starts_with(&rh_href, "xjs-iframe:") {
                     $ctx_prev := false
                     if hit_n >= 0 {
                         vp_x_cm := f64(mx - (w.x + 8))
@@ -4012,6 +4236,7 @@ pub fn (d $&AqDesktop) browser_on_mouse_down_btn(mx int, my int, raw_dbl bool, p
             }
             if d.br.tabs[ti_d].has_focus_rules && old_foc_d != hit_n {
                 d.br.tabs[ti_d].focus_nid = hit_n
+                d.br.tabs[ti_d].js_vm.dom.focus_visible = false
                 need_dyn = true
             }
             if need_dyn { _ := d.browser_restyle_dyn_state_ex(ti_d, old_hv_d, old_act_d, old_foc_d) }
@@ -4032,6 +4257,37 @@ pub fn (d $&AqDesktop) browser_on_mouse_down_btn(mx int, my int, raw_dbl bool, p
             }
         }
         if d.br_hit_doc_pos(mx, my, $&r, $&c, $&href) {
+            if hcore.aq_starts_with(&href, "xjs-iframe:") && d.br.tabs.len > 0 {
+                ti_if := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
+                $nid_if := -1
+                $lx_if := 0
+                $ly_if := 0
+                $cw_if := 300
+                $ch_if := 150
+                br_parse_xjs_target_parts(&href[11:href.len], $&nid_if, $&lx_if, $&ly_if, $&cw_if, $&ch_if, 300, 150)
+                ifi := br_find_iframe_by_nid(&d.br.tabs[ti_if], nid_if)
+                if ifi >= 0 {
+                    $ix := 0
+                    $iy := 0
+                    $iw := 0
+                    $ih := 0
+                    if br_iframe_screen_rect(&d.br.tabs[ti_if], w.x, lay_v.vp_top, ifi, $&ix, $&iy, $&iw, $&ih) {
+                        d.br.dom_down_nid = -1
+                        d.br.dom_canvas_nid = -1
+                        d.br.dom_canvas_drag = false
+                        d.br.dom_input_nid = -1
+                        d.br.dom_iframe_idx = ifi
+                        d.br.tabs[ti_if].active_iframe = ifi
+                        _ := d.br.tabs[ti_if].iframes[ifi].send_mouse(hengine.ENG_MOUSE_DOWN, mx - ix, my - iy, btn_mask, mods)
+                        br_drain_iframe_open_url(d, ti_if, ifi)
+                        d.invalidate_win_content(5)
+                        << 1
+                    }
+                }
+            } else if d.br.tabs.len > 0 {
+                ti_clr_if := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
+                d.br.tabs[ti_clr_if].active_iframe = -1
+            }
             if hcore.aq_starts_with(&href, "xjs-canvas:") && d.br.tabs.len > 0 {
                 $nid_cv := -1
                 $lx_cv := 0
@@ -4057,7 +4313,7 @@ pub fn (d $&AqDesktop) browser_on_mouse_down_btn(mx int, my int, raw_dbl bool, p
                     if true {
                         tab_ref := $&d.br.tabs[ti_cv]
                         tab_ref.js_vm.dom.dirty = false
-                        hjs.js_set_dom_rect($&tab_ref.js_vm, nid_cv, 0, 0, cw_cv, ch_cv)
+                        hjs.js_set_dom_rect($&tab_ref.js_vm, nid_cv, d.br.dom_canvas_x, d.br.dom_canvas_y, cw_cv, ch_cv)
                         _ := hjs.js_dispatch_pointer_event_ex($&tab_ref.js_vm, nid_cv, "pointerdown", f64(lx_cv), f64(ly_cv), dom_btn, btn_mask, mods, hcore.aq_sel_i(is_canvas_dbl, 2, 1))
                         if is_canvas_dbl {
                             _ := hjs.js_dispatch_pointer_event_ex($&tab_ref.js_vm, nid_cv, "dblclick", f64(lx_cv), f64(ly_cv), dom_btn, btn_mask, mods, 2)
@@ -4398,6 +4654,7 @@ pub fn (d $&AqDesktop) browser_on_mouse_down_btn(mx int, my int, raw_dbl bool, p
                     hjs.js_tick_raf($&tab_ref.js_vm, 2)
                     }
                 }
+                had_js_open := d.br.tabs[ti].js_vm.pending_open_url.len > 0 || d.br.tabs[ti].js_vm.pending_nav.len > 0
                 _ := d.br_sync_tab_after_js(ti)
                 if true {
                     tab_r2 := $&d.br.tabs[ti]
@@ -4511,14 +4768,20 @@ pub fn (d $&AqDesktop) browser_on_mouse_down_btn(mx int, my int, raw_dbl bool, p
                     _ := d.browser_exec_form_sub(form_sub_u)
                     << 1
                 }
-                if is_xlink && !prevented && link_dest.len > 0 {
+                if is_xlink && !prevented && !had_js_open && link_dest.len > 0 {
                     $dl_attr_name := ""
                     if br_find_anchor_download(&d.br.tabs[ti].js_vm.dom, nid, &link_dest, $&dl_attr_name) {
                         _ := d.browser_download_url(link_dest + "", dl_attr_name + "")
                         << 1
                     }
                     link_base := hcore.aq_sel_s(d.br.tabs[ti].base_href.len > 0, d.br.tabs[ti].base_href + "", cur_u_tab + "")
-                    resolved_l := hcore.br_resolve_url(&link_base, &link_dest)
+                    link_low := hcore.br_to_lower_ascii(&link_dest)
+                    $resolved_l := ""
+                    if link_low == "about:blank" || hcore.aq_starts_with(&link_low, "data:") {
+                        resolved_l = link_dest + ""
+                    } else {
+                        resolved_l = hcore.br_resolve_url(&link_base, &link_dest)
+                    }
                     if resolved_l.len > 0 && hcore.br_is_allowed_target_url(&cur_u_tab, &resolved_l) {
                         in_new_l := (mods & (hcore.AQ_MOD_CMD | hcore.AQ_MOD_CTRL)) != 0 || (btn_mask & 4) != 0
                         d.browser_open_url(resolved_l, in_new_l)
@@ -4526,6 +4789,9 @@ pub fn (d $&AqDesktop) browser_on_mouse_down_btn(mx int, my int, raw_dbl bool, p
                     << 1
                 }
                 if dom_dirty {
+                    if d.br.tabs[ti].js_vm.url.len > 0 && d.br.tabs[ti].js_vm.url != d.br.tabs[ti].url {
+                        d.br.tabs[ti].url = d.br.tabs[ti].js_vm.url + ""
+                    }
                     d.browser_ensure_layout()
                 }
                 d.invalidate_win_content(5)
@@ -4549,9 +4815,26 @@ pub fn (d $&AqDesktop) browser_on_mouse_down_btn(mx int, my int, raw_dbl bool, p
                 }
                 cur_u := d.br.tabs[ti_lk].url + ""
                 lk_base := hcore.aq_sel_s(d.br.tabs[ti_lk].base_href.len > 0, d.br.tabs[ti_lk].base_href + "", cur_u + "")
-                resolved := hcore.br_resolve_url(&lk_base, &href)
+                href_low := hcore.br_to_lower_ascii(&href)
+                $resolved := ""
+                if href_low == "about:blank" || hcore.aq_starts_with(&href_low, "data:") {
+                    resolved = href + ""
+                } else {
+                    resolved = hcore.br_resolve_url(&lk_base, &href)
+                }
+                $tgt_blank := false
+                $an_walk := hit_n_lk
+                for _ in 0:8 {
+                    if an_walk < 0 || an_walk >= d.br.tabs[ti_lk].js_vm.dom.nodes.len { <- }
+                    if !d.br.tabs[ti_lk].js_vm.dom.nodes[an_walk].is_text && d.br.tabs[ti_lk].js_vm.dom.nodes[an_walk].tag == "a" {
+                        tv_a := hcore.br_to_lower_ascii(&strings.trim_space(&hdom.js_dom_get_attr(&d.br.tabs[ti_lk].js_vm.dom, an_walk, "target")))
+                        if tv_a == "_blank" { tgt_blank = true }
+                        <-
+                    }
+                    an_walk = d.br.tabs[ti_lk].js_vm.dom.nodes[an_walk].parent
+                }
                 if resolved.len > 0 && hcore.br_is_allowed_target_url(&cur_u, &resolved) {
-                    in_new := (mods & (hcore.AQ_MOD_CMD | hcore.AQ_MOD_CTRL)) != 0 || (btn_mask & 4) != 0
+                    in_new := tgt_blank || (mods & (hcore.AQ_MOD_CMD | hcore.AQ_MOD_CTRL)) != 0 || (btn_mask & 4) != 0
                     d.browser_open_url(resolved, in_new)
                 }
                 << 1
@@ -4608,6 +4891,27 @@ pub fn (d $&AqDesktop) browser_on_mouse_move_ex(mx int, my int, btns int, mods i
     lay_mv := d.br_chrome_layout()
     vp_top := lay_mv.vp_top
     vp_bot := lay_mv.vp_bot
+    if d.br.dom_iframe_idx >= 0 && d.br.tabs.len > 0 {
+        if (btns & 7) == 0 {
+            << d.browser_on_mouse_up_ex(mx, my, 1, mods)
+        }
+        ti_if_m := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
+        ifi_m := d.br.dom_iframe_idx
+        if ifi_m < d.br.tabs[ti_if_m].iframes.len {
+            $ix_m := 0
+            $iy_m := 0
+            $iw_m := 0
+            $ih_m := 0
+            if br_iframe_screen_rect(&d.br.tabs[ti_if_m], w.x, vp_top, ifi_m, $&ix_m, $&iy_m, $&iw_m, $&ih_m) {
+                _ := d.br.tabs[ti_if_m].iframes[ifi_m].send_mouse(hengine.ENG_MOUSE_MOVE, mx - ix_m, my - iy_m, btns, mods)
+                by0 := hcore.aq_clamp_i(iy_m - 2, vp_top, vp_bot)
+                by1 := hcore.aq_clamp_i(iy_m + ih_m + 2, vp_top, vp_bot)
+                if by1 > by0 { d.invalidate_win_band(5, by0, by1) }
+                << true
+            }
+        }
+        << false
+    }
     if d.br.dom_canvas_drag && d.br.dom_canvas_nid >= 0 && d.br.tabs.len > 0 {
         if (btns & 7) == 0 {
             << d.browser_on_mouse_up_ex(mx, my, d.br.dom_canvas_btn, mods)
@@ -4624,7 +4928,7 @@ pub fn (d $&AqDesktop) browser_on_mouse_move_ex(mx int, my int, btns int, mods i
         if true {
             tab_d := $&d.br.tabs[ti_d]
             tab_d.js_vm.dom.dirty = false
-            hjs.js_set_dom_rect($&tab_d.js_vm, nid_d, 0, 0, cw_d, ch_d)
+            hjs.js_set_dom_rect($&tab_d.js_vm, nid_d, d.br.dom_canvas_x, d.br.dom_canvas_y, cw_d, ch_d)
             _ := hjs.js_dispatch_pointer_event_ex($&tab_d.js_vm, nid_d, "pointermove", f64(lx_d), f64(ly_d), -1, btns, mods, 0)
             _ := hjs.js_drain_timers_budget($&tab_d.js_vm, 16.0, 8)
             hjs.js_tick_raf($&tab_d.js_vm, 1)
@@ -4824,7 +5128,29 @@ pub fn (d $&AqDesktop) browser_on_mouse_move_ex(mx int, my int, btns int, mods i
         }
         if d.br.tabs.len > 0 {
             ti_hv := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
-            if hcore.aq_starts_with(&href, "xjs-canvas:") {
+            if hcore.aq_starts_with(&href, "xjs-iframe:") {
+                $nid_ih := -1
+                $lx_ih := 0
+                $ly_ih := 0
+                $cw_ih := 300
+                $ch_ih := 150
+                br_parse_xjs_target_parts(&href[11:href.len], $&nid_ih, $&lx_ih, $&ly_ih, $&cw_ih, $&ch_ih, 300, 150)
+                ifi_h := br_find_iframe_by_nid(&d.br.tabs[ti_hv], nid_ih)
+                if ifi_h >= 0 {
+                    $ix_h := 0
+                    $iy_h := 0
+                    $iw_h := 0
+                    $ih_h := 0
+                    if br_iframe_screen_rect(&d.br.tabs[ti_hv], w.x, vp_top, ifi_h, $&ix_h, $&iy_h, $&iw_h, $&ih_h) {
+                        if d.br.tabs[ti_hv].iframes[ifi_h].send_mouse(hengine.ENG_MOUSE_MOVE, mx - ix_h, my - iy_h, 0, mods) {
+                            hy0 := hcore.aq_clamp_i(iy_h - 2, vp_top, vp_bot)
+                            hy1 := hcore.aq_clamp_i(iy_h + ih_h + 2, vp_top, vp_bot)
+                            if hy1 > hy0 { d.invalidate_win_band(5, hy0, hy1) }
+                            changed = true
+                        }
+                    }
+                }
+            } else if hcore.aq_starts_with(&href, "xjs-canvas:") {
                 $nid_ch := -1
                 $lx_ch := 0
                 $ly_ch := 0
@@ -4835,9 +5161,11 @@ pub fn (d $&AqDesktop) browser_on_mouse_move_ex(mx int, my int, btns int, mods i
                     hov_key = "xjs-canvas:" + str(nid_ch)
                     d.br.hov_canvas_nid = nid_ch
                     if true {
+                        doc_x_ch := (mx - (w.x + 8)) - lx_ch
+                        doc_y_ch := ((my - vp_top) + d.br.tabs[ti_hv].scroll_y) - ly_ch
                         tab_ch := $&d.br.tabs[ti_hv]
                         tab_ch.js_vm.dom.dirty = false
-                        hjs.js_set_dom_rect($&tab_ch.js_vm, nid_ch, 0, 0, cw_ch, ch_ch)
+                        hjs.js_set_dom_rect($&tab_ch.js_vm, nid_ch, doc_x_ch, doc_y_ch, cw_ch, ch_ch)
                         _ := hjs.js_dispatch_pointer_event_ex($&tab_ch.js_vm, nid_ch, "pointermove", f64(lx_ch), f64(ly_ch), -1, 0, mods, 0)
                         _ := hjs.js_drain_timers_budget($&tab_ch.js_vm, 16.0, 8)
                         hjs.js_tick_raf($&tab_ch.js_vm, 1)
@@ -5784,6 +6112,20 @@ pub fn (d $&AqDesktop) browser_on_key(key int, mods int, has_cmd bool) bool {
         << false
     }
 
+    ti_if_k := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
+    if d.br.tabs.len > 0 && !d.br.url_focused && !d.br.find_open && !d.br.devtools_focused && d.br.dom_input_nid < 0 && key != 27 {
+        ai_k := d.br.tabs[ti_if_k].active_iframe
+        if ai_k >= 0 && ai_k < d.br.tabs[ti_if_k].iframes.len {
+            kn_if := br_dom_key_name(key)
+            if kn_if.len > 0 {
+                if d.br.tabs[ti_if_k].iframes[ai_k].send_key(kn_if, mods) {
+                    br_drain_iframe_open_url(d, ti_if_k, ai_k)
+                    d.invalidate_win_content(5)
+                    << true
+                }
+            }
+        }
+    }
     if d.br.dom_canvas_nid >= 0 && d.br.tabs.len > 0 {
         ti_c := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
         cn_nid := d.br.dom_canvas_nid
@@ -6172,6 +6514,12 @@ pub fn (d $&AqDesktop) browser_on_key_up(key int, mods int) bool {
     kname := br_dom_key_name(key)
     if kname.len == 0 { << false }
     ti := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
+    ai_ku := d.br.tabs[ti].active_iframe
+    if ai_ku >= 0 && ai_ku < d.br.tabs[ti].iframes.len && key != 27 {
+        _ := d.br.tabs[ti].iframes[ai_ku].send_key_up(kname, mods)
+        d.invalidate_win_content(5)
+        << true
+    }
     $tgt := d.br.dom_canvas_nid
     if tgt < 0 { tgt = d.br.dom_input_nid }
     if tgt < 0 && d.br.tabs[ti].js_vm.active_nid >= 0 { tgt = d.br.tabs[ti].js_vm.active_nid }
@@ -6522,12 +6870,24 @@ pub fn (d $&AqDesktop) render_xu_browser(base *raw u32, fstack &font.FontStack, 
                 ui_draw_horizon_line(base, tx + 8, ty, hcore.aq_max_i(8, tw - 16), 2.0, th.sem_private, 185)
             }
             tic_s := hcore.br_encode_utf8(tic)
+            fav_idx := d.br.tabs[ti].favicon_cidx
+            has_fav := !d.br.tabs[ti].is_private && !d.br.tabs[ti].is_source && !d.br.tabs[ti].is_reader && d.br.tabs[ti].status_code < 400 && !hcore.aq_starts_with(&tu, "horizon://") && fav_idx >= 0 && fav_idx < d.br.img_cache.len && d.br.img_cache[fav_idx].ok && d.br.img_cache[fav_idx].w > 0 && d.br.img_cache[fav_idx].h > 0 && d.br.img_cache[fav_idx].pixels.len >= d.br.img_cache[fav_idx].w * d.br.img_cache[fav_idx].h
             if d.br.tabs[ti].pinned {
-                hgfx.aq_draw_text_clipped(base, fstack, atl, f64(tx + 14), f64(ty + 9), 13.0, tic_c, 235, false, &tic_s, tx + 4, ty, tx + tw - 4, ty + 30)
+                if has_fav {
+                    fe := &d.br.img_cache[fav_idx]
+                    himg.aq_blit_rgba_sprite_scaled_clipped_r(base, &fe.pixels, fe.w, fe.h, tx + 13, ty + 7, 15, 15, tx + 4, ty, tx + tw - 4, ty + 30, 3)
+                } else {
+                    hgfx.aq_draw_text_clipped(base, fstack, atl, f64(tx + 14), f64(ty + 9), 13.0, tic_c, 235, false, &tic_s, tx + 4, ty, tx + tw - 4, ty + 30)
+                }
                 hgfx.aq_fill_circle(base, f64(tx + tw - 8), f64(ty + 8), 2.5, th.accent_brand, 220)
             } else {
-                inact_ic_c := hcore.aq_sel_i(d.br.tabs[ti].status_code >= 400 || d.br.tabs[ti].is_private, tic_c, sub)
-                hgfx.aq_draw_text_clipped(base, fstack, atl, f64(tx + 8), f64(ty + 9), 12.0, inact_ic_c, 235, false, &tic_s, tx + 6, ty, tx + 24, ty + 30)
+                if has_fav {
+                    fe := &d.br.img_cache[fav_idx]
+                    himg.aq_blit_rgba_sprite_scaled_clipped_r(base, &fe.pixels, fe.w, fe.h, tx + 7, ty + 7, 14, 14, tx + 6, ty, tx + 23, ty + 30, 2)
+                } else {
+                    inact_ic_c := hcore.aq_sel_i(d.br.tabs[ti].status_code >= 400 || d.br.tabs[ti].is_private, tic_c, sub)
+                    hgfx.aq_draw_text_clipped(base, fstack, atl, f64(tx + 8), f64(ty + 9), 12.0, inact_ic_c, 235, false, &tic_s, tx + 6, ty, tx + 24, ty + 30)
+                }
                 t_max_w := hcore.aq_max_i(12, tw - hcore.aq_sel_i(d.br.tabs[ti].is_muted, 56, 48))
                 t_lbl := br_ellipsize_text(fstack, atl, 12.0, &d.br.tabs[ti].title, t_max_w)
                 hgfx.aq_draw_text_clipped(base, fstack, atl, f64(tx + 24), f64(ty + 7), 12.0, hcore.aq_sel_i(hov_t, fg, sub), 245, false, &t_lbl, tx + 22, ty, tx + tw - 26, ty + 30)
@@ -6576,11 +6936,23 @@ pub fn (d $&AqDesktop) render_xu_browser(base *raw u32, fstack &font.FontStack, 
                 tic_c = th.sem_warn
             }
             tic_s := hcore.br_encode_utf8(tic)
+            fav_idx_a := d.br.tabs[ti].favicon_cidx
+            has_fav_a := !d.br.tabs[ti].is_private && !d.br.tabs[ti].is_source && !d.br.tabs[ti].is_reader && d.br.tabs[ti].status_code < 400 && !hcore.aq_starts_with(&tu, "horizon://") && fav_idx_a >= 0 && fav_idx_a < d.br.img_cache.len && d.br.img_cache[fav_idx_a].ok && d.br.img_cache[fav_idx_a].w > 0 && d.br.img_cache[fav_idx_a].h > 0 && d.br.img_cache[fav_idx_a].pixels.len >= d.br.img_cache[fav_idx_a].w * d.br.img_cache[fav_idx_a].h
             if d.br.tabs[ti].pinned {
-                hgfx.aq_draw_text_clipped(base, fstack, atl, f64(tx + 14), f64(ty + 9), 13.0, tic_c, 255, false, &tic_s, tx + 4, ty, tx + tw - 4, ty + 30)
+                if has_fav_a {
+                    fe := &d.br.img_cache[fav_idx_a]
+                    himg.aq_blit_rgba_sprite_scaled_clipped_r(base, &fe.pixels, fe.w, fe.h, tx + 13, ty + 7, 15, 15, tx + 4, ty, tx + tw - 4, ty + 30, 3)
+                } else {
+                    hgfx.aq_draw_text_clipped(base, fstack, atl, f64(tx + 14), f64(ty + 9), 13.0, tic_c, 255, false, &tic_s, tx + 4, ty, tx + tw - 4, ty + 30)
+                }
                 hgfx.aq_fill_circle(base, f64(tx + tw - 8), f64(ty + 8), 2.5, th.accent_brand, 240)
             } else {
-                hgfx.aq_draw_text_clipped(base, fstack, atl, f64(tx + 8), f64(ty + 9), 12.0, tic_c, 255, false, &tic_s, tx + 6, ty, tx + 24, ty + 30)
+                if has_fav_a {
+                    fe := &d.br.img_cache[fav_idx_a]
+                    himg.aq_blit_rgba_sprite_scaled_clipped_r(base, &fe.pixels, fe.w, fe.h, tx + 7, ty + 7, 14, 14, tx + 6, ty, tx + 23, ty + 30, 2)
+                } else {
+                    hgfx.aq_draw_text_clipped(base, fstack, atl, f64(tx + 8), f64(ty + 9), 12.0, tic_c, 255, false, &tic_s, tx + 6, ty, tx + 24, ty + 30)
+                }
                 t_max_w := hcore.aq_max_i(12, tw - hcore.aq_sel_i(d.br.tabs[ti].is_muted, 56, 48))
                 t_lbl := br_ellipsize_text(fstack, atl, 12.0, &d.br.tabs[ti].title, t_max_w)
                 hgfx.aq_draw_text_clipped(base, fstack, atl, f64(tx + 24), f64(ty + 7), 12.0, fg, 255, true, &t_lbl, tx + 22, ty, tx + tw - 26, ty + 30)
@@ -6901,6 +7273,67 @@ pub fn (d $&AqDesktop) render_xu_browser(base *raw u32, fstack &font.FontStack, 
                 &d.br.find_q, &d.br.find_matches, &d.br.hov_href, &opts
             )
             unsafe { hcore.wasm_swap_desc((&d.br.tabs[vti].lines) as *raw u64, (&t_lines) as *raw u64) }
+            if d.br.tabs[vti].iframes.len > 0 {
+                n_if_draw := d.br.tabs[vti].iframes.len
+                for ifi in 0:n_if_draw {
+                    $if_x := 0
+                    $if_y := 0
+                    $if_w := 0
+                    $if_h := 0
+                    if !br_iframe_screen_rect(&d.br.tabs[vti], wx, vp_top, ifi, $&if_x, $&if_y, $&if_w, $&if_h) { -> }
+                    $ic0_x := hcore.aq_max_i(wx + 4, if_x)
+                    $ic0_y := hcore.aq_max_i(vp_c0, if_y)
+                    $ic1_x := hcore.aq_min_i(wx + ww - 10, if_x + if_w)
+                    $ic1_y := hcore.aq_min_i(vp_c1, if_y + if_h)
+                    if d.br.tabs[vti].iframe_has_clip[ifi] {
+                        sc_if_c := hcore.aq_sel_i(d.br.tabs[vti].iframe_fixed[ifi], 0, scroll_now)
+                        ic0_x = hcore.aq_max_i(ic0_x, wx + 8 + d.br.tabs[vti].iframe_cx0[ifi])
+                        ic0_y = hcore.aq_max_i(ic0_y, vp_top + d.br.tabs[vti].iframe_cy0[ifi] - sc_if_c)
+                        ic1_x = hcore.aq_min_i(ic1_x, wx + 8 + d.br.tabs[vti].iframe_cx1[ifi])
+                        ic1_y = hcore.aq_min_i(ic1_y, vp_top + d.br.tabs[vti].iframe_cy1[ifi] - sc_if_c)
+                    }
+                    if ic1_x <= ic0_x || ic1_y <= ic0_y { -> }
+                    if d.br.tabs[vti].iframes[ifi].layout_dirty {
+                        d.br.tabs[vti].iframes[ifi].layout()
+                    } else {
+                        d.br.tabs[vti].iframes[ifi].sync_canvases()
+                    }
+                    if_dark := d.br.tabs[vti].iframes[ifi].page_dark
+                    if_bg := hcore.aq_sel_i(d.br.tabs[vti].iframes[ifi].page_bg_rgb >= 0, d.br.tabs[vti].iframes[ifi].page_bg_rgb, hcore.aq_sel_i(if_dark, 0x16151E, 0xFFFFFF))
+                    if_fg := hcore.aq_sel_i(if_dark, 0xF0EDF7, 0x18171F)
+                    if_bdr := hcore.aq_sel_i(if_dark, 0x333044, 0xD8D5E2)
+                    if_link := hcore.aq_sel_i(if_dark, 0x8DB8FF, 0x2457D6)
+                    if_opts := hengine.EngRenderOpts{
+                        origin_x: if_x, origin_y: if_y,
+                        clip_x0: ic0_x, clip_y0: ic0_y, clip_x1: ic1_x, clip_y1: ic1_y,
+                        scroll_y: d.br.tabs[vti].iframes[ifi].scroll_y,
+                        page_dark: if_dark, page_bg: if_bg, page_fg: if_fg, page_bdr: if_bdr, page_link: if_link,
+                        anim_ms: anim_ms_now,
+                        find_active: false, find_idx: 0,
+                        sel_active: false, sel_r0: 0, sel_c0: 0, sel_r1: 0, sel_c1: 0,
+                        draw_canvas_bg: false
+                    }
+                    hgfx.aq_fill_rrect(base, f64(ic0_x), f64(ic0_y), f64(ic1_x - ic0_x), f64(ic1_y - ic0_y), 0.0, if_bg, 255)
+                    $if_lines := []hstyle.AqDomLine{}
+                    $if_q := ""
+                    $if_m := []int{}
+                    $if_hov := ""
+                    unsafe { hcore.wasm_swap_desc((&if_lines) as *raw u64, (&d.br.tabs[vti].iframes[ifi].lines) as *raw u64) }
+                    if_stats := hengine.eng_render_display_list(
+                        base, fstack, atl, mfstack, matl,
+                        &d.br.tabs[vti].iframes[ifi].webfonts.fams, &d.br.tabs[vti].iframes[ifi].webfonts.stacks,
+                        &d.br.tabs[vti].iframes[ifi].boxes, &d.br.tabs[vti].iframes[ifi].bars,
+                        &d.br.tabs[vti].iframes[ifi].imgs, $&if_lines,
+                        &d.br.tabs[vti].iframes[ifi].img_cache, &d.br.tabs[vti].iframes[ifi].motions,
+                        &d.br.tabs[vti].iframes[ifi].motion_frames,
+                        &if_q, &if_m, &if_hov, &if_opts
+                    )
+                    unsafe { hcore.wasm_swap_desc((&d.br.tabs[vti].iframes[ifi].lines) as *raw u64, (&if_lines) as *raw u64) }
+                    if if_stats.has_anim || d.br.tabs[vti].iframes[ifi].js_vm.raf_fns.len > 0 || hjs.js_has_pending_async_net(&d.br.tabs[vti].iframes[ifi].js_vm) {
+                        page_has_anim = true
+                    }
+                }
+            }
             vis_boxes_drawn := stats.vis_boxes
             vis_lines_drawn := stats.vis_lines
             if stats.has_anim { page_has_anim = true }
@@ -7005,6 +7438,47 @@ pub fn (d $&AqDesktop) render_xu_browser(base *raw u32, fstack &font.FontStack, 
         ui_draw_hover_link_pill(base, fstack, atl, &lay, &th, &hov_nav_url)
     }
 
+    if d.br.devtools_open && d.br.devtools_tab == 1 && has_tab && vp_h > 20 {
+        vti_hl := hcore.aq_clamp_i(d.br.active_tab, 0, d.br.tabs.len - 1)
+        insp_hl := d.br.devtools_inspect_nid
+        if insp_hl >= 0 && insp_hl < d.br.tabs[vti_hl].js_vm.dom.nodes.len {
+            $hx := 0
+            $hy := 0
+            $hw := 0
+            $hh := 0
+            if hjs.js_dom_rect_find(&d.br.tabs[vti_hl].js_vm, insp_hl, $&hx, $&hy, $&hw, $&hh) && hw > 0 && hh > 0 {
+                sx0 := wx + 8 + hx
+                sy0 := vp_top + hy - d.br.tabs[vti_hl].scroll_y
+                sx1 := sx0 + hw
+                sy1 := sy0 + hh
+                cx0 := hcore.aq_max_i(wx + 4, sx0)
+                cy0 := hcore.aq_max_i(vp_top, sy0)
+                cx1 := hcore.aq_min_i(wx + ww - 10, sx1)
+                cy1 := hcore.aq_min_i(vp_bot, sy1)
+                if cx1 > cx0 && cy1 > cy0 {
+                    hgfx.aq_fill_rrect(base, f64(cx0), f64(cy0), f64(cx1 - cx0), f64(cy1 - cy0), 2.0, 0x38BDF8, 44)
+                    hgfx.aq_stroke_rrect(base, f64(cx0), f64(cy0), f64(cx1 - cx0), f64(cy1 - cy0), 2.0, 1.5, 0x0284C7, 225)
+                    nd_hl := &d.br.tabs[vti_hl].js_vm.dom.nodes[insp_hl]
+                    id_hl := hdom.js_dom_get_attr(&d.br.tabs[vti_hl].js_vm.dom, insp_hl, "id")
+                    cls_hl := hdom.js_dom_get_attr(&d.br.tabs[vti_hl].js_vm.dom, insp_hl, "class")
+                    $badge_tag := "<" + nd_hl.tag
+                    if id_hl.len > 0 { badge_tag = badge_tag + "#" + id_hl }
+                    if cls_hl.len > 0 {
+                        sp_c := hcore.br_index_of(&cls_hl, " ", 0)
+                        first_c := hcore.aq_sel_s(sp_c > 0, cls_hl[0:sp_c], cls_hl + "")
+                        if first_c.len > 0 { badge_tag = badge_tag + "." + first_c }
+                    }
+                    badge_txt := badge_tag + "> " + str(hw) + "×" + str(hh)
+                    bw_pill := hcore.aq_clamp_i(int(hgfx.aq_text_width(mfstack, matl, 10.0, &badge_txt)) + 14, 64, 320)
+                    bx_pill := hcore.aq_clamp_i(cx0, wx + 6, hcore.aq_max_i(wx + 6, wx + ww - bw_pill - 12))
+                    by_pill := hcore.aq_sel_i(cy0 - 20 >= vp_top + 2, cy0 - 20, hcore.aq_min_i(vp_bot - 18, cy0 + 2))
+                    hgfx.aq_fill_rrect(base, f64(bx_pill), f64(by_pill), f64(bw_pill), 17.0, 4.0, 0x0F172A, 232)
+                    hgfx.aq_draw_text_clipped(base, mfstack, matl, f64(bx_pill + 7), f64(by_pill + 2), 10.0, 0xE0F2FE, 255, false, &badge_txt, bx_pill + 4, by_pill, bx_pill + bw_pill - 4, by_pill + 17)
+                }
+            }
+        }
+    }
+
     if d.br.find_open && has_tab {
         $fx := 0
         $fy := 0
@@ -7088,20 +7562,29 @@ pub fn (d $&AqDesktop) render_xu_browser(base *raw u32, fstack &font.FontStack, 
                 empty_ni := "(no HTTP/HTTPS network requests recorded yet)"
                 hgfx.aq_draw_text_clipped(base, mfstack, matl, f64(dt_x + 10), f64(dt_y + 48), 10.0, sub, 210, false, &empty_ni, dt_x + 8, dt_y + 44, dt_x + dt_w - 8, dt_y + dt_h - 32)
             } else {
-                nl_sc := hcore.aq_clamp_i(d.br.devtools_scroll, 0, hcore.aq_max_i(0, nl_n - 7))
+                nl_sc := hcore.aq_clamp_i(d.br.devtools_scroll, 0, hcore.aq_max_i(0, nl_n - 6))
+                sel_ni := hcore.aq_sel_i(d.br.devtools_net_sel >= 0 && d.br.devtools_net_sel < nl_n, d.br.devtools_net_sel, nl_n - 1)
                 $ny_dt3 := dt_y + 46
                 $ni_dt3 := nl_n - 1 - nl_sc
                 $shown_nl3 := 0
-                while ni_dt3 >= 0 && shown_nl3 < 7 {
+                while ni_dt3 >= 0 && shown_nl3 < 6 {
                     ne3 := &d.br.net_log[ni_dt3]
+                    if ni_dt3 == sel_ni {
+                        hgfx.aq_fill_rrect(base, f64(dt_x + 6), f64(ny_dt3 - 1), f64(dt_w - 14), 16.0, 4.0, th.accent_brand, 36)
+                    }
                     tls_s3 := hcore.aq_sel_s(ne3.tls_verified, "TLS ", "")
                     nl_s3 := ne3.method + " " + str(ne3.status) + "  " + ne3.url + "  (" + str(ne3.bytes) + "B · hops=" + str(ne3.hops) + " · " + tls_s3 + ne3.remote_ip + ")"
                     st_c3 := hcore.aq_sel_i(ne3.status >= 200 && ne3.status < 400, th.sem_ok, th.sem_danger)
-                    hgfx.aq_draw_text_clipped(base, mfstack, matl, f64(dt_x + 10), f64(ny_dt3), 10.0, st_c3, 240, false, &nl_s3, dt_x + 8, ny_dt3 - 2, dt_x + dt_w - 10, ny_dt3 + 16)
+                    hgfx.aq_draw_text_clipped(base, mfstack, matl, f64(dt_x + 10), f64(ny_dt3), 10.0, st_c3, 240, ni_dt3 == sel_ni, &nl_s3, dt_x + 8, ny_dt3 - 2, dt_x + dt_w - 10, ny_dt3 + 16)
                     ny_dt3 += 17
                     ni_dt3 -= 1
                     shown_nl3 += 1
                 }
+                det_y := dt_y + 149
+                hgfx.aq_fill_rrect(base, f64(dt_x + 8), f64(det_y - 2), f64(dt_w - 16), 1.0, 0.0, line_c, 180)
+                sel_e := &d.br.net_log[sel_ni]
+                det_s := "[#" + str(sel_ni) + "] " + sel_e.method + " " + str(sel_e.status) + " · " + str(sel_e.bytes) + " bytes · hops=" + str(sel_e.hops) + " · TLS=" + hcore.aq_sel_s(sel_e.tls_verified, "verified", "plain") + " · IP=" + sel_e.remote_ip + " · " + sel_e.url
+                hgfx.aq_draw_text_clipped(base, mfstack, matl, f64(dt_x + 10), f64(det_y + 1), 10.0, fg, 240, false, &det_s, dt_x + 8, det_y, dt_x + dt_w - 10, det_y + 18)
             }
         } else if d.br.devtools_tab == 1 {
             insp_nid := d.br.devtools_inspect_nid
@@ -7121,13 +7604,21 @@ pub fn (d $&AqDesktop) render_xu_browser(base *raw u32, fstack &font.FontStack, 
                 dn := &d.br.tabs[vti_dt].js_vm.dom.nodes[dni]
                 if !dn.is_text && dn.tag.len > 0 {
                     if seen_d >= sc_d {
+                        dep := br_dom_node_depth(&d.br.tabs[vti_dt].js_vm.dom, dni)
+                        $indent := ""
+                        for _ in 0:dep { indent = indent + "  " }
                         id_a := hdom.js_dom_get_attr(&d.br.tabs[vti_dt].js_vm.dom, dni, "id")
                         cls_a := hdom.js_dom_get_attr(&d.br.tabs[vti_dt].js_vm.dom, dni, "class")
-                        $desc := "#" + str(dni) + " <" + dn.tag
+                        is_hid := hdom.js_dom_has_attr(&d.br.tabs[vti_dt].js_vm.dom, dni, "hidden")
+                        $desc := indent + "#" + str(dni) + " <" + dn.tag
                         if id_a.len > 0 { desc = desc + " id=\"" + id_a + "\"" }
                         if cls_a.len > 0 { desc = desc + " class=\"" + cls_a + "\"" }
                         desc = desc + "> (" + str(dn.children.len) + " kids)"
+                        if is_hid { desc = desc + " [hidden]" }
                         is_hl_d := has_insp && dni == insp_nid
+                        if is_hl_d {
+                            hgfx.aq_fill_rrect(base, f64(dt_x + 6), f64(dy_dt - 1), f64(split_x - dt_x - 12), 16.0, 4.0, th.accent_brand, 38)
+                        }
                         hgfx.aq_draw_text_clipped(base, mfstack, matl, f64(dt_x + 10), f64(dy_dt), 10.0, hcore.aq_sel_i(is_hl_d, th.accent_brand, fg), 240, is_hl_d, &desc, dt_x + 8, dy_dt - 2, split_x - 6, dy_dt + 16)
                         dy_dt += 17
                         shown_d += 1
@@ -7148,7 +7639,8 @@ pub fn (d $&AqDesktop) render_xu_browser(base *raw u32, fstack &font.FontStack, 
                 $irw := 0
                 $irh := 0
                 has_rect := hjs.js_dom_rect_find(&d.br.tabs[vti_dt].js_vm, insp_nid, $&irx, $&iry, $&irw, $&irh)
-                r1 := "Tag: <" + in_nd.tag + "> (children=" + str(in_nd.children.len) + ", parent=#" + str(in_nd.parent) + ")"
+                in_hid := hdom.js_dom_has_attr(in_dom, insp_nid, "hidden")
+                r1 := "Tag: <" + in_nd.tag + "> (children=" + str(in_nd.children.len) + ", parent=#" + str(in_nd.parent) + ")" + hcore.aq_sel_s(in_hid, " [hidden]", "")
                 $r2 := "Attrs:"
                 if i_id.len > 0 { r2 = r2 + " id=\"" + i_id + "\"" }
                 if i_cls.len > 0 { r2 = r2 + " class=\"" + i_cls + "\"" }
@@ -7416,7 +7908,7 @@ pub fn (d $&AqDesktop) render_xu_browser(base *raw u32, fstack &font.FontStack, 
         hgfx.aq_draw_text_clipped(base, fstack, atl, f64(sx + 20), f64(sy + 68), 11.5, hcore.aq_sel_i(hov_ck, 0xFFFFFF, fg), 255, false, &ck_lbl, sx + 14, sy + 64, sx + sw - 14, sy + 88)
 
         zm_lbl_m := hi18n.br_i18n_tr(&si_loc, "si.zoom_m")
-        zm_lbl_r := str(d.br.zoom_pct) + "% (100%)"
+        zm_lbl_r := str(d.br.zoom_pct) + "%"
         zm_lbl_p := hi18n.br_i18n_tr(&si_loc, "si.zoom_p")
         hov_zm1 := mx >= sx + 12 && mx <= sx + 96 && my >= sy + 94 && my <= sy + 118
         hov_zm2 := mx >= sx + 102 && mx <= sx + 194 && my >= sy + 94 && my <= sy + 118
@@ -7424,9 +7916,12 @@ pub fn (d $&AqDesktop) render_xu_browser(base *raw u32, fstack &font.FontStack, 
         hgfx.aq_fill_rrect(base, f64(sx + 12), f64(sy + 94), 84.0, 24.0, 6.0, hcore.aq_sel_i(hov_zm1, th.accent_brand, btn_bg_s), 235)
         hgfx.aq_fill_rrect(base, f64(sx + 102), f64(sy + 94), 92.0, 24.0, 6.0, hcore.aq_sel_i(hov_zm2, th.accent_brand, btn_bg_s), 235)
         hgfx.aq_fill_rrect(base, f64(sx + 200), f64(sy + 94), f64(sw - 212), 24.0, 6.0, hcore.aq_sel_i(hov_zm3, th.accent_brand, btn_bg_s), 235)
-        hgfx.aq_draw_text_clipped(base, fstack, atl, f64(sx + 32), f64(sy + 98), 11.0, hcore.aq_sel_i(hov_zm1, 0xFFFFFF, fg), 255, false, &zm_lbl_m, sx + 14, sy + 94, sx + 94, sy + 118)
-        hgfx.aq_draw_text_clipped(base, fstack, atl, f64(sx + 114), f64(sy + 98), 11.0, hcore.aq_sel_i(hov_zm2, 0xFFFFFF, fg), 255, false, &zm_lbl_r, sx + 104, sy + 94, sx + 192, sy + 118)
-        hgfx.aq_draw_text_clipped(base, fstack, atl, f64(sx + 218), f64(sy + 98), 11.0, hcore.aq_sel_i(hov_zm3, 0xFFFFFF, fg), 255, false, &zm_lbl_p, sx + 202, sy + 94, sx + sw - 14, sy + 118)
+        z1_w := int(hgfx.aq_text_width(fstack, atl, 11.0, &zm_lbl_m) + 0.5)
+        z2_w := int(hgfx.aq_text_width(fstack, atl, 11.0, &zm_lbl_r) + 0.5)
+        z3_w := int(hgfx.aq_text_width(fstack, atl, 11.0, &zm_lbl_p) + 0.5)
+        hgfx.aq_draw_text_clipped(base, fstack, atl, f64(sx + 12 + hcore.aq_max_i(4, (84 - z1_w) / 2)), f64(sy + 98), 11.0, hcore.aq_sel_i(hov_zm1, 0xFFFFFF, fg), 255, false, &zm_lbl_m, sx + 14, sy + 94, sx + 94, sy + 118)
+        hgfx.aq_draw_text_clipped(base, fstack, atl, f64(sx + 102 + hcore.aq_max_i(4, (92 - z2_w) / 2)), f64(sy + 98), 11.0, hcore.aq_sel_i(hov_zm2, 0xFFFFFF, fg), 255, false, &zm_lbl_r, sx + 104, sy + 94, sx + 192, sy + 118)
+        hgfx.aq_draw_text_clipped(base, fstack, atl, f64(sx + 200 + hcore.aq_max_i(4, (sw - 212 - z3_w) / 2)), f64(sy + 98), 11.0, hcore.aq_sel_i(hov_zm3, 0xFFFFFF, fg), 255, false, &zm_lbl_p, sx + 202, sy + 94, sx + sw - 14, sy + 118)
 
         cp_lbl := hi18n.br_i18n_tr(&si_loc, "si.copy_url")
         rd_lbl := hcore.aq_sel_s(si_tab.is_reader, hi18n.br_i18n_tr(&si_loc, "si.exit_reader"), hi18n.br_i18n_tr(&si_loc, "si.reader"))

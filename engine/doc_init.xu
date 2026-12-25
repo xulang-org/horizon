@@ -203,13 +203,64 @@ pub fn eng_sync_doc_stylesheets(
               routes.len > 0
     if !has_ss { << }
 
-    css_max_sheets := hcore.aq_sel_i(xu_target_os() == 6, 4, 8)
-    css_max_bytes := hcore.aq_sel_i(xu_target_os() == 6, 262144, 524288)
-    css_budget_us := hcore.aq_sel_i(xu_target_os() == 6, 2000000, 4000000)
+    css_max_sheets := hcore.aq_sel_i(xu_target_os() == 6, 4, 32)
+    css_max_bytes := hcore.aq_sel_i(xu_target_os() == 6, 262144, 4194304)
+    css_budget_us := hcore.aq_sel_i(xu_target_os() == 6, 2000000, 8000000)
     t_css_us0 := int(time.now() / 1000)
     $css_fetched := 0
     $css_bytes := 0
     $css_seen_u := []string{}
+
+    // Pre-fetch uncached external <link rel="stylesheet"> URLs concurrently via Xu coroutines
+    if !offline_mode && enable_net {
+        $pref_urls := []string{}
+        for ni in 0:vm.dom.nodes.len {
+            if pref_urls.len >= css_max_sheets { <- }
+            if vm.dom.nodes[ni].tag != "link" || !hdom.js_dom_is_connected(&vm.dom, ni) { -> }
+            if hdom.js_dom_has_attr(&vm.dom, ni, "disabled") { -> }
+            lrel := hcore.br_to_lower_ascii(&hdom.js_dom_get_attr(&vm.dom, ni, "rel"))
+            if hcore.br_index_of(&lrel, "stylesheet", 0) < 0 { -> }
+            lhref := strings.trim_space(&hdom.js_dom_get_attr(&vm.dom, ni, "href"))
+            if lhref.len == 0 { -> }
+            lh_low := hcore.br_to_lower_ascii(&lhref)
+            if hcore.aq_starts_with(&lh_low, "data:") { -> }
+            lmedia := hcore.br_to_lower_ascii(&hdom.js_dom_get_attr(&vm.dom, ni, "media"))
+            cs_dark := hcore.br_index_of(&lmedia, "prefers-color-scheme: dark", 0) >= 0 || hcore.br_index_of(&lmedia, "prefers-color-scheme:dark", 0) >= 0
+            cs_light := hcore.br_index_of(&lmedia, "prefers-color-scheme: light", 0) >= 0 || hcore.br_index_of(&lmedia, "prefers-color-scheme:light", 0) >= 0
+            if (cs_dark && !cs_light && !page_dark) || (cs_light && !cs_dark && page_dark) { -> }
+            if lmedia.len > 0 && !hstyle.br_eval_media_query_vh(&lmedia, page_dark, css_vw, css_vh) { -> }
+            if hcore.br_index_of(&lh_low, "high_contrast", 0) >= 0 ||
+               hcore.br_index_of(&lh_low, "colorblind", 0) >= 0 ||
+               hcore.br_index_of(&lh_low, "tritanopia", 0) >= 0 ||
+               hcore.br_index_of(&lh_low, "dark_dimmed", 0) >= 0 ||
+               (page_dark && hcore.br_index_of(&lh_low, "/light-", 0) >= 0) ||
+               (!page_dark && hcore.br_index_of(&lh_low, "/dark-", 0) >= 0) {
+                ->
+            }
+            css_u := hcore.br_resolve_url(&eff_base, &lhref)
+            if css_u.len == 0 || eng_match_route(routes, &css_u) >= 0 || eng_match_route(routes, &lhref) >= 0 { -> }
+            if !hcore.br_is_allowed_target_url_sandbox(doc_url, &css_u, vm.block_private_net, vm.allow_file_urls) { -> }
+            $cs_pol_hdrs := ""
+            if !hjs.js_vm_csp_allows_url(vm, "style-src", &css_u) || !eng_eval_net_policy(net_rules, &css_u, $&cs_pol_hdrs) { -> }
+            ckey := "raw:" + css_u
+            if himg.br_cache_find(img_cache, &ckey) >= 0 { -> }
+            $dup_p := false
+            for pi in 0:pref_urls.len {
+                if pref_urls[pi] == css_u {
+                    dup_p = true
+                    <-
+                }
+            }
+            if !dup_p { pref_urls.push(css_u + "") }
+        }
+        if pref_urls.len >= 2 {
+            pf_res := hnet.br_fetch_batch_coroutines(doc_url, &pref_urls, 6)
+            for ri in 0:pf_res.len {
+                himg.br_cache_store_raw(img_cache, "raw:" + pf_res[ri].url, pf_res[ri].body + "")
+                css_fetched += 1
+            }
+        }
+    }
 
     for ni in 0:vm.dom.nodes.len {
         tag_s := vm.dom.nodes[ni].tag + ""
@@ -649,25 +700,57 @@ pub fn eng_sync_layout_rects(
     vm.dom_rect_w = []int{}
     vm.dom_rect_h = []int{}
     vm.dom_rect_map = []int{}
+    $max_doc_r := hcore.aq_max_i(1, vw)
+    $max_doc_b := hcore.aq_max_i(1, vh)
+    for lri in 0:vm.dom.lay_rect_nids.len {
+        dn := vm.dom.lay_rect_nids[lri]
+        lx := vm.dom.lay_rect_x[lri]
+        ly := vm.dom.lay_rect_y[lri]
+        lw := vm.dom.lay_rect_w[lri]
+        lh := vm.dom.lay_rect_h[lri]
+        if lx + lw > max_doc_r { max_doc_r = lx + lw }
+        if ly + lh > max_doc_b { max_doc_b = ly + lh }
+        if dn >= 0 && lw > 0 && lh > 0 {
+            hjs.js_set_dom_rect(vm, dn, lx, ly, lw, lh)
+        }
+    }
     for bi in 0:boxes.len {
+        if boxes[bi].x + boxes[bi].w > max_doc_r { max_doc_r = boxes[bi].x + boxes[bi].w }
+        if boxes[bi].y + boxes[bi].h > max_doc_b { max_doc_b = boxes[bi].y + boxes[bi].h }
         dn := boxes[bi].dom_nid
         if dn >= 0 {
             hjs.js_set_dom_rect(vm, dn, boxes[bi].x, boxes[bi].y, boxes[bi].w, boxes[bi].h)
         }
+        bhref := &boxes[bi].href
+        if hcore.aq_starts_with(bhref, "xjs-canvas:") {
+            xn := hcore.aq_parse_int(&(*bhref)[11:(*bhref).len])
+            if xn >= 0 && xn != dn { hjs.js_set_dom_rect(vm, xn, boxes[bi].x, boxes[bi].y, boxes[bi].w, boxes[bi].h) }
+        }
     }
     for ii in 0:imgs.len {
+        if imgs[ii].x + imgs[ii].w > max_doc_r { max_doc_r = imgs[ii].x + imgs[ii].w }
+        if imgs[ii].y + imgs[ii].h > max_doc_b { max_doc_b = imgs[ii].y + imgs[ii].h }
         dn := imgs[ii].dom_nid
         if dn >= 0 {
             hjs.js_set_dom_rect(vm, dn, imgs[ii].x, imgs[ii].y, imgs[ii].w, imgs[ii].h)
         }
+        ihref := &imgs[ii].href
+        if hcore.aq_starts_with(ihref, "xjs-canvas:") {
+            xn := hcore.aq_parse_int(&(*ihref)[11:(*ihref).len])
+            if xn >= 0 && xn != dn { hjs.js_set_dom_rect(vm, xn, imgs[ii].x, imgs[ii].y, imgs[ii].w, imgs[ii].h) }
+        }
     }
     for ri in 0:bars.len {
+        if bars[ri].x + bars[ri].w > max_doc_r { max_doc_r = bars[ri].x + bars[ri].w }
+        if bars[ri].y + bars[ri].h > max_doc_b { max_doc_b = bars[ri].y + bars[ri].h }
         dn := bars[ri].dom_nid
         if dn >= 0 {
             hjs.js_set_dom_rect(vm, dn, bars[ri].x, bars[ri].y, bars[ri].w, bars[ri].h)
         }
     }
     for li in 0:lines.len {
+        if lines[li].x + lines[li].w > max_doc_r { max_doc_r = lines[li].x + lines[li].w }
+        if lines[li].y + lines[li].h > max_doc_b { max_doc_b = lines[li].y + lines[li].h }
         dn := lines[li].dom_nid
         if dn >= 0 {
             has_r := dn < vm.dom_rect_map.len && vm.dom_rect_map[dn] > 0
@@ -675,6 +758,12 @@ pub fn eng_sync_layout_rects(
                 hjs.js_set_dom_rect(vm, dn, lines[li].x, lines[li].y, lines[li].w, lines[li].h)
             }
         }
+    }
+    if vm.dom.html_id >= 0 {
+        hjs.js_set_dom_rect(vm, vm.dom.html_id, 0, 0, max_doc_r, max_doc_b)
+    }
+    if vm.dom.body_id >= 0 && !(vm.dom.body_id < vm.dom_rect_map.len && vm.dom_rect_map[vm.dom.body_id] > 0) {
+        hjs.js_set_dom_rect(vm, vm.dom.body_id, 0, 0, max_doc_r, max_doc_b)
     }
 }
 

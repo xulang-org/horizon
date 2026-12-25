@@ -1,0 +1,363 @@
+@"github.com/xulang-org/horizon/platform"
+$hosted !wasi
+
+hcore #"github.com/xulang-org/horizon/core"
+#ffi
+#gpu
+#gpu/layout
+#os
+#window
+
+const KEY_GPU_STATUS = "github.com/xulang-org/horizon/platform/gpu/status_code"
+
+const HZ_GPU_ST_SW = 0
+const HZ_GPU_ST_METAL = 1
+const HZ_GPU_ST_VULKAN = 2
+const HZ_GPU_ST_D3D12 = 3
+
+const HZ_MSL_VERT = "#include <metal_stdlib>\nusing namespace metal;\nstruct VsOut { float4 pos [[position]]; float2 uv; };\nvertex VsOut hz_vs_main(uint vid [[vertex_id]]) {\n    VsOut o;\n    float2 p = float2((vid == 1u) ? 3.0 : -1.0, (vid == 2u) ? -3.0 : 1.0);\n    o.pos = float4(p, 0.0, 1.0);\n    o.uv = float2((p.x + 1.0) * 0.5, (1.0 - p.y) * 0.5);\n    return o;\n}\n"
+
+const HZ_MSL_FRAG = "#include <metal_stdlib>\nusing namespace metal;\nstruct VsOut { float4 pos [[position]]; float2 uv; };\nfragment float4 hz_fs_main(VsOut in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler smp [[sampler(0)]]) {\n    return tex.sample(smp, in.uv);\n}\n"
+
+pub struct HostGpuPresenter {
+    pub active bool
+    pub backend string
+    pub tex_w int
+    pub tex_h int
+    pub devs []gpu.Device
+    pub surfs []gpu.Surface
+    pub pipes []gpu.GraphicsPipeline
+    pub texs []gpu.Texture
+    pub smps []gpu.Sampler
+}
+
+pub fn host_gpu_presenter_empty() HostGpuPresenter {
+    << HostGpuPresenter{
+        active: false,
+        backend: "sw-fallback",
+        tex_w: 0,
+        tex_h: 0,
+        devs: []gpu.Device{},
+        surfs: []gpu.Surface{},
+        pipes: []gpu.GraphicsPipeline{},
+        texs: []gpu.Texture{},
+        smps: []gpu.Sampler{}
+    }
+}
+
+fn hz_gpu_set_status_code(code int) {
+    unsafe {
+        ffi.process_slot_set(&KEY_GPU_STATUS, c_ptr(10 + code))
+    }
+}
+
+pub fn platform_gpu_status() string {
+    $code := HZ_GPU_ST_SW
+    $probed := false
+    unsafe {
+        p := ffi.process_slot_get(&KEY_GPU_STATUS)
+        if !ffi.is_null(p) {
+            code = int(p) - 10
+            probed = true
+        }
+    }
+    if !probed {
+        no_gpu := os.getenv("HORIZON_NO_GPU")
+        req_b := os.getenv("XU_GPU_BACKEND")
+        if no_gpu != "1" && req_b != "nonexistent" {
+            $d := gpu.open(gpu.DeviceOptions{backend: gpu.AUTO, debug: false, shader_formats: gpu.SHADER_MSL}) >>> (err) {
+                _ := err
+                hz_gpu_set_status_code(HZ_GPU_ST_SW)
+                << "sw-fallback"
+            }
+            _ := d.close() >>> (err) {
+                _ := err
+                hz_gpu_set_status_code(HZ_GPU_ST_SW)
+                << "sw-fallback"
+            }
+            code = HZ_GPU_ST_METAL
+        }
+        hz_gpu_set_status_code(code)
+    }
+    if code == HZ_GPU_ST_METAL { << "metal" }
+    if code == HZ_GPU_ST_VULKAN { << "vulkan" }
+    if code == HZ_GPU_ST_D3D12 { << "d3d12" }
+    << "sw-fallback"
+}
+
+fn hz_str_bytes(s &string) []u8 {
+    $out := []u8{}
+    out.reserve(s.len)
+    for i in 0:s.len {
+        out.push(u8((*s)[i] & 255))
+    }
+    << out
+}
+
+fn hz_gpu_close_tex(p $&HostGpuPresenter) {
+    if p.texs.len > 0 {
+        t := $&p.texs[0]
+        _ := t.close() >>> (err) {
+            _ := err
+            <<
+        }
+    }
+    p.texs = []gpu.Texture{}
+    p.tex_w = 0
+    p.tex_h = 0
+}
+
+pub fn host_gpu_close(p $&HostGpuPresenter) {
+    p.active = false
+    p.backend = "sw-fallback"
+    hz_gpu_set_status_code(HZ_GPU_ST_SW)
+    if p.pipes.len > 0 {
+        gp := $&p.pipes[0]
+        _ := gp.close() >>> (err) {
+            _ := err
+            <<
+        }
+    }
+    p.pipes = []gpu.GraphicsPipeline{}
+    hz_gpu_close_tex(p)
+    if p.smps.len > 0 {
+        sm := $&p.smps[0]
+        _ := sm.close() >>> (err) {
+            _ := err
+            <<
+        }
+    }
+    p.smps = []gpu.Sampler{}
+    if p.surfs.len > 0 {
+        sf := $&p.surfs[0]
+        _ := sf.close() >>> (err) {
+            _ := err
+            <<
+        }
+    }
+    p.surfs = []gpu.Surface{}
+    if p.devs.len > 0 {
+        dv := $&p.devs[0]
+        _ := dv.close() >>> (err) {
+            _ := err
+            <<
+        }
+    }
+    p.devs = []gpu.Device{}
+}
+
+pub fn host_gpu_init(p $&HostGpuPresenter, win &window.Window) bool {
+    host_gpu_close(p)
+    no_gpu := os.getenv("HORIZON_NO_GPU")
+    if no_gpu == "1" { << false }
+    req_b := os.getenv("XU_GPU_BACKEND")
+    if req_b == "nonexistent" { << false }
+    // Restrict to Metal MSL fullscreen quad shader path today; other backends
+    // fall back cleanly to window.present_rgba until SPIR-V/DXIL blobs are added.
+    $dev := gpu.open(gpu.DeviceOptions{backend: gpu.AUTO, debug: false, shader_formats: gpu.SHADER_MSL}) >>> (err) {
+        _ := err
+        << false
+    }
+    $surf := dev.surface(win, gpu.SurfaceOptions{present_mode: gpu.PRESENT_VSYNC}) >>> (err) {
+        _ := err
+        _ := dev.close() >>> (e2) {
+            _ := e2
+            << false
+        }
+        << false
+    }
+    surf_fmt := surf.format() >>> (err) {
+        _ := err
+        _ := surf.close() >>> (e1) {
+            _ := e1
+            << false
+        }
+        _ := dev.close() >>> (e2) {
+            _ := e2
+            << false
+        }
+        << false
+    }
+    v_desc := gpu.ShaderDesc{stage: gpu.VERTEX, format: gpu.SHADER_MSL, entrypoint: "hz_vs_main", samplers: 0, uniform_sizes: []int{}}
+    f_desc := gpu.ShaderDesc{stage: gpu.FRAGMENT, format: gpu.SHADER_MSL, entrypoint: "hz_fs_main", samplers: 1, uniform_sizes: []int{}}
+    v_src := hz_str_bytes(&HZ_MSL_VERT)
+    f_src := hz_str_bytes(&HZ_MSL_FRAG)
+    $vs := dev.shader(&v_desc, &v_src) >>> (err) {
+        _ := err
+        _ := surf.close() >>> (e1) {
+            _ := e1
+            << false
+        }
+        _ := dev.close() >>> (e2) {
+            _ := e2
+            << false
+        }
+        << false
+    }
+    $fs := dev.shader(&f_desc, &f_src) >>> (err) {
+        _ := err
+        _ := vs.close() >>> (e0) {
+            _ := e0
+            << false
+        }
+        _ := surf.close() >>> (e1) {
+            _ := e1
+            << false
+        }
+        _ := dev.close() >>> (e2) {
+            _ := e2
+            << false
+        }
+        << false
+    }
+    pdesc := gpu.pipeline_defaults(surf_fmt)
+    pipe := dev.graphics_pipeline(&vs, &fs, &pdesc) >>> (err) {
+        _ := err
+        _ := fs.close() >>> (e0) {
+            _ := e0
+            << false
+        }
+        _ := vs.close() >>> (e1) {
+            _ := e1
+            << false
+        }
+        _ := surf.close() >>> (e2) {
+            _ := e2
+            << false
+        }
+        _ := dev.close() >>> (e3) {
+            _ := e3
+            << false
+        }
+        << false
+    }
+    _ := fs.close() >>> (e0) {
+        _ := e0
+        << false
+    }
+    _ := vs.close() >>> (e1) {
+        _ := e1
+        << false
+    }
+    smp := dev.sampler(gpu.sampler_defaults()) >>> (err) {
+        _ := err
+        $gp_d := pipe
+        _ := gp_d.close() >>> (e0) {
+            _ := e0
+            << false
+        }
+        _ := surf.close() >>> (e1) {
+            _ := e1
+            << false
+        }
+        _ := dev.close() >>> (e2) {
+            _ := e2
+            << false
+        }
+        << false
+    }
+    p.devs = [dev]
+    p.surfs = [surf]
+    p.pipes = [pipe]
+    p.smps = [smp]
+    p.active = true
+    p.backend = "metal"
+    hz_gpu_set_status_code(HZ_GPU_ST_METAL)
+    << true
+}
+
+pub fn host_gpu_present_rgba(p $&HostGpuPresenter, rgba &[]u8, pw int, ph int) bool {
+    if !p.active || pw <= 0 || ph <= 0 || rgba.len != pw * ph * 4 { << false }
+    if p.devs.len == 0 || p.surfs.len == 0 || p.pipes.len == 0 || p.smps.len == 0 { << false }
+    if p.texs.len == 0 || p.tex_w != pw || p.tex_h != ph {
+        hz_gpu_close_tex(p)
+        tdesc := gpu.Texture2DDesc{
+            format: layout.RGBA8_UNORM,
+            width: pw,
+            height: ph,
+            levels: 1,
+            usage: gpu.TEXTURE_SAMPLED
+        }
+        tex := p.devs[0].texture_2d(tdesc) >>> (err) {
+            _ := err
+            host_gpu_close(p)
+            << false
+        }
+        p.texs = [tex]
+        p.tex_w = pw
+        p.tex_h = ph
+    }
+    _ := p.devs[0].upload_texture(&p.texs[0], 0, rgba) >>> (err) {
+        _ := err
+        host_gpu_close(p)
+        << false
+    }
+    $frame := p.surfs[0].acquire() >>> (err) {
+        _ := err
+        host_gpu_close(p)
+        << false
+    }
+    if !frame.has_image() {
+        << true
+    }
+    clear_c := gpu.Color{r: 0.043, g: 0.039, b: 0.059, a: 1.0}
+    $pass := frame.begin_render(gpu.CLEAR, clear_c, gpu.no_depth()) >>> (err) {
+        _ := err
+        _ := frame.close() >>> (e0) {
+            _ := e0
+            << false
+        }
+        host_gpu_close(p)
+        << false
+    }
+    $ok := true
+    _ := pass.pipeline(&p.pipes[0]) >>> (err) {
+        _ := err
+        ok = false
+        << false
+    }
+    if ok {
+        _ := pass.viewport(0, 0, frame.width(), frame.height()) >>> (err) {
+            _ := err
+            ok = false
+            << false
+        }
+    }
+    if ok {
+        _ := pass.sampler(gpu.FRAGMENT, 0, &p.texs[0], &p.smps[0]) >>> (err) {
+            _ := err
+            ok = false
+            << false
+        }
+    }
+    if ok {
+        _ := pass.draw(3, 0, 1, 0) >>> (err) {
+            _ := err
+            ok = false
+            << false
+        }
+    }
+    _ := pass.end() >>> (err) {
+        _ := err
+        ok = false
+        << false
+    }
+    if !ok {
+        _ := frame.close() >>> (e0) {
+            _ := e0
+            << false
+        }
+        host_gpu_close(p)
+        << false
+    }
+    _ := frame.present() >>> (err) {
+        _ := err
+        _ := frame.close() >>> (e0) {
+            _ := e0
+            << false
+        }
+        host_gpu_close(p)
+        << false
+    }
+    << true
+}

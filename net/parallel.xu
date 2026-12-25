@@ -1,0 +1,92 @@
+@"github.com/xulang-org/horizon/net"
+$hosted !wasi
+
+hcore #"github.com/xulang-org/horizon/core"
+
+pub struct BrParallelFetchRes {
+    pub idx int
+    pub url string
+    pub body string
+    pub status int
+    pub err string
+}
+
+fn br_parallel_fetch_worker(doc_url string, idxs []int, w_urls []string, out chan BrParallelFetchRes) {
+    for i in 0:idxs.len {
+        $st := 0
+        $err_s := ""
+        $body := ""
+        u := w_urls[i]
+        if u.len > 0 {
+            body = br_fetch_binary_asset_for(&doc_url, &u, $&st, $&err_s)
+        }
+        out <- BrParallelFetchRes{
+            idx: idxs[i],
+            url: u,
+            body: body,
+            status: st,
+            err: err_s
+        }
+    }
+}
+
+pub fn br_fetch_batch_coroutines(doc_url &string, urls &[]string, max_workers int) []BrParallelFetchRes {
+    n := urls.len
+    $results := []BrParallelFetchRes{}
+    if n == 0 { << results }
+    for i in 0:n {
+        results.push(BrParallelFetchRes{idx: i, url: urls[i] + "", body: "", status: 0, err: ""})
+    }
+    if n == 1 || max_workers <= 1 {
+        for i in 0:n {
+            $st := 0
+            $err_s := ""
+            body := br_fetch_binary_asset_for(doc_url, &urls[i], $&st, $&err_s)
+            results[i].body = body
+            results[i].status = st
+            results[i].err = err_s
+        }
+        << results
+    }
+    $nw := hcore.aq_clamp_i(max_workers, 2, 6)
+    if nw > n { nw = n }
+    $b_idxs := [][]int{}
+    $b_urls := [][]string{}
+    for _ in 0:nw {
+        b_idxs.push([]int{})
+        b_urls.push([]string{})
+    }
+    $nw_d := nw
+    if nw_d <= 0 { nw_d = 1 }
+    for i in 0:n {
+        bi := i % nw_d
+        b_idxs[bi].push(i)
+        b_urls[bi].push(urls[i] + "")
+    }
+    out := chan BrParallelFetchRes{cap: n}
+    base_u := *doc_url + ""
+    $total_sent := 0
+    for wi in 0:nw {
+        if b_idxs[wi].len > 0 {
+            $idxs_cp := []int{}
+            $urls_cp := []string{}
+            for j in 0:b_idxs[wi].len {
+                idxs_cp.push(b_idxs[wi][j])
+                urls_cp.push(b_urls[wi][j] + "")
+            }
+            total_sent += idxs_cp.len
+            xu br_parallel_fetch_worker(base_u + "", idxs_cp, urls_cp, out)
+        }
+    }
+    for _ in 0:total_sent {
+        r := <-out
+        ri := r.idx
+        if ri >= 0 && ri < n {
+            results[ri].url = r.url + ""
+            results[ri].body = r.body + ""
+            results[ri].status = r.status
+            results[ri].err = r.err + ""
+        }
+    }
+    << results
+}

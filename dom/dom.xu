@@ -96,6 +96,7 @@ pub struct JsDomDoc {
     pub hover_nid int
     pub active_nid int
     pub focus_nid int
+    pub focus_visible bool
     pub has_media_tags bool
     pub url_hash string
     pub style_nids []int
@@ -113,6 +114,12 @@ pub struct JsDomDoc {
     pub bloom_valid bool
     pub batch_depth int
     pub batch_ops int
+    pub lay_rect_map []int
+    pub lay_rect_nids []int
+    pub lay_rect_x []int
+    pub lay_rect_y []int
+    pub lay_rect_w []int
+    pub lay_rect_h []int
 }
 
 pub fn js_dom_bare() JsDomDoc {
@@ -120,13 +127,59 @@ pub fn js_dom_bare() JsDomDoc {
         nodes: []JsDomNode{},
         doc_id: -1, html_id: -1, head_id: -1, body_id: -1,
         dirty: false, vm_id: 0, scripts: []JsScriptItem{},
-        hover_nid: -1, active_nid: -1, focus_nid: -1, has_media_tags: false, url_hash: "",
+        hover_nid: -1, active_nid: -1, focus_nid: -1, focus_visible: false, has_media_tags: false, url_hash: "",
         style_nids: []int{}, style_ver: 0,
-        max_dom_nodes: 32768, max_tree_depth: 256, max_attrs_per_node: 256, max_html_bytes: 16777216,
+        max_dom_nodes: hcore.aq_sel_i(xu_target_os() == 6, 32768, 393216), max_tree_depth: 256, max_attrs_per_node: 256, max_html_bytes: hcore.aq_sel_i(xu_target_os() == 6, 16777216, 33554432),
         soft_truncated: false, soft_error_count: 0, last_soft_err: "",
         node_dirty: []int{}, doc_dirty_mask: 0,
         anc_bloom: []u64{}, bloom_valid: false,
-        batch_depth: 0, batch_ops: 0
+        batch_depth: 0, batch_ops: 0,
+        lay_rect_map: []int{}, lay_rect_nids: []int{},
+        lay_rect_x: []int{}, lay_rect_y: []int{},
+        lay_rect_w: []int{}, lay_rect_h: []int{}
+    }
+}
+
+pub fn js_dom_clear_lay_rects(doc $&JsDomDoc) {
+    doc.lay_rect_map = []int{}
+    doc.lay_rect_nids = []int{}
+    doc.lay_rect_x = []int{}
+    doc.lay_rect_y = []int{}
+    doc.lay_rect_w = []int{}
+    doc.lay_rect_h = []int{}
+}
+
+pub fn js_dom_record_lay_rect(doc $&JsDomDoc, nid int, x int, y int, w int, h int) {
+    if nid < 0 || w <= 0 || h <= 0 { << }
+    if nid >= doc.lay_rect_map.len {
+        old_n := doc.lay_rect_map.len
+        for _ in old_n:(nid + 1) {
+            doc.lay_rect_map.push(0)
+        }
+    }
+    slot := doc.lay_rect_map[nid]
+    if slot <= 0 {
+        idx := doc.lay_rect_nids.len
+        doc.lay_rect_nids.push(nid)
+        doc.lay_rect_x.push(x)
+        doc.lay_rect_y.push(y)
+        doc.lay_rect_w.push(w)
+        doc.lay_rect_h.push(h)
+        doc.lay_rect_map[nid] = idx + 1
+    } else {
+        idx := slot - 1
+        x0 := doc.lay_rect_x[idx]
+        y0 := doc.lay_rect_y[idx]
+        r0 := x0 + doc.lay_rect_w[idx]
+        b0 := y0 + doc.lay_rect_h[idx]
+        nx0 := hcore.aq_min_i(x0, x)
+        ny0 := hcore.aq_min_i(y0, y)
+        nr1 := hcore.aq_max_i(r0, x + w)
+        nb1 := hcore.aq_max_i(b0, y + h)
+        doc.lay_rect_x[idx] = nx0
+        doc.lay_rect_y[idx] = ny0
+        doc.lay_rect_w[idx] = nr1 - nx0
+        doc.lay_rect_h[idx] = nb1 - ny0
     }
 }
 
@@ -319,6 +372,7 @@ pub fn js_dom_clone(src &JsDomDoc) JsDomDoc {
         head_id: src.head_id, body_id: src.body_id,
         dirty: src.dirty, vm_id: src.vm_id, scripts: sc,
         hover_nid: src.hover_nid, active_nid: src.active_nid, focus_nid: src.focus_nid,
+        focus_visible: src.focus_visible,
         has_media_tags: src.has_media_tags,
         url_hash: src.url_hash + "",
         style_nids: st_c,
@@ -329,7 +383,10 @@ pub fn js_dom_clone(src &JsDomDoc) JsDomDoc {
         last_soft_err: src.last_soft_err + "",
         node_dirty: nd_c, doc_dirty_mask: src.doc_dirty_mask,
         anc_bloom: ab_c, bloom_valid: src.bloom_valid,
-        batch_depth: 0, batch_ops: 0
+        batch_depth: 0, batch_ops: 0,
+        lay_rect_map: []int{}, lay_rect_nids: []int{},
+        lay_rect_x: []int{}, lay_rect_y: []int{},
+        lay_rect_w: []int{}, lay_rect_h: []int{}
     }
 }
 
@@ -1984,7 +2041,7 @@ pub fn js_dom_parse_fragment(doc $&JsDomDoc, parent_id int, html_raw &string, co
     script_tag := "scr" + "ipt"
     cdata_open := lt_ch + "![CDATA["
     cdata_close := "]]" + gt_ch
-    max_nodes := hcore.aq_sel_i(doc.max_dom_nodes > 0, doc.max_dom_nodes, 32768)
+    max_nodes := hcore.aq_sel_i(doc.max_dom_nodes > 0, doc.max_dom_nodes, hcore.aq_sel_i(xu_target_os() == 6, 32768, 393216))
     max_depth := hcore.aq_sel_i(doc.max_tree_depth > 0, hcore.aq_min_i(256, doc.max_tree_depth), 256)
 
     $stack := []int{}
@@ -4176,8 +4233,18 @@ fn js_dom_match_simple_ex(doc &JsDomDoc, nid int, sel &string, depth int) bool {
                 if doc.hover_nid < 0 || !js_dom_is_self_or_ancestor(doc, nid, doc.hover_nid) { << false }
             } else if pname == "active" {
                 if doc.active_nid < 0 || !js_dom_is_self_or_ancestor(doc, nid, doc.active_nid) { << false }
-            } else if pname == "focus" || pname == "focus-visible" {
+            } else if pname == "focus" {
                 if doc.focus_nid < 0 || doc.focus_nid != nid { << false }
+            } else if pname == "focus-visible" {
+                if doc.focus_nid < 0 || doc.focus_nid != nid { << false }
+                if !doc.focus_visible && !js_dom_is_editable(doc, nid) {
+                    $is_txt_ctrl := n.tag == "textarea"
+                    if n.tag == "input" {
+                        it_fv := hcore.br_to_lower_ascii(&js_dom_get_attr(doc, nid, "type"))
+                        is_txt_ctrl = it_fv != "button" && it_fv != "submit" && it_fv != "reset" && it_fv != "checkbox" && it_fv != "radio" && it_fv != "range" && it_fv != "color" && it_fv != "file" && it_fv != "image" && it_fv != "hidden"
+                    }
+                    if !is_txt_ctrl { << false }
+                }
             } else if pname == "focus-within" {
                 if doc.focus_nid < 0 || !js_dom_is_self_or_ancestor(doc, nid, doc.focus_nid) { << false }
             } else if pname == "popover-open" {

@@ -81,16 +81,16 @@ fn eng_norm_cfg(in_cfg EngineConfig) EngineConfig {
     if c.viewport_h < 64 { c.viewport_h = 800 }
     c.dpr = hcore.aq_clamp_i(c.dpr, 1, 2)
     c.zoom_pct = hcore.aq_clamp_i(c.zoom_pct, 50, 200)
-    if c.user_agent.len == 0 { c.user_agent = "Horizon/0.12" }
-    if c.max_dom_nodes <= 0 { c.max_dom_nodes = 20000 }
+    if c.user_agent.len == 0 { c.user_agent = "Horizon/0.20" }
+    if c.max_dom_nodes <= 0 { c.max_dom_nodes = hcore.aq_sel_i(xu_target_os() == 6, 20000, 393216) }
     if c.max_consecutive_errors <= 0 { c.max_consecutive_errors = 8 }
     if c.max_nav_redirects <= 0 { c.max_nav_redirects = 6 }
     c.max_nav_redirects = hcore.aq_clamp_i(c.max_nav_redirects, 1, 12)
-    if c.max_css_rules <= 0 { c.max_css_rules = 16384 }
+    if c.max_css_rules <= 0 { c.max_css_rules = hcore.aq_sel_i(xu_target_os() == 6, 16384, 65536) }
     if c.max_tree_depth <= 0 { c.max_tree_depth = 256 }
     c.max_tree_depth = hcore.aq_clamp_i(c.max_tree_depth, 16, 256)
     if c.max_img_cache_bytes <= 0 { c.max_img_cache_bytes = 33554432 }
-    if c.max_display_items <= 0 { c.max_display_items = 65536 }
+    if c.max_display_items <= 0 { c.max_display_items = hcore.aq_sel_i(xu_target_os() == 6, 65536, 262144) }
     if c.layout_budget_ms <= 0 { c.layout_budget_ms = 250 }
     << c
 }
@@ -841,6 +841,8 @@ fn eng_load_html_internal_meta(v $&WebView, base_url string, html &string, push_
     v.preloaded_assets = eng_preload_scan_html(v, &base_url, &decoded_h)
     eng_sync_subresources(v, &base_url)
     eng_apply_user_styles(v, &base_url)
+    v.layout_dirty = true
+    v.layout()
     if v.cfg.enable_js && v.health_st.status != ENG_HEALTH_TRIPPED {
         eng_run_scripts(v, &base_url)
     } else {
@@ -1434,20 +1436,33 @@ pub fn (v $&WebView) send_wheel(vx int, vy int, dx int, dy int) bool {
 }
 
 pub fn (v $&WebView) send_mouse(kind int, vx int, vy int, btn int, mods int) bool {
-    _ := mods
     v.layout()
     nid := v.hit_test_nid(vx, vy)
     prev_hov := v.js_vm.dom.hover_nid
     prev_act := v.active_nid
     prev_foc := v.focused_nid
     v.js_vm.dom.hover_nid = nid
+    px := f64(vx + v.scroll_x)
+    py := f64(vy + v.scroll_y)
+    dom_btn := hcore.aq_sel_i(btn == 4, 1, hcore.aq_sel_i(btn == 2, 2, hcore.aq_sel_i(btn <= 0, 0, btn - 1)))
     if kind == ENG_MOUSE_DOWN {
         v.active_nid = nid
         v.js_vm.dom.active_nid = nid
         v.focused_nid = nid
         v.js_vm.dom.focus_nid = nid
+        v.js_vm.dom.focus_visible = false
+        btns_dn := hcore.aq_sel_i(btn > 0, btn, 1)
         if v.cfg.enable_js && v.health_st.status != ENG_HEALTH_TRIPPED && nid >= 0 {
-            _ := hjs.js_dispatch_event($&v.js_vm, nid, "mousedown", "")
+            _ := hjs.js_dispatch_pointer_event_vp($&v.js_vm, nid, "pointerdown", f64(vx), f64(vy), px, py, dom_btn, btns_dn, mods, 1)
+            _ := hjs.js_dispatch_pointer_event_vp($&v.js_vm, nid, "mousedown", f64(vx), f64(vy), px, py, dom_btn, btns_dn, mods, 1)
+            _ := hjs.js_drain_timers_budget($&v.js_vm, 16.0, 16)
+            hjs.js_tick_raf($&v.js_vm, 2)
+            if eng_sync_vm_canvases_changed($&v.js_vm, $&v.img_cache) { v.canvas_gen += 1 }
+            if v.js_vm.dom.dirty {
+                v.dom_html_dirty = true
+                v.js_vm.dom.dirty = false
+                v.layout_dirty = true
+            }
         }
         if v.js_vm.dom.hover_nid != prev_hov || v.active_nid != prev_act || v.focused_nid != prev_foc {
             v.layout_dirty = true
@@ -1455,19 +1470,40 @@ pub fn (v $&WebView) send_mouse(kind int, vx int, vy int, btn int, mods int) boo
         << nid >= 0
     }
     if kind == ENG_MOUSE_MOVE {
-        if v.cfg.enable_js && v.health_st.status != ENG_HEALTH_TRIPPED && nid >= 0 {
-            _ := hjs.js_dispatch_event($&v.js_vm, nid, "mousemove", "")
+        mv_nid := hcore.aq_sel_i(v.active_nid >= 0, v.active_nid, nid)
+        btns_mv := hcore.aq_sel_i(v.active_nid >= 0, hcore.aq_sel_i(btn > 0, btn, 1), 0)
+        if v.cfg.enable_js && v.health_st.status != ENG_HEALTH_TRIPPED && mv_nid >= 0 {
+            _ := hjs.js_dispatch_pointer_event_vp($&v.js_vm, mv_nid, "pointermove", f64(vx), f64(vy), px, py, -1, btns_mv, mods, 0)
+            _ := hjs.js_dispatch_pointer_event_vp($&v.js_vm, mv_nid, "mousemove", f64(vx), f64(vy), px, py, -1, btns_mv, mods, 0)
+            _ := hjs.js_drain_timers_budget($&v.js_vm, 16.0, 8)
+            hjs.js_tick_raf($&v.js_vm, 1)
+            if eng_sync_vm_canvases_changed($&v.js_vm, $&v.img_cache) { v.canvas_gen += 1 }
+            if v.js_vm.dom.dirty {
+                v.dom_html_dirty = true
+                v.js_vm.dom.dirty = false
+                v.layout_dirty = true
+            }
         }
         if v.js_vm.dom.hover_nid != prev_hov {
             v.layout_dirty = true
         }
-        << nid >= 0
+        << mv_nid >= 0
     }
     if kind == ENG_MOUSE_UP {
+        up_nid := hcore.aq_sel_i(v.active_nid >= 0, v.active_nid, nid)
         v.active_nid = -1
         v.js_vm.dom.active_nid = -1
-        if v.cfg.enable_js && v.health_st.status != ENG_HEALTH_TRIPPED && nid >= 0 {
-            _ := hjs.js_dispatch_event($&v.js_vm, nid, "mouseup", "")
+        if v.cfg.enable_js && v.health_st.status != ENG_HEALTH_TRIPPED && up_nid >= 0 {
+            _ := hjs.js_dispatch_pointer_event_vp($&v.js_vm, up_nid, "pointerup", f64(vx), f64(vy), px, py, dom_btn, 0, mods, 1)
+            _ := hjs.js_dispatch_pointer_event_vp($&v.js_vm, up_nid, "mouseup", f64(vx), f64(vy), px, py, dom_btn, 0, mods, 1)
+            _ := hjs.js_drain_timers_budget($&v.js_vm, 16.0, 16)
+            hjs.js_tick_raf($&v.js_vm, 2)
+            if eng_sync_vm_canvases_changed($&v.js_vm, $&v.img_cache) { v.canvas_gen += 1 }
+            if v.js_vm.dom.dirty {
+                v.dom_html_dirty = true
+                v.js_vm.dom.dirty = false
+                v.layout_dirty = true
+            }
         }
         if v.js_vm.dom.hover_nid != prev_hov || v.active_nid != prev_act {
             v.layout_dirty = true
@@ -1752,6 +1788,7 @@ pub fn (v $&WebView) tick(dt_ms int) bool {
     if v.cfg.enable_js && v.health_st.status != ENG_HEALTH_TRIPPED {
         if hjs.js_async_net_tick($&v.js_vm) { changed = true }
         if hjs.js_es_tick($&v.js_vm) { changed = true }
+        hjs.js_drain_microtasks($&v.js_vm)
         if hjs.js_drain_timers_budget($&v.js_vm, f64(step_ms), 16) { changed = true }
         if hjs.js_rtc_tick($&v.js_vm, step_ms) { changed = true }
         if hjs.js_ws_tick($&v.js_vm) { changed = true }
@@ -1827,6 +1864,10 @@ pub fn (v $&WebView) tick(dt_ms int) bool {
     << changed
 }
 
+pub fn (v $&WebView) sync_canvases() {
+    if eng_sync_vm_canvases_changed($&v.js_vm, $&v.img_cache) { v.canvas_gen += 1 }
+}
+
 pub fn (v $&WebView) layout() {
     if !v.layout_dirty { << }
     if eng_sync_vm_canvases_changed($&v.js_vm, $&v.img_cache) { v.canvas_gen += 1 }
@@ -1893,6 +1934,10 @@ pub fn (v $&WebView) layout() {
     }
     v.layout_dirty = false
     eng_sync_layout_rects($&v.js_vm, &v.boxes, &v.imgs, &v.bars, &v.lines, vw, vh)
+    if v.js_vm.dom.html_id >= 0 && v.content_h > vh {
+        hid_r := v.js_vm.dom.html_id
+        hjs.js_set_dom_rect($&v.js_vm, hid_r, 0, 0, hcore.aq_max_i(1, vw), v.content_h)
+    }
     if v.cfg.enable_js && v.health_st.status != ENG_HEALTH_TRIPPED {
         _ := hjs.js_observers_tick($&v.js_vm)
     }
@@ -1927,6 +1972,7 @@ fn eng_resolve_label_target(v $&WebView, raw_nid int) int {
                         nid = tid
                         v.focused_nid = tid
                         v.js_vm.dom.focus_nid = tid
+                        v.js_vm.dom.focus_visible = false
                     }
                 }
                 <-
@@ -1945,11 +1991,12 @@ pub fn (v $&WebView) click(vx int, vy int) bool {
     if v.cfg.enable_js && nid >= 0 && nid < v.js_vm.dom.nodes.len && hdom.js_dom_is_editable(&v.js_vm.dom, nid) {
         v.focused_nid = nid
         v.js_vm.dom.focus_nid = nid
+        v.js_vm.dom.focus_visible = false
         v.layout_dirty = true
     }
     $prevented := false
     if v.cfg.enable_js && nid >= 0 {
-        prevented = hjs.js_dispatch_click($&v.js_vm, nid)
+        prevented = hjs.js_dispatch_click_at_page($&v.js_vm, nid, f64(vx), f64(vy), f64(vx + v.scroll_x), f64(vy + v.scroll_y), 0, 1)
         if !prevented && nid < v.js_vm.dom.nodes.len {
             ctag := hcore.br_to_lower_ascii(&v.js_vm.dom.nodes[nid].tag)
             if ctag == "summary" || ctag == "details" {
@@ -2038,8 +2085,21 @@ pub fn (v $&WebView) click(vx int, vy int) bool {
             }
         }
     }
-    if !prevented && href.len > 0 {
+    if !prevented && href.len > 0 && !hcore.aq_starts_with(&href, "xjs-") {
         if hcore.aq_starts_with(&href, "#") {
+            if v.js_vm.url.len > 0 && v.js_vm.url != v.url {
+                v.url = v.js_vm.url + ""
+            }
+            if !hcore.aq_ends_with(&v.url, href) {
+                _ := hjs.js_activate_hash_change($&v.js_vm, &href)
+                if v.js_vm.url.len > 0 { v.url = v.js_vm.url + "" }
+            }
+            if v.js_vm.dom.dirty {
+                v.dom_html_dirty = true
+                v.js_vm.dom.dirty = false
+                v.layout_dirty = true
+                eng_sync_title(v)
+            }
             target_id := href[1:href.len]
             for ai in 0:v.anchor_ids.len {
                 if v.anchor_ids[ai] == target_id {
@@ -2107,6 +2167,9 @@ pub fn (v $&WebView) wait_for_selector(sel &string, max_ticks int, step_ms int) 
     $dt := step_ms
     if dt <= 0 { dt = 16 }
     for _ in 0:limit {
+        if hjs.js_has_pending_async_net(&v.js_vm) {
+            time.sleep(6 * time.millisecond())
+        }
         _ := v.tick(dt)
         if v.query_selector_exists(sel) { << true }
     }
@@ -2127,7 +2190,7 @@ pub fn (v &WebView) export_har_json() string {
             "\"_setCookieCount\":" + str(e.set_ck_cnt) + "," +
             "\"_tlsVerified\":" + hcore.aq_sel_s(e.tls_verified, "true", "false") + "}"
     }
-    << "{\"log\":{\"version\":\"1.2\",\"creator\":{\"name\":\"Horizon\",\"version\":\"0.12.0\"},\"entries\":[" + entries + "]}}"
+    << "{\"log\":{\"version\":\"1.2\",\"creator\":{\"name\":\"Horizon\",\"version\":\"0.20.0\"},\"entries\":[" + entries + "]}}"
 }
 
 pub fn (v $&WebView) reload() bool {
@@ -2238,8 +2301,21 @@ pub fn (v $&WebView) click_selector(sel &string) bool {
         v.js_vm.dom.dirty = false
         v.layout_dirty = true
     }
-    if !prevented && href.len > 0 {
+    if !prevented && href.len > 0 && !hcore.aq_starts_with(&href, "xjs-") {
         if hcore.aq_starts_with(&href, "#") {
+            if v.js_vm.url.len > 0 && v.js_vm.url != v.url {
+                v.url = v.js_vm.url + ""
+            }
+            if !hcore.aq_ends_with(&v.url, href) {
+                _ := hjs.js_activate_hash_change($&v.js_vm, &href)
+                if v.js_vm.url.len > 0 { v.url = v.js_vm.url + "" }
+            }
+            if v.js_vm.dom.dirty {
+                v.dom_html_dirty = true
+                v.js_vm.dom.dirty = false
+                v.layout_dirty = true
+                eng_sync_title(v)
+            }
             v.layout()
             target_id := href[1:href.len]
             for ai in 0:v.anchor_ids.len {

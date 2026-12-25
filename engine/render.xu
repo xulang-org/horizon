@@ -556,7 +556,9 @@ fn eng_draw_box_item(
     bw_r := hcore.aq_max_i(1, int(bw_f + 0.5))
     bh_r := hcore.aq_max_i(1, int(bh_f + 0.5))
     draw_bg_rgb := hcore.aq_sel_i(m_has_bg, m_bg_rgb, bx.bg)
-    $draw_bg_a := hcore.aq_sel_i(m_has_bg, hcore.aq_clamp_i((eff_alpha * m_bg_a) / 255, 0, 255), eff_alpha)
+    bx_bga := hcore.aq_sel_i(bx.bg_alpha > 0 || !bx.has_bg, bx.bg_alpha, 0)
+    $eff_box_bga := hcore.aq_clamp_i((eff_alpha * hcore.aq_sel_i(bx.bg_alpha >= 0, bx_bga, 255)) / 255, 0, 255)
+    $draw_bg_a := hcore.aq_sel_i(m_has_bg, hcore.aq_clamp_i((eff_alpha * m_bg_a) / 255, 0, 255), eff_box_bga)
     if bx.backdrop_filter_css.len > 0 {
         bd_rad := int(f64(bx.radius) * math.min(m_sx, m_sy) + 0.5)
         hgfx.aq_apply_region_filter_clipped(base, px0, sy_r, bw_r, bh_r, bd_rad, &bx.backdrop_filter_css, icx0, icy0, icx1, icy1)
@@ -607,7 +609,8 @@ fn eng_draw_box_item(
         s_rgb := hcore.aq_sel_i(m_has_sh, m_sh_rgb, hcore.aq_sel_i(bx.has_shadow, bx.sh_rgb, hcore.aq_sel_i(bx.has_border_l, bx.border_l, 0x38BDF8)))
         raw_sha := hcore.aq_sel_i(m_has_sh, m_sh_a, bx.sh_alpha)
         s_base_a := hcore.aq_clamp_i(hcore.aq_sel_i(raw_sha > 0, raw_sha, 44) + glow_boost, 0, 220)
-        opaque_cov := (bx.has_bg || (m_has_bg && m_bg_a >= 255)) && draw_bg_a >= 255 && !has_rot && bx.grad_kind != 2
+        grad_opaque := !bx.has_grad2 || bx.grad_alphas == 0 || ((bx.grad_alphas & 255) >= 255 && ((bx.grad_alphas >> 8) & 255) >= 255 && (!bx.has_grad3 || ((bx.grad_alphas >> 16) & 255) >= 255))
+        opaque_cov := (bx.has_bg || (m_has_bg && m_bg_a >= 255)) && draw_bg_a >= 255 && grad_opaque && !has_rot && bx.grad_kind != 2
         if s_base_a > 0 {
             hgfx.aq_box_shadow_clipped(base, rx_f, ry_f, bw_f, bh_f, sh_r, s_dx, s_dy, s_blur, s_spr, s_rgb, s_base_a, eff_alpha, opaque_cov, icx0, icy0, icx1, icy1)
             *canvas_clean = false
@@ -621,27 +624,9 @@ fn eng_draw_box_item(
         } else if bx.has_grad2 {
             *canvas_clean = false
             if bx.grad_kind == 2 {
-                outer_c := hcore.aq_sel_i(bx.has_grad3, bx.bg_grad3, bx.bg_grad2)
-                hgfx.aq_fill_rrect_clipped(base, rx_f, ry_f, bw_f, bh_f, box_r, outer_c, draw_bg_a, icx0, icy0, icx1, icy1)
-                for gi in 1:7 {
-                    t := f64(gi) / 6.0
-                    ix := (bw_r * gi) / 14
-                    iy := (bh_r * gi) / 14
-                    iw := bw_r - ix * 2
-                    ih := bh_r - iy * 2
-                    if iw > 2 && ih > 2 {
-                        $col_g := draw_bg_rgb
-                        if bx.has_grad3 {
-                            if t < 0.5 { col_g = hcore.aq_lerp_rgb(bx.bg_grad3, bx.bg_grad2, t * 2.0) }
-                            else { col_g = hcore.aq_lerp_rgb(bx.bg_grad2, draw_bg_rgb, (t - 0.5) * 2.0) }
-                        } else {
-                            col_g = hcore.aq_lerp_rgb(bx.bg_grad2, draw_bg_rgb, t)
-                        }
-                        hgfx.aq_fill_rrect_clipped(base, rx_f + f64(ix), ry_f + f64(iy), f64(iw), f64(ih), math.max(0.0, box_r * (1.0 - t * 0.6)), col_g, draw_bg_a, icx0, icy0, icx1, icy1)
-                    }
-                }
+                hgfx.aq_fill_rrect_radial_grad_rgba_clipped(base, rx_f, ry_f, bw_f, bh_f, box_r, draw_bg_rgb, bx.bg_grad2, bx.bg_grad3, bx.has_grad3, bx.grad_alphas, draw_bg_a, icx0, icy0, icx1, icy1)
             } else {
-                hgfx.aq_fill_rrect_grad_ex_clipped(base, rx_f, ry_f, bw_f, bh_f, box_r, draw_bg_rgb, bx.bg_grad2, bx.bg_grad3, bx.has_grad3, bx.grad_angle, draw_bg_a, icx0, icy0, icx1, icy1)
+                hgfx.aq_fill_rrect_grad_rgba_clipped(base, rx_f, ry_f, bw_f, bh_f, box_r, draw_bg_rgb, bx.bg_grad2, bx.bg_grad3, bx.has_grad3, bx.grad_angle, bx.grad_alphas, draw_bg_a, icx0, icy0, icx1, icy1)
             }
         } else if layer_active || !(*canvas_clean && bx.paint_layer == 0 && bx.paint_sub == 0 && draw_bg_a >= 255 && draw_bg_rgb == opts.page_bg && box_r <= 0.5 && eff_clip_rad <= 0) {
             if eff_clip_rad > 0 {
@@ -892,14 +877,27 @@ fn eng_draw_bar_item(
     }
     bx := opts.origin_x + br.x + br_dx
     trk_a := hcore.aq_clamp_i((235 * br_a) / 255, 1, 255)
-    hgfx.aq_fill_rrect_clipped_rc(base, f64(bx), f64(sy), f64(br.w), f64(br.h), 4.0, br.track_rgb, trk_a, bcx0, bcy0, bcx1, bcy1, eff_r)
-    fw := hcore.aq_clamp_i(int(f64(br.w) * br.pct / 100.0 + 0.5), 4, br.w)
-    hgfx.aq_fill_rrect_clipped_rc(base, f64(bx), f64(sy), f64(fw), f64(br.h), 4.0, br.fill_rgb, br_a, bcx0, bcy0, bcx1, bcy1, eff_r)
     if br.dom_nid >= 0 {
-        hgfx.aq_fill_circle(base, f64(bx + fw), f64(sy) + f64(br.h) * 0.5, 5.5, 0xFFFFFF, hcore.aq_clamp_i((245 * br_a) / 255, 1, 255))
-    } else if br.parity_pct > 1.0 && br.parity_pct < 99.0 {
-        px_tick := bx + int(f64(br.w) * br.parity_pct / 100.0 + 0.5)
-        hgfx.aq_fill_rrect_clipped(base, f64(px_tick), f64(sy - 2), 1.5, f64(br.h + 4), 0.5, opts.page_fg, hcore.aq_clamp_i((160 * br_a) / 255, 1, 255), bcx0, bcy0, bcx1, bcy1)
+        trk_h := 6.0
+        trk_y := f64(sy) + (f64(br.h) - trk_h) * 0.5
+        hgfx.aq_fill_rrect_clipped_rc(base, f64(bx), trk_y, f64(br.w), trk_h, 3.0, br.track_rgb, trk_a, bcx0, bcy0, bcx1, bcy1, eff_r)
+        thumb_r := 7
+        min_cx := bx + hcore.aq_min_i(thumb_r, br.w / 2)
+        max_cx := hcore.aq_max_i(min_cx, bx + br.w - hcore.aq_min_i(thumb_r, br.w / 2))
+        cx := hcore.aq_clamp_i(bx + int(f64(br.w) * br.pct / 100.0 + 0.5), min_cx, max_cx)
+        cy := f64(sy) + f64(br.h) * 0.5
+        fill_w := hcore.aq_clamp_i(cx - bx, 3, br.w)
+        hgfx.aq_fill_rrect_clipped_rc(base, f64(bx), trk_y, f64(fill_w), trk_h, 3.0, br.fill_rgb, br_a, bcx0, bcy0, bcx1, bcy1, eff_r)
+        hgfx.aq_fill_circle(base, f64(cx), cy, 6.8, br.fill_rgb, br_a)
+        hgfx.aq_fill_circle(base, f64(cx), cy, 4.8, 0xFFFFFF, hcore.aq_clamp_i((252 * br_a) / 255, 1, 255))
+    } else {
+        hgfx.aq_fill_rrect_clipped_rc(base, f64(bx), f64(sy), f64(br.w), f64(br.h), 4.0, br.track_rgb, trk_a, bcx0, bcy0, bcx1, bcy1, eff_r)
+        fw := hcore.aq_clamp_i(int(f64(br.w) * br.pct / 100.0 + 0.5), 4, br.w)
+        hgfx.aq_fill_rrect_clipped_rc(base, f64(bx), f64(sy), f64(fw), f64(br.h), 4.0, br.fill_rgb, br_a, bcx0, bcy0, bcx1, bcy1, eff_r)
+        if br.parity_pct > 1.0 && br.parity_pct < 99.0 {
+            px_tick := bx + int(f64(br.w) * br.parity_pct / 100.0 + 0.5)
+            hgfx.aq_fill_rrect_clipped(base, f64(px_tick), f64(sy - 2), 1.5, f64(br.h + 4), 0.5, opts.page_fg, hcore.aq_clamp_i((160 * br_a) / 255, 1, 255), bcx0, bcy0, bcx1, bcy1)
+        }
     }
     *canvas_clean = false
 }
@@ -1203,6 +1201,7 @@ fn eng_draw_rich_line_ex(
         $next_p := n
         $seg_fg := default_fg
         $seg_bg := 0
+        $seg_bg_a := 255
         $seg_has_bg := false
         $seg_bdr := 0
         $seg_has_bdr := false
@@ -1245,6 +1244,7 @@ fn eng_draw_rich_line_ex(
                 if sp.has_bg {
                     seg_has_bg = true
                     seg_bg = sp.bg
+                    seg_bg_a = sp.bg_alpha
                 }
                 if sp.has_border {
                     seg_has_bdr = true
@@ -1290,7 +1290,8 @@ fn eng_draw_rich_line_ex(
             if seg_has_bg || seg_has_bdr {
                 bg_w := hgfx.aq_text_width(mfstack, matl, seg_fs, &sub)
                 if bg_w > 0.0 && int(seg_ty) + int(seg_fs) + 3 > cy0 && int(seg_ty) - 2 < cy1 {
-                    if seg_has_bg { hgfx.aq_fill_rrect_clipped(base, cur_x - pill_off, seg_ty - 2.0, bg_w + pill_pad, seg_fs + 5.0, rad_p, seg_bg, pill_bg_a, cx0, cy0, cx1, cy1) }
+                    sp_bga := hcore.aq_clamp_i((seg_bg_a * eff_la) / 255, 0, 255)
+                    if seg_has_bg && sp_bga > 0 { hgfx.aq_fill_rrect_clipped(base, cur_x - pill_off, seg_ty - 2.0, bg_w + pill_pad, seg_fs + 5.0, rad_p, seg_bg, sp_bga, cx0, cy0, cx1, cy1) }
                     if seg_has_bdr { hgfx.aq_stroke_rrect_clipped(base, cur_x - pill_off, seg_ty - 2.0, bg_w + pill_pad, seg_fs + 5.0, rad_p, 1.0, seg_bdr, pill_bdr_a, cx0, cy0, cx1, cy1) }
                 }
             }
@@ -1304,7 +1305,8 @@ fn eng_draw_rich_line_ex(
             if seg_has_bg || seg_has_bdr {
                 bg_w := eng_text_width_fam(fstack, atl, wf_fams, wf_stacks, &eff_fam, seg_fs, &sub)
                 if bg_w > 0.0 && int(seg_ty) + int(seg_fs) + 3 > cy0 && int(seg_ty) - 2 < cy1 {
-                    if seg_has_bg { hgfx.aq_fill_rrect_clipped(base, cur_x - pill_off, seg_ty - 2.0, bg_w + pill_pad, seg_fs + 5.0, rad_p, seg_bg, pill_bg_a, cx0, cy0, cx1, cy1) }
+                    sp_bga := hcore.aq_clamp_i((seg_bg_a * eff_la) / 255, 0, 255)
+                    if seg_has_bg && sp_bga > 0 { hgfx.aq_fill_rrect_clipped(base, cur_x - pill_off, seg_ty - 2.0, bg_w + pill_pad, seg_fs + 5.0, rad_p, seg_bg, sp_bga, cx0, cy0, cx1, cy1) }
                     if seg_has_bdr { hgfx.aq_stroke_rrect_clipped(base, cur_x - pill_off, seg_ty - 2.0, bg_w + pill_pad, seg_fs + 5.0, rad_p, 1.0, seg_bdr, pill_bdr_a, cx0, cy0, cx1, cy1) }
                 }
             }
@@ -1490,8 +1492,11 @@ fn eng_draw_line_item(
         }
         if has_b {
             rad := hstyle.br_sel_f(ln_bpos == 1, f64(ln_rad), 0.0)
-            b_alpha := hcore.aq_clamp_i((hcore.aq_sel_i(ln_kind == hcore.BR_LINE_NAV_TAB, 42, 245) * ln_alpha) / 255, 1, 255)
-            hgfx.aq_fill_rrect_clipped(base, f64(box_x), f64(sy), f64(box_w), f64(ln_h), rad, b_bg, b_alpha, lcx0, lcy0, lcx1, lcy1)
+            src_bga := hcore.aq_sel_i(ln_kind == hcore.BR_LINE_NAV_TAB, 42, hcore.aq_sel_i(lines[li].box_bg_alpha > 0, lines[li].box_bg_alpha, 245))
+            b_alpha := hcore.aq_clamp_i((src_bga * ln_alpha) / 255, 0, 255)
+            if b_alpha > 0 {
+                hgfx.aq_fill_rrect_clipped(base, f64(box_x), f64(sy), f64(box_w), f64(ln_h), rad, b_bg, b_alpha, lcx0, lcy0, lcx1, lcy1)
+            }
         }
         if ln_has_bdr && cy0 < cy1 {
             lb_a := hcore.aq_clamp_i((220 * ln_alpha) / 255, 1, 255)
@@ -2376,7 +2381,7 @@ pub fn eng_build_batch2d(
             if bx.has_bg || has_any_bdr {
                 bw := hstyle.br_sel_f(has_any_bdr, 1.0, 0.0)
                 ba := hcore.aq_sel_i(has_any_bdr, bx.alpha, 0)
-                fa := hcore.aq_sel_i(bx.has_bg, bx.alpha, 0)
+                fa := hcore.aq_sel_i(bx.has_bg, hcore.aq_clamp_i((bx.alpha * bx.bg_alpha) / 255, 0, 255), 0)
                 _ := hgfx.gfx_batcher2d_push_rrect(batcher, sx, sy, f64(bx.w), f64(bx.h), f64(bx.radius), bw, bx.bg, fa, bx.border, ba, bx.mix_blend_mode, sc)
             }
             if bx.bg_img_cidx >= 0 && bx.bg_img_cidx < img_cache.len {
@@ -2430,7 +2435,10 @@ pub fn eng_build_batch2d(
             lw := f64(hcore.aq_max_i(16, ln.w))
             lh := f64(hcore.aq_max_i(8, ln.h))
             if ln.box_pos > 0 && ln.has_bg {
-                _ := hgfx.gfx_batcher2d_push_rrect(batcher, sx, sy, lw, lh, f64(ln.radius), 0.0, ln.box_bg, 245, 0, 0, hgfx.AQ_BLEND_NORMAL, sc)
+                ln_ba := hcore.aq_clamp_i(hcore.aq_sel_i(ln.box_bg_alpha > 0, ln.box_bg_alpha, 245), 0, 255)
+                if ln_ba > 0 {
+                    _ := hgfx.gfx_batcher2d_push_rrect(batcher, sx, sy, lw, lh, f64(ln.radius), 0.0, ln.box_bg, ln_ba, 0, 0, hgfx.AQ_BLEND_NORMAL, sc)
+                }
             }
             if ln.text.len > 0 {
                 is_mono := ln.kind == hcore.BR_LINE_CODE || ((ln.text_deco & 16) != 0)
@@ -2575,6 +2583,7 @@ fn eng_compute_tile_hashes(
                 ih = eng_fnv_mix_i(ih, hcore.aq_sel_i(bx.has_grad2, bx.bg_grad2, -1))
                 ih = eng_fnv_mix_i(ih, hcore.aq_sel_i(bx.has_grad3, bx.bg_grad3, -1))
                 ih = eng_fnv_mix_i(ih, bx.grad_kind * 1024 + bx.grad_angle)
+                ih = eng_fnv_mix_i(ih, bx.grad_alphas)
                 ih = eng_fnv_mix_i(ih, bx.alpha)
                 ih = eng_fnv_mix_i(ih, bx.radius)
                 ih = eng_fnv_mix_i(ih, hcore.aq_sel_i(bx.has_border, bx.border, -1))

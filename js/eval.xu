@@ -3502,6 +3502,111 @@ fn js_analyze_fn_ast(ast &JsAst, nid int, collect_vars bool, uses_args $&bool, u
     }
 }
 
+fn js_is_annex_b_fn_decl(ast &JsAst, nid int) bool {
+    if nid < 0 || nid >= ast.nodes.len { << false }
+    nd := &ast.nodes[nid]
+    << nd.kind == JSN_FUNC && (nd.flag & 15) == 0 && nd.text.len > 0
+}
+
+fn js_str_slice_has(xs &[]string, target &string) bool {
+    for i in 0:xs.len {
+        if xs[i] == *target { << true }
+    }
+    << false
+}
+
+fn js_block_collect_own_lex_names(ast &JsAst, nid int, out $&[]string) {
+    if nid < 0 || nid >= ast.nodes.len { << }
+    nd := &ast.nodes[nid]
+    if nd.kind == JSN_VAR && nd.flag != 2 {
+        for i in 0:nd.names.len {
+            vn := &nd.names[i]
+            if *vn == "__pat__" {
+                if i < nd.kids.len {
+                    pn := nd.kids[i]
+                    if pn >= 0 && pn < ast.nodes.len && ast.nodes[pn].kids.len >= 1 {
+                        js_collect_pat_names_ast(ast, ast.nodes[pn].kids[0], out, 0)
+                    }
+                }
+            } else if vn.len > 0 {
+                out.push(*vn + "")
+            }
+        }
+        <<
+    }
+    if nd.kind == JSN_CLASS && nd.text.len > 0 {
+        out.push(nd.text + "")
+        <<
+    }
+    if nd.kind == JSN_BLOCK || nd.kind == JSN_PROG {
+        for i in 0:nd.kids.len {
+            js_block_collect_own_lex_names(ast, nd.kids[i], out)
+        }
+    }
+}
+
+fn js_collect_annex_b_fn_hoists(ast &JsAst, nid int, depth int, params &[]string, is_arrow bool, lex_stack $&[]string, var_names $&[]string, var_ht $&[]int) {
+    if depth > 64 || nid < 0 || nid >= ast.nodes.len { << }
+    nd := &ast.nodes[nid]
+    k := nd.kind
+    if k == JSN_CLASS { << }
+    if k == JSN_FUNC {
+        if depth >= 2 && js_is_annex_b_fn_decl(ast, nid) {
+            fname := &nd.text
+            if !js_str_slice_has(params, fname) && !js_str_slice_has(lex_stack, fname) && (is_arrow || *fname != "arguments") {
+                js_push_unique_var_name(var_names, var_ht, *fname + "")
+            }
+        }
+        <<
+    }
+    if k == JSN_PROG || k == JSN_BLOCK {
+        mark := lex_stack.len
+        js_block_collect_own_lex_names(ast, nid, lex_stack)
+        for i in 0:nd.kids.len {
+            js_collect_annex_b_fn_hoists(ast, nd.kids[i], depth + 1, params, is_arrow, lex_stack, var_names, var_ht)
+        }
+        for mi in mark:lex_stack.len {
+            lex_stack[mi] = ""
+        }
+        <<
+    }
+    if k == JSN_TRY {
+        if nd.kids.len >= 1 {
+            js_collect_annex_b_fn_hoists(ast, nd.kids[0], depth + 1, params, is_arrow, lex_stack, var_names, var_ht)
+        }
+        if nd.kids.len >= 2 && nd.kids[1] >= 0 {
+            mark := lex_stack.len
+            if nd.text.len > 0 { lex_stack.push(nd.text + "") }
+            js_collect_annex_b_fn_hoists(ast, nd.kids[1], depth + 1, params, is_arrow, lex_stack, var_names, var_ht)
+            for mi in mark:lex_stack.len {
+                lex_stack[mi] = ""
+            }
+        }
+        if nd.kids.len >= 3 && nd.kids[2] >= 0 {
+            js_collect_annex_b_fn_hoists(ast, nd.kids[2], depth + 1, params, is_arrow, lex_stack, var_names, var_ht)
+        }
+        <<
+    }
+    if k == JSN_FOR {
+        mark := lex_stack.len
+        if nd.kids.len >= 1 && nd.kids[0] >= 0 {
+            js_block_collect_own_lex_names(ast, nd.kids[0], lex_stack)
+        }
+        for i in 1:nd.kids.len {
+            js_collect_annex_b_fn_hoists(ast, nd.kids[i], depth + 1, params, is_arrow, lex_stack, var_names, var_ht)
+        }
+        for mi in mark:lex_stack.len {
+            lex_stack[mi] = ""
+        }
+        <<
+    }
+    if k == JSN_IF || k == JSN_WHILE || k == JSN_DO_WHILE || k == JSN_FOR_IN || k == JSN_SWITCH || k == JSN_LABEL || k == JSN_WITH {
+        for i in 0:nd.kids.len {
+            js_collect_annex_b_fn_hoists(ast, nd.kids[i], depth + 1, params, is_arrow, lex_stack, var_names, var_ht)
+        }
+    }
+}
+
 fn js_ensure_fn_meta(vm $&JsVm, fid int) {
     if fid < 0 || fid >= vm.funcs.len || vm.funcs[fid].meta_ready { << }
     $u_args := false
@@ -3517,6 +3622,11 @@ fn js_ensure_fn_meta(vm $&JsVm, fid int) {
     for fii in 0:vm.funcs[fid].field_inits.len {
         fi_ids.push(vm.funcs[fid].field_inits[fii])
     }
+    $f_params := []string{}
+    for pi in 0:vm.funcs[fid].params.len {
+        f_params.push(vm.funcs[fid].params[pi] + "")
+    }
+    f_is_arrow := vm.funcs[fid].is_arrow
     f_ast := vm.funcs[fid].ast_idx
     f_body := vm.funcs[fid].body_node
     is_st := vm.funcs[fid].is_strict || js_body_is_strict(vm, f_ast, f_body)
@@ -3524,6 +3634,10 @@ fn js_ensure_fn_meta(vm $&JsVm, fid int) {
         ast_ref := &vm.asts[f_ast]
         if f_body >= 0 {
             js_analyze_fn_ast(ast_ref, f_body, true, $&u_args, $&u_nt, $&u_this, $&v_hoists, $&v_ht, 0)
+            if !is_st {
+                $ab_lex := []string{}
+                js_collect_annex_b_fn_hoists(ast_ref, f_body, 0, &f_params, f_is_arrow, $&ab_lex, $&v_hoists, $&v_ht)
+            }
         }
         for pi in 0:pd_ids.len {
             if pd_ids[pi] >= 0 {
@@ -3627,8 +3741,8 @@ fn js_call_val(vm $&JsVm, fn_v JsVal, this_v JsVal, args &[]JsVal) JsVal {
         << jv_undef()
     }
 
-    fn_mark := vm.funcs.len
-    fr_mark := vm.frames.len
+    fn_mark := vm.func_alloc_seq
+    fr_mark := vm.frame_alloc_seq
     js_ensure_fn_meta(vm, fn_v.id)
     f_strict := vm.funcs[fn_v.id].is_strict
     f_uses_args := vm.funcs[fn_v.id].uses_args
@@ -3695,7 +3809,7 @@ fn js_call_val(vm $&JsVm, fn_v JsVal, this_v JsVal, args &[]JsVal) JsVal {
                 if d_nid >= 0 {
                     pval = js_eval_node(vm, f_ast, d_nid, call_env)
                     if vm.sig != JS_SIG_NONE {
-                        if vm.funcs.len == fn_mark && vm.frames.len == fr_mark {
+                        if vm.func_alloc_seq == fn_mark && vm.frame_alloc_seq == fr_mark {
                             js_env_recycle(vm, call_env)
                             if name_env_id >= 0 { js_env_recycle(vm, name_env_id) }
                         }
@@ -3713,7 +3827,7 @@ fn js_call_val(vm $&JsVm, fn_v JsVal, this_v JsVal, args &[]JsVal) JsVal {
         js_init_inst_fields(vm, fn_v.id, call_env, &this_v)
         if vm.sig != JS_SIG_NONE {
             vm.cur_class_id = prev_cid
-            if vm.funcs.len == fn_mark && vm.frames.len == fr_mark {
+            if vm.func_alloc_seq == fn_mark && vm.frame_alloc_seq == fr_mark {
                 js_env_recycle(vm, call_env)
                 if name_env_id >= 0 { js_env_recycle(vm, name_env_id) }
             }
@@ -3776,13 +3890,13 @@ fn js_call_val(vm $&JsVm, fn_v JsVal, this_v JsVal, args &[]JsVal) JsVal {
         rv := jv_clone(&vm.sig_val)
         vm.sig = JS_SIG_NONE
         vm.sig_val = jv_undef()
-        if vm.funcs.len == fn_mark && vm.frames.len == fr_mark {
+        if vm.func_alloc_seq == fn_mark && vm.frame_alloc_seq == fr_mark {
             js_env_recycle(vm, call_env)
             if name_env_id >= 0 { js_env_recycle(vm, name_env_id) }
         }
         << rv
     }
-    if vm.funcs.len == fn_mark && vm.frames.len == fr_mark {
+    if vm.func_alloc_seq == fn_mark && vm.frame_alloc_seq == fr_mark {
         js_env_recycle(vm, call_env)
         if name_env_id >= 0 { js_env_recycle(vm, name_env_id) }
     }
@@ -3869,6 +3983,16 @@ fn js_hoist_block(vm $&JsVm, ast_idx int, blk_node int, env_id int) {
     nk := vm.asts[ast_idx].nodes[blk_node].kids.len
     if b_k == JSN_PROG || (env_id >= 0 && env_id < vm.envs.len && vm.envs[env_id].is_fn_scope) {
         js_hoist_vars_rec(vm, ast_idx, blk_node, env_id, 0)
+        if !blk_strict && b_k == JSN_PROG {
+            $ab_lex := []string{}
+            $ab_names := []string{}
+            $ab_ht := []int{}
+            empty_ps := []string{}
+            js_collect_annex_b_fn_hoists(&vm.asts[ast_idx], blk_node, 0, &empty_ps, true, $&ab_lex, $&ab_names, $&ab_ht)
+            for abi in 0:ab_names.len {
+                js_env_define_var_init(vm, env_id, ab_names[abi] + "")
+            }
+        }
     }
     for i in 0:nk {
         cid := vm.asts[ast_idx].nodes[blk_node].kids[i]
@@ -4772,8 +4896,8 @@ fn js_eval_ctrl_stmt(vm $&JsVm, ast_idx int, nid int, env_id int, loop_lbl strin
                 js_ast_has_closure_or_eval(ast_r, body_id, 0)
         }
         if !needs_per_iter {
-            f_fn_mark := vm.funcs.len
-            f_fr_mark := vm.frames.len
+            f_fn_mark := vm.func_alloc_seq
+            f_fr_mark := vm.frame_alloc_seq
             $loop_env := env_id
             if has_lex_init { loop_env = js_new_env(vm, env_id) }
             if init_id >= 0 { _ := js_eval_node(vm, ast_idx, init_id, loop_env) }
@@ -4806,13 +4930,13 @@ fn js_eval_ctrl_stmt(vm $&JsVm, ast_idx int, nid int, env_id int, loop_lbl strin
                     _ := js_eval_node(vm, ast_idx, step_id, loop_env)
                 }
             }
-            if has_lex_init && vm.funcs.len == f_fn_mark && vm.frames.len == f_fr_mark {
+            if has_lex_init && vm.func_alloc_seq == f_fn_mark && vm.frame_alloc_seq == f_fr_mark {
                 js_env_recycle(vm, loop_env)
             }
             << jv_undef()
         }
-        f_fn_mark := vm.funcs.len
-        f_fr_mark := vm.frames.len
+        f_fn_mark := vm.func_alloc_seq
+        f_fr_mark := vm.frame_alloc_seq
         f_env := js_new_env(vm, env_id)
         let_names := js_for_collect_lets(vm, ast_idx, init_id)
         if init_id >= 0 { _ := js_eval_node(vm, ast_idx, init_id, f_env) }
@@ -4827,8 +4951,8 @@ fn js_eval_ctrl_stmt(vm $&JsVm, ast_idx int, nid int, env_id int, loop_lbl strin
             }
             if vm.sig != JS_SIG_NONE { <- }
             $iter_env := cur_env
-            $it_fn_mark := vm.funcs.len
-            $it_fr_mark := vm.frames.len
+            $it_fn_mark := vm.func_alloc_seq
+            $it_fr_mark := vm.frame_alloc_seq
             if let_names.len > 0 {
                 iter_env = js_new_env(vm, f_env)
                 for li in 0:let_names.len {
@@ -4843,7 +4967,7 @@ fn js_eval_ctrl_stmt(vm $&JsVm, ast_idx int, nid int, env_id int, loop_lbl strin
             if cond_id >= 0 {
                 cv := js_eval_node(vm, ast_idx, cond_id, iter_env)
                 if vm.sig != JS_SIG_NONE || !js_to_bool(&cv) {
-                    if let_names.len > 0 && vm.funcs.len == it_fn_mark && vm.frames.len == it_fr_mark {
+                    if let_names.len > 0 && vm.func_alloc_seq == it_fn_mark && vm.frame_alloc_seq == it_fr_mark {
                         js_env_recycle(vm, iter_env)
                     }
                     <-
@@ -4855,7 +4979,7 @@ fn js_eval_ctrl_stmt(vm $&JsVm, ast_idx int, nid int, env_id int, loop_lbl strin
                     vm.sig = JS_SIG_NONE
                     vm.sig_label = ""
                 }
-                if let_names.len > 0 && vm.funcs.len == it_fn_mark && vm.frames.len == it_fr_mark {
+                if let_names.len > 0 && vm.func_alloc_seq == it_fn_mark && vm.frame_alloc_seq == it_fr_mark {
                     js_env_recycle(vm, iter_env)
                 }
                 <-
@@ -4865,39 +4989,39 @@ fn js_eval_ctrl_stmt(vm $&JsVm, ast_idx int, nid int, env_id int, loop_lbl strin
                     vm.sig = JS_SIG_NONE
                     vm.sig_label = ""
                 } else {
-                    if let_names.len > 0 && vm.funcs.len == it_fn_mark && vm.frames.len == it_fr_mark {
+                    if let_names.len > 0 && vm.func_alloc_seq == it_fn_mark && vm.frame_alloc_seq == it_fr_mark {
                         js_env_recycle(vm, iter_env)
                     }
                     <-
                 }
             } else if vm.sig != JS_SIG_NONE {
-                if let_names.len > 0 && vm.funcs.len == it_fn_mark && vm.frames.len == it_fr_mark {
+                if let_names.len > 0 && vm.func_alloc_seq == it_fn_mark && vm.frame_alloc_seq == it_fr_mark {
                     js_env_recycle(vm, iter_env)
                 }
                 <-
             }
             if step_id >= 0 {
                 if let_names.len > 0 {
-                    st_fn_mark := vm.funcs.len
-                    st_fr_mark := vm.frames.len
+                    st_fn_mark := vm.func_alloc_seq
+                    st_fr_mark := vm.frame_alloc_seq
                     step_env := js_new_env(vm, f_env)
                     for li in 0:let_names.len {
                         js_env_define(vm, step_env, let_names[li] + "", js_env_get(vm, iter_env, &let_names[li]))
                     }
-                    if vm.funcs.len == it_fn_mark && vm.frames.len == it_fr_mark {
+                    if vm.func_alloc_seq == it_fn_mark && vm.frame_alloc_seq == it_fr_mark {
                         js_env_recycle(vm, iter_env)
                     }
                     _ := js_eval_node(vm, ast_idx, step_id, step_env)
                     cur_env = step_env
                     prev_step_env = step_env
-                    prev_step_freeable = vm.funcs.len == st_fn_mark && vm.frames.len == st_fr_mark
+                    prev_step_freeable = vm.func_alloc_seq == st_fn_mark && vm.frame_alloc_seq == st_fr_mark
                 } else {
                     _ := js_eval_node(vm, ast_idx, step_id, iter_env)
                 }
             } else if let_names.len > 0 {
                 cur_env = iter_env
                 prev_step_env = iter_env
-                prev_step_freeable = vm.funcs.len == it_fn_mark && vm.frames.len == it_fr_mark
+                prev_step_freeable = vm.func_alloc_seq == it_fn_mark && vm.frame_alloc_seq == it_fr_mark
             } else {
                 cur_env = iter_env
             }
@@ -4905,7 +5029,7 @@ fn js_eval_ctrl_stmt(vm $&JsVm, ast_idx int, nid int, env_id int, loop_lbl strin
         if prev_step_freeable && prev_step_env >= 0 {
             js_env_recycle(vm, prev_step_env)
         }
-        if vm.funcs.len == f_fn_mark && vm.frames.len == f_fr_mark {
+        if vm.func_alloc_seq == f_fn_mark && vm.frame_alloc_seq == f_fr_mark {
             js_env_recycle(vm, f_env)
         }
         << jv_undef()
@@ -4927,8 +5051,8 @@ fn js_eval_ctrl_stmt(vm $&JsVm, ast_idx int, nid int, env_id int, loop_lbl strin
                 vm.step_budget_grace += 1
                 vm.steps = JS_MAX_STEPS - 250000
             }
-            c_fn_mark := vm.funcs.len
-            c_fr_mark := vm.frames.len
+            c_fn_mark := vm.func_alloc_seq
+            c_fr_mark := vm.frame_alloc_seq
             c_env := js_new_env(vm, env_id)
             if cvar == "__pat__" && cpat >= 0 {
                 js_bind_pattern(vm, ast_idx, cpat, c_env, jv_clone(&err_v), false, false, 0)
@@ -4936,7 +5060,7 @@ fn js_eval_ctrl_stmt(vm $&JsVm, ast_idx int, nid int, env_id int, loop_lbl strin
                 js_env_define(vm, c_env, cvar, jv_clone(&err_v))
             }
             _ := js_eval_node(vm, ast_idx, cb, c_env)
-            if vm.funcs.len == c_fn_mark && vm.frames.len == c_fr_mark {
+            if vm.func_alloc_seq == c_fn_mark && vm.frame_alloc_seq == c_fr_mark {
                 js_env_recycle(vm, c_env)
             }
         }
@@ -5030,8 +5154,8 @@ fn js_eval_for_in(vm $&JsVm, ast_idx int, nid int, env_id int, loop_lbl string) 
                 $dn := false
                 elem := js_iter_next(vm, jv_clone(&it_o), false, jv_undef(), $&dn)
                 if vm.sig != JS_SIG_NONE || dn { <- }
-                it_fn_mark := vm.funcs.len
-                it_fr_mark := vm.frames.len
+                it_fn_mark := vm.func_alloc_seq
+                it_fr_mark := vm.frame_alloc_seq
                 need_fenv := !fi_bare && !fi_var
                 $f_env := env_id
                 if need_fenv { f_env = js_new_env(vm, env_id) }
@@ -5047,14 +5171,14 @@ fn js_eval_for_in(vm $&JsVm, ast_idx int, nid int, env_id int, loop_lbl string) 
                     js_env_define(vm, f_env, vname + "", jv_clone(&elem))
                 }
                 if vm.sig != JS_SIG_NONE {
-                    if need_fenv && vm.funcs.len == it_fn_mark && vm.frames.len == it_fr_mark {
+                    if need_fenv && vm.func_alloc_seq == it_fn_mark && vm.frame_alloc_seq == it_fr_mark {
                         js_env_recycle(vm, f_env)
                     }
                     js_iter_close(vm, jv_clone(&it_o))
                     << jv_undef()
                 }
                 _ := js_eval_node(vm, ast_idx, body_id, f_env)
-                if need_fenv && vm.funcs.len == it_fn_mark && vm.frames.len == it_fr_mark {
+                if need_fenv && vm.func_alloc_seq == it_fn_mark && vm.frame_alloc_seq == it_fr_mark {
                     js_env_recycle(vm, f_env)
                 }
                 if vm.sig == JS_SIG_BREAK {
@@ -5114,8 +5238,8 @@ fn js_eval_for_in(vm $&JsVm, ast_idx int, nid int, env_id int, loop_lbl string) 
             }
         }
         for i in 0:vals.len {
-            it_fn_mark := vm.funcs.len
-            it_fr_mark := vm.frames.len
+            it_fn_mark := vm.func_alloc_seq
+            it_fr_mark := vm.frame_alloc_seq
             need_fenv := !fi_bare && !fi_var
             $f_env := env_id
             if need_fenv { f_env = js_new_env(vm, env_id) }
@@ -5131,7 +5255,7 @@ fn js_eval_for_in(vm $&JsVm, ast_idx int, nid int, env_id int, loop_lbl string) 
                 js_env_define(vm, f_env, vname + "", jv_clone(&vals[i]))
             }
             _ := js_eval_node(vm, ast_idx, body_id, f_env)
-            if need_fenv && vm.funcs.len == it_fn_mark && vm.frames.len == it_fr_mark {
+            if need_fenv && vm.func_alloc_seq == it_fn_mark && vm.frame_alloc_seq == it_fr_mark {
                 js_env_recycle(vm, f_env)
             }
             if vm.sig == JS_SIG_BREAK {
@@ -5861,8 +5985,8 @@ fn js_eval_block_stmt(vm $&JsVm, ast_idx int, nid int, env_id int, kind int) JsV
     if kind == JSN_BLOCK {
         has_lex := js_block_has_lexical_decls(vm, ast_idx, nid)
         if has_lex {
-            b_fn_mark = vm.funcs.len
-            b_fr_mark = vm.frames.len
+            b_fn_mark = vm.func_alloc_seq
+            b_fr_mark = vm.frame_alloc_seq
             b_env = js_new_env(vm, env_id)
             js_hoist_block(vm, ast_idx, nid, b_env)
         }
@@ -5877,7 +6001,7 @@ fn js_eval_block_stmt(vm $&JsVm, ast_idx int, nid int, env_id int, kind int) JsV
         last = js_eval_node(vm, ast_idx, cid, b_env)
         if vm.sig != JS_SIG_NONE || (vm.in_initial_load && vm.pending_nav.len > 0) { <- }
     }
-    if b_env != env_id && vm.funcs.len == b_fn_mark && vm.frames.len == b_fr_mark {
+    if b_env != env_id && vm.func_alloc_seq == b_fn_mark && vm.frame_alloc_seq == b_fr_mark {
         js_env_recycle(vm, b_env)
     }
     << last
@@ -5911,6 +6035,79 @@ fn js_eval_var_stmt(vm $&JsVm, ast_idx int, nid int, env_id int) JsVal {
 
 fn js_eval_func_expr(vm $&JsVm, ast_idx int, nid int, env_id int) JsVal {
     if (vm.asts[ast_idx].nodes[nid].flag & 1) == 0 && vm.asts[ast_idx].nodes[nid].text.len > 0 {
+        if !js_env_is_strict(vm, env_id) && (vm.asts[ast_idx].nodes[nid].flag & 15) == 0 {
+            fname_b := vm.asts[ast_idx].nodes[nid].text + ""
+            $has_fn := false
+            $fn_val := jv_undef()
+            if env_id >= 0 && env_id < vm.envs.len {
+                ei_b := js_env_find_idx(&vm.envs[env_id], &fname_b)
+                if ei_b >= 0 && vm.envs[env_id].vals[ei_b].kind == JS_FUNC && !(ei_b < vm.envs[env_id].is_lex.len && vm.envs[env_id].is_lex[ei_b]) {
+                    fn_val = jv_clone(&vm.envs[env_id].vals[ei_b])
+                    has_fn = true
+                }
+            }
+            was_prehoisted := has_fn
+            if was_prehoisted && env_id >= 0 && env_id < vm.envs.len && vm.envs[env_id].is_fn_scope {
+                << jv_undef()
+            }
+            if !has_fn {
+                body_b := vm.asts[ast_idx].nodes[nid].kids[0]
+                $ps_b := []string{}
+                $pds_b := []int{}
+                for pi in 0:vm.asts[ast_idx].nodes[nid].names.len {
+                    ps_b.push(vm.asts[ast_idx].nodes[nid].names[pi] + "")
+                    $dn_b := -1
+                    if 1 + pi < vm.asts[ast_idx].nodes[nid].kids.len {
+                        dn_b = vm.asts[ast_idx].nodes[nid].kids[1 + pi]
+                    }
+                    pds_b.push(dn_b)
+                }
+                pobj_b := js_new_obj(vm, -1)
+                fid_b := js_new_func_slot(vm, JsFunc{
+                    name: fname_b + "", ast_idx: ast_idx, body_node: body_b, env_id: env_id,
+                    params: ps_b, param_defaults: pds_b, proto_obj: pobj_b,
+                    is_async: false, is_arrow: false, is_gen: false,
+                    super_proto: -1, super_ctor: -1, static_obj: -1,
+                    field_specs: []string{}, field_inits: []int{}, class_id: vm.cur_class_id,
+                    meta_ready: false, is_strict: false, uses_args: false,
+                    uses_new_target: false, uses_this: false, is_class_ctor: false, var_hoists: []string{},
+                    bc_id: -1, bc_state: 0
+                })
+                fn_val = jv_func(fid_b)
+                has_fn = true
+            }
+            if has_fn && env_id >= 0 && env_id < vm.envs.len {
+                $cur_e := hcore.aq_sel_i(vm.envs[env_id].is_fn_scope, env_id, vm.envs[env_id].parent)
+                for _ in 0:64 {
+                    if cur_e < 0 || cur_e >= vm.envs.len { <- }
+                    if !vm.envs[cur_e].is_fn_scope {
+                        ci_l := js_env_find_idx(&vm.envs[cur_e], &fname_b)
+                        if ci_l >= 0 && ci_l < vm.envs[cur_e].is_lex.len && vm.envs[cur_e].is_lex[ci_l] {
+                            <-
+                        }
+                        cur_e = vm.envs[cur_e].parent
+                        ->
+                    }
+                    if vm.envs[cur_e].is_isolated && vm.envs[cur_e].with_obj >= 0 {
+                        js_obj_set(vm, vm.envs[cur_e].with_obj, fname_b + "", jv_clone(&fn_val))
+                        <-
+                    }
+                    fi_t := js_env_find_idx(&vm.envs[cur_e], &fname_b)
+                    if fi_t >= 0 {
+                        is_lx := fi_t < vm.envs[cur_e].is_lex.len && vm.envs[cur_e].is_lex[fi_t]
+                        is_co := fi_t < vm.envs[cur_e].consts.len && vm.envs[cur_e].consts[fi_t]
+                        is_un := fi_t < vm.envs[cur_e].uninit.len && vm.envs[cur_e].uninit[fi_t]
+                        if !is_lx && !is_co && !is_un {
+                            vm.envs[cur_e].vals[fi_t] = jv_clone(&fn_val)
+                            if cur_e == vm.global_env && vm.window_obj >= 0 {
+                                js_obj_set(vm, vm.window_obj, fname_b + "", jv_clone(&fn_val))
+                            }
+                        }
+                    }
+                    <-
+                }
+            }
+        }
         << jv_undef()
     }
     fname := vm.asts[ast_idx].nodes[nid].text + ""
@@ -6269,6 +6466,31 @@ fn js_block_has_lexical_decls(vm &JsVm, ast_idx int, nid int) bool {
     << false
 }
 
+pub fn js_format_err_val(vm &JsVm, sv &JsVal) string {
+    if sv.kind == JS_OBJ && sv.id >= 0 && sv.id < vm.objs.len {
+        $nm_s := ""
+        $msg_s := ""
+        $cur_oid := sv.id
+        $hop := 0
+        while cur_oid >= 0 && cur_oid < vm.objs.len && hop < 8 {
+            if nm_s.len == 0 {
+                nv := js_obj_get(vm, cur_oid, &"name")
+                if nv.kind == JS_STR && nv.s.len > 0 { nm_s = nv.s + "" }
+            }
+            if msg_s.len == 0 {
+                mv := js_obj_get(vm, cur_oid, &"message")
+                if mv.kind == JS_STR && mv.s.len > 0 { msg_s = mv.s + "" }
+            }
+            cur_oid = vm.objs[cur_oid].proto
+            hop += 1
+        }
+        if nm_s.len > 0 && msg_s.len > 0 { << nm_s + ": " + msg_s }
+        if msg_s.len > 0 { << msg_s }
+        if nm_s.len > 0 { << nm_s }
+    }
+    << ""
+}
+
 pub fn js_eval_ast(vm $&JsVm, ast JsAst, src_url string) JsVal {
     if ast.err.len > 0 {
         vm.last_err = ast.err + ""
@@ -6297,32 +6519,7 @@ pub fn js_eval_ast(vm $&JsVm, ast JsAst, src_url string) JsVal {
     res := js_eval_node(vm, ast_idx, root, vm.global_env)
     if vm.sig == JS_SIG_THROW {
         sv := jv_clone(&vm.sig_val)
-        $formatted := ""
-        if sv.kind == JS_OBJ && sv.id >= 0 && sv.id < vm.objs.len {
-            $nm_s := ""
-            $msg_s := ""
-            $cur_oid := sv.id
-            $hop := 0
-            while cur_oid >= 0 && cur_oid < vm.objs.len && hop < 8 {
-                if nm_s.len == 0 {
-                    nv := js_obj_get(vm, cur_oid, &"name")
-                    if nv.kind == JS_STR && nv.s.len > 0 { nm_s = nv.s + "" }
-                }
-                if msg_s.len == 0 {
-                    mv := js_obj_get(vm, cur_oid, &"message")
-                    if mv.kind == JS_STR && mv.s.len > 0 { msg_s = mv.s + "" }
-                }
-                cur_oid = vm.objs[cur_oid].proto
-                hop += 1
-            }
-            if nm_s.len > 0 && msg_s.len > 0 {
-                formatted = nm_s + ": " + msg_s
-            } else if msg_s.len > 0 {
-                formatted = msg_s
-            } else if nm_s.len > 0 {
-                formatted = nm_s
-            }
-        }
+        formatted := js_format_err_val(vm, &sv)
         if formatted.len > 0 {
             vm.last_err = formatted
         } else {
@@ -6481,7 +6678,8 @@ pub fn js_eval_module_ast_ex(vm $&JsVm, ast JsAst, src_url string, out_idx $&int
         _ := js_eval_node(vm, ast_idx, root, menv)
         if vm.sig == JS_SIG_THROW && prev_exp < 0 {
             sv := jv_clone(&vm.sig_val)
-            vm.last_err = js_to_str(vm, &sv)
+            fe := js_format_err_val(vm, &sv)
+            if fe.len > 0 { vm.last_err = fe } else { vm.last_err = js_to_str(vm, &sv) }
             vm.sig = JS_SIG_NONE
             vm.sig_val = jv_undef()
         }
@@ -6664,23 +6862,34 @@ pub fn js_drain_timers_budget(vm $&JsVm, max_advance_ms f64, max_ticks int) bool
 pub fn js_fire_dom_ready(vm $&JsVm) {
     vm.ready_state = 1
     js_v070_record_initial_vitals(vm)
+    pin_base := vm.gc_pin_objs.len
     ev_dcl := js_make_ev_obj(vm, "DOMContentLoaded", true, false)
-    $fns := []int{}
-    for i in 0:vm.dom_ready_fns.len { fns.push(vm.dom_ready_fns[i]) }
-    vm.dom_ready_fns = []int{}
-    for i in 0:fns.len {
+    vm.gc_pin_objs.push(ev_dcl)
+    n_dcl := vm.dom_ready_fns.len
+    for i in 0:n_dcl {
+        fn_id := vm.dom_ready_fns[i]
+        if fn_id < 0 { -> }
         vm.steps = 0
         vm.step_budget_grace = 0
         vm.depth = 0
         vm.eval_depth = 0
         vm.sig = JS_SIG_NONE
-        _ := js_call_val(vm, jv_func(fns[i]), jv_dom(0), &[jv_obj(ev_dcl)])
+        _ := js_call_val(vm, jv_func(fn_id), jv_dom(0), &[jv_obj(ev_dcl)])
+        if i < vm.dom_ready_fns.len { vm.dom_ready_fns[i] = -1 }
         if vm.sig != JS_SIG_NONE {
-            if vm.last_err.len == 0 && vm.sig == JS_SIG_THROW { vm.last_err = js_to_str(vm, &vm.sig_val) }
+            if vm.last_err.len == 0 && vm.sig == JS_SIG_THROW {
+                fe_t := js_format_err_val(vm, &vm.sig_val)
+                vm.last_err = hcore.aq_sel_s(fe_t.len > 0, fe_t, js_to_str(vm, &vm.sig_val))
+            }
             vm.sig = JS_SIG_NONE
             vm.sig_val = jv_undef()
         }
     }
+    $rem_dcl := []int{}
+    for i in n_dcl:vm.dom_ready_fns.len {
+        if vm.dom_ready_fns[i] >= 0 { rem_dcl.push(vm.dom_ready_fns[i]) }
+    }
+    vm.dom_ready_fns = rem_dcl
     _ := js_dispatch_dom_ev_obj(vm, 0, ev_dcl, "DOMContentLoaded", false)
     for fi in 1:vm.dom.nodes.len {
         if !vm.dom.nodes[fi].is_text && vm.dom.nodes[fi].tag == "iframe" && hdom.js_dom_is_connected(&vm.dom, fi) {
@@ -6709,22 +6918,32 @@ pub fn js_fire_dom_ready(vm $&JsVm) {
     js_drain_microtasks(vm)
     vm.ready_state = 2
     ev_load := js_make_ev_obj(vm, "load", false, false)
-    $lfns := []int{}
-    for i in 0:vm.load_fns.len { lfns.push(vm.load_fns[i]) }
-    vm.load_fns = []int{}
-    for i in 0:lfns.len {
+    vm.gc_pin_objs.push(ev_load)
+    n_ld := vm.load_fns.len
+    for i in 0:n_ld {
+        fn_id := vm.load_fns[i]
+        if fn_id < 0 { -> }
         vm.steps = 0
         vm.step_budget_grace = 0
         vm.depth = 0
         vm.eval_depth = 0
         vm.sig = JS_SIG_NONE
-        _ := js_call_val(vm, jv_func(lfns[i]), jv_obj(vm.window_obj), &[jv_obj(ev_load)])
+        _ := js_call_val(vm, jv_func(fn_id), jv_obj(vm.window_obj), &[jv_obj(ev_load)])
+        if i < vm.load_fns.len { vm.load_fns[i] = -1 }
         if vm.sig != JS_SIG_NONE {
-            if vm.last_err.len == 0 && vm.sig == JS_SIG_THROW { vm.last_err = js_to_str(vm, &vm.sig_val) }
+            if vm.last_err.len == 0 && vm.sig == JS_SIG_THROW {
+                fe_t := js_format_err_val(vm, &vm.sig_val)
+                vm.last_err = hcore.aq_sel_s(fe_t.len > 0, fe_t, js_to_str(vm, &vm.sig_val))
+            }
             vm.sig = JS_SIG_NONE
             vm.sig_val = jv_undef()
         }
     }
+    $rem_ld := []int{}
+    for i in n_ld:vm.load_fns.len {
+        if vm.load_fns[i] >= 0 { rem_ld.push(vm.load_fns[i]) }
+    }
+    vm.load_fns = rem_ld
     onload_fn := js_obj_get(vm, vm.window_obj, &"onload")
     if onload_fn.kind == JS_FUNC || onload_fn.kind == JS_NATIVE {
         vm.steps = 0
@@ -6734,7 +6953,10 @@ pub fn js_fire_dom_ready(vm $&JsVm) {
         vm.sig = JS_SIG_NONE
         _ := js_call_val(vm, jv_clone(&onload_fn), jv_obj(vm.window_obj), &[jv_obj(ev_load)])
         if vm.sig != JS_SIG_NONE {
-            if vm.last_err.len == 0 && vm.sig == JS_SIG_THROW { vm.last_err = js_to_str(vm, &vm.sig_val) }
+            if vm.last_err.len == 0 && vm.sig == JS_SIG_THROW {
+    fe_t := js_format_err_val(vm, &vm.sig_val)
+    vm.last_err = hcore.aq_sel_s(fe_t.len > 0, fe_t, js_to_str(vm, &vm.sig_val))
+}
             vm.sig = JS_SIG_NONE
             vm.sig_val = jv_undef()
         }
@@ -6757,6 +6979,9 @@ pub fn js_fire_dom_ready(vm $&JsVm) {
     js_drain_microtasks(vm)
     _ := js_drain_timers_budget(vm, 2500.0, 96)
     js_drain_microtasks(vm)
+    if pin_base < vm.gc_pin_objs.len {
+        vm.gc_pin_objs = vm.gc_pin_objs[0:pin_base]
+    }
 }
 
 pub fn js_tick_raf(vm $&JsVm, max_frames int) {
@@ -6828,7 +7053,10 @@ fn js_dom_run_phase_node(
             vm.sig = JS_SIG_NONE
             ih_fn := js_eval_script(vm, &wrapped_ih)
             if vm.sig != JS_SIG_NONE {
-                if vm.last_err.len == 0 && vm.sig == JS_SIG_THROW { vm.last_err = js_to_str(vm, &vm.sig_val) }
+                if vm.last_err.len == 0 && vm.sig == JS_SIG_THROW {
+    fe_t := js_format_err_val(vm, &vm.sig_val)
+    vm.last_err = hcore.aq_sel_s(fe_t.len > 0, fe_t, js_to_str(vm, &vm.sig_val))
+}
                 vm.sig = JS_SIG_NONE
                 vm.sig_val = jv_undef()
             } else if js_is_callable_vm(vm, &ih_fn) {
@@ -6839,7 +7067,10 @@ fn js_dom_run_phase_node(
                 vm.sig = JS_SIG_NONE
                 ih_ret := js_invoke_ev_listener_ret(vm, jv_clone(&ih_fn), jv_dom(cn), jv_obj(ev_oid))
                 if vm.sig != JS_SIG_NONE {
-                    if vm.last_err.len == 0 && vm.sig == JS_SIG_THROW { vm.last_err = js_to_str(vm, &vm.sig_val) }
+                    if vm.last_err.len == 0 && vm.sig == JS_SIG_THROW {
+    fe_t := js_format_err_val(vm, &vm.sig_val)
+    vm.last_err = hcore.aq_sel_s(fe_t.len > 0, fe_t, js_to_str(vm, &vm.sig_val))
+}
                     vm.sig = JS_SIG_NONE
                     vm.sig_val = jv_undef()
                 } else if ih_ret.kind == JS_BOOL && !ih_ret.b && js_obj_get(vm, ev_oid, &"cancelable").b && !vm.ev_cur_passive {
@@ -6862,7 +7093,10 @@ fn js_dom_run_phase_node(
                 vm.sig = JS_SIG_NONE
                 d0_ret := js_invoke_ev_listener_ret(vm, jv_clone(&dom0_fn), jv_dom(cn), jv_obj(ev_oid))
                 if vm.sig != JS_SIG_NONE {
-                    if vm.last_err.len == 0 && vm.sig == JS_SIG_THROW { vm.last_err = js_to_str(vm, &vm.sig_val) }
+                    if vm.last_err.len == 0 && vm.sig == JS_SIG_THROW {
+    fe_t := js_format_err_val(vm, &vm.sig_val)
+    vm.last_err = hcore.aq_sel_s(fe_t.len > 0, fe_t, js_to_str(vm, &vm.sig_val))
+}
                     vm.sig = JS_SIG_NONE
                     vm.sig_val = jv_undef()
                 } else if d0_ret.kind == JS_BOOL && !d0_ret.b && js_obj_get(vm, ev_oid, &"cancelable").b && !vm.ev_cur_passive {
@@ -6905,7 +7139,10 @@ fn js_dom_run_phase_node(
         js_invoke_ev_listener(vm, cb_v, jv_dom(cn), jv_obj(ev_oid))
         vm.ev_cur_passive = prev_pas
         if vm.sig != JS_SIG_NONE {
-            if vm.last_err.len == 0 && vm.sig == JS_SIG_THROW { vm.last_err = js_to_str(vm, &vm.sig_val) }
+            if vm.last_err.len == 0 && vm.sig == JS_SIG_THROW {
+    fe_t := js_format_err_val(vm, &vm.sig_val)
+    vm.last_err = hcore.aq_sel_s(fe_t.len > 0, fe_t, js_to_str(vm, &vm.sig_val))
+}
             vm.sig = JS_SIG_NONE
             vm.sig_val = jv_undef()
         }
@@ -7469,6 +7706,37 @@ pub fn js_dispatch_click_ex_page(
                 }
             }
         }
+        // HTML5 <a> / <area> hyperlink activation when click is not prevented
+        $a_nid := nid
+        for _ in 0:64 {
+            if a_nid < 0 || a_nid >= vm.dom.nodes.len { <- }
+            if !vm.dom.nodes[a_nid].is_text && (vm.dom.nodes[a_nid].tag == "a" || vm.dom.nodes[a_nid].tag == "area") && hdom.js_dom_has_attr(&vm.dom, a_nid, "href") {
+                raw_href := strings.trim_space(&hdom.js_dom_get_attr(&vm.dom, a_nid, "href"))
+                raw_low := hcore.br_to_lower_ascii(&raw_href)
+                if raw_href.len > 0 && !hcore.aq_starts_with(&raw_low, "javascript:") {
+                    tgt_a := hcore.br_to_lower_ascii(&strings.trim_space(&hdom.js_dom_get_attr(&vm.dom, a_nid, "target")))
+                    if hcore.aq_starts_with(&raw_href, "#") {
+                        _ := js_activate_hash_change(vm, &raw_href)
+                    } else {
+                        resolved_a := hcore.br_resolve_url(&vm.url, &raw_href)
+                        $cur_frag := ""
+                        $res_frag := ""
+                        cur_base := hcore.br_split_frag(&vm.url, $&cur_frag)
+                        res_base := hcore.br_split_frag(&resolved_a, $&res_frag)
+                        if cur_base.len > 0 && res_base == cur_base && res_frag.len > 0 {
+                            frag_h := "#" + res_frag
+                            _ := js_activate_hash_change(vm, &frag_h)
+                        } else if tgt_a == "_blank" {
+                            vm.pending_open_url = raw_href + ""
+                        } else {
+                            vm.pending_nav = raw_href + ""
+                        }
+                    }
+                }
+                <-
+            }
+            a_nid = vm.dom.nodes[a_nid].parent
+        }
     }
     << prevented
 }
@@ -7514,14 +7782,19 @@ pub fn js_dispatch_pointer_event_ex(
     $rw := 0
     $rh := 0
     _ := js_dom_rect_find(vm, nid, $&rx, $&ry, $&rw, $&rh)
+    pos_v := js_compute_style_prop(vm, nid, &"position")
+    vp_rx := hcore.aq_sel_i(pos_v == "fixed", rx, rx - vm.scroll_x)
+    vp_ry := hcore.aq_sel_i(pos_v == "fixed", ry, ry - vm.scroll_y)
+    pg_rx := hcore.aq_sel_i(pos_v == "fixed", rx + vm.scroll_x, rx)
+    pg_ry := hcore.aq_sel_i(pos_v == "fixed", ry + vm.scroll_y, ry)
     bubbles := ev_type != "pointerenter" && ev_type != "pointerleave" && ev_type != "mouseenter" && ev_type != "mouseleave"
     ev_obj := js_make_ev_obj(vm, ev_type + "", bubbles, true)
-    cl_x := f64(rx) + cx
-    cl_y := f64(ry) + cy
+    cl_x := f64(vp_rx) + cx
+    cl_y := f64(vp_ry) + cy
     js_obj_set(vm, ev_obj, "clientX", jv_num(cl_x))
     js_obj_set(vm, ev_obj, "clientY", jv_num(cl_y))
-    js_obj_set(vm, ev_obj, "pageX", jv_num(cl_x))
-    js_obj_set(vm, ev_obj, "pageY", jv_num(cl_y))
+    js_obj_set(vm, ev_obj, "pageX", jv_num(f64(pg_rx) + cx))
+    js_obj_set(vm, ev_obj, "pageY", jv_num(f64(pg_ry) + cy))
     js_obj_set(vm, ev_obj, "offsetX", jv_num(cx))
     js_obj_set(vm, ev_obj, "offsetY", jv_num(cy))
     js_obj_set(vm, ev_obj, "button", jv_num(f64(button)))
